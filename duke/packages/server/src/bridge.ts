@@ -32,7 +32,7 @@ export function expectedCorePin(tree = inTreeCore): CorePin {
 }
 /** A definite Hypertrial refusal. Its code distinguishes it from a lost reply. */
 // A runner `conflict` names the operation already in progress.
-export class CoreError extends Error { constructor(message: string, public code: string, public operationId?: string) { super(message); } }
+export class CoreError extends Error { constructor(message: string, public code: string, public operationId?: string, public auditId?: string) { super(message); } }
 /** The request was never written to Hypertrial, so Hypertrial cannot have recorded it. */
 export class CoreNotSent extends Error {}
 
@@ -96,7 +96,7 @@ export class CoreBridge extends EventEmitter {
           }
           if (!('result' in message) && !message.error) throw new Error('Unexpected Hypertrial response');
           clearTimeout(pending.timer); this.pending.delete(message.id);
-          if (message.error) pending.reject(new CoreError(String(message.error.message || 'Hypertrial request failed'), String(message.error.code), typeof message.error.operationId === 'string' ? message.error.operationId : undefined)); else pending.resolve(message.result);
+          if (message.error) pending.reject(new CoreError(String(message.error.message || 'Hypertrial request failed'), String(message.error.code), typeof message.error.operationId === 'string' ? message.error.operationId : undefined, typeof message.error.auditId === 'string' ? message.error.auditId : undefined)); else pending.resolve(message.result);
         } catch { if (this.process === child) this.fail(new Error('Hypertrial sent malformed or unexpected protocol data')); return; }
       }
       if (this.pendingBytes > MAX_FRAME_BYTES) this.fail(new Error('Hypertrial protocol frame exceeds 1 MiB'));

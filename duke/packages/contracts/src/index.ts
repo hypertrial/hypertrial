@@ -24,11 +24,12 @@ export type CorePin = { version: string; packageDigest: string };
 // "Needs you": every moment where a person is the next actor. The server derives it from readiness and audit states and decides nothing.
 export type NeedKind = 'setup' | 'approve-cas' | 'review-report' | 'audit-held' | 'audit-interrupted';
 export interface NeedItem { id: string; kind: NeedKind; title: string; detail: string; action: string; href: string; projectId?: string; auditId?: string }
-export interface NeedsList { items: NeedItem[] }
+export interface NeedsList { items: NeedItem[]; dismissed: NeedItem[] }
 // The one server-sent event for audits: sent when a run starts, changes status or meter, and ends.
 export interface AuditEvent { auditId: string; status: AuditStatus }
 
 export const createProjectSchema = z.object({ path: z.string().trim().min(1).max(4096) });
+export const renameProjectSchema = z.object({ name: z.string().trim().min(1) }).strict();
 export const settingsSchema = z.object({ theme: z.enum(['system', 'dark', 'light']).optional() }).strict();
 export const runnerStartSchema = z.object({ recreate: z.boolean().optional() }).strict();
 export const setApiKeyParamsSchema = z.object({ key: z.string().regex(/^sk-ant-[A-Za-z0-9_-]{20,300}$/) }).strict();
@@ -72,7 +73,7 @@ const repoRefsSchema = z.object({
   recent: z.array(z.object({ commit: commitIdSchema, subject: z.string(), date: z.string().min(1) }).strict()),
 }).strict();
 const auditStatusSchema = z.enum(['drafting_cas', 'awaiting_cas_approval', 'deriving_fas', 'verifying', 'awaiting_review', 'published', 'held', 'incomplete', 'interrupted']);
-const auditSummarySchema = z.object({
+const auditRowSchema = z.object({
   id: z.string().min(1),
   repo: z.string().min(1),
   revision: commitIdSchema,
@@ -82,6 +83,12 @@ const auditSummarySchema = z.object({
   model: z.string().min(1),
   created: z.string().min(1),
   spentDollars: z.number().nonnegative(),
+}).strict();
+// The list's row. stoppedByUser: Cancel stopped the audit, so it needs nothing from a person. counts and htmlPath are set once the report is published.
+const auditSummarySchema = auditRowSchema.extend({
+  stoppedByUser: z.boolean(),
+  counts: z.object({ bugs: z.number().int().nonnegative(), established: z.number().int().nonnegative(), modelResults: z.number().int().nonnegative(), gaps: z.number().int().nonnegative() }).strict().optional(),
+  htmlPath: z.string().min(1).optional(),
 }).strict();
 export const budgetWireSchema = z.object({ dollars: z.number().positive(), wallClockSeconds: z.number().positive(), sclRounds: z.number().int().min(1), ivlRounds: z.number().int().min(1) }).strict();
 const meterWireSchema = z.object({
@@ -93,7 +100,7 @@ const meterWireSchema = z.object({
   inventory: sha256Schema.nullable(),
 }).strict();
 const auditEventSchema = z.object({ at: z.string().min(1), kind: z.string().min(1), record: z.union([sha256Schema, z.literal('')]), note: z.string() }).strict();
-const auditDetailSchema = auditSummarySchema.extend({
+const auditDetailSchema = auditRowSchema.extend({
   head: z.object({ audit: sha256Schema, cas: sha256Schema.nullable(), fas: sha256Schema.nullable(), report: sha256Schema.nullable(), approvedCas: sha256Schema.nullable() }).strict(),
   // htmlPath is set once the published report is exported.
   report: z.object({ digest: sha256Schema, state: z.enum(['draft', 'published']), htmlPath: z.string().min(1).optional() }).strict().nullable(),
@@ -195,7 +202,12 @@ export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).stri
 
 export type AuditStatus = z.infer<typeof auditStatusSchema>;
 export type AuditSummary = z.infer<typeof auditSummarySchema>;
-export type AuditDetail = z.infer<typeof auditDetailSchema>;
+// An audit as Duke lists it: its summary, its project, and its number within the project (Audit 7).
+// preparing and runError are as on AuditDetail.
+export type AuditListItem = AuditSummary & { projectId: string; number: number; preparing?: string; runError?: string };
+// preparing names the step Duke is taking before Hypertrial runs the audit ("Starting the runner"); it is set only while that runs.
+// runError is the message of the last refused or failed run of this audit, until a run starts or the audit is deleted.
+export type AuditDetail = z.infer<typeof auditDetailSchema> & { preparing?: string; runError?: string };
 export type AuditBudget = z.infer<typeof budgetWireSchema>;
 export type AuditInventory = z.infer<typeof inventoryWireSchema>;
 export type CasView = z.infer<typeof casViewSchema>;

@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { setLaunchNonce } from './api';
 import './styles.css';
-import './project-panel.css';
+import './home.css';
 import './settings.css';
 import './audit.css';
 

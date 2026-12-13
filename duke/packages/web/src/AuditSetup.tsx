@@ -3,9 +3,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { defaultAuditBudget } from '@hypertrial/contracts/constants';
 import type { Project, RepoTree, Snapshot, SystemStatus } from '@hypertrial/contracts';
-import { createAudit, getRepoRefs, getRepoTree, request, runAudit } from './api';
-import { parseBudget } from './audit-model';
+import { createAudit, getRepoRefs, getRepoTree, listAudits, request, runAudit } from './api';
+import { parseBudget, runningAuditOf } from './audit-model';
 import { projectHref } from './ProjectPanel';
+import RunningAuditNote, { runningNoteId } from './RunningAuditNote';
 import { Empty, ErrorNotice } from './ui';
 
 // Start Audit: a revision, a scope, a model and a budget. Submitting creates the audit and starts its first run.
@@ -13,8 +14,8 @@ import { Empty, ErrorNotice } from './ui';
 export default function AuditSetup({ data }: { data: Snapshot }) {
   const { id } = useParams();
   const project = data.projects.find(item => item.id === id);
-  if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Needs You</Link></Empty>;
-  return <AuditSetupForm project={project}/>;
+  if (!project) return <Empty title="Project Not Found"><Link to="/">Return to Home</Link></Empty>;
+  return <AuditSetupForm project={project} projects={data.projects}/>;
 }
 
 const budgetFields = [
@@ -28,12 +29,15 @@ const budgetFields = [
 const parentOf = (path: string) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
 const nameOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 
-function AuditSetupForm({ project }: { project: Project }) {
+function AuditSetupForm({ project, projects }: { project: Project; projects: Project[] }) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const priorAuditId = params.get('prior') ?? undefined;
   const refs = useQuery({ queryKey: ['refs', project.id], queryFn: () => getRepoRefs(project.id) });
+  // Hypertrial runs one audit at a time: while another runs or is being prepared, this one cannot start.
+  const everyAudit = useQuery({ queryKey: ['audits'], queryFn: listAudits });
+  const busy = runningAuditOf(everyAudit.data?.audits ?? []);
   const system = useQuery({ queryKey: ['system'], queryFn: () => request<SystemStatus>('/system'), retry: false });
   const models = system.data?.claude.models ?? [];
   const [revision, setRevision] = useState<string>();
@@ -60,7 +64,7 @@ function AuditSetupForm({ project }: { project: Project }) {
       return audit;
     },
     onSuccess: audit => {
-      void client.invalidateQueries({ queryKey: ['audits', project.id] });
+      void client.invalidateQueries({ queryKey: ['audits'] });
       navigate(`${projectHref(project.id)}/audits/${encodeURIComponent(audit.id)}`);
     },
   });
@@ -84,12 +88,12 @@ function AuditSetupForm({ project }: { project: Project }) {
       </li>;
     })}
   </ul>;
-  return <div className="project-console">
-    <header className="console-header">
-      <div className="console-topline"><Link className="back-link" to={projectHref(project.id)}>‹ {project.name}</Link></div>
+  return <div className="page">
+    <header className="page-header">
+      <div className="page-topline"><Link className="back-link" to={projectHref(project.id)}>‹ {project.name}</Link></div>
       <h1>Start Audit</h1>
     </header>
-    <div className="console-content">
+    <div className="page-body">
       <form className="audit-form" onSubmit={event => {
         event.preventDefault();
         if (submitting.current) return;
@@ -137,9 +141,10 @@ function AuditSetupForm({ project }: { project: Project }) {
           </div>
         </section>
         <ErrorNotice error={start.error}/>
+        {busy && <RunningAuditNote audit={busy} projects={projects}/>}
         <div className="dialog-actions">
           <Link className="button secondary" to={projectHref(project.id)}>Cancel</Link>
-          <button className="button primary" disabled={start.isPending || !chosenRevision || !chosenModel}>Start Audit</button>
+          <button className="button primary" disabled={start.isPending || !!busy || !chosenRevision || !chosenModel} aria-describedby={busy ? runningNoteId(busy.id) : undefined}>Start Audit</button>
         </div>
       </form>
     </div>

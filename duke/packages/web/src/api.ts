@@ -1,4 +1,4 @@
-import type { AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
+import type { AuditBudget, AuditDetail, AuditEvent, AuditInventory, AuditListItem, AuditSummary, CasEditInput, CasView, ChatSent, ChatTurn, CommitDecisionInput, CreateAuditInput, DecisionPrepared, PrepareDecisionInput, Project, RepoRefs, RepoTree, Snapshot } from '@hypertrial/contracts';
 let csrf = '';
 let pendingNonce: string | null = null;
 // The launch nonce is single use: it is posted once and then dropped.
@@ -30,9 +30,14 @@ export const patch = <T = unknown>(path: string, body: unknown) => request<T>(pa
 const segment = encodeURIComponent;
 export const getRepoRefs = (projectId: string) => request<RepoRefs>(`/projects/${segment(projectId)}/refs`);
 export const getRepoTree = (projectId: string, revision: string) => request<RepoTree>(`/projects/${segment(projectId)}/tree?${new URLSearchParams({ revision })}`);
-export const listProjectAudits = (projectId: string) => request<{ audits: AuditSummary[] }>(`/projects/${segment(projectId)}/audits`);
+export const listAudits = () => request<{ audits: AuditListItem[] }>('/audits');
+export const listProjectAudits = (projectId: string) => request<{ audits: AuditListItem[] }>(`/projects/${segment(projectId)}/audits`);
 export const createAudit = (projectId: string, input: CreateAuditInput) => post<AuditSummary>(`/projects/${segment(projectId)}/audits`, input);
+export const renameProject = (projectId: string, name: string) => patch<Project>(`/projects/${segment(projectId)}`, { name });
 export const getAudit = (auditId: string) => request<AuditDetail>(`/audits/${segment(auditId)}`);
+export const deleteAudit = (auditId: string) => request<void>(`/audits/${segment(auditId)}`, { method: 'DELETE' });
+export const dismissNeed = (needId: string) => post<void>(`/needs/${segment(needId)}/dismissal`);
+export const restoreNeed = (needId: string) => request<void>(`/needs/${segment(needId)}/dismissal`, { method: 'DELETE' });
 export const runAudit = (auditId: string) => post<{ operationId: string }>(`/audits/${segment(auditId)}/run`);
 export const cancelAudit = (auditId: string) => post<AuditSummary & { cancelRequested: true }>(`/audits/${segment(auditId)}/cancel`);
 export const setAuditBudget = (auditId: string, budget: AuditBudget) => request<AuditSummary>(`/audits/${segment(auditId)}/budget`, { method: 'PUT', body: JSON.stringify(budget) });

@@ -369,6 +369,19 @@ def test_create_refuses_an_existing_audit(state):
         Store.create(state, audit())
 
 
+def test_delete_removes_the_audit_and_a_half_removed_one_is_never_listed(state):
+    Store.create(state, audit(id="aud-a"))
+    Store.create(state, audit(id="aud-b")).delete()
+    assert list_audits(state) == ["aud-a"]
+    assert [path.name for path in (state / "audits").iterdir()] == ["aud-a"]
+
+    # A removal that stopped after its rename leaves a hidden directory, which the listing skips.
+    hidden = state / "audits" / ".delete-0123456789abcdef"
+    hidden.mkdir(mode=0o700)
+    (hidden / "head.json").write_text("{}")
+    assert list_audits(state) == ["aud-a"]
+
+
 def test_open_refuses_a_missing_or_invalid_audit(state):
     with pytest.raises(FileNotFoundError):
         Store.open(state, "aud-9")

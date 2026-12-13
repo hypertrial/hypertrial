@@ -10,7 +10,11 @@ import { CoreError } from '../src/bridge';
 
 const HOST = '127.0.0.1:4310', ORIGIN = `http://${HOST}`;
 const pin = { version: '0.1.3.dev0', packageDigest: 'a'.repeat(64) };
-const runner = { state: 'stopped', mounts: 'unshared', versions: {}, detail: 'The runner is stopped.', next: 'start_runner' };
+const runner = { state: 'running', mounts: 'mounted', versions: {}, detail: 'The runner is running.', next: 'none' };
+const stoppedRunner = { state: 'stopped', mounts: 'unshared', versions: {}, detail: 'The runner is stopped.', next: 'start_runner' };
+const imageId = `sha256:${'8'.repeat(64)}`;
+// A Mac that is ready to run an audit: the runner is running and both proof images are built. Tests that need setup change it.
+const readyLean = { version: '4.35.0', imageId, next: 'none' }, readyZ3 = { version: '5.5.0', imageId, next: 'none' };
 // The shared bridge fixture supplies realistic result shapes; each test changes only the fields it needs.
 const examples = JSON.parse(readFileSync(fileURLToPath(new URL('../../../../tests/fixtures/duke-bridge-v3.json', import.meta.url)), 'utf8')).examples as Record<string, any>;
 const auditId = examples.auditGet.id as string;
@@ -25,10 +29,11 @@ type Handler = (params: Record<string, any>) => unknown;
 
 // The bridge answers from the handlers table, which a test changes before it makes its request.
 function setup() {
-  const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial' });
+  const reveal = vi.fn(async (_path: string) => {});
+  const server = createApp({ dataDir: temp(), origin: ORIGIN, host: HOST, coreBin: '/missing/hypertrial', reveal });
   const handlers: Record<string, Handler> = {
     initialize: () => ({ protocol: 3, instanceId: 'test', core: pin }),
-    'system.status': () => ({ core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude sign-in or API key: run ant auth login, or add an API key in Settings', models: [] }, lean: { version: '4.35.0', imageId: null, next: 'build_lean_image' }, z3: { version: '5.5.0', imageId: null, next: 'build_z3_image' } }),
+    'system.status': () => ({ core: pin, runner, apiKey: { set: false, last4: null }, claude: { ready: false, detail: 'No Claude sign-in or API key: run ant auth login, or add an API key in Settings', models: [] }, lean: readyLean, z3: readyZ3 }),
     'audit.list': () => ({ audits: [] }),
     'audit.get': () => examples.auditGet,
   };
@@ -38,18 +43,18 @@ function setup() {
     return handler(params);
   });
   const req = (path: string, init: RequestInit & { headers?: Record<string, string> } = {}) => server.app.request(path, { ...init, headers: { host: HOST, ...init.headers } });
-  return { server, call, handlers, req };
+  return { server, call, handlers, req, reveal };
 }
 
 // A signed-in session: send adds the cookie, the same-origin header and the CSRF token to a mutation.
 async function signIn() {
-  const { server, call, handlers, req } = setup();
+  const { server, call, handlers, req, reveal } = setup();
   const launch = await req('/api/v1/launch', { method: 'POST', headers: { origin: ORIGIN, 'content-type': 'application/json' }, body: JSON.stringify({ nonce: server.sessions.issueNonce() }) });
   const cookie = launch.headers.get('set-cookie')!.split(';')[0];
   const csrf = (await launch.json() as { csrfToken: string }).csrfToken;
   const send = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => req(path, { method, headers: { cookie, origin: ORIGIN, 'x-csrf-token': csrf, 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) });
   const get = (path: string) => req(path, { headers: { cookie } });
-  return { server, call, handlers, send, get, cookie, csrf };
+  return { server, call, handlers, send, get, cookie, csrf, reveal };
 }
 type Session = Awaited<ReturnType<typeof signIn>>;
 
@@ -177,6 +182,7 @@ describe('audit routes', () => {
       expect(started.status).toBe(202);
       const { operationId } = await started.json() as { operationId: string };
       expect(operationId).toMatch(/^[0-9a-f-]{36}$/);
+      await tick(0);
       expect(s.call).toHaveBeenCalledWith('audit.run', { operationId, auditId });
       const second = await s.send('POST', '/api/v1/audits/audit-second/run');
       expect(second.status).toBe(409);
@@ -191,14 +197,14 @@ describe('audit routes', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       vi.useFakeTimers();
-      s.handlers['audit.run'] = () => { throw new CoreError('Audit run run-1 is in progress; attach to it with operation.get', 'conflict', 'run-1'); };
-      const refused = await s.send('POST', `/api/v1/audits/${auditId}/run`);
-      expect(refused.status).toBe(409);
-      expect(await refused.json()).toEqual({ error: busy });
+      s.handlers['audit.run'] = () => { throw new CoreError('Audit run run-1 is in progress; attach to it with operation.get', 'conflict', 'run-1', auditId); };
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
       let receipt = 'running';
       s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'audit.run', status: receipt });
       await tick(0);
+      // The refused run is not shown as running; the run Hypertrial names is, and a second request is refused while it lasts.
       expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(409);
+      expect(await (await s.send('POST', `/api/v1/audits/${auditId}/run`)).json()).toEqual({ error: busy });
       receipt = 'completed';
       await tick(2000);
       s.handlers['audit.run'] = params => ({ operationId: params.operationId });
@@ -212,10 +218,11 @@ describe('audit routes', () => {
     try {
       vi.useFakeTimers();
       s.handlers['audit.run'] = () => { throw new Error('Hypertrial audit.run timed out; do not replay an uncertain decision.'); };
-      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(500);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(0);
       expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(409);
       s.handlers['operation.get'] = () => { throw new CoreError('No operation has that ID.', 'not_found'); };
-      await tick(0);
+      await tick(2000);
       s.handlers['audit.run'] = params => ({ operationId: params.operationId });
       expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
     } finally { s.server.close(); }
@@ -374,7 +381,7 @@ describe('audit routes', () => {
       s.handlers.initialize = () => { throw new Error('spawn failed'); };
       s.call.mockClear();
       const disconnected = await (await s.get('/api/v1/needs')).json() as { items: { id: string; kind: string }[] };
-      expect(disconnected.items).toContainEqual(expect.objectContaining({ id: 'setup:core', kind: 'setup' }));
+      expect(disconnected.items).toContainEqual(expect.objectContaining({ id: 'setup:mac', kind: 'setup', title: 'This Mac Is Not Ready' }));
       expect(disconnected.items.map(item => item.kind)).not.toContain('approve-cas');
       expect(s.call).not.toHaveBeenCalledWith('audit.list', expect.anything());
     } finally { s.server.close(); }
@@ -427,6 +434,345 @@ describe('audit routes', () => {
       const refused = await s.send('POST', `/api/v1/audits/${auditId}/chat`, { message: 'Hello?' });
       expect(refused.status).toBe(409);
       expect(await refused.json()).toEqual({ error: "The audit's dollar budget is used up; raise the budget to ask a question" });
+    } finally { s.server.close(); }
+  });
+
+  it('numbers each project\'s audits in creation order, keeps the numbers when one is deleted, and reads a run with no live run as interrupted', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      const listing = [
+        auditSummary({ id: 'audit-b', repo: project.path, created: '2026-12-11T12:02:00+00:00', status: 'awaiting_cas_approval' }),
+        auditSummary({ id: 'audit-a', repo: project.path, created: '2026-12-11T12:01:00+00:00', status: 'drafting_cas' }),
+        auditSummary({ id: 'audit-c', repo: project.path, created: '2026-12-11T12:03:00+00:00' }),
+      ];
+      s.handlers['audit.list'] = () => ({ audits: listing });
+      const first = await (await s.get('/api/v1/audits')).json() as { audits: { id: string; number: number; projectId: string; status: string; holdAction: string }[] };
+      expect(first.audits.map(audit => [audit.id, audit.number, audit.projectId])).toEqual([['audit-a', 1, project.id], ['audit-b', 2, project.id], ['audit-c', 3, project.id]]);
+      expect(first.audits[0]).toMatchObject({ status: 'interrupted', holdAction: 'resume' });
+
+      // The highest-numbered audit goes; the next audit takes the next number, not the freed one.
+      s.handlers['audit.delete'] = () => null;
+      expect((await s.send('DELETE', '/api/v1/audits/audit-c')).status).toBe(204);
+      expect(s.call).toHaveBeenCalledWith('audit.delete', { auditId: 'audit-c' });
+      listing.splice(0, listing.length, ...listing.filter(audit => audit.id !== 'audit-c'), auditSummary({ id: 'audit-d', repo: project.path, created: '2026-12-11T12:04:00+00:00' }));
+      const after = await (await s.get(`/api/v1/projects/${project.id}/audits`)).json() as { audits: { id: string; number: number }[] };
+      expect(after.audits.map(audit => [audit.id, audit.number])).toEqual([['audit-a', 1], ['audit-b', 2], ['audit-d', 4]]);
+    } finally { s.server.close(); }
+  });
+
+  it('never reuses an audit number after its project is removed and added again', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ id: 'audit-x', repo: project.path, created: '2026-12-11T12:01:00+00:00' })] });
+      expect(((await (await s.get('/api/v1/audits')).json()) as { audits: { number: number }[] }).audits[0].number).toBe(1);
+      expect((await s.send('DELETE', `/api/v1/projects/${project.id}`)).status).toBe(204);
+      const readded = await (await s.send('POST', '/api/v1/projects', { path: project.path })).json() as { id: string };
+      s.handlers['audit.list'] = () => ({ audits: [
+        auditSummary({ id: 'audit-x', repo: project.path, created: '2026-12-11T12:01:00+00:00' }),
+        auditSummary({ id: 'audit-y', repo: project.path, created: '2026-12-11T12:02:00+00:00' }),
+      ] });
+      const listed = await (await s.get('/api/v1/audits')).json() as { audits: { id: string; projectId: string; number: number }[] };
+      expect(listed.audits.map(audit => [audit.id, audit.projectId, audit.number])).toEqual([['audit-x', readded.id, 1], ['audit-y', readded.id, 2]]);
+    } finally { s.server.close(); }
+  });
+
+  it('keeps the audit that holds a conflicted run shown as running, and does not mark the refused audit as running', async () => {
+    const s = await signIn();
+    vi.useFakeTimers();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.list'] = () => ({ audits: [
+        auditSummary({ id: 'audit-holder', repo: project.path, status: 'drafting_cas', created: '2026-12-11T12:01:00+00:00' }),
+        auditSummary({ id: 'audit-refused', repo: project.path, status: 'drafting_cas', created: '2026-12-11T12:02:00+00:00' }),
+      ] });
+      s.handlers['audit.run'] = () => { throw new CoreError('Audit run run-0 is in progress', 'conflict', 'run-0', 'audit-holder'); };
+      expect((await s.send('POST', '/api/v1/audits/audit-refused/run')).status).toBe(202);
+      await tick(0);
+      const listed = await (await s.get('/api/v1/audits')).json() as { audits: { id: string; status: string }[] };
+      expect(listed.audits.map(audit => [audit.id, audit.status])).toEqual([['audit-holder', 'drafting_cas'], ['audit-refused', 'interrupted']]);
+    } finally { s.server.close(); }
+  });
+
+  it('brings a dismissed decision back once the audit is edited into a new one', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      let status = 'awaiting_cas_approval';
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ repo: project.path, status })] });
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status, holdReason: null, holdAction: 'none' });
+      s.handlers['cas.edit'] = () => { status = 'drafting_cas'; return examples.casView; };
+      const needId = `approve-cas:${auditId}`;
+      const approvals = async () => ((await (await s.get('/api/v1/needs')).json()) as { items: { id: string }[] }).items.map(item => item.id).filter(id => id === needId);
+      expect(await approvals()).toEqual([needId]);
+
+      expect((await s.send('POST', `/api/v1/needs/${encodeURIComponent(needId)}/dismissal`)).status).toBe(204);
+      expect(await approvals()).toEqual([]);
+
+      // The edit leaves the audit drafting, and the next draft comes back to awaiting approval: the same status, a new decision.
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/cas/edits`, { baseDigest: digest, edits: [{ op: 'set' }] })).status).toBe(200);
+      status = 'awaiting_cas_approval';
+      expect(await approvals()).toEqual([needId]);
+    } finally { s.server.close(); }
+  });
+
+  it('refuses to delete an audit Hypertrial refuses, with its plain reason', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.handlers['audit.delete'] = () => { throw new CoreError('A published audit cannot be deleted', 'conflict'); };
+      const refused = await s.send('DELETE', `/api/v1/audits/${auditId}`);
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: 'A published audit cannot be deleted' });
+    } finally { s.server.close(); }
+  });
+
+  it('hides a dismissed need until its audit changes, and drops the dismissal when the audit is deleted', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      let hold = { status: 'held', holdReason: 'Dollar budget reached', holdAction: 'raise_budget' };
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ repo: project.path, ...hold })] });
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, ...hold });
+      const needId = `audit-held:${auditId}`;
+      const kinds = async (path: string) => (await (await s.get(path)).json() as { items: { id: string }[]; dismissed: { id: string }[] });
+      expect((await kinds('/api/v1/needs')).items.map(item => item.id)).toContain(needId);
+
+      expect((await s.send('POST', `/api/v1/needs/${encodeURIComponent(needId)}/dismissal`)).status).toBe(204);
+      const hidden = await kinds('/api/v1/needs');
+      expect(hidden.items.map(item => item.id)).not.toContain(needId);
+      expect(hidden.dismissed.map(item => item.id)).toEqual([needId]);
+
+      hold = { status: 'held', holdReason: 'Dollar budget reached again', holdAction: 'raise_budget' };
+      expect((await kinds('/api/v1/needs')).items.map(item => item.id)).toContain(needId);
+
+      expect((await s.send('DELETE', `/api/v1/needs/${encodeURIComponent(needId)}/dismissal`)).status).toBe(204);
+      expect((await s.send('POST', `/api/v1/needs/${encodeURIComponent('setup:runner')}/dismissal`)).status).toBe(400);
+      await s.send('POST', `/api/v1/needs/${encodeURIComponent(needId)}/dismissal`);
+      expect(s.server.service.get('dismissal', needId)).toBeDefined();
+      s.handlers['audit.delete'] = () => null;
+      expect((await s.send('DELETE', `/api/v1/audits/${auditId}`)).status).toBe(204);
+      expect(s.server.service.get('dismissal', needId)).toBeUndefined();
+    } finally { s.server.close(); }
+  });
+
+  it('renames a project and keeps its place in the list', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      const renamed = await s.send('PATCH', `/api/v1/projects/${project.id}`, { name: '  Waiting Queue  ' });
+      expect(renamed.status).toBe(200);
+      expect(await renamed.json()).toEqual(expect.objectContaining({ id: project.id, name: 'Waiting Queue' }));
+      expect((await s.send('PATCH', `/api/v1/projects/${project.id}`, { name: '   ' })).status).toBe(400);
+      expect((await s.send('PATCH', '/api/v1/projects/missing', { name: 'Other' })).status).toBe(404);
+    } finally { s.server.close(); }
+  });
+
+  it('serves the exported report page, and answers 404 for an audit with none', async () => {
+    const s = await signIn();
+    const page = join(temp(), 'report.html');
+    writeFileSync(page, '<h1>Report</h1>');
+    try {
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, report: { digest, state: 'published', htmlPath: page } });
+      const served = await s.get(`/api/v1/audits/${auditId}/report.html`);
+      expect(served.status).toBe(200);
+      expect(served.headers.get('content-type')).toContain('text/html');
+      expect(await served.text()).toBe('<h1>Report</h1>');
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/reveal`)).status).toBe(204);
+      expect(s.reveal).toHaveBeenCalledWith(page);
+
+      s.handlers['audit.get'] = () => examples.auditGet;
+      expect((await s.get(`/api/v1/audits/${auditId}/report.html`)).status).toBe(404);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/reveal`)).status).toBe(404);
+    } finally { s.server.close(); }
+  });
+});
+
+// A Mac whose runner and images change as Duke's operations complete. A failing operation fails with the text in mac.failure.
+function prepareMac(s: Session) {
+  const mac: { runner: 'stopped' | 'running'; lean: boolean; z3: boolean; failure?: string } = { runner: 'stopped', lean: false, z3: false };
+  const receipts = new Map<string, Record<string, unknown>>();
+  const finish = (kind: string, operationId: string, result: unknown) => {
+    receipts.set(operationId, mac.failure ? { operationId, kind, status: 'failed', error: mac.failure } : { operationId, kind, status: 'completed', result });
+    return { operationId };
+  };
+  const imageResult = (template: string) => ({ imageId, version: template === 'lean' ? '4.35.0' : '5.5.0', archiveSha256: 'b'.repeat(64), dockerfileSha256: 'c'.repeat(64) });
+  s.handlers['system.status'] = () => ({
+    core: pin, runner: mac.runner === 'running' ? runner : stoppedRunner, apiKey: { set: true, last4: 'abcd' },
+    claude: { ready: true, detail: 'Claude API key is set', models: [] },
+    lean: mac.lean ? readyLean : { version: '4.35.0', imageId: null, next: 'build_lean_image' },
+    z3: mac.z3 ? readyZ3 : { version: '5.5.0', imageId: null, next: 'build_z3_image' },
+  });
+  s.handlers['runner.start'] = params => { const started = finish('runner.start', params.operationId, runner); if (!mac.failure) mac.runner = 'running'; return started; };
+  s.handlers['runner.image.build'] = params => {
+    const started = finish('runner.image.build', params.operationId, imageResult(params.template));
+    if (!mac.failure) { if (params.template === 'lean') mac.lean = true; else mac.z3 = true; }
+    return started;
+  };
+  s.handlers['audit.run'] = params => finish('audit.run', params.operationId, undefined);
+  s.handlers['operation.get'] = params => {
+    const receipt = receipts.get(params.operationId);
+    if (!receipt) throw new CoreError('No operation has that ID.', 'not_found');
+    return receipt;
+  };
+  return mac;
+}
+const calls = (s: Session) => s.call.mock.calls.map(([method, params]) => (method === 'runner.image.build' ? `image:${(params as { template: string }).template}` : method));
+
+describe('run preflight', () => {
+  it('starts the runner and builds each missing image before audit.run, in that order', async () => {
+    const s = await signIn();
+    try {
+      vi.useFakeTimers();
+      prepareMac(s);
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(calls(s).filter(method => ['runner.start', 'image:lean', 'image:z3', 'audit.run'].includes(method))).toEqual(['runner.start', 'image:lean', 'image:z3', 'audit.run']);
+      expect(s.call).toHaveBeenCalledWith('audit.run', { operationId: expect.any(String), auditId });
+    } finally { s.server.close(); }
+  });
+
+  it('skips what is ready: a running runner with both images built goes straight to audit.run', async () => {
+    const s = await signIn();
+    try {
+      vi.useFakeTimers();
+      const mac = prepareMac(s);
+      mac.runner = 'running'; mac.lean = true; mac.z3 = true;
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(calls(s).filter(method => method !== 'system.status' && method !== 'operation.get' && method !== 'audit.get')).toEqual(['audit.run']);
+    } finally { s.server.close(); }
+  });
+
+  it('a failed step yields the one setup need with the operation\'s error and no audit.run; a later success clears it', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.useFakeTimers();
+      const project = await registerProject(s);
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ repo: project.path, status: 'drafting_cas' })] });
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status: 'drafting_cas', holdReason: null, holdAction: 'none' });
+      const mac = prepareMac(s);
+      mac.failure = 'Colima is not installed.';
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(calls(s)).not.toContain('audit.run');
+      const setup = async () => ((await (await s.get('/api/v1/needs')).json()) as { items: unknown[] }).items.filter(item => (item as { kind: string }).kind === 'setup');
+      expect(await setup()).toEqual([{ id: 'setup:mac', kind: 'setup', title: 'This Mac Is Not Ready', detail: 'Colima is not installed.', action: 'Open Settings', href: '/settings' }]);
+      // The failed run is released: the audit reads as interrupted, so it can be resumed.
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).toMatchObject({ status: 'interrupted', holdAction: 'resume' });
+
+      mac.failure = undefined;
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(calls(s)).toContain('audit.run');
+      expect(await setup()).toEqual([]);
+    } finally { s.server.close(); }
+  });
+
+  it('a stopped runner or unbuilt images alone make no setup need', async () => {
+    const s = await signIn();
+    try {
+      prepareMac(s);
+      expect(((await (await s.get('/api/v1/needs')).json()) as { items: unknown[] }).items).toEqual([]);
+      expect(calls(s)).not.toContain('runner.start');
+    } finally { s.server.close(); }
+  });
+
+  it('a preparing audit names its step, is not an interrupted need, and refuses a second run', async () => {
+    const s = await signIn();
+    try {
+      vi.useFakeTimers();
+      const project = await registerProject(s);
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ repo: project.path, status: 'interrupted' })] });
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status: 'interrupted', holdReason: null, holdAction: 'resume' });
+      prepareMac(s);
+      // The runner never finishes starting, so the audit stays in its preparation.
+      s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'runner.start', status: 'running' });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(0);
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).toMatchObject({ status: 'interrupted', preparing: 'Starting the runner' });
+      const listed = await (await s.get('/api/v1/audits')).json() as { audits: { status: string; preparing?: string }[] };
+      expect(listed.audits[0]).toMatchObject({ status: 'interrupted', preparing: 'Starting the runner' });
+      expect(((await (await s.get('/api/v1/needs')).json()) as { items: unknown[] }).items).toEqual([]);
+      const second = await s.send('POST', `/api/v1/audits/${auditId}/run`);
+      expect(second.status).toBe(409);
+      expect(await second.json()).toEqual({ error: busy });
+      // Hypertrial has no run to refuse the delete, so Duke refuses it while the audit is being prepared.
+      const deleted = await s.send('DELETE', `/api/v1/audits/${auditId}`);
+      expect(deleted.status).toBe(409);
+      expect(s.call).not.toHaveBeenCalledWith('audit.delete', expect.anything());
+    } finally { s.server.close(); }
+  });
+
+  it('attaches a runner start only to a runner operation: a busy image build is a failed preparation, not a started runner', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.useFakeTimers();
+      prepareMac(s);
+      // A Settings image build is in progress, so the runner start attaches to it.
+      s.handlers['runner.start'] = () => { throw new CoreError('An operation is in progress.', 'conflict', 'settings-build'); };
+      s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'runner.image.build', status: 'running' });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(calls(s)).not.toContain('audit.run');
+      expect(((await (await s.get('/api/v1/needs')).json()) as { items: { kind: string; detail: string }[] }).items).toContainEqual(expect.objectContaining({ kind: 'setup', detail: 'Hypertrial is busy with another operation. Try again when it finishes.' }));
+    } finally { s.server.close(); }
+  });
+
+  it('gives up a preparation step that has run for 30 minutes, and releases the audit with a setup need', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.useFakeTimers();
+      prepareMac(s);
+      s.handlers['operation.get'] = params => ({ operationId: params.operationId, kind: 'runner.start', status: 'running' });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(31 * 60 * 1000);
+      expect(calls(s)).not.toContain('audit.run');
+      expect(((await (await s.get('/api/v1/needs')).json()) as { items: { kind: string; detail: string }[] }).items.filter(item => item.kind === 'setup').map(item => item.detail)).toEqual(['The runner did not start. It took longer than 30 minutes.']);
+    } finally { s.server.close(); }
+  });
+
+  it('keeps a refused run as the audit\'s run error until a run starts', async () => {
+    const s = await signIn();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      vi.useFakeTimers();
+      const project = await registerProject(s);
+      s.handlers['audit.list'] = () => ({ audits: [auditSummary({ repo: project.path, status: 'interrupted' })] });
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status: 'interrupted', holdReason: null, holdAction: 'resume' });
+      const mac = prepareMac(s);
+      mac.runner = 'running'; mac.lean = true; mac.z3 = true;
+      s.handlers['audit.run'] = () => { throw new CoreError('The budget is used up.', 'invalid_request'); };
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).toMatchObject({ status: 'interrupted', runError: 'The budget is used up.' });
+      expect((await (await s.get('/api/v1/audits')).json() as { audits: { runError?: string }[] }).audits[0].runError).toBe('The budget is used up.');
+      expect(((await (await s.get('/api/v1/needs')).json()) as { items: { kind: string; detail: string }[] }).items).toContainEqual(expect.objectContaining({ kind: 'audit-interrupted', detail: 'The budget is used up.' }));
+
+      s.handlers['audit.run'] = params => ({ operationId: params.operationId });
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      await tick(2000);
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).not.toHaveProperty('runError');
+    } finally { s.server.close(); }
+  });
+
+  it('reads an audit whose run Duke gave up following as interrupted at the stage it stopped, so it can be resumed or deleted', async () => {
+    const s = await signIn();
+    try {
+      vi.useFakeTimers();
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, status: 'deriving_fas', holdReason: null, holdAction: 'none' });
+      s.handlers['audit.run'] = params => ({ operationId: params.operationId });
+      s.handlers['operation.get'] = () => { throw new Error('Hypertrial restarted.'); };
+      s.handlers['audit.delete'] = () => null;
+      expect((await s.send('POST', `/api/v1/audits/${auditId}/run`)).status).toBe(202);
+      // Every read fails, so Duke stops following after its retries.
+      await tick(10 * 60 * 1000);
+      expect(await (await s.get(`/api/v1/audits/${auditId}`)).json()).toMatchObject({ status: 'interrupted', holdAction: 'resume', meter: { resumeFrom: 'deriving_fas' } });
+      expect((await s.send('DELETE', `/api/v1/audits/${auditId}`)).status).toBe(204);
     } finally { s.server.close(); }
   });
 });

@@ -1,0 +1,31 @@
+/* Home and the project page: the lists of needs, running and finished audits, and a project's audits. Colours come from styles.css. */
+.home-section,.project-section{margin-top:var(--space-6)}
+.home-section>h2,.project-section>h2{margin-bottom:var(--space-3)}
+.work-list,.audit-list{margin:0;padding:0;list-style:none;border-top:1px solid var(--line)}
+.work-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3) var(--space-4);padding:var(--space-4) var(--space-2);border-bottom:1px solid var(--line)}
+.work-row:hover{background:var(--soft)}
+.work-main{display:grid;gap:var(--space-1);min-width:0;flex:1 1 12rem}
+.work-main strong{font-weight:600;overflow-wrap:anywhere}
+.work-main small{color:var(--muted);font-size:var(--type-small)}
+.work-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);color:var(--muted);font-size:var(--type-small)}
+.work-actions{display:flex;flex:0 1 auto;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:var(--space-2)}
+
+/* Project details: the repository facts, then Rename and Remove Repository. */
+.project-details{margin-top:var(--space-2)}
+.project-details>summary{width:fit-content;padding:var(--space-2) 0;color:var(--muted);font-weight:600;cursor:pointer}
+.project-details[open]>summary{color:var(--text)}
+
+/* An audit row is one link to its audit. The link's overlay covers the row; the row's actions sit above it. */
+.audit-row{position:relative;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-3) var(--space-4);padding:var(--space-4) var(--space-2);border-bottom:1px solid var(--line)}
+.audit-row:hover{background:var(--soft)}
+.audit-row:has(.row-link:focus-visible){outline:3px solid var(--focus);outline-offset:-3px}
+.audit-main{display:grid;gap:var(--space-2);min-width:0;flex:1 1 12rem}
+.audit-main h3{font-size:var(--type-body);font-weight:600;overflow-wrap:anywhere}
+.row-link:focus-visible{outline:none}
+.row-link::after{content:"";position:absolute;inset:0}
+.audit-meta{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2) var(--space-3);color:var(--muted);font-size:var(--type-small)}
+.audit-actions{position:relative;z-index:1;display:flex;flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;gap:var(--space-2)}
+
+/* Running Now: a live audit's stage and its one sentence, above its spend. */
+.running-row .stepper{margin:0}
+.work-main .running-now{color:var(--text);font-size:var(--type-small)}

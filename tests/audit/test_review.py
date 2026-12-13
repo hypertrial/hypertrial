@@ -37,7 +37,7 @@ from hypertrial.audit.records import (
     ResultKind,
 )
 from hypertrial.audit.store import Store
-from hypertrial.bridge import Bridge
+from hypertrial.bridge import Bridge, BridgeConflict
 
 SUMMARY_KEYS = {
     "digest",
@@ -284,3 +284,33 @@ def test_the_html_path_is_reported_only_while_the_page_exists(repo, tmp_path):
     page.unlink()
 
     assert "htmlPath" not in Bridge(state).call("audit.get", {"auditId": audit_id})["report"]
+
+
+def test_a_published_audit_is_summarised_with_its_counts_and_its_page_and_is_not_deletable(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = reviewable(tmp_path, root, revision)
+    state = state_of(store)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
+    audit_id = human.commit_decision(state, token, "review-1")
+    bridge = Bridge(state)
+
+    [summary] = bridge.call("audit.list", {})["audits"]
+
+    assert summary["id"] == audit_id and summary["stoppedByUser"] is False
+    rows = store.get(store.head().report, Report).results
+    kinds = {
+        "bugs": ResultKind.BUG,
+        "established": ResultKind.ESTABLISHED,
+        "modelResults": ResultKind.MODEL_RESULT_WITH_GAP,
+        "gaps": ResultKind.GAP,
+    }
+    assert set(summary["counts"]) == set(kinds)
+    for key, kind in kinds.items():
+        assert summary["counts"][key] == sum(row.result is kind for row in rows), key
+    assert summary["counts"]["established"] == 3
+    assert summary["htmlPath"] == str(state / "reports" / audit_id / "report.html")
+    with pytest.raises(BridgeConflict, match="published audit cannot be deleted"):
+        bridge.call("audit.delete", {"auditId": audit_id})
+    assert bridge.call("audit.get", {"auditId": audit_id})["id"] == audit_id

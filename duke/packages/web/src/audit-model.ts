@@ -1,4 +1,4 @@
-import type { AuditBudget, AuditDetail, AuditStatus, AuditSummary, CasView } from '@hypertrial/contracts';
+import type { AuditBudget, AuditDetail, AuditListItem, AuditStatus, AuditSummary, CasView } from '@hypertrial/contracts';
 import { auditHoldSentences } from '@hypertrial/contracts/constants';
 
 // Pure logic behind the audit screens: what each state says, what the one action is, and how edits are built.
@@ -25,6 +25,52 @@ export const money = (value: number) => `$${value.toFixed(2)}`;
 export const formatDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 export const formatTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
+// The audit's name in lists: "Clamp · Audit 7 · 246b8b2". Numbers are per project, so they repeat across projects.
+export const auditTitle = (projectName: string, audit: Pick<AuditListItem, 'number' | 'revision'>) => `${projectName} · Audit ${audit.number} · ${audit.revision.slice(0, 7)}`;
+
+// An audit is live while Duke prepares it to run (preparing is set) or Hypertrial runs it. Hypertrial runs one audit at a time.
+export const isLiveAudit = (audit: Pick<AuditListItem, 'status' | 'preparing'>) => !!audit.preparing || isRunningStatus(audit.status);
+// The live audit other than the one named, which blocks starting or resuming another. Only one audit can run at a time.
+export const runningAuditOf = <T extends Pick<AuditListItem, 'id' | 'status' | 'preparing'>>(audits: T[], exceptId?: string) => audits.find(audit => audit.id !== exceptId && isLiveAudit(audit));
+
+// The fields that say how an audit reads in a list or a header. stoppedByUser is on list rows only; preparing is set while Duke prepares a run.
+type AuditState = Pick<AuditSummary, 'status'> & { stoppedByUser?: boolean; preparing?: string };
+// Audits the sidebar lists under their project: live, or waiting for a person. An audit Cancel stopped needs nothing.
+const waitingForPerson = (audit: AuditState) =>
+  audit.status === 'awaiting_cas_approval' || audit.status === 'awaiting_review' || audit.status === 'interrupted' || (audit.status === 'held' && !audit.stoppedByUser);
+export const isActiveAudit = (audit: AuditState) => isLiveAudit(audit) || waitingForPerson(audit);
+
+// The colour of an audit's status: info while it is live, success when published, quiet when stopped, attention otherwise.
+export type Tone = 'info' | 'success' | 'attention' | 'quiet';
+export function auditTone(audit: AuditState): Tone {
+  if (isLiveAudit(audit)) return 'info';
+  if (audit.status === 'published') return 'success';
+  if (audit.stoppedByUser) return 'quiet';
+  return 'attention';
+}
+// The status as a list shows it. A held audit that Cancel stopped reads as Stopped, not as Held; one being prepared reads as Getting Ready.
+export const auditStatusText = (audit: AuditState) => audit.preparing ? 'Getting Ready' : audit.stoppedByUser ? 'Stopped' : statusLabels[audit.status];
+
+// Resume continues a run that stopped: an interruption, a hold that needs only a resume, or an audit Stop stopped. Not while Duke is preparing it.
+export const canResumeAudit = (audit: Pick<AuditSummary, 'status' | 'holdAction' | 'stoppedByUser'> & { preparing?: string }) =>
+  !audit.preparing && (audit.status === 'interrupted' || (audit.status === 'held' && (audit.holdAction === 'resume' || !!audit.stoppedByUser)));
+// Delete erases an audit on disk, so it is offered only for an audit that is neither published nor live.
+export const canDeleteAudit = (audit: AuditState) => audit.status !== 'published' && !isLiveAudit(audit);
+
+// A published report's result counts in plain words. Model results appear only when there are some.
+export function countsSentence(counts: NonNullable<AuditSummary['counts']>): string {
+  const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+  const parts = [plural(counts.bugs, 'Bug', 'Bugs'), `${counts.established} Established`, plural(counts.gaps, 'Gap', 'Gaps')];
+  if (counts.modelResults > 0) parts.push(plural(counts.modelResults, 'Model Result', 'Model Results'));
+  return parts.join(' · ');
+}
+
+// Spend across a set of audits: "$12.50 across 3 audits".
+export function spendAcross(audits: Pick<AuditSummary, 'spentDollars'>[]): string {
+  const total = audits.reduce((sum, audit) => sum + audit.spentDollars, 0);
+  return `${money(total)} across ${audits.length} ${audits.length === 1 ? 'audit' : 'audits'}`;
+}
+
 // One plain sentence per state. A hold says what it needs, by its action; the engine's reason is shown beneath it, not in place of it.
 export function statusSentence(audit: Pick<AuditSummary, 'status' | 'holdAction'>): string {
   switch (audit.status) {
@@ -38,6 +84,61 @@ export function statusSentence(audit: Pick<AuditSummary, 'status' | 'holdAction'
     case 'incomplete': return 'The audit ended before it finished.';
     case 'interrupted': return 'The audit was interrupted. Resume it to continue.';
   }
+}
+
+// The six stages an audit goes through, in order. Each is the step a person or agents take next.
+export const stageLabels = ['Draft Specification', 'Approve Specification', 'Derive Obligations', 'Verify', 'Review Report', 'Published'] as const;
+export type StageMark = 'done' | 'current' | 'stopped' | 'todo';
+const stageOf: Partial<Record<AuditStatus, number>> = { drafting_cas: 1, awaiting_cas_approval: 2, deriving_fas: 3, verifying: 4, awaiting_review: 5, published: 6 };
+// The latest step the journal records, as the status it moved to. A step event reads "from -> to".
+function lastStepTo(events: { kind: string; note: string }[]): AuditStatus | undefined {
+  for (const event of [...events].reverse()) {
+    const to = event.kind === 'step' ? event.note.split(' -> ')[1] : undefined;
+    if (to) return to as AuditStatus;
+  }
+  return undefined;
+}
+
+// Each stage's mark. A held, interrupted or incomplete audit marks the stage it stopped at, with a warning, unless Duke is preparing it to resume.
+// When the stop is unknown, no stage is marked current.
+export function auditStages(audit: Pick<AuditDetail, 'status' | 'meter' | 'events' | 'preparing'>): StageMark[] {
+  if (audit.status === 'published') return stageLabels.map((): StageMark => 'done');
+  // A live status names its stage. A stopped audit names the stage it stopped at: where it resumes, else its latest step.
+  const stopAt = audit.meter.resumeFrom ?? lastStepTo(audit.events);
+  const stage = stageOf[audit.status] ?? (stopAt ? stageOf[stopAt] : undefined);
+  if (stage === undefined) return stageLabels.map((): StageMark => 'todo');
+  const stopped = stageOf[audit.status] === undefined && !audit.preparing;
+  return stageLabels.map((_, index): StageMark => (index + 1 < stage ? 'done' : index + 1 === stage ? (stopped ? 'stopped' : 'current') : 'todo'));
+}
+
+// What each agent is doing, in the present tense, by its task.
+const agentDoing: Record<string, string> = {
+  'intent.infer': 'is inferring the intent',
+  'cas.draft': 'is drafting the specification',
+  'cas.refine': 'is refining the specification',
+  'cas.qualify': 'is checking the specification',
+  'cas.amend': 'is amending the specification',
+  'cas.amendment.judge': 'is judging the amendment',
+  'fas.derive': 'is deriving the obligations',
+  'fas.refine': 'is refining the obligations',
+  'fas.qualify': 'is checking the obligations',
+};
+const agentWho: Record<string, string> = { generator: 'A generator', discriminator: 'A discriminator' };
+// The agent call under way: the newest agent.start that no later agent.call answers for the same role and task. Null when none is.
+export function currentAgent(events: { kind: string; note: string }[]): string | null {
+  const note = (text: string): { role?: string; task?: string } => { try { return JSON.parse(text); } catch { return {}; } };
+  let open: { role?: string; task?: string } | null = null;
+  for (const event of events) {
+    if (event.kind === 'agent.start') open = note(event.note);
+    if (event.kind === 'agent.call' && open) { const done = note(event.note); if (done.role === open.role && done.task === open.task) open = null; }
+  }
+  const doing = open?.task ? agentDoing[open.task] : undefined;
+  return open && doing ? `${agentWho[open.role ?? ''] ?? 'An agent'} ${doing}.` : null;
+}
+// The one sentence on what is happening now: the step Duke is taking to get this Mac ready, else the agent at work, else the status.
+export function currentSentence(audit: Pick<AuditDetail, 'status' | 'holdAction' | 'events' | 'preparing'>): string {
+  if (audit.preparing) return `Getting This Mac Ready: ${audit.preparing}.`;
+  return currentAgent(audit.events) ?? statusSentence(audit);
 }
 
 // A drafting audit with a specification and no live run: a person's edit stopped it there, so it is checked again from its review.

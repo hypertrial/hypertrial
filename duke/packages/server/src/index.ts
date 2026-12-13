@@ -3,7 +3,7 @@ import { getCookie, setCookie } from 'hono/cookie';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, join, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditIdSchema, budgetWireSchema, imageBuildSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
+import { auditIdSchema, budgetWireSchema, imageBuildSchema, casEditSchema, chatMessageSchema, treeQuerySchema, casQuerySchema, commitDecisionSchema, createAuditSchema, createProjectSchema, digestSchema, renameProjectSchema, inventoryQuerySchema, prepareDecisionSchema, runnerStartSchema, settingsSchema, setApiKeyParamsSchema, type AuditBudget, type CasEditInput, type CommitDecisionInput, type CreateAuditInput, type PrepareDecisionInput } from '@hypertrial/contracts';
 import { DukeService, ServiceError, type ServiceOptions } from './service.js';
 import type { ProofTemplate } from '@hypertrial/contracts';
 import { CoreError, CoreNotSent } from './bridge.js';
@@ -67,6 +67,9 @@ export function createApp(config: Config) {
  app.get('/api/v1/session',c=>{const s=authenticate(c);return s?c.json({csrfToken:s.csrf}):c.json({error:'Not signed in.'},401);});
  app.get('/api/v1/state',async c=>c.json(await service.snapshot()));
  app.get('/api/v1/needs',async c=>c.json(await service.needs()));
+ // A need is named by its ID, which is URL-encoded; dismissing it hides it until its audit changes.
+ app.post('/api/v1/needs/:id/dismissal',async c=>{await service.dismissNeed(c.req.param('id'));return c.body(null,204);});
+ app.delete('/api/v1/needs/:id/dismissal',c=>{service.restoreNeed(c.req.param('id'));return c.body(null,204);});
  // The one live stream: each message names the new revision, and the browser refetches what it shows.
  app.get('/api/v1/events',c=>{
   let unsubscribe:(()=>void)|undefined, unsubscribeAudit:(()=>void)|undefined, interval:ReturnType<typeof setInterval>|undefined;
@@ -86,6 +89,7 @@ export function createApp(config: Config) {
  });
  app.post('/api/v1/projects',async c=>c.json(await service.addProject((await body<{path:string}>(c,createProjectSchema)).path),201));
  app.delete('/api/v1/projects/:id',c=>{service.removeProject(c.req.param('id'));return c.body(null,204);});
+ app.patch('/api/v1/projects/:id',async c=>c.json(service.renameProject(c.req.param('id'),(await body<{name:string}>(c,renameProjectSchema)).name)));
  app.get('/api/v1/system',async c=>c.json(await service.system()));
  app.post('/api/v1/runner/start',async c=>{const input=c.req.header('content-type')?.includes('application/json')?await body<{recreate?:boolean}>(c,runnerStartSchema):{};return c.json(await service.startRunner(input.recreate===true),202);});
  app.post('/api/v1/runner/stop',async c=>c.json(await service.stopRunner()));
@@ -98,10 +102,14 @@ export function createApp(config: Config) {
  const auditParam=(c:Context)=>{const id=c.req.param('auditId'); if(!auditIdSchema.safeParse(id).success) throw new ServiceError('Provide an audit ID.'); return id as string;};
  const digestParam=(c:Context)=>{const digest=c.req.param('digest'); if(!digestSchema.safeParse(digest).success) throw new ServiceError('Provide a digest of 64 lowercase hex characters.'); return digest as string;};
  app.get('/api/v1/projects/:id/refs',async c=>c.json(await service.refs(c.req.param('id'))));
+ app.get('/api/v1/audits',async c=>c.json(await service.audits()));
  app.get('/api/v1/projects/:id/audits',async c=>c.json(await service.projectAudits(c.req.param('id'))));
  app.get('/api/v1/projects/:id/tree',async c=>c.json(await service.tree(c.req.param('id'),check<{revision:string}>(treeQuerySchema,c.req.query()).revision)));
  app.post('/api/v1/projects/:id/audits',async c=>c.json(await service.createAudit(c.req.param('id'),await body<CreateAuditInput>(c,createAuditSchema)),201));
  app.get('/api/v1/audits/:auditId',async c=>c.json(await service.audit(auditParam(c))));
+ app.delete('/api/v1/audits/:auditId',async c=>{await service.deleteAudit(auditParam(c));return c.body(null,204);});
+ app.get('/api/v1/audits/:auditId/report.html',async c=>c.html(await readFile(await service.reportPath(auditParam(c)),'utf8')));
+ app.post('/api/v1/audits/:auditId/reveal',async c=>{await service.revealReport(auditParam(c));return c.body(null,204);});
  app.post('/api/v1/audits/:auditId/run',async c=>c.json(await service.runAudit(auditParam(c)),202));
  app.post('/api/v1/audits/:auditId/cancel',async c=>c.json(await service.cancelAudit(auditParam(c))));
  app.put('/api/v1/audits/:auditId/budget',async c=>c.json(await service.setAuditBudget(auditParam(c),await body<AuditBudget>(c,budgetWireSchema))));
