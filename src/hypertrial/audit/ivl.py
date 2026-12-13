@@ -63,6 +63,7 @@ from .records import (
     Inventory,
     InventoryKind,
     ModelLink,
+    NativeRun,
     Obligation,
     Observation,
     ProofBody,
@@ -103,6 +104,7 @@ class Runner:
     run_trace: Callable[..., dict]
     run_z3: Callable[..., dict]
     run_lean: Callable[..., dict]
+    run_native: Callable[..., dict]
     audit_lean: Callable[[ProofBody], dict]
     z3_image: Callable[[], str]
     lean_image: Callable[[], str]
@@ -114,6 +116,7 @@ DOCKER = Runner(
     run_trace=execute.run_trace,
     run_z3=execute.run_z3,
     run_lean=execute.run_lean,
+    run_native=execute.run_native,
     audit_lean=execute.audit_lean,
     z3_image=execute.z3_image,
     lean_image=proof_checker.lean_image,
@@ -644,6 +647,23 @@ def _image(ctx: Context, runner: Runner) -> str | Hold:
         ctx.meter.image = image
         ctx.sync()
     return ctx.meter.image
+
+
+def _native(ctx: Context, runner: Runner, image: str) -> None:
+    """Run the target's own test command once per audit and store its record. The record is found by the audit it depends
+    on, so a resumed or held audit does not run it again; a failed or errored run never holds the audit."""
+    command = ctx.audit.native_command
+    if not command or Ledger(ctx).native() is not None:
+        return
+    fields = runner.run_native(
+        Path(ctx.audit.repo),
+        ctx.audit.revision,
+        image,
+        command,
+        timeout=execute.NATIVE_SECONDS,
+    )
+    digest = ctx.put(NativeRun(command=command, depends=[ctx.head().audit], **fields))
+    ctx.event("native", digest)
 
 
 def _probe(probe: Callable[[], str]) -> str | None:
@@ -1415,6 +1435,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
+    _native(ctx, runner, image)
     # A block carries over while its checker is missing: the round that proposed the check does not run again.
     carried: dict[str, CheckKind] = {}
     for digest, obligation in pending:

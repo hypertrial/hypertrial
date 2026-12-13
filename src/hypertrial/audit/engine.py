@@ -871,6 +871,7 @@ def create_audit(
     model: str,
     budget: Budget,
     prior: str | None = None,
+    native_command: list[str] | None = None,
 ) -> Audit:
     """Store a new audit of `revision`, pinned to its full commit ID. Its Start node has not run yet."""
     commit = _resolve(repo, revision)
@@ -886,6 +887,7 @@ def create_audit(
         status=AuditStatus.DRAFTING_CAS,
         created=datetime.now(UTC),
         prior=prior,
+        native_command=native_command or [],
     )
     Store.create(state, audit)
     return audit

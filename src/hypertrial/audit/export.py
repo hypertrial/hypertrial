@@ -140,6 +140,8 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             if not evidence:
                 evidence = "<p>No linked runs were recorded for this result.</p>"
+            conflicting = "".join(_evidence(store, name, row.obligation) for name in row.conflicts)
+            conflict_html = f"<h4>Conflicting evidence</h4>{conflicting}" if conflicting else ""
             cards.append(
                 f"<article><h3>{_text(row.obligation)}</h3>"
                 f"<p><strong>{_text(row.result)}</strong> · {_text(row.applicability)} · "
@@ -148,7 +150,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                 f"<dt>Proof coverage</dt><dd>{_text(row.formal_coverage)}</dd>"
                 f"<dt>Run coverage</dt><dd>{_text(row.concrete_coverage)}</dd>"
                 f"<dt>Limits</dt><dd>{_text(row.limits)}</dd></dl>"
-                f"{finding_html}<h4>Technical evidence</h4>{evidence}</article>"
+                f"{finding_html}{conflict_html}<h4>Technical evidence</h4>{evidence}</article>"
             )
         return "".join(cards) or "<p>None recorded.</p>"
 

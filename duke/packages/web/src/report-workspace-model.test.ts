@@ -27,6 +27,7 @@ const result = (id: string, fresh: boolean, kind: Result['result'] = 'establishe
   applicability: 'implementation',
   fresh,
   replay: [],
+  conflicts: [],
 });
 describe('report comparison pairing', () => {
   it('pairs only unique matches of content, assumptions and evidence', () => {

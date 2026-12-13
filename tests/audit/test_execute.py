@@ -7,7 +7,7 @@ import pytest
 
 from hypertrial import image, proof_checker
 from hypertrial.audit import execute, trace_harness
-from hypertrial.audit.records import Check, RunOutcome, RunRecord, TraceBody
+from hypertrial.audit.records import Check, NativeOutcome, RunOutcome, RunRecord, TraceBody
 
 DIGEST = "a" * 64
 REVISION = "1" * 40
@@ -646,3 +646,43 @@ def test_a_property_that_contradicts_its_premises_is_rejected_as_vacuous(z3_solv
 def test_a_trace_run_records_that_the_target_shares_the_harness_process():
     fields = execute.parse_output(document([OK_MK, OK_D, OK_E]), trace_body())
     assert execute._SAME_PROCESS in fields["limits"]
+
+
+NATIVE = ["uv", "run", "pytest", "tests/unit"]
+
+
+def test_run_native_runs_the_argv_in_the_image_on_the_pinned_commit(worker, tmp_path):
+    worker.result = {"status": "succeeded", "returncode": 0, "stdout": "2 passed", "stderr": ""}
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    (created,) = worker.created
+    assert created.profile["image_id"] == "sha256:" + "d" * 64
+    assert created.calls == [(tmp_path, REVISION, NATIVE, 300)]
+    assert result == {
+        "revision": REVISION,
+        "image": "sha256:" + "d" * 64,
+        "outcome": NativeOutcome.PASSED,
+        "returncode": 0,
+        "output": "2 passed",
+    }
+
+
+def test_run_native_maps_a_failed_command_to_failed_and_keeps_the_end_of_its_output(
+    worker, tmp_path
+):
+    worker.result = {
+        "status": "failed",
+        "returncode": 1,
+        "stdout": "a" * 5000,
+        "stderr": "FAILED tests/unit/test_x.py",
+    }
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    assert result["outcome"] is NativeOutcome.FAILED and result["returncode"] == 1
+    assert len(result["output"]) == execute.NATIVE_OUTPUT
+    assert result["output"].endswith("FAILED tests/unit/test_x.py")
+
+
+def test_run_native_maps_a_command_that_cannot_complete_to_error_with_its_reason(worker, tmp_path):
+    worker.result = {"status": "incomplete", "reason": "execution timed out"}
+    result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
+    assert result["outcome"] is NativeOutcome.ERROR and result["returncode"] is None
+    assert result["output"] == "execution timed out"

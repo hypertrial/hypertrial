@@ -3,6 +3,7 @@
 import fcntl
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 import threading
@@ -54,7 +55,15 @@ _ALLOWED = {
     "settings.setApiKey": {"key"},
     "settings.clearApiKey": set(),
     "repo.refs": {"repo"},
-    "audit.create": {"repo", "revision", "scope", "model", "budget", "priorAuditId"},
+    "audit.create": {
+        "repo",
+        "revision",
+        "scope",
+        "model",
+        "budget",
+        "priorAuditId",
+        "nativeCommand",
+    },
     "audit.list": set(),
     "audit.get": {"auditId"},
     "audit.run": {"operationId", "auditId"},
@@ -124,6 +133,13 @@ def _string(params, key, *, maximum=4096):
     if not isinstance(value, str) or not value or len(value) > maximum or "\x00" in value:
         raise ValueError(f"Invalid {key}")
     return value
+
+
+def _native_command(params) -> list[str]:
+    """The target's own test command as an argv. It is split the way a shell splits words, and never run by a shell."""
+    if "nativeCommand" not in params:
+        return []
+    return shlex.split(_string(params, "nativeCommand", maximum=2000))
 
 
 def _path(params, key):
@@ -839,6 +855,7 @@ class Bridge:
                 _model(params),
                 _budget(params),
                 _string(params, "priorAuditId", maximum=64) if "priorAuditId" in params else None,
+                _native_command(params),
             )
         except FileNotFoundError as exc:
             raise BridgeNotFound("Unknown prior audit") from exc
@@ -1036,6 +1053,7 @@ class Bridge:
             "cas": report.cas,
             "fas": report.fas,
             "summary": report.summary,
+            "native": report.native,
             "state": report.state,
             "total": len(entries),
             "offset": offset,

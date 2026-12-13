@@ -14,7 +14,7 @@ from builders import fas as make_fas
 from builders import run as make_run
 from helpers import commit, git
 
-from hypertrial.audit import engine, human, ivl, trace_harness
+from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
 from hypertrial.audit.ledger import Ledger, passes, starting_failure, unmatched
@@ -33,6 +33,8 @@ from hypertrial.audit.records import (
     GapLabel,
     HoldAction,
     InventoryKind,
+    NativeOutcome,
+    NativeRun,
     Obligation,
     Observed,
     ProofBody,
@@ -464,8 +466,13 @@ class FakeRunner:
         z3="validated",
         errors=(),
         errors_once=(),
+        native=(NativeOutcome.PASSED, 0, "2 passed"),
+        clean=(),
     ):
         self.defects = dict(defects or {})
+        self.native = native
+        self.clean = set(clean)  # checks that run without the seeded defects
+        self.native_runs: list[list[str]] = []
         self.stops = dict(stops or {})
         self.errors = set(errors)
         self.errors_once = set(errors_once)
@@ -493,7 +500,7 @@ class FakeRunner:
         return True
 
     def run_trace(self, repo, revision, image, check, *, timeout):
-        defects = {} if self.flaky and self.trace_runs else self.defects
+        defects = {} if check.id in self.clean or (self.flaky and self.trace_runs) else self.defects
         self.trace_runs.append(check.id)
         run = trace_run(revision, check, defects, self.stops.get(check.id))
         first_run_errors = check.id in self.errors_once and self.trace_runs.count(check.id) == 1
@@ -528,6 +535,17 @@ class FakeRunner:
             "tool": TOOL_LEAN,
         }
 
+    def run_native(self, repo, revision, image, command, *, timeout):
+        self.native_runs.append(command)
+        outcome, returncode, output = self.native
+        return {
+            "revision": revision,
+            "image": image,
+            "outcome": outcome,
+            "returncode": returncode,
+            "output": output,
+        }
+
     def audit_lean(self, body):
         return {"status": "accepted", "detail": "fake audit"}
 
@@ -537,6 +555,7 @@ class FakeRunner:
             run_trace=self.run_trace,
             run_z3=self.run_z3,
             run_lean=self.run_lean,
+            run_native=self.run_native,
             audit_lean=self.audit_lean,
             z3_image=self.z3_image,
             lean_image=self.lean_image,
@@ -560,9 +579,13 @@ def repo(tmp_path):
     return make_repo(tmp_path)
 
 
-def new_store(tmp_path, root, revision, budget=None, paths=()):
+def new_store(tmp_path, root, revision, budget=None, paths=(), native_command=()):
     audit = make_audit(
-        repo=str(root), revision=revision, scope={"paths": list(paths)}, budget=budget or BUDGET
+        repo=str(root),
+        revision=revision,
+        scope={"paths": list(paths)},
+        budget=budget or BUDGET,
+        native_command=list(native_command),
     )
     return Store.create(tmp_path / "state", audit)
 
@@ -2734,3 +2757,159 @@ def test_a_refused_check_does_not_discard_the_round_its_siblings_run_in(repo, tm
     assert len(first.checks) == 2
     assert "queue.unknown@1" in first.notes
     assert "queue.unknown@1" in backend.tasks("checks.propose")[1].prompt
+
+
+NATIVE = ["uv", "run", "pytest", "tests/unit"]
+# The worked rejection's trace, run clean: it passes the obligation the seeded drop contradicts.
+CLEAN = {**WORKED, "id": "queue-clean"}
+# A backlog trace whose first step mismatches, so the loop corroborates nothing from it.
+BROKEN = _trace(
+    "queue-broken", [BACKLOG], _steps(with_full=False), "fill, drain", [{"dr1": _returns("X")}]
+)
+
+
+def named(store, kind):
+    """Every stored record of a kind, by digest."""
+    found = {}
+    for name in store._names():
+        try:
+            found[name] = store.get(name, kind)
+        except ValueError:
+            continue
+    return found
+
+
+def supports_from_passing_runs(material):
+    """A Generator that cites only the runs that passed, so a mismatching run stays uncorroborated."""
+    artifact = material["artifact"]
+    passing = [run for run in artifact["runs"] if run["outcome"] == "passed"]
+    return finding_for({"artifact": {**artifact, "runs": passing}})
+
+
+def bug_with_clean_run_and_native(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3, TIE, CLEAN)]})),
+        FakeRunner(defects={"d": DROPPED}, clean=(CLEAN["id"],)),
+    )
+    return store
+
+
+def test_a_native_command_runs_once_across_rounds_and_is_reported(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+    fake = FakeRunner()
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, Z3), proposal(Z3)],
+                "checks.qualify": qualify_all(statesObligation=False),
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 2
+    assert fake.native_runs == [NATIVE]
+    ((digest, record),) = named(store, NativeRun).items()
+    assert record.outcome is NativeOutcome.PASSED and record.command == NATIVE
+    report = store.get(store.head().report, Report)
+    assert report.native == digest and digest in report.depends
+    assert report.summary.endswith("The target's own tests passed.")
+
+
+@pytest.mark.parametrize(
+    ("native", "sentence"),
+    [
+        ((NativeOutcome.FAILED, 1, "1 failed"), "The target's own tests failed."),
+        (
+            (NativeOutcome.ERROR, None, "uv is not installed in the runner"),
+            "The target's own tests could not be run: uv is not installed in the runner.",
+        ),
+    ],
+)
+def test_a_native_run_that_fails_or_cannot_run_is_recorded_and_the_audit_goes_on(
+    repo, tmp_path, native, sentence
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+
+    audit = drive(store, Answering(script()), FakeRunner(native=native))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert store.get(store.head().report, Report).summary.endswith(sentence)
+    ((_, record),) = named(store, NativeRun).items()
+    assert record.outcome is native[0]
+
+
+def test_no_native_command_never_calls_the_runner(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner()
+
+    drive(store, Answering(script()), fake)
+
+    assert fake.native_runs == []
+    assert named(store, NativeRun) == {}
+    report = store.get(store.head().report, Report)
+    assert report.native is None and "target's own tests" not in report.summary
+
+
+def test_a_supported_bug_keeps_its_passing_run_and_the_passing_native_run_as_conflicts(
+    repo, tmp_path
+):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+
+    row = rows(store)[REJECTS]
+    assert row.result is ResultKind.BUG
+    (clean,) = [d for d, check in named(store, Check).items() if check.id == CLEAN["id"]]
+    clean_runs = [d for d, run in named(store, RunRecord).items() if run.check == clean]
+    ((native_digest, _),) = named(store, NativeRun).items()
+    assert clean_runs and set(clean_runs) <= set(row.conflicts)
+    assert native_digest in row.conflicts
+    assert not set(row.conflicts) & set(row.replay)
+
+
+def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(
+            script(
+                **{
+                    "checks.propose": [proposal(WORKED, BACKLOG_CHECK, BROKEN, Z3, TIE)],
+                    "findings.propose": supports_from_passing_runs,
+                }
+            )
+        ),
+        FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
+    )
+
+    row = rows(store)[BACKLOG]
+    assert row.result is ResultKind.ESTABLISHED
+    (broken,) = [d for d, check in named(store, Check).items() if check.id == BROKEN["id"]]
+    broken_runs = [d for d, run in named(store, RunRecord).items() if run.check == broken]
+    assert broken_runs and set(broken_runs) <= set(row.conflicts)
+    assert not set(broken_runs) & set(row.replay)
+
+
+def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    digest = store.head().report
+    report = store.get(digest, Report)
+    row = next(item for item in report.results if item.obligation == REJECTS)
+    export.write(state, store, store.get(store.head().audit, Audit).id, report, digest)
+
+    audit_id = store.get(store.head().audit, Audit).id
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    assert report.native in document["records"]
+    assert document["records"][report.native]["outcome"] == "passed"
+    assert set(row.conflicts) <= set(document["records"])
+    assert "Conflicting evidence" in export.page(store, report, digest)

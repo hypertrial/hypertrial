@@ -172,7 +172,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "as separate obligations. assumptions lists the premises the proof rests on in plain words: for z3 the asserts besides "
         "the negated property, for lean the theorem's hypotheses. model_of lists the operation the model stands for as {path, "
         "lines, target, operation, transitions}: lines is [first, last] or [] for the whole file; target is the dotted path of "
-        "the class, as a construct step names it; operation is the method that the model's transition stands for; transitions "
+        "the class, as a construct step names it, and it must be exactly the dotted path that the trace's construct step uses, "
+        "since a re-exported path will not tie; operation is the method that the model's transition stands for; transitions "
         "lists the state changes the model captures, in words. model_of is [] when no code is stood for. Never write code "
         "to be executed.",
     ),

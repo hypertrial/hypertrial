@@ -11,6 +11,7 @@ from helpers import commit, git
 
 from hypertrial.audit import engine
 from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.records import Audit
 from hypertrial.audit.store import Store
 from hypertrial.bridge import _ALLOWED, Bridge, BridgeConflict, BridgeNotFound, _AuditRun, serve
 from hypertrial.canonical import json_bytes
@@ -142,6 +143,19 @@ def test_audit_create_pins_the_revision_and_answers_the_fixture_summary(repo, st
     assert [audit["id"] for audit in bridge.call("audit.list", {})["audits"]] == [created["id"]]
 
 
+def test_audit_create_splits_the_native_command_into_an_argv(repo, state):
+    root, _ = repo
+    created = create(make_bridge(state), root, nativeCommand="uv run pytest 'tests/unit'")
+
+    store = Store.open(state, created["id"])
+    assert store.get(store.head().audit, Audit).native_command == [
+        "uv",
+        "run",
+        "pytest",
+        "tests/unit",
+    ]
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
@@ -151,6 +165,7 @@ def test_audit_create_pins_the_revision_and_answers_the_fixture_summary(repo, st
         ({"budget": {**BUDGET, "dollars": 0}}, "greater than 0"),
         ({"scope": {"paths": [], "note": "", "extra": 1}}, "Extra inputs"),
         ({"surprise": 1}, "Unexpected method parameters"),
+        ({"nativeCommand": "uv run 'tests/unit"}, "No closing quotation"),
     ],
 )
 def test_audit_create_refuses_bad_input(repo, state, overrides, match):

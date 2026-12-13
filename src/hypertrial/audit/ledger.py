@@ -19,6 +19,7 @@ from .records import (
     Finding,
     FindingState,
     Gap,
+    NativeRun,
     ProofStatus,
     Proposal,
     Record,
@@ -164,6 +165,11 @@ class Ledger:
                 if finding.obligation == ref:
                     seen[name] = finding
         return list(seen.items())
+
+    def native(self) -> tuple[str, NativeRun] | None:
+        """The target's own test run of this audit, which depends on the audit record; None until it has run."""
+        found = self._all(self._ctx.head().audit, NativeRun)
+        return found[0] if found else None
 
     def gaps(self, obligation: str, ref: str) -> list[tuple[str, Gap]]:
         return [(name, gap) for name, gap in self._all(obligation, Gap) if gap.ref == ref]

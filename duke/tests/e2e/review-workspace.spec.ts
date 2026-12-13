@@ -385,6 +385,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
       applicability: 'implementation',
       fresh: true,
       replay: [],
+      conflicts: [],
     }));
     const obligations = results.map((_, i) => ({
       id: `o${i + 1}`,
