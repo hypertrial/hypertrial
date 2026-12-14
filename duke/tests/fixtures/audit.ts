@@ -317,7 +317,7 @@ export class FakeAudits {
         const cas = this.casViews.get(id)!;
         return reply({
           token, expiresAt: '2026-12-11T12:05:00+00:00',
-          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.filter((item: Json) => !item.resolution).length, materialHeldItems: cas.held.filter((item: Json) => !item.resolution && item.material).length, coverage: countCoverage(cas), revision: audit.revision, scope },
+          summary: { version: cas.version, digest: cas.digest, claims: cas.claims.length, heldItems: cas.held.filter((item: Json) => !item.resolution).length, materialHeldItems: cas.held.filter((item: Json) => !item.resolution && item.material).length, coverage: countCoverage(cas), leftOut: [], revision: audit.revision, scope },
         });
       }
     }

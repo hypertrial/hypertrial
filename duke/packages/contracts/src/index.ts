@@ -169,6 +169,7 @@ const casDecisionSummarySchema = z.object({
   heldItems: z.number().int().nonnegative(),
   materialHeldItems: z.number().int().nonnegative(),
   coverage: z.object({ mapped: z.number().int().nonnegative(), unresolved: z.number().int().nonnegative(), outOfScope: z.number().int().nonnegative() }).strict(),
+  leftOut: z.array(z.string()),
   revision: commitIdSchema,
   scope: scopeWireSchema,
 }).strict();

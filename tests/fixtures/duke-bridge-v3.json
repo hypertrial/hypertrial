@@ -693,6 +693,7 @@
           "unresolved": 0,
           "outOfScope": 0
         },
+        "leftOut": [],
         "revision": "1111111111111111111111111111111111111111",
         "scope": {
           "paths": [],

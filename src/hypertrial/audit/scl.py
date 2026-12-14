@@ -7,13 +7,12 @@ Each round's checks are made by the engine and never by an agent; a failed check
 """
 
 from dataclasses import dataclass, field, replace
-from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import Field, ValidationError
 
 from .. import identity
-from .agents import Source
+from .agents import OUTSIDE_PREMISE, Source
 from .cas import (
     BEHAVIOURAL,
     AssumptionIn,
@@ -32,6 +31,7 @@ from .cas import (
     coverage_wire,
     digest_of,
     ids_of,
+    is_lock,
     line_count,
     load,
     reason,
@@ -72,21 +72,6 @@ from .records import AuditStatus as Status
 from .records import Source as Place
 
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
-# Lock files pin dependencies, not behaviour: the material leaves them out and no claim needs to cover them.
-LOCK_FILES = frozenset(
-    {
-        "uv.lock",
-        "poetry.lock",
-        "Pipfile.lock",
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "Cargo.lock",
-        "Gemfile.lock",
-        "go.sum",
-        "composer.lock",
-    }
-)
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
 MAX_NEW_QUESTIONS = 2
 # Refinements an objection may send a claim or assumption back for; a further confirmed objection to it is disputed and held.
@@ -474,16 +459,12 @@ def _pinned(ctx: Context) -> _Pinned:
     )
 
 
-def _is_lock(path: str) -> bool:
-    return PurePosixPath(path).name in LOCK_FILES
-
-
 def _material(pinned: _Pinned) -> list[Source] | Hold:
     """The text of every in-scope file that is UTF-8 text, except a lock file, so the Generator can cite or map each one. A
     file that is not text is read by no agent. Too much text holds the audit: the scope must narrow."""
     sources: list[Source] = []
     for item in pinned.in_scope:
-        if _is_lock(item.path):
+        if is_lock(item.path):
             continue
         try:
             sources.append(pinned.ctx.source(item.path))
@@ -503,18 +484,18 @@ def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
     return [{"path": item.path, "kind": item.kind} for item in pinned.in_scope]
 
 
-def _left_out(pinned: _Pinned) -> dict[str, list[dict[str, str]]]:
-    """The in-scope lock files the material leaves out, so the Discriminator and the Generator know they exist and why
-    they are not in the material. No key when there are none."""
-    left = [
-        {
-            "path": item.path,
-            "note": "a lock file, left out of the material: it needs no claim, though a claim may cite its lines",
-        }
-        for item in pinned.in_scope
-        if _is_lock(item.path)
-    ]
-    return {"leftOut": left} if left else {}
+LEFT_OUT_NOTE = (
+    "The contents of these in-scope lock files are not shown, so they need no claim. A claim may cite specific lines of one, "
+    "and those lines are shown. A pinned version a claim relies on that the shown text cannot establish is an outside "
+    "premise. " + OUTSIDE_PREMISE
+)
+
+
+def _left_out(pinned: _Pinned) -> dict[str, dict[str, Any]]:
+    """The in-scope lock files the material leaves out, so every call that reads the material says they exist and why
+    their contents are missing. No key when there are none."""
+    paths = [item.path for item in pinned.in_scope if is_lock(item.path)]
+    return {"leftOut": {"paths": paths, "note": LEFT_OUT_NOTE}} if paths else {}
 
 
 def _coverage(
@@ -545,7 +526,7 @@ def _coverage(
         if item.path not in in_scope_paths:
             coverage[item.path] = Coverage(status=CoverageStatus.OUT_OF_SCOPE)
             continue
-        lock = _is_lock(item.path)
+        lock = is_lock(item.path)
         if item.path not in listed and not lock:
             problems.append(f"coverage for {item.path} is missing; it is set unresolved")
         mapped = list(dict.fromkeys(cid for cid in listed.get(item.path, []) if cid in ids))
@@ -734,7 +715,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
             "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
-    hits = _challenge(ctx, content, sources) if not refines else []
+    hits = _challenge(ctx, pinned, content, sources) if not refines else []
     held = list(content.held)
     open_questions = {item.question for item in held}
     pending = [
@@ -790,7 +771,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
         inferred = ctx.ask(
             "generator",
             "intent.infer",
-            artifact={"question": question, "claims": claims},
+            artifact={"question": question, "claims": claims, **_left_out(pinned)},
             schema=INFER_SCHEMA,
             sources=sources,
             parse=InferOut.model_validate,
@@ -803,6 +784,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
                 "intent": inferred.intent,
                 "assumptions": inferred.assumptions,
                 "claims": claims,
+                **_left_out(pinned),
             },
             schema=JUDGE_SCHEMA,
             sources=sources,
@@ -1022,7 +1004,7 @@ def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
     return places
 
 
-def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hit]:
+def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[Source]) -> list[Hit]:
     """The Discriminator's challenges of the behavioural claims that no held weakness or overconstraint already names."""
     named = {
         cid
@@ -1042,6 +1024,7 @@ def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hi
         artifact={
             "claims": [claim_wire(claim, ids) for claim in claims],
             "assumptions": assumptions_wire(content),
+            **_left_out(pinned),
         },
         schema=CHALLENGE_SCHEMA,
         sources=sources,
