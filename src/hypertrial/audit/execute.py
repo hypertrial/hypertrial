@@ -44,6 +44,12 @@ MAX_TRACE_ARGUMENT = 96 * 1024  # the trace travels as one argv string
 # shortcut: one fixed limit for every target, make it an audit setting when a real suite needs longer
 NATIVE_SECONDS = 300
 NATIVE_OUTPUT = 4000  # characters of a native run's output a record keeps: the end, where a test run reports its result
+# The target is importable as the trace harness makes it; the image's uv run uses its linked environment as built, with no sync.
+NATIVE_ENV = {
+    "PYTHONPATH": ":".join(trace_harness.TARGET_PATHS),
+    "UV_NO_SYNC": "1",
+    "UV_OFFLINE": "1",
+}
 MAX_SCRIPT = 64 * 1024
 Z3_OPTIONS = frozenset({":random-seed", ":smt.random-seed", ":timeout"})
 _OUTCOMES = {
@@ -321,7 +327,7 @@ def run_native(repo: Path, revision: str, image: str, command: list[str], *, tim
     worker = DockerWorker(
         {"runner": "docker", "context": colima.CONTEXT, "image_id": image, "limits": TRACE_LIMITS}
     )
-    result = _run_worker(worker, repo, revision, command, timeout, tail=True)
+    result = _run_worker(worker, repo, revision, command, timeout, tail=True, env=NATIVE_ENV)
     proof_checker.checkpoint()  # a cancel that arrived during the run discards its result
     if result["status"] in ("succeeded", "failed"):
         code = result["returncode"]

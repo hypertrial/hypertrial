@@ -659,7 +659,11 @@ def test_run_native_runs_the_argv_in_the_image_on_the_pinned_commit(worker, tmp_
     (created,) = worker.created
     assert created.profile["image_id"] == "sha256:" + "d" * 64
     assert created.calls == [(tmp_path, REVISION, NATIVE, 300)]
-    assert created.options == {"tail": True}
+    assert created.options == {
+        "tail": True,
+        # the target is importable as the trace harness makes it, and uv run never syncs or reaches the network
+        "env": {"PYTHONPATH": "/work/src:/work", "UV_NO_SYNC": "1", "UV_OFFLINE": "1"},
+    }
     assert result == {
         "revision": REVISION,
         "image": "sha256:" + "d" * 64,

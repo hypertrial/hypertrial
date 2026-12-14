@@ -413,3 +413,24 @@ def test_the_tail_option_reaches_the_output_read_of_the_container(monkeypatch):
     monkeypatch.setattr(worker_docker_module, "container_state", lambda context, name, code: None)
     DockerWorker(PROFILE)._container(PROFILE, ["true"], b"", timeout_seconds=5, tail=True)
     assert seen["tail"] is True
+
+
+def test_the_env_option_reaches_the_container_as_env_flags(monkeypatch):
+    calls = []
+
+    def fake_docker(context, *args, **kwargs):
+        calls.append(args)
+        return 0, b"", b""
+
+    monkeypatch.setattr(worker_docker_module, "docker", fake_docker)
+    monkeypatch.setattr(DockerWorker, "_execute", lambda self, argv, **kwargs: "")
+    monkeypatch.setattr(worker_docker_module, "container_state", lambda context, name, code: None)
+    env = {"PYTHONPATH": "/work/src:/work", "UV_NO_SYNC": "1"}
+    DockerWorker(PROFILE)._container(PROFILE, ["true"], b"", timeout_seconds=5, env=env)
+    (create,) = [args for args in calls if args[0] == "create"]
+    assert [create[i + 1] for i, arg in enumerate(create[:-1]) if arg == "--env"] == [
+        "HOME=/tmp",
+        "TMPDIR=/tmp",
+        "PYTHONPATH=/work/src:/work",
+        "UV_NO_SYNC=1",
+    ]

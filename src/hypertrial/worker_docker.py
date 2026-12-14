@@ -124,6 +124,7 @@ class DockerWorker(Cancellable):
         *,
         timeout_seconds: int = 600,
         tail: bool = False,
+        env: dict[str, str] | None = None,
     ) -> dict:
         if (
             not isinstance(argv, list)
@@ -158,7 +159,7 @@ class DockerWorker(Cancellable):
                         raise RuntimeError("operation cancelled")
                 tools = self._tools(profile)
                 result = self._container(
-                    profile, argv, archive, timeout_seconds=timeout_seconds, tail=tail
+                    profile, argv, archive, timeout_seconds=timeout_seconds, tail=tail, env=env
                 )
             if result["abnormal"]:
                 return {"status": "incomplete", "reason": result["abnormal"]}
@@ -218,11 +219,15 @@ class DockerWorker(Cancellable):
         *,
         timeout_seconds: int,
         tail: bool = False,
+        env: dict[str, str] | None = None,
     ) -> dict:
         """Create, stage and run one container, then remove it; return its exit and output."""
         limits = profile["limits"]
         name = "hypertrial-w-" + secrets.token_hex(16)
         created = False
+        extra_env = [
+            arg for key, value in (env or {}).items() for arg in ("--env", f"{key}={value}")
+        ]
         try:
             command = [
                 "create",
@@ -239,6 +244,7 @@ class DockerWorker(Cancellable):
                 "HOME=/tmp",
                 "--env",
                 "TMPDIR=/tmp",
+                *extra_env,
                 "--workdir",
                 "/work",
                 "--entrypoint",

@@ -22,11 +22,14 @@ help:
 install:
 	uv sync --locked
 
+# Sets $root to DUKE_ROOT made absolute against the repository root. $(abspath) would split a path with a space into words.
+resolve_duke_root = root="$(DUKE_ROOT)"; case "$$root" in ''|/*) ;; *) root="$(CURDIR)/$$root" ;; esac;
+
 dev: install
-	$(MAKE) -C duke open DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))' PORT='$(PORT)'
+	$(resolve_duke_root) $(MAKE) -C duke open DUKE_ROOT="$$root" PORT='$(PORT)'
 
 stop:
-	$(MAKE) -C duke install stop DUKE_ROOT='$(if $(DUKE_ROOT),$(abspath $(DUKE_ROOT)))'
+	$(resolve_duke_root) $(MAKE) -C duke install stop DUKE_ROOT="$$root"
 
 build:
 	uv build --no-sources
