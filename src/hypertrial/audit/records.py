@@ -712,6 +712,8 @@ class Finding(Record):
     proposer: Text  # the agent that proposed the finding
     runs: list[Digest] = Field(min_length=1)  # digests of the RunRecords it rests on
     reproduction: Digest | None = None  # the fresh run that reproduced a contradiction; one of runs
+    # the shortest trace run that shows the same mismatch, of a corroborated contradiction; one of runs
+    reduced: Digest | None = None
     cited: list[Cite] = []
     critiques: list[Critique] = []
     depends: list[Digest]
@@ -724,6 +726,14 @@ class Finding(Record):
             raise ValueError("an open verdict is not a finding: the obligation stays open")
         if self.reproduction is not None and self.reproduction not in self.runs:
             raise ValueError("the reproduction is one of the finding's runs")
+        if self.reduced is not None and (
+            self.reduced not in self.runs
+            or self.verdict is not Verdict.CONTRADICTS
+            or self.state is not FindingState.CORROBORATED
+        ):
+            raise ValueError(
+                "a smallest reproduction is one of the runs of a corroborated contradiction"
+            )
         if any(critique.agent == self.proposer for critique in self.critiques):
             raise ValueError("a finding's proposer cannot critique it")
         if self.state is not FindingState.CORROBORATED:

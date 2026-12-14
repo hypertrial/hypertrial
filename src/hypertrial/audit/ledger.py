@@ -148,6 +148,11 @@ class Ledger:
         """The runs of the obligation's checks that are not stale: the only evidence a new finding may cite."""
         return [item for item in self.runs_of(obligation, ref) if item[0] not in self._stale]
 
+    def smallest_reproduction(self, run_digest: str) -> bool:
+        """Whether a finding's smallest reproduction is this run. Such a run shows the mismatch of a shorter trace, so it
+        says nothing about how far a run got."""
+        return any(finding.reduced == run_digest for _, finding in self._all(run_digest, Finding))
+
     def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
         """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each
         of them again before it proposes new checks. The rerun's record can differ from the errored run, so the test is

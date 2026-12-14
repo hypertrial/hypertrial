@@ -93,10 +93,26 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
     ],
     unattempted: [], limits: [], proof: null, depends: [digest('c')],
   });
-  records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: [digest('d')], reproduction: digest('d'), cited: [], critiques: [], depends: [digest('d')] });
+  // The smallest reproduction of the bug: the same mismatch from the first two steps, with the rest of the trace removed.
+  records.set(digest('3'), {
+    id: 'k1-reduced', kind: 'trace', obligations: ['o1@1'], controls: { known_good: [], known_bad: [] }, coverage: 'src/queue.py', qualification: { status: 'qualified', notes: `reduced from ${digest('c')}` }, depends: [obligations[0]],
+    body: { entry_point: 'Queue', initial_state: {}, steps: [
+      { op: 'construct', id: 's1', target: 'Queue', args: [], expect: { observation: 'e1', obligations: [], outcome: { kind: 'returns', value: null } } },
+      { op: 'call', id: 's2', receiver: 's1', method: 'dequeue', args: [], expect: { observation: 'e2', obligations: ['o1@1'], outcome: { kind: 'returns', value: 'a' } } },
+    ] },
+  });
+  records.set(digest('2'), {
+    check: digest('3'), revision: head, image: 'python:3.12', tool: { package_version: '0.1.3', package_digest: digest('9') }, entry_point: 'Queue', outcome: 'failed',
+    observations: [
+      { step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true },
+      { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'b' }, matched: false },
+    ],
+    unattempted: [], limits: [], proof: null, depends: [digest('3')],
+  });
+  records.set(digest('e'), { id: 'f1', obligation: 'o1@1', verdict: 'contradicts', state: bug ? 'corroborated' : 'candidate', statement: 'The second entry comes back as the last one.', proposer: 'Generator', runs: bug ? [digest('d'), digest('2')] : [digest('d')], reproduction: digest('d'), reduced: bug ? digest('2') : null, cited: [], critiques: [], depends: bug ? [digest('d'), digest('2')] : [digest('d')] });
   // A candidate the blind first review did not agree with, so it is rejected; the report keeps it with its reasons.
   records.set(digest('0'), {
-    id: 'f2', obligation: 'o1@1', verdict: 'contradicts', state: 'rejected', statement: 'The second entry may come back last.', proposer: 'findings.propose', runs: [digest('d')], reproduction: digest('d'), cited: [],
+    id: 'f2', obligation: 'o1@1', verdict: 'contradicts', state: 'rejected', statement: 'The second entry may come back last.', proposer: 'findings.propose', runs: [digest('d')], reproduction: digest('d'), reduced: null, cited: [],
     critiques: [
       { agent: 'findings.assess.1', verdict: 'rejected', notes: 'assessed open: the runs do not settle it', blind: true, assessed: 'open' },
       { agent: 'findings.corroborate.2', verdict: 'reproduced', notes: 'the fresh run shows the same mismatch', blind: false, assessed: null },

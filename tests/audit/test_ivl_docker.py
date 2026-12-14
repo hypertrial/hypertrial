@@ -4,7 +4,7 @@ are scripted as in test_ivl.py, so this checks the verifier's evidence, not a mo
 from pathlib import Path
 
 import pytest
-from helpers import CLAIM_EXAMPLES
+from helpers import CLAIM_EXAMPLES, commit, git
 from test_ivl import (
     BACKLOG,
     BOUND,
@@ -17,11 +17,21 @@ from test_ivl import (
     new_store,
     rows,
     script,
+    stored,
 )
 
 from hypertrial import image
 from hypertrial.audit import ivl
-from hypertrial.audit.records import AuditStatus, Report, ResultKind
+from hypertrial.audit.records import (
+    AuditStatus,
+    Check,
+    Finding,
+    FindingState,
+    Report,
+    ResultKind,
+    RunRecord,
+    Verdict,
+)
 
 pytestmark = pytest.mark.docker
 
@@ -141,3 +151,61 @@ def test_the_worked_example_on_the_real_target_establishes_every_obligation(
     assert results[BOUND].applicability == "implementation"
     report = store.get(store.head().report, Report)
     assert report.summary.startswith("No supported bugs")
+
+
+def seeded_target(tmp_path):
+    """A clone of the real target whose enqueue never raises QueueFull: the seeded defect the rejection trace must reproduce."""
+    root = tmp_path / "repo"
+    git(tmp_path, "clone", "-q", str(TARGET), str(root))
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    queue = root / QUEUE_FILE
+    guard = (
+        "        if len(self._items) >= self._capacity:\n"
+        '            raise QueueFull(f"queue is full (capacity {self._capacity})")\n'
+    )
+    text = queue.read_text()
+    assert text.count(guard) == 1
+    queue.write_text(text.replace(guard, ""))
+    return root, commit(root, "seed a defect: enqueue never raises QueueFull")
+
+
+def test_a_contradiction_on_the_real_runner_is_reduced_to_the_steps_its_mismatch_needs(
+    checker_images, tmp_path
+):
+    root, revision = seeded_target(tmp_path)
+    store = new_store(tmp_path, root, revision, paths=[QUEUE_FILE])
+    backend = Answering(
+        script(
+            **{
+                "cas.draft": DRAFT,
+                "checks.propose": [
+                    {
+                        "checks": [
+                            named_where_defined(WORKED, {"waiting_queue.QueueFull": QUEUE_FULL}),
+                            REAL_Z3,
+                            named_where_defined(
+                                TIE,
+                                {
+                                    "waiting_queue.QueueFull": QUEUE_FULL,
+                                    "waiting_queue.WaitingQueue": "waiting_queue.queue.WaitingQueue",
+                                },
+                            ),
+                        ]
+                    }
+                ],
+            }
+        )
+    )
+
+    audit = drive(store, backend, Docker())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced
+    original = store.get(store.get(finding.runs[0], RunRecord).check, Check)
+    reduced = store.get(store.get(finding.reduced, RunRecord).check, Check)
+    ids = [step.id for step in reduced.body.steps]
+    assert "d" in ids and "mk" in ids
+    assert set(ids) < {step.id for step in original.body.steps}

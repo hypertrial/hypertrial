@@ -257,6 +257,19 @@ BACKLOG_CHECK = _trace(
 )
 TIE_STEPS = [_construct("mk"), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", [{"e": REJECTED}])
+# A rejection with two setup steps its mismatch does not need: the smallest reproduction keeps mk and d.
+SHORT = _trace(
+    "queue-short",
+    [REJECTS],
+    [
+        _construct("mk"),
+        _construct("spare1"),
+        _construct("spare2"),
+        _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]),
+    ],
+    "one rejected enqueue",
+    [{"d": DROPPED}],
+)
 # The operation the bound's model stands for: a trace ties it only by calling enqueue on the class it names.
 MODEL = {
     "path": QUEUE_PATH,
@@ -532,10 +545,16 @@ class FakeRunner:
 
     def run_trace(self, repo, revision, image, check, *, timeout):
         defects = {} if check.id in self.clean or (self.flaky and self.trace_runs) else self.defects
-        self.trace_runs.append(check.id)
-        run = trace_run(revision, check, defects, self.stops.get(check.id))
-        first_run_errors = check.id in self.errors_once and self.trace_runs.count(check.id) == 1
-        if check.id in self.errors or first_run_errors:
+        # A smallest reproduction keeps its check's id, so it is recorded apart and not stopped, errored or counted with it.
+        key = (
+            f"{check.id} reduced"
+            if check.qualification.notes.startswith("reduced from")
+            else check.id
+        )
+        self.trace_runs.append(key)
+        run = trace_run(revision, check, defects, self.stops.get(key))
+        first_run_errors = key in self.errors_once and self.trace_runs.count(key) == 1
+        if key in self.errors or first_run_errors:
             run = {
                 **run,
                 "observations": [],
@@ -1122,7 +1141,10 @@ def test_a_missing_lean_image_holds_only_after_the_z3_work_of_the_batch_is_done(
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == LEAN_MISSING and audit.hold_action is HoldAction.OPEN_SETTINGS
-    assert set(fake.z3_runs) == {"bound-z3"} and set(fake.trace_runs) == {"queue-reject"}
+    assert set(fake.z3_runs) == {"bound-z3"} and set(fake.trace_runs) == {
+        "queue-reject",
+        "queue-reject reduced",
+    }
     assert fake.lean_runs == []
     assert any(finding.obligation == BOUND for finding in stored(store, Finding))
     assert not [check for check in stored(store, Check) if check.kind is CheckKind.LEAN]
@@ -2396,7 +2418,8 @@ def test_an_audit_with_no_errored_run_makes_the_same_calls_as_before(repo, tmp_p
     drive(store, backend, fake)
 
     assert [call.task for call in backend.calls] == EXPECTED_CALLS
-    assert fake.trace_runs == ["queue-trace", "queue-backlog", "bound-trace", "queue-trace"]
+    proposed = [name for name in fake.trace_runs if not name.endswith(" reduced")]
+    assert proposed == ["queue-trace", "queue-backlog", "bound-trace", "queue-trace"]
 
 
 def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citation_order(
@@ -2989,7 +3012,11 @@ def test_a_supported_bug_keeps_its_passing_run_and_the_passing_native_run_as_con
     assert not set(row.conflicts) & set(row.replay)
 
 
-def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(repo, tmp_path):
+def test_a_supported_finding_that_hides_a_fresh_mismatch_is_rejected_by_the_blind_review(
+    repo, tmp_path
+):
+    """The proposer cites only the passing runs, but the blind review is shown every fresh run, so the broken one's
+    mismatch for the obligation makes the reviewer contradict the support, and nothing is corroborated for it."""
     root, revision = repo
     store = new_store(tmp_path, root, revision)
 
@@ -3006,12 +3033,161 @@ def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(re
         FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
     )
 
-    row = rows(store)[BACKLOG]
-    assert row.result is ResultKind.ESTABLISHED
+    (blind,) = [f for f in stored(store, Finding) if f.statement == f"The runs meet {BACKLOG}."]
+    assert blind.state is FindingState.REJECTED
+    assert blind.critiques[0].blind and blind.critiques[0].assessed is Verdict.CONTRADICTS
+    assert not [
+        f
+        for f in stored(store, Finding)
+        if f.state is FindingState.CORROBORATED and BACKLOG in f.statement
+    ]
+
+
+def test_a_blind_review_of_a_supported_finding_is_shown_a_fresh_run_its_proposal_did_not_cite(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, BROKEN, Z3, TIE)],
+                "findings.propose": supports_from_passing_runs,
+            }
+        )
+    )
+
+    drive(
+        store,
+        backend,
+        FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
+    )
+
     (broken,) = [d for d, check in named(store, Check).items() if check.id == BROKEN["id"]]
-    broken_runs = [d for d, run in named(store, RunRecord).items() if run.check == broken]
-    assert broken_runs and set(broken_runs) <= set(row.conflicts)
-    assert not set(broken_runs) & set(row.replay)
+    broken_runs = {d for d, run in named(store, RunRecord).items() if run.check == broken}
+    assert broken_runs
+    shown = [
+        material(call.prompt)["artifact"]
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    assert broken_runs <= {item["digest"] for item in shown[0]["runs"]}
+    second = [
+        material(call.prompt)["artifact"]
+        for call in backend.tasks("findings.confirm")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    assert second and not broken_runs & {item["digest"] for item in second[0]["runs"]}
+
+
+def _short_drive(repo, tmp_path, fake, backend=None):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = backend or Answering(
+        script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})
+    )
+    drive(store, backend, fake)
+    return store, backend
+
+
+def _reduced_check(store, finding):
+    run = store.get(finding.reduced, RunRecord)
+    return run, store.get(run.check, Check)
+
+
+def test_a_contradiction_is_reduced_to_the_steps_its_mismatch_needs(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED
+    original = store.get(finding.runs[0], RunRecord)
+    run, reduced = _reduced_check(store, finding)
+    assert finding.reduced in finding.runs and finding.reproduction in finding.runs
+    assert [step.id for step in reduced.body.steps] == ["mk", "d"]
+    assert reduced.obligations == [REJECTS] and reduced.id == SHORT["id"]
+    assert reduced.qualification.notes == f"reduced from {original.check}"
+    assert run.outcome is RunOutcome.FAILED
+    assert [item.step for item in run.observations if not item.matched] == ["d"]
+
+
+class SeededState(FakeRunner):
+    """The enqueue at d observes another value once spare1 is gone, so removing spare1 changes the mismatch."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if "spare1" in [step.id for step in check.body.steps]:
+            return super().run_trace(repo, revision, image, check, timeout=timeout)
+        return trace_run(revision, check, {"d": {"kind": "returns", "value": "Z"}}, None)
+
+
+def test_a_removal_that_changes_the_mismatch_is_not_kept(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, SeededState(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "spare1", "d"]
+
+
+def test_the_reduction_runs_stop_at_the_run_cap(repo, tmp_path):
+    spares = [_construct(f"spare{number}") for number in range(10)]
+    steps = [_construct("mk"), *spares, _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"])]
+    long = _trace("queue-long", [REJECTS], steps, "one rejected enqueue", [{"d": DROPPED}])
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(script(**{"checks.propose": [proposal(long, BACKLOG_CHECK, Z3, TIE)]}))
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "spare0", "spare1", "d"]
+    assert sum(name.endswith(" reduced") for name in fake.trace_runs) == ivl.REDUCE_RUNS
+
+
+class RecordingRunner(FakeRunner):
+    """Records how many model calls had been made when each reduced candidate ran."""
+
+    def __init__(self, backend, **kwargs):
+        super().__init__(**kwargs)
+        self.backend = backend
+        self.reduced_at: list[int] = []
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if check.qualification.notes.startswith("reduced from"):
+            self.reduced_at.append(len(self.backend.calls))
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_reduction_makes_no_model_call(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}))
+    fake = RecordingRunner(backend, defects={"d": DROPPED})
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    last_corroboration = max(
+        i for i, call in enumerate(backend.calls) if call.task == "findings.corroborate"
+    )
+    assert fake.reduced_at and set(fake.reduced_at) == {last_corroboration + 1}
+
+
+def test_a_rejected_or_supported_finding_is_not_reduced(repo, tmp_path):
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)],
+                "findings.corroborate": lambda material: {
+                    "verdict": "rejected",
+                    "notes": "the run does not show it",
+                },
+            }
+        )
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    findings = stored(store, Finding)
+    assert {f.state for f in findings} >= {FindingState.REJECTED, FindingState.CORROBORATED}
+    assert all(f.reduced is None for f in findings)
+    assert not [name for name in fake.trace_runs if name.endswith(" reduced")]
 
 
 def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path):

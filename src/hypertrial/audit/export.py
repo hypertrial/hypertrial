@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..canonical import json_bytes
 from ..state import write_record
-from .records import Finding, Gap, Report
+from .records import Check, Finding, Gap, Report, RunRecord, TraceBody
 from .store import Store
 
 REPORTS = "reports"
@@ -45,7 +45,13 @@ def _json(value: object) -> str:
     return html.escape(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = False) -> str:
+def _trace_steps(store: Store, run_name: str) -> int:
+    """The number of steps in a run's trace check; a proof has none."""
+    body = store.get(store.get(run_name, RunRecord).check, Check).body
+    return len(body.steps) if isinstance(body, TraceBody) else 0
+
+
+def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -> str:
     """One linked run, with its comparisons and complete stored records."""
     try:
         run = store.read_json(name)
@@ -99,7 +105,6 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
     check_record = (
         f"<pre>{_json(check)}</pre>" if check is not None else "<p>Check record unavailable.</p>"
     )
-    label = "Reproduction run" if reproduction else "Run"
     return (
         f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
         f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
@@ -120,7 +125,12 @@ def _rejected(store: Store, name: str) -> str:
         for critique in finding.critiques
     )
     evidence = "".join(
-        _evidence(store, run, finding.obligation, reproduction=run == finding.reproduction)
+        _evidence(
+            store,
+            run,
+            finding.obligation,
+            label="Reproduction run" if run == finding.reproduction else "Run",
+        )
         for run in finding.runs
     )
     return (
@@ -161,14 +171,31 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             descriptions = "".join(
                 f"<li><strong>{_text(item.verdict)} · {_text(item.state)}</strong>: "
-                f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span></li>'
+                f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span>'
+                + (
+                    f" Smallest reproduction {_text(item.reduced)}: "
+                    f"{_trace_steps(store, item.reduced)} of {_trace_steps(store, item.reproduction)} steps."
+                    if item.reduced and item.reproduction
+                    else ""
+                )
+                + "</li>"
                 for name, item in linked_findings
             )
             finding_html = f"<h4>Findings</h4><ul>{descriptions}</ul>" if descriptions else ""
             limits = "".join(f"<li>{_text(limit)}</li>" for limit in row.limits)
             reproductions = {item.reproduction for _, item in linked_findings if item.reproduction}
+            smallest = {item.reduced for _, item in linked_findings if item.reduced}
             evidence = "".join(
-                _evidence(store, name, row.obligation, reproduction=name in reproductions)
+                _evidence(
+                    store,
+                    name,
+                    row.obligation,
+                    label="Smallest reproduction run"
+                    if name in smallest
+                    else "Reproduction run"
+                    if name in reproductions
+                    else "Run",
+                )
                 for name in runs
             )
             if not evidence:

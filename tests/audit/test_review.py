@@ -9,6 +9,9 @@ from test_ivl import (
     BACKLOG_CHECK,
     DROPPED,
     REJECTS,
+    SHORT,
+    TIE,
+    Z3,
     Answering,
     FakeRunner,
     draft_now,
@@ -26,7 +29,7 @@ from test_ivl import (
     worked_round,
 )
 
-from hypertrial.audit import engine, human
+from hypertrial.audit import engine, export, human
 from hypertrial.audit.engine import AuditBusy
 from hypertrial.audit.human import Refused
 from hypertrial.audit.records import (
@@ -37,6 +40,7 @@ from hypertrial.audit.records import (
     Report,
     ReportState,
     ResultKind,
+    RunRecord,
 )
 from hypertrial.audit.store import Store
 from hypertrial.bridge import Bridge, BridgeConflict
@@ -336,6 +340,47 @@ def rejected_store(tmp_path, root, revision):
     audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "deq1"}))
     assert audit.status is AuditStatus.AWAITING_REVIEW, audit.hold_reason
     return store
+
+
+def test_a_smallest_reproduction_is_linked_from_the_report_and_replays(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        FakeRunner(defects={"d": DROPPED}),
+    )
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    audit_id = store.get(store.head().audit, Audit).id
+    bridge = Bridge(state_of(store))
+    bridge.runner = FakeRunner(defects={"d": DROPPED})
+
+    replay = bridge.call(
+        "report.replay",
+        {"auditId": audit_id, "digest": store.head().report, "run": finding.reduced},
+    )
+
+    assert replay["recorded"]["check"] == store.get(finding.reduced, RunRecord).check
+    assert [step["id"] for step in replay["check"]["body"]["steps"]] == ["mk", "d"]
+    assert (
+        replay["replayed"] is not None and replay["differences"] == [] and replay["missing"] is None
+    )
+
+
+def test_the_export_names_the_smallest_reproduction_and_its_step_counts(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        FakeRunner(defects={"d": DROPPED}),
+    )
+    digest = store.head().report
+    page = export.page(store, store.get(digest, Report), digest)
+
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    assert "Smallest reproduction run" in page and finding.reduced in page
+    assert "2 of 4 steps" in page
 
 
 def test_a_rejected_finding_is_kept_in_the_draft_and_survives_publication(repo, tmp_path):

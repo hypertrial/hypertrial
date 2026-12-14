@@ -100,7 +100,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
       const recorded = records.get(url.searchParams.get('run') ?? 'd'.repeat(64))!;
       // A native run is not a run: it has no check to show or replay.
       if ('command' in recorded) return route.fulfill({ json: { native: recorded } });
-      return route.fulfill({ json: { run: recorded, check: records.get('c'.repeat(64)) } });
+      return route.fulfill({ json: { run: recorded, check: records.get(String((recorded as { check: string }).check)) } });
     }
     return route.fallback();
   });
@@ -172,6 +172,16 @@ test('a result shows its conflicting evidence, and each conflict opens without a
   await expect(native.locator('code', { hasText: 'uv run pytest tests/unit' })).toBeVisible();
   await expect(native.getByText('3 passed in 0.12s')).toHaveCount(1);
   await expect(native.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+});
+
+test('a bug shows its smallest reproduction as a step count, and that run opens with its trace', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const fact = page.locator('.rw-facts > div', { has: page.getByText('Smallest Reproduction', { exact: true }) });
+  await expect(fact).toContainText('3 → 2 steps');
+  const reduced = page.locator('.rw-evidence', { has: page.locator(`code[title="${'2'.repeat(64)}"]`) });
+  await reduced.getByRole('button', { name: 'Show Evidence' }).click();
+  await expect(reduced.getByRole('heading', { name: 'Recorded Trace' })).toBeVisible();
 });
 
 test('a proof run shows its checked statement beside the obligation, its assumptions and its checker', async ({ page }) => {

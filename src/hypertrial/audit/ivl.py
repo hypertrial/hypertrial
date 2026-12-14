@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from .. import proof_checker
 from ..canonical import decode_json, json_bytes
+from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
 from .agents import Source
 from .cas import Wire, reason
@@ -91,6 +92,9 @@ PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
 # shortcut: a check slower than this cannot be replayed and a hung Docker blocks the bridge until Docker's own limits;
 # make replay an operation with one deadline when either matters.
 REPLAY_SECONDS = 8
+# shortcut: a trace is reduced by at most this many candidate runs, one pass over its steps, so a longer trace may keep steps
+# that a smaller one would drop; raise it when reproductions are still long after reduction.
+REDUCE_RUNS = 8
 IMAGE_GONE = "The runner image for this revision is no longer built: run the audit again or rebuild it in Settings"
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
@@ -1188,13 +1192,13 @@ def _assess(
     material: list[Source],
     shown: list[dict[str, Any]],
     proposed: Verdict,
-    known,
-    cited: list[str],
+    known: dict[str, tuple[RunRecord, Check]],
     ref: str,
 ) -> Critique:
     """The blind first review: a Discriminator assesses the obligation from the runs shown, never the Generator's proposal.
     Its verdict counts only when it is the proposed one and passes the engine's check on a positive review. Any other answer
-    is a negative critique that says what the reviewer concluded."""
+    is a negative critique that says what the reviewer concluded. The steps it names must be matched steps among the runs
+    shown, which for a supports finding are all the fresh runs of the obligation."""
     out = ctx.ask(
         "discriminator",
         "findings.assess",
@@ -1216,7 +1220,7 @@ def _assess(
         trouble = None if out.reproduced else "the fresh run did not show the same mismatch"
         positive = CritiqueVerdict.REPRODUCED
     else:
-        trouble = _exercise_problem(out, known, cited, ref)
+        trouble = _exercise_problem(out, known, list(known), ref)
         positive = CritiqueVerdict.CONFIRMED
     return Critique(
         agent="findings.assess.1",
@@ -1225,6 +1229,94 @@ def _assess(
         blind=True,
         assessed=assessed,
     )
+
+
+def _same_mismatch(
+    run: RunRecord, check: Check, again: RunRecord, shorter: Check, ref: str
+) -> bool:
+    """Whether a reduced run shows the original's mismatch: the same cut step ID, and the same observation with the same
+    observed outcome. `unmatched` compares the cut observation's ID, its observed value and its sha256, the comparison a
+    reproduction makes, and the cut step ID is compared on its own. An errored run shows nothing."""
+    return (
+        again.outcome is not RunOutcome.ERROR
+        and cut_step(again, shorter) == cut_step(run, check)
+        and unmatched(again, shorter, ref) == unmatched(run, check, ref)
+    )
+
+
+def _without_step(controls: Controls, step_id: str) -> Controls:
+    """The controls with one step's observation removed from every sequence, so they still hold one per remaining step."""
+
+    def drop(rows: list[list[Observation]]) -> list[list[Observation]]:
+        return [[item for item in row if item.step != step_id] for row in rows]
+
+    return Controls(known_good=drop(controls.known_good), known_bad=drop(controls.known_bad))
+
+
+def _reduce(
+    ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
+) -> str | None:
+    """Shorten a corroborated trace contradiction to the steps its mismatch needs. One pass, from the last step to the
+    first: the cut step is kept, and so is a construct step that a kept call names as its receiver (a call's only reference
+    to an earlier step; its arguments are literal values). Each other step is removed with its observations, and the
+    shorter trace must pass the structural checks a proposed check passes. It is run once on the same revision and image,
+    and the removal is kept when the run shows the same mismatch. No model is called. Stores the shortest check that was
+    kept and its run, and returns the run's digest, or None when no step could be removed."""
+    body = check.body
+    if not isinstance(body, TraceBody):
+        return None
+    cut = cut_step(run, check)
+    if cut is None or not unmatched(run, check, ref):
+        return None
+    packages = _packages(_inventory(ctx))
+    steps: list[Construct | Call] = list(body.steps)
+    controls = check.controls
+    kept: tuple[Check, RunRecord] | None = None
+    runs_left = REDUCE_RUNS
+    for step in reversed(body.steps):
+        if runs_left == 0:
+            break
+        needed = {item.receiver for item in steps if isinstance(item, Call)}
+        if step.id == cut or (isinstance(step, Construct) and step.id in needed):
+            continue
+        left = [item for item in steps if item.id != step.id]
+        left_controls = _without_step(controls, step.id)
+        try:
+            trace = TraceBody(
+                entry_point=body.entry_point, initial_state=body.initial_state, steps=left
+            )
+            shorter = Check(
+                id=check.id,
+                kind=check.kind,
+                obligations=check.obligations,
+                body=trace,
+                controls=left_controls,
+                coverage=check.coverage,
+                qualification=Qualification(
+                    status=check.qualification.status, notes=f"reduced from {run.check}"
+                ),
+                depends=check.depends,
+            )
+        except ValueError:
+            continue
+        if (
+            _trace_problem(trace, shorter.obligations, packages) is not None
+            or not (execute.controls_ok(trace, left_controls, shorter.obligations)[0])
+        ):
+            continue
+        runs_left -= 1
+        shorter_digest = digest_of(json_bytes(shorter.model_dump(mode="json")))
+        again = run_record(
+            ctx.audit, shorter_digest, shorter, execute_check(runner, ctx.audit, shorter, image)
+        )
+        if _same_mismatch(run, check, again, shorter, ref):
+            steps, controls = left, left_controls
+            kept = (shorter, again)
+    if kept is None:
+        return None
+    shorter, again = kept
+    ctx.put(shorter)
+    return ctx.put(again)
 
 
 def _finding(
@@ -1264,6 +1356,7 @@ def _finding(
     runs = list(dict.fromkeys(cited or [run_digest for run_digest, _, _ in fresh]))
     critiques: list[Critique] = []
     reproduction: str | None = None
+    reduced: str | None = None
     state = FindingState.REJECTED
     verdict = Verdict(answer.verdict)
     if problems:
@@ -1295,7 +1388,7 @@ def _finding(
                 _run_wire(primary, original, check, ref),
                 _run_wire(reproduction, again, check, ref),
             ]
-            critiques.append(_assess(ctx, obligation, material, shown, verdict, known, cited, ref))
+            critiques.append(_assess(ctx, obligation, material, shown, verdict, known, ref))
             judged = ctx.ask(
                 "discriminator",
                 "findings.corroborate",
@@ -1318,9 +1411,13 @@ def _finding(
             )
             if all(critique.verdict in CORROBORATING for critique in critiques):
                 state = FindingState.CORROBORATED
+                reduced = _reduce(ctx, runner, image, original, check, ref)
+                if reduced is not None:
+                    runs.append(reduced)
     else:  # supports
         shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
-        critiques.append(_assess(ctx, obligation, material, shown, verdict, known, cited, ref))
+        everything = [_run_wire(d, run, check, ref) for d, run, check in history]
+        critiques.append(_assess(ctx, obligation, material, everything, verdict, known, ref))
         judged = ctx.ask(
             "discriminator",
             "findings.confirm",
@@ -1357,6 +1454,7 @@ def _finding(
             proposer="findings.propose",
             runs=runs,
             reproduction=reproduction,
+            reduced=reduced,
             cited=citations,
             critiques=critiques,
             depends=runs,
@@ -1459,7 +1557,11 @@ def _settle(
             continue
         if any(check_digest not in rerunning for check_digest, _ in ledger.due_reruns(digest)):
             continue
-        runs = ledger.runs_of(digest, ref)
+        runs = [
+            item
+            for item in ledger.runs_of(digest, ref)
+            if not ledger.smallest_reproduction(item[0])
+        ]
         # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
         reached = any(_reached(run, check, ref) for _, run, check in runs)
         limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
