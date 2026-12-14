@@ -461,7 +461,7 @@ class Context:
         measured = {
             "input_tokens": settled.input_tokens,
             "output_tokens": settled.output_tokens,
-            "first_token_seconds": settled.first_token_seconds,
+            "first_delta_seconds": settled.first_delta_seconds,
         }
         note.update({name: value for name, value in measured.items() if value is not None})
         kept = record if status == "succeeded" else ""

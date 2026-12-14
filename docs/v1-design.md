@@ -144,7 +144,7 @@ A changed assumption changes each claim that rests on it, directly or through th
 - The chat reads the sources of the claims its message names, and nothing else. An empty reply is answered with a plain sentence, and both turns are stored or neither is.
 - The repository tree lists the root and the children of each root directory, not the whole tree.
 - Every settled model answer is stored and journaled. A resumed step replays journaled answers instead of paying again, and a call is retried only when provably unbilled.
-- Each journaled `agent.call` note also carries `input_tokens`, `output_tokens` (thinking included) and `first_token_seconds` when the backend reports them. Journals without these keys stay valid.
+- Each journaled `agent.call` note also carries `input_tokens`, `output_tokens` (thinking included) and `first_delta_seconds` when the backend reports them. `first_delta_seconds` runs from just before the request is sent to the first content delta of any kind, which with adaptive thinking is usually a thinking delta, so it is not time to the first answer text. Journals without these keys stay valid.
 
 ## Review, export, chat and re-audit
 

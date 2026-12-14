@@ -105,10 +105,20 @@ def test_a_claude_call_reports_its_final_usage_but_not_partial_usage():
         backend = ClaudeBackend(MODEL, cast(CostCap, FakeCap(result)))
         return backend.send("generator", "draft", "s", "p", SCHEMA, 60)
 
-    done = settle({"status": "succeeded", "events": [{"usage": usage, "first_token_seconds": 0.5}]})
-    assert (done.input_tokens, done.output_tokens, done.first_token_seconds) == (11, 22, 0.5)
-    billed = settle({"status": "failed", "error": "stopped", "events": [], "usage": usage})
-    assert (billed.input_tokens, billed.output_tokens, billed.first_token_seconds) == (11, 22, None)
+    done = settle({"status": "succeeded", "events": [{"usage": usage, "first_delta_seconds": 0.5}]})
+    assert (done.input_tokens, done.output_tokens, done.first_delta_seconds) == (11, 22, 0.5)
+    billed = settle(
+        {
+            "status": "failed",
+            "error": "stopped",
+            "events": [],
+            "usage": usage,
+            "first_delta_seconds": 0.5,
+        }
+    )
+    assert (billed.input_tokens, billed.output_tokens, billed.first_delta_seconds) == (11, 22, 0.5)
+    unstreamed = settle({"status": "failed", "error": "x", "events": [], "usage": None})
+    assert (unstreamed.input_tokens, unstreamed.first_delta_seconds) == (None, None)
     partial = settle(
         {"status": "failed", "error": "x", "events": [], "usage": usage, "usage_unknown": True}
     )

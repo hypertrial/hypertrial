@@ -336,9 +336,11 @@ class Settled:
     action: HoldAction = HoldAction.RESUME  # what fixes a failed call, when it is not a retry
     # Measured by the backend, else None. Cached input is refused by pricing, so input_tokens is the whole prompt.
     input_tokens: int | None = None
-    # Includes thinking tokens. First token is the first streamed delta, usually a thinking delta.
+    # Includes thinking tokens.
     output_tokens: int | None = None
-    first_token_seconds: float | None = None
+    # Seconds from just before the request is sent to the first content delta of any kind. With adaptive thinking that
+    # is usually a thinking delta, so it is not time to the first answer text.
+    first_delta_seconds: float | None = None
 
 
 class Backend(Protocol):
@@ -446,7 +448,8 @@ class ClaudeBackend:
             system, prompt, schema, timeout_seconds=timeout_seconds, max_tokens=MAX_TOKENS
         )
         event = (result.get("events") or [{}])[0]
-        # The final message's usage: a succeeded call's, or a billed failure's. Partial usage (usage_unknown) is not kept.
+        # The final message's usage: a succeeded call's, or a billed failure's. usage_unknown drops it all: partial usage
+        # (a lower bound), or a complete final usage that cannot be priced (_Unmetered).
         usage = (
             {} if result.get("usage_unknown") else event.get("usage") or result.get("usage") or {}
         )
@@ -461,7 +464,8 @@ class ClaudeBackend:
             else HoldAction.RESUME,
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
-            first_token_seconds=event.get("first_token_seconds"),
+            # A billed failure that streamed keeps its timing, as it keeps its usage.
+            first_delta_seconds=event.get("first_delta_seconds", result.get("first_delta_seconds")),
         )
 
 
