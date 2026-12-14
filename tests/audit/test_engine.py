@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -369,6 +370,44 @@ def record_call(store, cost):
     """What ClaudeBackend journals for a settled call."""
     note = {"role": "generator", "task": "cas.draft", "model": "claude-haiku-5-5", "cost": cost}
     store.record_event("agent.call", note=json_bytes({**note, "status": "succeeded"}).decode())
+
+
+class UsageBackend(FakeBackend):
+    """A FakeBackend that reports the measurements ClaudeBackend reports."""
+
+    def send(self, *args, **kwargs):
+        return replace(
+            super().send(*args, **kwargs), input_tokens=7, output_tokens=5, first_token_seconds=0.25
+        )
+
+
+def journal_one_call(store, backend):
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        return WAITING
+
+    run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    [note] = [json.loads(e.note) for e in store.events() if e.kind == "agent.call"]
+    return note
+
+
+def test_an_agent_call_journals_the_usage_its_backend_reports(store):
+    note = journal_one_call(store, UsageBackend({"cas.draft": {"ok": True}}, cost_per_call=0.5))
+    assert (note["input_tokens"], note["output_tokens"], note["first_token_seconds"]) == (
+        7,
+        5,
+        0.25,
+    )
+
+
+def test_an_agent_call_from_a_fake_backend_journals_no_usage(store):
+    note = journal_one_call(store, FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=0.5))
+    assert not {"input_tokens", "output_tokens", "first_token_seconds"} & note.keys()
+
+
+def test_a_journal_without_usage_keys_still_sums_spend(store):
+    record_call(store, 0.25)
+    assert engine.settled_spend(store, read_meter(store)) == pytest.approx(0.25)
 
 
 def test_a_run_held_on_dollars_continues_after_its_budget_is_raised(store):

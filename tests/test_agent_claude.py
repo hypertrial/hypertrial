@@ -319,6 +319,24 @@ def test_success_sends_pinned_request_and_returns_the_answer(fake_messages):
     assert event["model"] == MODEL and event["effort"] == "xhigh" and event["request_id"] == "req_1"
 
 
+def test_usage_and_first_token_time_come_back_from_run(fake_messages):
+    fake_messages.reply(message_stream(usage={"input_tokens": 11, "output_tokens": 22}))
+    event = run()["events"][0]
+    assert event["usage"]["input_tokens"] == 11 and event["usage"]["output_tokens"] == 22
+    assert isinstance(event["first_token_seconds"], float) and event["first_token_seconds"] >= 0
+
+
+def test_a_retried_call_reports_the_attempt_that_succeeded(fake_messages):
+    fake_messages.reply(error_body("rate_limit_error", "slow down"), 429, {"retry-after": "0.01"})
+    fake_messages.reply(message_stream(usage={"input_tokens": 11, "output_tokens": 22}))
+    result = run()
+    assert result["status"] == "succeeded", result
+    assert len(fake_messages.requests) == 2
+    event = result["events"][0]
+    assert event["usage"]["output_tokens"] == 22
+    assert isinstance(event["first_token_seconds"], float)
+
+
 def test_key_is_absent_from_the_result(fake_messages):
     fake_messages.reply(message_stream())
     result = run()

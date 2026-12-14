@@ -457,6 +457,13 @@ class Context:
         }
         if error is not None:
             note["error"] = error
+        # Only the measurements a backend reports: a fake call keeps the note it always had.
+        measured = {
+            "input_tokens": settled.input_tokens,
+            "output_tokens": settled.output_tokens,
+            "first_token_seconds": settled.first_token_seconds,
+        }
+        note.update({name: value for name, value in measured.items() if value is not None})
         kept = record if status == "succeeded" else ""
         self._store.record_event("agent.call", kept, json_bytes(note).decode())
         if status != "succeeded":

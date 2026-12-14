@@ -334,6 +334,11 @@ class Settled:
     answer: str = ""  # the answer's JSON text, as returned
     error: str | None = None  # plain words, for a failed call
     action: HoldAction = HoldAction.RESUME  # what fixes a failed call, when it is not a retry
+    # Measured by the backend, else None. Cached input is refused by pricing, so input_tokens is the whole prompt.
+    input_tokens: int | None = None
+    # Includes thinking tokens. First token is the first streamed delta, usually a thinking delta.
+    output_tokens: int | None = None
+    first_token_seconds: float | None = None
 
 
 class Backend(Protocol):
@@ -440,6 +445,11 @@ class ClaudeBackend:
         result = self._cost.run(
             system, prompt, schema, timeout_seconds=timeout_seconds, max_tokens=MAX_TOKENS
         )
+        event = (result.get("events") or [{}])[0]
+        # The final message's usage: a succeeded call's, or a billed failure's. Partial usage (usage_unknown) is not kept.
+        usage = (
+            {} if result.get("usage_unknown") else event.get("usage") or result.get("usage") or {}
+        )
         return Settled(
             status=result["status"],
             cost=self._cost.spent_dollars - before,
@@ -449,6 +459,9 @@ class ClaudeBackend:
             action=HoldAction.OPEN_SETTINGS
             if result.get("error") == NO_KEY or result.get("credential_rejected")
             else HoldAction.RESUME,
+            input_tokens=usage.get("input_tokens"),
+            output_tokens=usage.get("output_tokens"),
+            first_token_seconds=event.get("first_token_seconds"),
         )
 
 

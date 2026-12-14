@@ -98,6 +98,23 @@ def test_a_claude_call_settles_with_its_answer_and_its_cost_even_when_it_failed(
     assert settled.cost == 0.25  # a refused call is still journaled with the dollars it cost
 
 
+def test_a_claude_call_reports_its_final_usage_but_not_partial_usage():
+    usage = {"input_tokens": 11, "output_tokens": 22}
+
+    def settle(result):
+        backend = ClaudeBackend(MODEL, cast(CostCap, FakeCap(result)))
+        return backend.send("generator", "draft", "s", "p", SCHEMA, 60)
+
+    done = settle({"status": "succeeded", "events": [{"usage": usage, "first_token_seconds": 0.5}]})
+    assert (done.input_tokens, done.output_tokens, done.first_token_seconds) == (11, 22, 0.5)
+    billed = settle({"status": "failed", "error": "stopped", "events": [], "usage": usage})
+    assert (billed.input_tokens, billed.output_tokens, billed.first_token_seconds) == (11, 22, None)
+    partial = settle(
+        {"status": "failed", "error": "x", "events": [], "usage": usage, "usage_unknown": True}
+    )
+    assert (partial.input_tokens, partial.output_tokens) == (None, None)
+
+
 def test_fake_backend_consumes_a_list_in_order_and_fails_an_unscripted_task():
     backend = FakeBackend({"draft": [{"n": 1}, AgentStop("no key")]}, spent=1.0, cost_per_call=0.5)
     first = backend.send("generator", "draft", "s", "p", SCHEMA, 60)
