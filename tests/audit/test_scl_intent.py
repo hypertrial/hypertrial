@@ -31,7 +31,7 @@ DRAFT = {
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
 }
-QUALIFIED = {"verdict": "qualified"}
+QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 QUESTION = "Does the queue keep arrival order across a restart?"
 UNCLEAR = {
     "question": QUESTION,
@@ -99,7 +99,10 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": [{"verdict": "qualified", "unclearIntent": [UNCLEAR]}, QUALIFIED],
+            "cas.qualify": [
+                {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
+                QUALIFIED,
+            ],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
         }
@@ -132,7 +135,11 @@ def test_an_insufficient_intent_is_held_on_the_cas_and_approval_is_still_possibl
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
+            "cas.qualify": {
+                "verdict": "qualified",
+                "unclearIntent": [UNCLEAR],
+                "blockingDefects": [],
+            },
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
         }
@@ -180,7 +187,11 @@ def test_a_held_item_resolved_by_a_cas_edit_requalifies_as_a_new_version_with_it
             {
                 "cas.draft": DRAFT,
                 "cas.challenge": NO_HITS,
-                "cas.qualify": {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
+                "cas.qualify": {
+                    "verdict": "qualified",
+                    "unclearIntent": [UNCLEAR],
+                    "blockingDefects": [],
+                },
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
             }

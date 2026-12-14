@@ -212,10 +212,20 @@ DISAGREEMENT_SCHEMA = _object(
         },
     }
 )
+BLOCKING_DEFECT = _object(
+    {
+        "ids": {**STRINGS, "description": "the claim or assumption IDs the defect concerns"},
+        "defect": {**STRING, "description": "the defect and its fix, in one sentence"},
+    }
+)
 QUALIFY_SCHEMA = _object(
     {
         "verdict": _choice("qualified", "refine"),
         "notes": STRING,
+        "blockingDefects": {
+            **_array(BLOCKING_DEFECT),
+            "description": "each blocking defect; empty when there is none",
+        },
         "unclearIntent": {
             **_array(UNCLEAR_SCHEMA),
             "description": "intent questions the claims leave open",
@@ -322,9 +332,15 @@ class Disagreement(Wire):
     consequence: str = Field(min_length=1)
 
 
+class BlockingDefect(Wire):
+    ids: list[str]
+    defect: str
+
+
 class QualifyOut(Wire):
     verdict: Literal["qualified", "refine"]
     notes: str = ""
+    blocking_defects: list[BlockingDefect]
     unclear_intent: list[Unclear] = []
     disagreements: list[Disagreement] = []
 
@@ -605,15 +621,24 @@ def draft_cas(ctx: Context) -> Status | Hold:
         sources=sources,
         parse=QualifyOut.model_validate,
     )
-    if qualified.verdict == "qualified" and not content.claims:
+    # The named defects decide the verdict: a refine that names none qualifies, and a qualified that names one refines.
+    blocking = [item for item in qualified.blocking_defects if _names_defect(item)]
+    refines = bool(blocking)
+    overruled: list[str] = []  # records a verdict the named defects overrule
+    if qualified.verdict == "refine" and not refines:
+        overruled.append("The Discriminator answered refine but named no blocking defect.")
+    if qualified.verdict == "qualified" and refines:
+        overruled.append("The Discriminator answered qualified but named a blocking defect.")
+    if not refines and not content.claims:
         return Hold(
             "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
-    hits = _challenge(ctx, content, sources) if qualified.verdict == "qualified" else []
+    hits = _challenge(ctx, content, sources) if not refines else []
     held = list(content.held)
     open_questions = {item.question for item in held}
     claim_ids = {claim.id for claim in content.claims}
+    known_ids = claim_ids | {assumption.id for assumption in content.assumptions}
     pending = [
         _Pending(
             kind=HeldKind(hit.kind),
@@ -727,6 +752,18 @@ def draft_cas(ctx: Context) -> Status | Hold:
                 sources=cited,
             )
         )
+    if qualified.verdict == "refine" and not refines and not supported:
+        # Qualified on the named defects alone, so the judge's notes stay with the approver as a held item.
+        held.append(
+            HeldIntent(
+                kind=HeldKind.QUESTION,
+                question="The Discriminator answered refine but named no blocking defect: "
+                + (qualified.notes.strip() or "no notes"),
+                consequence="If one of these notes is a real blocking defect, the specification "
+                "is not qualified and must be refined.",
+                material=True,
+            )
+        )
     shaped = Content(
         claims=content.claims,
         coverage=content.coverage,
@@ -734,9 +771,13 @@ def draft_cas(ctx: Context) -> Status | Hold:
         merges=content.merges,
         assumptions=content.assumptions,
     )
-    if qualified.verdict == "refine" or supported:
-        reasons = [qualified.notes.strip()] if qualified.verdict == "refine" else []
-        notes = "\n".join([*reasons, *supported, *dropped]) or REFINE_FALLBACK
+    if refines or supported:
+        lines = [_defect_line(item, known_ids) for item in blocking]
+        own = [qualified.notes.strip()] if qualified.verdict == "refine" else []
+        reasons = [*overruled, *lines, *own]
+        notes = (
+            "\n".join(part for part in [*reasons, *supported, *dropped] if part) or REFINE_FALLBACK
+        )
         _set_cas(ctx, shaped, version=version, qualification=Qualification(notes=notes))
         return Status.DRAFTING_CAS
     _set_cas(
@@ -744,7 +785,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
         shaped,
         version=version,
         qualification=Qualification(
-            status=QualStatus.QUALIFIED, notes="\n".join([qualified.notes, *dropped]).strip()
+            status=QualStatus.QUALIFIED,
+            notes="\n".join([*overruled, qualified.notes, *dropped]).strip(),
         ),
     )
     return Status.AWAITING_CAS_APPROVAL
@@ -767,6 +809,18 @@ class _Pending:
 def _affected(claim_ids: set[str], named: list[str]) -> list[str]:
     """The named claims that exist in the CAS, once each, in the order named."""
     return [cid for cid in dict.fromkeys(named) if cid in claim_ids]
+
+
+def _names_defect(item: BlockingDefect) -> bool:
+    """A blocking defect counts when it names an ID or describes a defect, even if one of the two is blank."""
+    return any(cid.strip() for cid in item.ids) or bool(item.defect.strip())
+
+
+def _defect_line(item: BlockingDefect, known_ids: set[str]) -> str:
+    """One blocking defect as a note for the refinement, with an ID the version does not have labelled as unknown."""
+    named = [cid.strip() for cid in item.ids if cid.strip()]
+    labels = [cid if cid in known_ids else f"{cid} (unknown ID)" for cid in named]
+    return f"{', '.join(labels) or 'no ID'}: {item.defect.strip() or 'no description given'}"
 
 
 def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:

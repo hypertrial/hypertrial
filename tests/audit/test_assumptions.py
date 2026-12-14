@@ -7,6 +7,7 @@ from builders import run as record_run
 from helpers import NO_HITS
 from test_scl_fas import (
     AMEND_JUDGE_READY,
+    CAS_QUALIFIED,
     DRAFT,
     FAS,
     QUALIFIED,
@@ -113,7 +114,7 @@ def test_the_fas_derivation_is_shown_the_text_of_the_assumptions_its_claims_name
             {
                 "cas.draft": DRAFT_A,
                 "cas.challenge": NO_HITS,
-                "cas.qualify": QUALIFIED,
+                "cas.qualify": CAS_QUALIFIED,
             }
         ),
     )
@@ -143,7 +144,7 @@ def test_changing_an_assumption_after_verification_marks_its_dependents_stale(
             {
                 "cas.draft": DRAFT_A,
                 "cas.challenge": NO_HITS,
-                "cas.qualify": QUALIFIED,
+                "cas.qualify": CAS_QUALIFIED,
             }
         ),
     )
@@ -187,7 +188,7 @@ def test_changing_an_assumption_another_rests_on_changes_the_claim_and_its_depen
             {
                 "cas.draft": DRAFT_AB,
                 "cas.challenge": NO_HITS,
-                "cas.qualify": QUALIFIED,
+                "cas.qualify": CAS_QUALIFIED,
             }
         ),
     )
@@ -334,7 +335,8 @@ def test_an_assumption_only_amendment_is_refused_when_a_claim_resting_on_it_has_
     store = new_audit(tmp_path, root, revision)
     draft = {**DRAFT_A, "claims": [{**C1_CODE, "sources": sources}, C2]}
     run(
-        store, FakeBackend({"cas.draft": draft, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+        store,
+        FakeBackend({"cas.draft": draft, "cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED}),
     )
     approve(store, store.head().cas)
 
@@ -352,7 +354,7 @@ def test_a_claim_the_amendment_re_lists_unchanged_is_not_shown_to_the_judge(
     store = new_audit(tmp_path, root, revision)
     run(
         store,
-        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}),
+        FakeBackend({"cas.draft": DRAFT_A, "cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED}),
     )
     approve(store, store.head().cas)
 

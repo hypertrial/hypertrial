@@ -28,7 +28,7 @@ DRAFT = {
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
 }
-QUALIFIED = {"verdict": "qualified"}
+QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 EDIT = [
     {
         "op": "update_claim",

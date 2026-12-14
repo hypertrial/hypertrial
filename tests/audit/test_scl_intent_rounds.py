@@ -19,8 +19,8 @@ def test_a_supported_intent_is_judged_with_its_assumptions_and_kept_resolved_on_
             "cas.refine": DRAFT,
             "cas.challenge": NO_HITS,
             "cas.qualify": [
-                {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
-                {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
+                {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
+                {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
             ],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
@@ -57,7 +57,11 @@ def test_a_round_infers_at_most_two_new_questions_however_many_the_qualifier_rai
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified", "unclearIntent": questions},
+            "cas.qualify": {
+                "verdict": "qualified",
+                "unclearIntent": questions,
+                "blockingDefects": [],
+            },
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": ""},
         }
@@ -84,9 +88,10 @@ def test_the_qualifier_is_shown_the_open_questions_so_it_does_not_ask_them_again
                 {
                     "verdict": "refine",
                     "notes": "Cite c1 more precisely.",
+                    "blockingDefects": [{"ids": ["c1"], "defect": "Cite c1 more precisely."}],
                     "unclearIntent": [UNCLEAR],
                 },
-                {"verdict": "qualified"},
+                {"verdict": "qualified", "blockingDefects": []},
             ],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},

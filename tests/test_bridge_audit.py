@@ -62,7 +62,11 @@ DRAFT = {
 def drafting_backend(spent=0.0):
     """Answers the CAS draft and its qualification, so a run reaches the approval gate."""
     return FakeBackend(
-        {"cas.draft": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": {"verdict": "qualified"}},
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
+        },
         spent=spent,
     )
 
