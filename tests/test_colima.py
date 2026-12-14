@@ -10,7 +10,7 @@ from hypertrial import colima
 
 FIXTURE = Path(__file__).parent / "fixtures/duke-bridge-v3.json"
 RUNNING = [{"name": colima.PROFILE, "status": "Running"}]
-DETAIL = {"cpu": 4, "memory": 8 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
+DETAIL = {"cpu": 8, "memory": 16 * 2**30, "disk": 60 * 2**30, "docker_socket": "unix:///x.sock"}
 # `findmnt -rn -o FSTYPE,TARGET` on the live hypertrial-runner VM with no containers.
 VM_MOUNTS = [
     "ext4 /",
@@ -116,7 +116,7 @@ def test_running_status_reports_pinned_resources_and_unshared_mounts(monkeypatch
     status = colima.status()
     assert status["detail"] == "Runner is running and unshared"
     assert status["mounts"] == "unshared"
-    assert status["resources"] == {"cpu": 4, "memory": 8, "disk": 60}
+    assert status["resources"] == {"cpu": 8, "memory": 16, "disk": 60}
 
 
 def test_start_refuses_an_uninstalled_colima_with_its_next_action(monkeypatch):
@@ -293,7 +293,7 @@ def test_status_matches_the_runner_examples_in_the_bridge_fixture(monkeypatch):
 def test_an_unknown_resource_is_omitted_not_sent_as_null(monkeypatch):
     scripted(monkeypatch, detail={**DETAIL, "cpu": None})
     status = colima.status()
-    assert status["resources"] == {"memory": 8, "disk": 60}
+    assert status["resources"] == {"memory": 16, "disk": 60}
     assert status["state"] == "running" and status["next"] == "none"  # unknown is not drift
 
 

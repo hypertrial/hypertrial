@@ -12,7 +12,7 @@ from . import process
 
 PROFILE = "hypertrial-runner"
 CONTEXT = "colima-hypertrial-runner"
-RESOURCES = {"cpu": 4, "memory": 8, "disk": 60}  # GiB, as passed to colima start
+RESOURCES = {"cpu": 8, "memory": 16, "disk": 60}  # GiB, as passed to colima start
 # The operator's next action, for Duke to key on; detail text is for people only.
 NEXT_ACTIONS = (
     "install_colima",
