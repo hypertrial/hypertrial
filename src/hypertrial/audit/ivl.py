@@ -199,6 +199,10 @@ STEP = _object(
             "description": "construct binds an object; call invokes on one",
         },
         "id": {**STRING, "description": "an ID unique in the trace"},
+        "execution": {
+            **_choice("", "left", "right"),
+            "description": 'relation only: the execution the step belongs to, "left" or "right"; "" for a trace',
+        },
         "target": {
             **STRING,
             "description": 'construct only: the dotted path of a class or function in the entry point\'s package; "" for call',
@@ -215,7 +219,6 @@ STEP = _object(
         "expect": EXPECT,
     }
 )
-OBSERVATION = _object({"step": STRING, "observation": STRING, "outcome": OUTCOME})
 SOURCE = _object(
     {
         "path": STRING,
@@ -264,7 +267,10 @@ BODY = _object(
             **JSON_TEXT,
             "description": 'trace only: a JSON object, as text: "{}" when there is none',
         },
-        "steps": {**_array(STEP), "description": "trace only: the ordered steps; [] otherwise"},
+        "steps": {
+            **_array(STEP),
+            "description": "trace or relation only: the ordered steps; a relation lists both executions, each step tagged with its execution; [] otherwise",
+        },
         "premise": {
             **STRING,
             "description": 'relation only: why the two executions must agree, in plain words; "" otherwise',
@@ -272,14 +278,6 @@ BODY = _object(
         "premise_sources": {
             **_array(SOURCE),
             "description": "relation only: the claim sources that state the premise, each a source of the obligation's claims; [] otherwise",
-        },
-        "left": {
-            **_array(STEP),
-            "description": "relation only: the steps of the left execution, as a trace's steps are; [] otherwise",
-        },
-        "right": {
-            **_array(STEP),
-            "description": "relation only: the steps of the right execution, with IDs distinct from the left's; [] otherwise",
         },
         "equal": {
             **_array(PAIR),
@@ -315,18 +313,6 @@ BODY = _object(
         },
     }
 )
-CONTROLS = _object(
-    {
-        "known_good": {
-            **_array(_array(OBSERVATION)),
-            "description": "trace only: observation sequences the trace must accept; [] for relation, z3 and lean",
-        },
-        "known_bad": {
-            **_array(_array(OBSERVATION)),
-            "description": "trace only: observation sequences the trace must reject; [] for relation, z3 and lean",
-        },
-    }
-)
 CHECK = _object(
     {
         "id": STRING,
@@ -343,7 +329,10 @@ CHECK = _object(
             **BODY,
             "description": "a trace fills the trace fields, a relation the relation fields, and a z3 or lean check the proof fields",
         },
-        "controls": CONTROLS,
+        "controls": {
+            **JSON_TEXT,
+            "description": 'trace only: one JSON object as text, {"known_good": [...], "known_bad": [...]}, each a list of sequences of {"step", "observation", "outcome"}, one per trace step in order; "{}" for relation, z3 and lean',
+        },
     }
 )
 PROPOSE_SCHEMA = _object({"checks": _array(CHECK)})
@@ -480,6 +469,7 @@ class ExpectOut(Wire):
 class StepOut(Wire):
     op: Literal["construct", "call"]
     id: str
+    execution: Literal["", "left", "right"] = ""  # relation only: the execution the step belongs to
     target: str = ""  # construct
     receiver: str = ""  # call
     method: str = ""  # call
@@ -508,11 +498,10 @@ class ModelOfOut(Wire):
 class BodyOut(Wire):
     entry_point: str = ""
     initial_state: str = "{}"  # JSON text of an object
+    # a relation's steps are both executions', each tagged with its execution
     steps: list[StepOut] = []
     premise: str = ""  # relation only
     premise_sources: list[SourceOut] = []  # relation only
-    left: list[StepOut] = []  # relation only
-    right: list[StepOut] = []  # relation only
     equal: list[PairOut] = []  # relation only
     source: str = ""
     stated_property: str = ""
@@ -540,7 +529,7 @@ class CheckOut(Wire):
     obligations: list[str] = []
     coverage: str = ""
     body: dict[str, Any]  # a BodyOut, read by _check for the kind
-    controls: dict[str, Any] = {}  # a ControlsOut, read by _check
+    controls: str = "{}"  # a ControlsOut as JSON text, read by _check
 
 
 class ProposeOut(Wire):
@@ -934,6 +923,8 @@ def _built_step(out: StepOut) -> Construct | Call:
 
 
 def _trace_body(out: BodyOut) -> TraceBody:
+    if any(step.execution for step in out.steps):
+        raise ValueError("a trace step names an execution, which only a relation's steps take")
     return TraceBody(
         entry_point=out.entry_point,
         initial_state=_json(out.initial_state),
@@ -968,10 +959,12 @@ PROOF_FIELDS = (
 )
 
 
-RELATION_FIELDS = ("entry_point", "premise", "premise_sources", "left", "right", "equal")
+RELATION_FIELDS = ("entry_point", "premise", "premise_sources", "steps", "equal")
 
 
 def _relation_body(out: BodyOut) -> RelationBody:
+    if any(step.execution not in ("left", "right") for step in out.steps):
+        raise ValueError("a relation step names neither execution, left or right")
     return RelationBody(
         entry_point=out.entry_point,
         premise=out.premise,
@@ -979,8 +972,8 @@ def _relation_body(out: BodyOut) -> RelationBody:
             Place.model_validate({**item.model_dump(), "lines": item.lines or None})
             for item in out.premise_sources
         ],
-        left=[_step_record(step) for step in out.left],
-        right=[_step_record(step) for step in out.right],
+        left=[_step_record(step) for step in out.steps if step.execution == "left"],
+        right=[_step_record(step) for step in out.steps if step.execution == "right"],
         equal=[Pair(left=pair.left, right=pair.right) for pair in out.equal],
     )
 
@@ -1001,7 +994,7 @@ def _body(row: CheckOut) -> TraceBody | RelationBody | ProofBody:
     ):  # the empty object is what a proof body sends when it has no initial state
         if out.initial_state not in ("", "{}"):
             stray.append("initial_state")
-        if ControlsOut.model_validate(row.controls) != ControlsOut():
+        if ControlsOut.model_validate(_json(row.controls)) != ControlsOut():
             stray.append("controls")
     if stray:
         raise ValueError(f"a {row.kind} check does not take {', '.join(stray)}")
@@ -1036,7 +1029,7 @@ def _check(
         unknown = [ref for ref in refs if ref not in digests]
         if not refs or unknown:
             return f"check {row.id} names no open obligation of this FAS: {', '.join(unknown) or 'none'}"
-        controls = _controls(ControlsOut.model_validate(row.controls))
+        controls = _controls(ControlsOut.model_validate(_json(row.controls)))
         body = _body(row)
         if isinstance(body, TraceBody):
             problem = _trace_problem(body, refs, packages)
