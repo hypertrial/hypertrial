@@ -2,7 +2,7 @@
 range of a file the material sends whole is sent once; the 400 KB limit counts only the material sent; and the approver
 sees which lock files were left out."""
 
-from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
 from test_scl_intent import DRAFT, INTENT, QUALIFIED, UNCLEAR, material, new_audit, run, tasks
 
 from hypertrial.audit import human
@@ -176,7 +176,7 @@ def test_a_lock_file_cited_without_lines_is_refused_and_the_generator_is_told(tm
     backend = FakeBackend(
         {
             "cas.draft": cites_whole,
-            "cas.refine": cites_lines,
+            "cas.refine": delta_from(cites_whole, cites_lines),
             "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         }
@@ -271,7 +271,8 @@ def test_the_lock_file_notice_reaches_the_refinement_and_the_intent_calls(tmp_pa
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, DRAFT),
+            "cas.refine.whole": DRAFT,
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
@@ -285,7 +286,7 @@ def test_the_lock_file_notice_reaches_the_refinement_and_the_intent_calls(tmp_pa
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    for task in ("cas.challenge", "intent.infer", "intent.judge", "cas.refine"):
+    for task in ("cas.challenge", "intent.infer", "intent.judge", "cas.refine", "cas.refine.whole"):
         assert left_out(prompts(backend, task).prompt)["paths"] == ["uv.lock"], task
 
 
