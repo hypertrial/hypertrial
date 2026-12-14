@@ -63,6 +63,7 @@ export default function ReportView({ audit, published }: { audit: AuditDetail; p
       <h3>Model Results with Gaps</h3>
       <ResultList auditId={audit.id} rows={view.modelGaps}/>
       <h3>Gaps</h3>
+      {/* shortcut: the classic view lists gaps in report order with no cornerstone or affected claims, which the review workspace ranks from report-view; upgrade when classic reads report-view or is retired. */}
       {view.gaps.length === 0 && <p className="claim-meta">None.</p>}
       <ul className="report-list">{view.gaps.map(gap => <li key={gap.digest}>
         <p><span className="gap-label">{gapLabels[gap.label]}</span> <code>{gap.ref}</code></p>

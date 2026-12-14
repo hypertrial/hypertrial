@@ -272,9 +272,9 @@ const runSchema = z.object({
 const modelLinkSchema = z.object({ path: z.string(), lines: z.tuple([z.number(), z.number()]).nullable().optional(), target: z.string(), operation: z.string(), transitions: z.string() }).passthrough();
 const proofBodySchema = z.object({ stated_property: z.string(), theorem: z.string().nullable().optional(), assumptions: stringList, model_of: z.array(modelLinkSchema) }).passthrough();
 const checkSchema = z.discriminatedUnion('kind', [
-  z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
-  z.object({ id: z.string(), kind: z.literal('relation'), body: relationBody }).passthrough(),
-  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: proofBodySchema }).passthrough(),
+  z.object({ id: z.string(), kind: z.literal('trace'), obligations: stringList, body: traceBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.literal('relation'), obligations: stringList, body: relationBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), obligations: stringList, body: proofBodySchema }).passthrough(),
 ]);
 // A step difference carries the observations; a proof difference, with no step, carries the two statuses; an environment
 // difference names its field (image, or tool.<name>) and carries the two values.

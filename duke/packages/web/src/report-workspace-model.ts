@@ -1,4 +1,5 @@
 import type { NativeEvidence, ReportEvidence, ReportPage } from '@hypertrial/contracts';
+import { describeOutcome, type Outcome } from './report-model';
 
 export type Obligation = ReportPage['obligations'][number];
 export type Result = ReportPage['results'][number];
@@ -79,6 +80,49 @@ function canonical(value: unknown): string {
         )
       : v
   );
+}
+
+export type CheckKind = ReportEvidence['check']['kind'];
+const methodNames: Record<CheckKind, string> = { trace: 'Trace', relation: 'Relation', z3: 'Z3', lean: 'Lean' };
+// The check kinds a result's runs used, from their own checks, in a fixed order.
+export function methodLabel(kinds: CheckKind[]): string {
+  const used = (Object.keys(methodNames) as CheckKind[]).filter((kind) => kinds.includes(kind));
+  return used.length ? used.map((kind) => methodNames[kind]).join(', ') : 'None recorded';
+}
+// Traces and relations observe the executions they ran; only a proof speaks for every input.
+export const observedOnly = (kinds: CheckKind[]) =>
+  kinds.length > 0 && kinds.every((kind) => kind === 'trace' || kind === 'relation');
+
+// Link targets. A claim leads to the obligations that cite it; a run leads to the findings that rest on it.
+export const obligationsOfClaim = (claimId: string, obligations: Obligation[]) =>
+  obligations.filter((item) => item.claim_ids.includes(claimId)).map(refOf);
+export const findingsOfRun = <T extends { runs: string[] }>(run: string, findings: T[]) =>
+  findings.filter((item) => item.runs.includes(run));
+
+export type StoredReplay = ReportEvidence['replays'][number];
+export type ReplayDifference = StoredReplay['differences'][number];
+// A replay in one line: why it could not run, its first observation or proof difference, or that it matched. Environment
+// differences are not observations, so they are listed apart by differenceText.
+export function replaySummary(replay: StoredReplay): string {
+  if (replay.unavailable) return `Unavailable · ${replay.unavailable}`;
+  const first = replay.differences.find((difference) => difference.field === null);
+  if (!first) return 'Matched the recorded run.';
+  return first.step === null ? 'Differs in proof status.' : `First difference · step ${first.step}`;
+}
+const valueText = (value: unknown, missing: string) =>
+  value === null || value === undefined
+    ? missing
+    : typeof value === 'string'
+      ? value
+      : typeof value === 'object' && 'observed' in value
+        ? describeOutcome(value.observed as Outcome)
+        : JSON.stringify(value);
+// One difference, recorded beside replayed: an environment field, a proof status, or a step's observation.
+export function differenceText(difference: ReplayDifference): string {
+  const { field, step, observation, recorded, replayed } = difference;
+  if (field !== null) return `${field} · recorded ${valueText(recorded, 'None')} · replayed ${valueText(replayed, 'None')}`;
+  if (step === null) return `Proof status · recorded ${valueText(recorded, 'None')} · replayed ${valueText(replayed, 'None')}`;
+  return `Step ${step} · ${observation} · recorded ${valueText(recorded, 'Not reached')} · replayed ${valueText(replayed, 'Not reached')}`;
 }
 
 export function changedInputs(left: ReportEvidence[], right: ReportEvidence[]): string[] | null {

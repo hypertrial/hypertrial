@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
-import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import type { AuditDetail, NativeEvidence, ReportEvidence } from '@hypertrial/contracts';
 import { getCas, getReportPage } from './api';
 import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
-import { EvidenceView, evidenceQuery } from './Evidence';
+import { EvidenceView, evidenceQuery, Reference, References, type ReportLinks } from './Evidence';
 import { projectHref } from './ProjectPanel';
-import { outcomeCounts, refOf, type Guidance } from './report-workspace-model';
+import { methodLabel, obligationsOfClaim, observedOnly, outcomeCounts, refOf, type Guidance, type Obligation, type Result } from './report-workspace-model';
 import { reviewLabel } from './report-model';
 import { ErrorNotice } from './ui';
 import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
@@ -93,7 +93,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
     const row = byObligation.get(ref);
     return row ? (row.fresh ? 'current' : 'historical') : 'unavailable';
   };
-  const entries = [
+  // A nav item: a result, a finding or a gap record. A cornerstone gap carries a marker.
+  type Entry = { id: string; text?: string; group: string; label: string; search: string; status: string; priority: number; marker?: string };
+  const entries: Entry[] = [
     ...results.map((row) => ({
       id: row.obligation,
       text: byReference.get(row.obligation)?.statement,
@@ -117,6 +119,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
       text: row.reason,
       group: 'record',
       label: `Gap Record · ${row.ref}`,
+      marker: row.cornerstone ? 'Cornerstone' : undefined,
       search: `${row.ref} ${row.reason} ${row.label}`,
       status: statusOf(row.ref),
       priority: 1,
@@ -154,6 +157,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   );
   const runs = [...new Set([...reproductions, ...(result?.replay ?? []), ...related.flatMap((f) => f.runs)])];
   const smallest = related.flatMap((item) => (item.reduced && item.reproduction ? [{ original: item.reproduction, reduced: item.reduced }] : []))[0];
+  // The report's own items open by their selection.
+  // shortcut: links reach loaded items only, so an item on a later page reads as plain text until Load More, upgrade when report-view can open an item by digest.
+  const links: ReportLinks = { open: select, reachable: (ref) => byObligation.has(ref), findings };
   const nav = (
     <div className="rw-nav">
       <div className="review-filters">
@@ -203,6 +209,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     >
                       <strong>
                         {progress.reviewed.includes(entry.id) ? '✓ ' : ''}
+                        {entry.marker && <span className="rw-cornerstone">{entry.marker} </span>}
                         {entry.label}
                       </strong>
                       <span>{entry.text}</span>
@@ -258,6 +265,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
               digest={digest}
               runs={item.runs}
               statement={byReference.get(item.obligation)?.statement}
+              links={links}
             />
           </div>
         ))}
@@ -379,7 +387,10 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   <div key={item.digest} className="rw-finding">
                     <p>{item.statement}</p>
                     <small>
-                      {item.id} · {item.verdict} · {item.state}
+                      <button className="text-button" onClick={() => select(item.digest)}>
+                        {item.id}
+                      </button>{' '}
+                      · {item.verdict} · {item.state}
                       {item.reproduction && (
                         <>
                           {' '}
@@ -399,55 +410,14 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     {item.label} · {item.reason}
                   </p>
                 ))}
-                <dl className="rw-facts">
-                  {smallest && (
-                    <div>
-                      <dt>Smallest Reproduction</dt>
-                      <dd>
-                        <SmallestReproduction auditId={audit.id} digest={digest} original={smallest.original} reduced={smallest.reduced} />
-                      </dd>
-                    </div>
-                  )}
-                  <div>
-                    <dt>Proof Coverage</dt>
-                    <dd>{result.formal_coverage || 'Not recorded'}</dd>
-                  </div>
-                  <div>
-                    <dt>Run Coverage</dt>
-                    <dd>{result.concrete_coverage || 'Not recorded'}</dd>
-                  </div>
-                  <div>
-                    <dt>Cost</dt>
-                    <dd>{costLine(result.cost)}</dd>
-                  </div>
-                  <div>
-                    <dt>Not Covered</dt>
-                    <dd>
-                      {result.limits.length ? (
-                        <ul>
-                          {result.limits.map((limit, i) => (
-                            <li key={i}>{limit}</li>
-                          ))}
-                        </ul>
-                      ) : (
-                        'None recorded'
-                      )}
-                    </dd>
-                  </div>
-                  {result.conflicts.length > 0 && (
-                    <div>
-                      <dt>Conflicting Evidence</dt>
-                      <dd>{result.conflicts.length}</dd>
-                    </div>
-                  )}
-                  <div>
-                    <dt>Evidence</dt>
-                    <dd>
-                      {result.evidence} · {result.applicability}
-                    </dd>
-                  </div>
-                </dl>
-                {result.result === 'established' && <p>Established within the recorded checks and their limits.</p>}
+                <ResultFacts
+                  auditId={audit.id}
+                  digest={digest}
+                  result={result}
+                  runs={runs}
+                  claimIds={obligation?.claim_ids ?? []}
+                  smallest={smallest}
+                />
                 <EvidenceView
                   auditId={audit.id}
                   digest={digest}
@@ -455,6 +425,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   conflicts={result.conflicts}
                   statement={obligation?.statement}
                   highlightFor={result.fresh && result.result === 'bug' ? result.obligation : undefined}
+                  links={links}
                 />
                 {pages.hasNextPage && <p>More related records may appear on later pages.</p>}
               </>
@@ -471,6 +442,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                       ? 'Freshness unavailable'
                       : 'Current'}
                 </p>
+                <p>
+                  Obligation · <Reference id={finding.obligation} links={links} />
+                </p>
                 {finding.reproduction && (
                   <p>
                     Reproduction: <code>{finding.reproduction}</code>
@@ -481,12 +455,24 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   .map((item) => (
                     <Proposal key={item.digest} item={item} requirement={finding.obligation} />
                   ))}
-                <EvidenceView auditId={audit.id} digest={digest} runs={finding.runs} statement={obligation?.statement} />
+                <EvidenceView
+                  auditId={audit.id}
+                  digest={digest}
+                  runs={finding.runs}
+                  statement={obligation?.statement}
+                  highlightFor={finding.obligation}
+                  links={links}
+                />
               </>
             )}
             {gap && (
               <>
                 <h3>Gap Record · {gap.label}</h3>
+                {gap.cornerstone && (
+                  <p>
+                    <span className="rw-cornerstone">Cornerstone</span>
+                  </p>
+                )}
                 <p>
                   {statusOf(gap.ref) === 'historical'
                     ? 'Historical or replaced'
@@ -496,11 +482,23 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                 </p>
                 <p>{gap.reason}</p>
                 <p>
-                  <code>{gap.ref}</code>
+                  Obligation · <Reference id={gap.ref} links={links} />
                 </p>
+                <p>
+                  Affected Claims · {gap.affected_claims.length}
+                </p>
+                <Specification
+                  auditId={audit.id}
+                  casDigest={first.cas}
+                  claimIds={gap.affected_claims}
+                  cas={cas.data}
+                  error={cas.error}
+                  obligations={obligations}
+                  links={links}
+                />
               </>
             )}
-            {obligation && (
+            {obligation && !gap && (
               <>
                 {obligation.assumptions.length > 0 && <p>Assumptions · {obligation.assumptions.join(', ')}</p>}
                 {statusOf(refOf(obligation)) === 'current' ? (
@@ -510,6 +508,8 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     claimIds={obligation.claim_ids}
                     cas={cas.data}
                     error={cas.error}
+                    obligations={obligations}
+                    links={links}
                   />
                 ) : (
                   <p className="notice">
@@ -545,18 +545,23 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   );
 }
 
+// The claims an item rests on: each with the obligations that cite it, its examples, and the pinned source of each.
 function Specification({
   auditId,
   casDigest,
   claimIds,
   cas,
   error,
+  obligations,
+  links,
 }: {
   auditId: string;
   casDigest: string;
   claimIds: string[];
   cas: Awaited<ReturnType<typeof getCas>> | undefined;
   error: unknown;
+  obligations: Obligation[];
+  links: ReportLinks;
 }) {
   const claims = cas?.claims.filter((claim) => claimIds.includes(claim.id)) ?? [];
   // An assumption is its ID and its text, so a reader need not look it up in the specification.
@@ -570,26 +575,131 @@ function Specification({
       <ErrorNotice error={error} />
       {!cas && !error && <p>Loading specification…</p>}
       {cas && claims.length === 0 && <p>No mapped claims available.</p>}
-      {claims.map((claim) => (
-        <div key={claim.id}>
-          <p>
-            <code>{claim.id}</code> · {claim.text} · {claim.kind}
-          </p>
-          {claim.examples.length > 0 && <ExampleList examples={claim.examples} />}
-          {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.map(assumptionLabel).join('; ')}</p>}
-          {claim.dependsOn.length > 0 && <p>Dependencies: {claim.dependsOn.join(', ')}</p>}
-          {claim.sources.map((source, i) => (
-            <details key={`${source.path}-${i}`}>
-              <summary>
-                {source.path}
-                {source.lines && `:${source.lines.join('–')}`} <small>{basisLabels[source.basis]}</small>
-              </summary>
-              <SourcePreview auditId={auditId} digest={casDigest} path={source.path} lines={source.lines} />
-            </details>
-          ))}
-        </div>
-      ))}
+      {claims.map((claim) => {
+        const citing = obligationsOfClaim(claim.id, obligations);
+        return (
+          <div key={claim.id}>
+            <p>
+              <code>{claim.id}</code> · {claim.text} · {claim.kind}
+            </p>
+            {citing.length > 0 && (
+              <p>
+                Obligations · <References refs={citing} links={links} />
+              </p>
+            )}
+            {claim.examples.length > 0 && <ExampleList examples={claim.examples} />}
+            {claim.assumptions.length > 0 && <p>Assumptions: {claim.assumptions.map(assumptionLabel).join('; ')}</p>}
+            {claim.dependsOn.length > 0 && <p>Dependencies: {claim.dependsOn.join(', ')}</p>}
+            {claim.sources.map((source, i) => (
+              <details key={`${source.path}-${i}`}>
+                <summary>
+                  {source.path}
+                  {source.lines && `:${source.lines.join('–')}`} <small>{basisLabels[source.basis]}</small>
+                </summary>
+                <SourcePreview auditId={auditId} digest={casDigest} path={source.path} lines={source.lines} />
+              </details>
+            ))}
+          </div>
+        );
+      })}
     </section>
+  );
+}
+
+// A result's facts, each on its own: verdict, method, what it applies to, coverage and freshness. The method is read from the checks
+// of the runs the result rests on, and an established result observed only in traces or relations says so.
+function ResultFacts({
+  auditId,
+  digest,
+  result,
+  runs,
+  claimIds,
+  smallest,
+}: {
+  auditId: string;
+  digest: string;
+  result: Result;
+  runs: string[];
+  claimIds: string[];
+  smallest?: { original: string; reduced: string };
+}) {
+  const evidence = useQueries({ queries: runs.map((run) => evidenceQuery(auditId, digest, run)) });
+  const kinds = evidence.flatMap((query) => (query.data && 'check' in query.data ? [query.data.check.kind] : []));
+  const loaded = evidence.every((query) => query.data || query.error);
+  const observed = result.result === 'established' && observedOnly(kinds);
+  return (
+    <>
+      <dl className="rw-facts">
+        {smallest && (
+          <div>
+            <dt>Smallest Reproduction</dt>
+            <dd>
+              <SmallestReproduction auditId={auditId} digest={digest} original={smallest.original} reduced={smallest.reduced} />
+            </dd>
+          </div>
+        )}
+        <div>
+          <dt>Verdict</dt>
+          <dd>{result.result === 'bug' ? 'Supported bug' : result.result.replaceAll('_', ' ')}</dd>
+        </div>
+        <div>
+          <dt>Method</dt>
+          <dd>
+            {!loaded ? 'Loading…' : evidence.some((query) => query.error) ? 'Unavailable' : methodLabel(kinds)}
+            {observed && (
+              <>
+                <br />
+                <small>Observed within the executions run, not proven for all inputs.</small>
+              </>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Applies To</dt>
+          <dd>
+            {result.applicability}
+            {claimIds.length > 0 && <> · Claims {claimIds.join(', ')}</>}
+          </dd>
+        </div>
+        <div>
+          <dt>Coverage</dt>
+          <dd>
+            Proof · {result.formal_coverage || 'Not recorded'}
+            <br />
+            Run · {result.concrete_coverage || 'Not recorded'}
+          </dd>
+        </div>
+        <div>
+          <dt>Freshness</dt>
+          <dd>{result.fresh ? 'Fresh' : 'Stale'}</dd>
+        </div>
+        <div>
+          <dt>Cost</dt>
+          <dd>{costLine(result.cost)}</dd>
+        </div>
+        <div>
+          <dt>Not Covered</dt>
+          <dd>
+            {result.limits.length ? (
+              <ul>
+                {result.limits.map((limit, i) => (
+                  <li key={i}>{limit}</li>
+                ))}
+              </ul>
+            ) : (
+              'None recorded'
+            )}
+          </dd>
+        </div>
+        {result.conflicts.length > 0 && (
+          <div>
+            <dt>Conflicting Evidence</dt>
+            <dd>{result.conflicts.length}</dd>
+          </div>
+        )}
+      </dl>
+      {result.result === 'established' && loaded && !observed && <p>Established within the recorded checks and their limits.</p>}
+    </>
   );
 }
 

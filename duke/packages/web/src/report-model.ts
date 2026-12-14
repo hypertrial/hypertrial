@@ -167,9 +167,6 @@ export function replayDiffSteps(check: CheckRecord, recorded: RunRecord, replaye
   const differing = new Set(differences.map(difference => difference.step));
   return replaySteps(check, recorded).map(step => ({ ...step, replayed: replayedSteps.get(step.step) ?? null, differs: differing.has(step.step) }));
 }
-export function replaySummary(differences: number): string {
-  return differences === 0 ? 'Replay matched the recorded run.' : `Replay differs from the recorded run in ${differences} place(s).`;
-}
 
 // A proof run has no steps, so it is shown by its status; a relation run is shown by its pairs. A run or check that is missing is a gap, in words.
 export function replayView(run: RunRecord | undefined, check: CheckRecord | undefined): ReplayView {

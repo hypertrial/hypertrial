@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildReportView, comparedPairs, readReplay, relationSides, replayDiffSteps, replaySteps, replaySummary, replayView, reviewLabel, type CheckRecord, type CritiqueRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
+import { buildReportView, comparedPairs, readReplay, relationSides, replayDiffSteps, replaySteps, replayView, reviewLabel, type CheckRecord, type CritiqueRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
 
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], rejected: [], gaps: [],
@@ -154,13 +154,6 @@ describe('replayDiffSteps', () => {
     const replayed: RunRecord = { ...recorded, observations: [{ step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true }] };
     const [, second] = replayDiffSteps(check, recorded, replayed, [{ step: 's2' }]);
     expect(second).toMatchObject({ step: 's2', replayed: null, differs: true });
-  });
-});
-
-describe('replaySummary', () => {
-  it('says whether the replay matched, and how many places differ', () => {
-    expect(replaySummary(0)).toBe('Replay matched the recorded run.');
-    expect(replaySummary(2)).toBe('Replay differs from the recorded run in 2 place(s).');
   });
 });
 
