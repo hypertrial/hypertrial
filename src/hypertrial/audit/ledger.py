@@ -19,6 +19,7 @@ from .records import (
     Finding,
     FindingState,
     Gap,
+    Guidance,
     NativeRun,
     ProofStatus,
     Proposal,
@@ -211,6 +212,10 @@ class Ledger:
                 if finding.obligation == ref:
                     seen[name] = finding
         return list(seen.items())
+
+    def guidance(self, finding: str) -> list[tuple[str, Guidance]]:
+        """The Guidance records proposed for a finding."""
+        return self._all(finding, Guidance)
 
     def native(self) -> tuple[str, NativeRun] | None:
         """The target's own test run of this audit, found by its journal event; None until it has run."""

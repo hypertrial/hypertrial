@@ -992,6 +992,7 @@
           "formal_coverage": "none",
           "concrete_coverage": "Queue construction",
           "conflicts": [],
+          "guidance": [],
           "limits": ["Empty queue"],
           "applicability": "implementation",
           "fresh": true,
@@ -1012,6 +1013,7 @@
         "checker_runs": 1,
         "seconds": 12
       },
+      "guidance": [],
       "obligations": [
         {
           "id": "o1",

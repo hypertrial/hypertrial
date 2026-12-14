@@ -30,6 +30,7 @@ from .records import (
     FasVersion,
     Finding,
     Gap,
+    Guidance,
     Handoff,
     Head,
     Inventory,
@@ -350,6 +351,14 @@ class Store:
                     covered.update(self._load(self._load(run, RunRecord).check, Check).obligations)
                 if record.obligation not in covered:
                     raise ValueError(f"no check of the finding's runs tests {record.obligation}")
+            case Guidance():
+                finding = self._load(record.finding, Finding)
+                if record.witness != (finding.reduced or finding.reproduction):
+                    raise ValueError(
+                        "guidance's witness is its finding's smallest reproduction or reproduction"
+                    )
+                if _ref(self._load(record.obligation, Obligation)) != finding.obligation:
+                    raise ValueError("guidance is for the obligation its finding is on")
             case Gap():
                 known = set().union(*(self._keys(dependency) for dependency in record.depends))
                 if record.ref not in known:
@@ -368,6 +377,8 @@ class Store:
                 for row in record.results:
                     for run in row.replay:
                         self._load(run, RunRecord)
+                    for guidance in row.guidance:
+                        self._load(guidance, Guidance)
                 if record.frozen_digest is not None:
                     frozen = self._load(record.frozen_digest, Report)
                     if frozen.state is not ReportState.DRAFT:

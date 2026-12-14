@@ -7,7 +7,7 @@ import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
 import { EvidenceView, evidenceQuery } from './Evidence';
 import { projectHref } from './ProjectPanel';
-import { outcomeCounts, refOf } from './report-workspace-model';
+import { outcomeCounts, refOf, type Guidance } from './report-workspace-model';
 import { reviewLabel } from './report-model';
 import { ErrorNotice } from './ui';
 import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
@@ -47,6 +47,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   const results = all.flatMap((page) => page.results);
   const obligations = all.flatMap((page) => page.obligations);
   const findings = all.flatMap((page) => page.findings);
+  const guidance = all.flatMap((page) => page.guidance);
   const rejected = all.flatMap((page) => page.rejected);
   const gaps = all.flatMap((page) => page.gaps);
   const deepLink = params.get('finding') ?? progress.selected;
@@ -388,6 +389,11 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     </small>
                   </div>
                 ))}
+                {guidance
+                  .filter((item) => related.some((finding) => finding.digest === item.finding))
+                  .map((item) => (
+                    <Proposal key={item.digest} item={item} requirement={result.obligation} />
+                  ))}
                 {relatedGaps.map((item) => (
                   <p key={item.digest}>
                     {item.label} · {item.reason}
@@ -470,6 +476,11 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                     Reproduction: <code>{finding.reproduction}</code>
                   </p>
                 )}
+                {guidance
+                  .filter((item) => item.finding === finding.digest)
+                  .map((item) => (
+                    <Proposal key={item.digest} item={item} requirement={finding.obligation} />
+                  ))}
                 <EvidenceView auditId={audit.id} digest={digest} runs={finding.runs} statement={obligation?.statement} />
               </>
             )}
@@ -579,6 +590,19 @@ function Specification({
         </div>
       ))}
     </section>
+  );
+}
+
+// A proposed fix for a supported bug. Nothing applies it: it names the requirement it addresses and the run that shows the mismatch.
+function Proposal({ item, requirement }: { item: Guidance; requirement: string }) {
+  return (
+    <div className="rw-finding">
+      <h4>Proposed Fix (Not Applied)</h4>
+      <p>{item.proposal}</p>
+      <small>
+        Requirement <code>{requirement}</code> · Witness Run <code title={item.witness}>{item.witness.slice(0, 10)}</code>
+      </small>
+    </div>
   );
 }
 

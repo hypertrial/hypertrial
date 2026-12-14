@@ -32,6 +32,7 @@ from hypertrial.audit.records import (
     Expected,
     FasVersion,
     Finding,
+    Guidance,
     Head,
     InventoryItem,
     Report,
@@ -397,6 +398,21 @@ def test_invariants_are_enforced(build):
 def test_a_finding_depends_on_its_runs():
     with pytest.raises(ValidationError):
         Finding.model_validate(finding().model_dump(mode="json") | {"depends": []})
+
+
+def test_guidance_depends_on_its_finding_obligation_and_witness_in_that_order():
+    data = {
+        "finding": "a" * 64,
+        "obligation": "b" * 64,
+        "witness": "c" * 64,
+        "proposal": "Raise QueueFull when full.",
+        "depends": ["a" * 64, "b" * 64, "c" * 64],
+    }
+    assert Guidance.model_validate(data).witness == "c" * 64
+    with pytest.raises(ValidationError):
+        Guidance.model_validate(data | {"depends": ["b" * 64, "a" * 64, "c" * 64]})
+    with pytest.raises(ValidationError):
+        Guidance.model_validate(data | {"proposal": ""})
 
 
 def test_a_finding_needs_a_proposer():

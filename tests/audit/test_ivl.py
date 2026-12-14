@@ -34,6 +34,7 @@ from hypertrial.audit.records import (
     FindingState,
     Gap,
     GapLabel,
+    Guidance,
     HoldAction,
     InventoryKind,
     NativeOutcome,
@@ -420,6 +421,16 @@ def confirm(material):
     }
 
 
+def proposed_fix(material):
+    """A Generator's fix for a supported bug: it names the obligation and the witness it was given, and one change."""
+    artifact = material["artifact"]
+    return {
+        "obligation": artifact["obligation"]["ref"],
+        "witness": artifact["witness"]["digest"],
+        "proposal": "Raise QueueFull when the queue is full, rather than returning None.",
+    }
+
+
 def script(**overrides):
     base = {
         **SCL,
@@ -429,6 +440,7 @@ def script(**overrides):
         "findings.assess": assess,
         "findings.corroborate": corroborate,
         "findings.confirm": confirm,
+        "guidance.propose": proposed_fix,
     }
     base.update(overrides)
     return base
@@ -2540,6 +2552,7 @@ EXPECTED_CALLS = [
     "findings.propose",
     "findings.assess",
     "findings.confirm",
+    "guidance.propose",
 ]
 
 
@@ -3974,3 +3987,194 @@ def test_a_relation_whose_execution_errors_is_an_error_run_and_no_finding_rests_
     for finding in stored(store, Finding):
         if finding.obligation == BACKLOG and finding.state is FindingState.CORROBORATED:
             assert not any(store.get(digest, RunRecord).pairs for digest in finding.runs)
+
+
+def test_a_supported_bug_gets_one_guidance_naming_its_requirement_and_smallest_reproduction(
+    repo, tmp_path
+):
+    store, backend = _short_drive(repo, tmp_path, FakeRunner(defects={"d": DROPPED}))
+
+    row = rows(store)[REJECTS]
+    (guidance_digest,) = row.guidance
+    guidance = store.get(guidance_digest, Guidance)
+    finding = store.get(guidance.finding, Finding)
+    assert finding.verdict is Verdict.CONTRADICTS and finding.state is FindingState.CORROBORATED
+    assert ref_of(store.get(guidance.obligation, Obligation)) == REJECTS
+    assert guidance.witness == finding.reduced
+    assert (
+        guidance.proposal == "Raise QueueFull when the queue is full, rather than returning None."
+    )
+    assert guidance_digest in store.get(store.head().report, Report).depends
+    (call,) = backend.tasks("guidance.propose")
+    assert REJECTS in call.prompt and guidance.witness in call.prompt
+    assert finding.statement not in call.prompt
+
+
+def test_the_export_shows_the_fix_as_a_proposal_under_its_finding(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"d": DROPPED}))
+    state = store.path.parent.parent
+    digest = store.head().report
+    report = store.get(digest, Report)
+    (guidance_digest,) = rows(store)[REJECTS].guidance
+    guidance = store.get(guidance_digest, Guidance)
+
+    page = export.page(store, report, digest)
+    assert "Proposed fix (not applied)" in page
+    assert "requirement queue.rejects-when-full@1" in page
+    assert guidance.witness in page and guidance.proposal in page
+    export.write(state, store, store.get(store.head().audit, Audit).id, report, digest)
+    audit_id = store.get(store.head().audit, Audit).id
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    assert guidance_digest in document["records"]
+
+
+def test_a_supports_finding_gets_no_guidance(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert stored(store, Guidance) == []
+    assert backend.tasks("guidance.propose") == []
+
+
+def test_a_rejected_finding_gets_no_guidance(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # Only the first review rejects: the rest of the run reaches the draft report, which the guidance step runs before.
+    reject = iter([{"verdict": "rejected", "notes": "the witness is the test's own doing"}])
+    backend = Answering(
+        script(
+            **{
+                "findings.corroborate": lambda material: next(reject, corroborate(material)),
+                "checks.propose": lambda material: worked_round(),
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert any(f.state is FindingState.REJECTED for f in stored(store, Finding))
+    assert stored(store, Guidance) == []
+    assert backend.tasks("guidance.propose") == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        lambda material: {**proposed_fix(material), "proposal": "   "},
+        lambda material: {**proposed_fix(material), "proposal": "x" * (ivl.PROPOSAL_CHARS + 1)},
+        lambda material: {**proposed_fix(material), "obligation": BOUND},
+        lambda material: {**proposed_fix(material), "witness": "a" * 64},
+        lambda material: {"proposal": "Raise QueueFull."},
+        [AgentStop("the model call failed")],
+    ],
+    ids=["blank", "too-long", "other-requirement", "other-run", "missing-fields", "failed-call"],
+)
+def test_a_guidance_answer_that_is_blank_invalid_or_failed_stores_nothing_and_the_report_builds(
+    repo, tmp_path, answer
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"guidance.propose": answer}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert stored(store, Guidance) == []
+    row = rows(store)[REJECTS]
+    assert row.result is ResultKind.BUG and row.guidance == []
+    assert len(backend.tasks("guidance.propose")) == 1
+
+
+class Unaffordable(Answering):
+    """A guidance call whose reservation the dollar budget cannot cover: the budget stop the call makes."""
+
+    def reservation(self, system, prompt, schema):
+        return 1000.0 if "witness" in schema["properties"] else 0.0
+
+
+def test_a_budget_stop_while_writing_guidance_skips_it_and_the_report_still_builds(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Unaffordable(script())
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
+    assert backend.tasks("guidance.propose") == []
+    assert stored(store, Guidance) == []
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_the_guidance_call_costs_its_obligation_and_nothing_else(repo, tmp_path, monkeypatch):
+    root, revision = repo
+
+    def priced(name, *, guided):
+        folder = tmp_path / name
+        folder.mkdir()
+        store = new_store(folder, root, revision, budget={**BUDGET, "dollars": 100.0})
+        if not guided:
+            monkeypatch.setattr(ivl, "_guide", lambda ctx, ledger, obligations: None)
+        drive(store, Answering(script(), cost_per_call=0.25), FakeRunner(defects={"d": DROPPED}))
+        return store
+
+    guided = priced("guided", guided=True)
+    plain = priced("plain", guided=False)
+
+    (guidance_digest,) = rows(guided)[REJECTS].guidance
+    (call,) = [
+        event
+        for event in guided.events()
+        if event.kind == "agent.call" and "guidance.propose" in event.note
+    ]
+    assert json.loads(call.note)["obligations"] == [
+        guided.get(guidance_digest, Guidance).obligation
+    ]
+    before, after = rows(plain)[REJECTS].cost, rows(guided)[REJECTS].cost
+    assert after.model_calls == before.model_calls + 1
+    assert after.dollars == pytest.approx(before.dollars + 0.25)
+    guided_rest = guided.get(guided.head().report, Report).unattributed
+    plain_rest = plain.get(plain.head().report, Report).unattributed
+    assert (guided_rest.model_calls, guided_rest.dollars) == (
+        plain_rest.model_calls,
+        plain_rest.dollars,
+    )
+
+
+def test_a_stale_finding_makes_its_guidance_stale(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"d": DROPPED}))
+    (guidance_digest,) = rows(store)[REJECTS].guidance
+    finding_digest = store.get(guidance_digest, Guidance).finding
+
+    store.mark_stale(finding_digest)
+
+    assert guidance_digest in store.stale()
+
+
+def test_a_resumed_audit_replays_the_stored_guidance_answer_instead_of_calling_again(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(script())
+    real_build = ivl.report.build_draft
+
+    def interrupted(ctx):
+        raise RuntimeError("the draft could not be stored")
+
+    monkeypatch.setattr(ivl.report, "build_draft", interrupted)
+    held = drive(store, backend, fake)
+    assert held.status is AuditStatus.HELD
+    assert len(stored(store, Guidance)) == 1
+
+    monkeypatch.setattr(ivl.report, "build_draft", real_build)
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("guidance.propose")) == 1
+    assert len(rows(store)[REJECTS].guidance) == 1

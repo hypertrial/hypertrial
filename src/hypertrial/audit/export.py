@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..canonical import json_bytes
 from ..state import write_record
-from .records import Check, Finding, Gap, Report, RunRecord, TraceBody
+from .records import Check, Finding, Gap, Guidance, Report, RunRecord, TraceBody
 from .store import Store
 
 REPORTS = "reports"
@@ -196,6 +196,9 @@ def page(store: Store, report: Report, digest: str) -> str:
                     [*row.replay, *(name for _, item in linked_findings for name in item.runs)]
                 )
             )
+            fixes = {
+                item.finding: item for item in (store.get(name, Guidance) for name in row.guidance)
+            }
             descriptions = "".join(
                 f"<li><strong>{_text(item.verdict)} · {_text(item.state)}</strong>: "
                 f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span>'
@@ -203,6 +206,12 @@ def page(store: Store, report: Report, digest: str) -> str:
                     f" Smallest reproduction {_text(item.reduced)}: "
                     f"{_trace_steps(store, item.reduced)} of {_trace_steps(store, item.reproduction)} steps."
                     if item.reduced and item.reproduction
+                    else ""
+                )
+                + (
+                    f"<p><strong>Proposed fix (not applied)</strong> · requirement {_text(row.obligation)} · "
+                    f"witness run <code>{_text(fixes[name].witness)}</code></p><p>{_text(fixes[name].proposal)}</p>"
+                    if name in fixes
                     else ""
                 )
                 + "</li>"

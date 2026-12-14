@@ -928,6 +928,26 @@ class Finding(Record):
         return self
 
 
+class Guidance(Record):
+    """A proposed fix for one supported bug: what to change and why, in plain words. It is a proposal only: no change is
+    applied, and the engine never touches the target. Its witness is the finding's smallest reproduction, else its
+    reproduction."""
+
+    finding: Digest  # the corroborated contradiction the fix is proposed for
+    obligation: Digest  # the Obligation record: the requirement the bug breaks
+    witness: Digest  # the run that shows the mismatch; one of the finding's runs
+    proposal: Text
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        if self.depends != [self.finding, self.obligation, self.witness]:
+            raise ValueError(
+                "depends must list the finding, obligation and witness digests, in order"
+            )
+        return self
+
+
 class Gap(Record):
     ref: Text  # an obligation ref or a claim ID
     label: GapLabel
@@ -960,6 +980,8 @@ class ResultRow(Record):
     conflicts: list[
         Digest
     ] = []  # run and native-run digests that disagree with the result; shown, not routed
+    # Guidance records for this row's supported bugs; shown, not applied
+    guidance: list[Digest] = []
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 
@@ -987,9 +1009,10 @@ class Report(Record):
     @property
     def expected_depends(self) -> list[str]:
         """The digests this report rests on, in order: CAS, FAS, findings, rejected findings, gaps, replay runs, conflicts,
-        the native run, then the draft."""
+        guidance, the native run, then the draft."""
         replay = [digest for row in self.results for digest in row.replay]
         conflicts = [digest for row in self.results for digest in row.conflicts]
+        guidance = [digest for row in self.results for digest in row.guidance]
         expected = [
             self.cas,
             self.fas,
@@ -998,6 +1021,7 @@ class Report(Record):
             *self.gaps,
             *replay,
             *conflicts,
+            *guidance,
         ]
         if self.native is not None:
             expected.append(self.native)

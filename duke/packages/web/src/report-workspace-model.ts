@@ -2,6 +2,7 @@ import type { NativeEvidence, ReportEvidence, ReportPage } from '@hypertrial/con
 
 export type Obligation = ReportPage['obligations'][number];
 export type Result = ReportPage['results'][number];
+export type Guidance = ReportPage['guidance'][number];
 export type { ReportPage } from '@hypertrial/contracts';
 export const refOf = (o: Obligation) => `${o.id}@${o.version}`;
 export const uniqueObligations = (items: Obligation[]) => [...new Map(items.map((item) => [refOf(item), item])).values()];

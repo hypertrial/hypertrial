@@ -24,7 +24,7 @@ from .. import proof_checker
 from ..canonical import decode_json, json_bytes
 from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
-from .agents import Source
+from .agents import AgentStop, Source
 from .cas import Wire, reached, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
@@ -65,6 +65,7 @@ from .records import (
     FindingState,
     Gap,
     GapLabel,
+    Guidance,
     HoldAction,
     Inventory,
     InventoryKind,
@@ -103,6 +104,7 @@ REPLAY_SECONDS = 8
 # shortcut: a trace is reduced by at most this many candidate runs, one pass over its steps, so a longer trace may keep steps
 # that a smaller one would drop; raise it when reproductions are still long after reduction.
 REDUCE_RUNS = 8
+PROPOSAL_CHARS = 2000  # the longest fix proposal the engine stores; a longer one gets no guidance
 IMAGE_GONE = "The runner image for this revision is no longer built: run the audit again or rebuild it in Settings"
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
@@ -417,6 +419,16 @@ FINDING_SCHEMA = _object(
 CORROBORATE_SCHEMA = _object(
     {"verdict": _choice("reproduced", "witness_confirmed", "rejected"), "notes": STRING}
 )
+GUIDANCE_SCHEMA = _object(
+    {
+        "obligation": {**STRING, "description": "the obligation ref, exactly as given"},
+        "witness": {**STRING, "description": "the witness run digest, exactly as given"},
+        "proposal": {
+            **STRING,
+            "description": "what to change, where and why, in plain words; the smallest change, with no patch",
+        },
+    }
+)
 CONFIRM_SCHEMA = _object(
     {
         "verdict": _choice("confirmed", "rejected"),
@@ -591,6 +603,12 @@ class AssessOut(Wire):
     exercised: bool = False
     steps: list[str] = []
     notes: str = ""
+
+
+class GuidanceOut(Wire):
+    obligation: str
+    witness: str
+    proposal: str
 
 
 def _obligation_wire(obligation: Obligation) -> dict[str, Any]:
@@ -1782,12 +1800,85 @@ def _held(
     return Hold("; ".join(dict.fromkeys(reasons)), HoldAction.OPEN_SETTINGS)
 
 
+def _guide(ctx: Context, ledger: Ledger, obligations: Sequence[str]) -> None:
+    """A proposed fix for each supported bug: a corroborated contradiction that is not stale. A budget stop skips the rest, so
+    the report is still built; any other stop, such as a cancel, holds the audit as a call does."""
+    stale = ctx.stale()
+    for digest in obligations:
+        obligation = ctx.get(digest, Obligation)
+        for name, finding in ledger.findings(digest, ref_of(obligation)):
+            if (
+                name in stale
+                or finding.state is not FindingState.CORROBORATED
+                or finding.verdict is not Verdict.CONTRADICTS
+            ):
+                continue
+            stop = ctx.gate()
+            if stop is not None:
+                if stop.action is HoldAction.RAISE_BUDGET:
+                    return
+                raise AgentStop(stop.reason, stop.action)
+            _propose_fix(ctx, ledger, digest, obligation, name, finding)
+
+
+def _propose_fix(
+    ctx: Context,
+    ledger: Ledger,
+    digest: str,
+    obligation: Obligation,
+    name: str,
+    finding: Finding,
+) -> None:
+    """One Generator call for a supported bug, stored as a Guidance record on its finding, its obligation and its witness.
+    A stop, a failed or invalid answer, or an answer that names another obligation or run stores nothing, so the report is
+    built without guidance for this bug. The call is not retried here."""
+    ref = ref_of(obligation)
+    # The smallest reproduction when there is one, else the reproduced run.
+    witness = finding.reduced or finding.reproduction
+    assert witness is not None  # a corroborated contradiction has its reproduction
+    run, check = ledger.checked_run(witness)
+    try:
+        answer = ctx.ask(
+            "generator",
+            "guidance.propose",
+            artifact={
+                "obligation": _obligation_wire(obligation),
+                "witness": _run_wire(witness, run, check, ref),
+            },
+            schema=GUIDANCE_SCHEMA,
+            sources=_material(ctx, _claims(ctx, [obligation])),
+            parse=GuidanceOut.model_validate,
+            obligations=[digest],
+        )
+    except AgentStop:
+        return
+    proposal = answer.proposal.strip()
+    if (
+        answer.obligation != ref
+        or answer.witness != witness
+        or not proposal
+        or len(proposal) > PROPOSAL_CHARS
+    ):
+        return
+    ctx.put(
+        Guidance(
+            finding=name,
+            obligation=digest,
+            witness=witness,
+            proposal=proposal,
+            depends=[name, digest, witness],
+        )
+    )
+
+
 def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
-    """Draft the report once every obligation is settled; otherwise the loop runs another round."""
+    """Draft the report once every obligation is settled; otherwise the loop runs another round. Each supported bug is
+    given its proposed fix first, and no fix holds the report."""
     ledger = Ledger(ctx)
     for digest in obligations:
         if not ledger.settled(digest, ref_of(ctx.get(digest, Obligation))):
             return Status.VERIFYING
+    _guide(ctx, ledger, obligations)
     report.build_draft(ctx)
     return Status.AWAITING_REVIEW
 

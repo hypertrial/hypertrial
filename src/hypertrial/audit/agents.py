@@ -287,6 +287,13 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
         "and is exercised, else rejected with the reason.",
     ),
+    "guidance.propose": (
+        "generator",
+        "Propose the smallest change to the target that would make this obligation hold, in plain words: what to change, "
+        "where, and why, citing the witness run and the steps and observations that show the mismatch. Do not restate the "
+        "finding. Write no patch and no code, and say nothing about applying the change. Name the obligation ref and the "
+        "witness digest exactly as given.",
+    ),
 }
 
 

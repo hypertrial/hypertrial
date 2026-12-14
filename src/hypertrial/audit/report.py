@@ -130,6 +130,11 @@ def _noted(
     return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
+def _guidance(ledger: Ledger, bugs: list[tuple[str, Finding]]) -> list[str]:
+    """The Guidance records proposed for a row's supported bugs, in finding order."""
+    return [digest for name, _ in bugs for digest, _ in ledger.guidance(name)]
+
+
 def _plus(total: Cost, cost: Cost, share: float = 1.0) -> Cost:
     return Cost(
         dollars=total.dollars + share * cost.dollars,
@@ -350,6 +355,7 @@ def build_draft(ctx: "Context") -> Report:
                     formal_coverage=_coverage(runs, replay, trace=False),
                     concrete_coverage=_coverage(runs, replay, trace=True),
                     conflicts=_conflicts(runs, ref, kind, replay, stale, native),
+                    guidance=_guidance(ledger, bugs) if fresh else [],
                     limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,
@@ -402,6 +408,7 @@ def build_draft(ctx: "Context") -> Report:
             f"{tally}"
         )
     conflicts_all = [digest for row in rows for digest in row.conflicts]
+    guidance_all = [digest for row in rows for digest in row.guidance]
     native_digests: list[str] = [] if native is None else [native[0]]
     depends = list(
         dict.fromkeys(
@@ -413,6 +420,7 @@ def build_draft(ctx: "Context") -> Report:
                 *gaps,
                 *replay_all,
                 *conflicts_all,
+                *guidance_all,
                 *native_digests,
             ]
         )
