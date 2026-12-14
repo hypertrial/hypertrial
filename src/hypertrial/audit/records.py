@@ -486,6 +486,8 @@ class FasVersion(Record):
     # does not restart at version 1.
     versions: dict[Ident, int] = {}
     qualification: Qualification = Field(default_factory=Qualification)
+    # The Discriminator's last objection, kept through an engine refusal so the next refinement sees it with the refusal.
+    objection: str = ""
     depends: list[Digest]
 
     @model_validator(mode="after")
