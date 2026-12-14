@@ -3,7 +3,17 @@ range of a file the material sends whole is sent once; the 400 KB limit counts o
 sees which lock files were left out."""
 
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
-from test_scl_intent import DRAFT, INTENT, QUALIFIED, UNCLEAR, material, new_audit, run, tasks
+from test_scl_intent import (
+    DRAFT,
+    INTENT,
+    QUALIFIED,
+    TIGHTER,
+    UNCLEAR,
+    material,
+    new_audit,
+    run,
+    tasks,
+)
 
 from hypertrial.audit import human
 from hypertrial.audit.agents import FakeBackend, Source, build_prompt
@@ -271,8 +281,7 @@ def test_the_lock_file_notice_reaches_the_refinement_and_the_intent_calls(tmp_pa
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
@@ -286,7 +295,7 @@ def test_the_lock_file_notice_reaches_the_refinement_and_the_intent_calls(tmp_pa
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    for task in ("cas.challenge", "intent.infer", "intent.judge", "cas.refine", "cas.refine.whole"):
+    for task in ("cas.challenge", "intent.infer", "intent.judge", "cas.refine"):
         assert left_out(prompts(backend, task).prompt)["paths"] == ["uv.lock"], task
 
 

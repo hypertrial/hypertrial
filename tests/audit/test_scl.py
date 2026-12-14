@@ -5,7 +5,7 @@ import pytest
 from builders import audit as make_audit
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
 from test_scl_held import DISAGREEMENT
-from test_scl_intent import INTENT, UNCLEAR, material
+from test_scl_intent import INTENT, TIGHTER, UNCLEAR, material
 
 from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -113,8 +113,7 @@ def test_a_refine_verdict_drafts_again_with_its_objections_and_its_free_notes_re
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
@@ -174,8 +173,7 @@ def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo,
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "cite it", "blockingDefects": [defect]},
@@ -191,7 +189,6 @@ def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo,
         "cas.draft",
         "cas.qualify",
         "cas.refine",
-        "cas.refine.whole",
         "cas.qualify",
         "cas.challenge",
     ]
@@ -210,8 +207,7 @@ def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [{"verdict": "qualified", "blockingDefects": [defect]}, QUALIFIED],
         }
@@ -224,7 +220,6 @@ def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path
         "cas.draft",
         "cas.qualify",
         "cas.refine",
-        "cas.refine.whole",
         "cas.qualify",
         "cas.challenge",
     ]
@@ -240,8 +235,7 @@ def test_a_defect_with_ids_and_no_text_still_refines_and_is_named_by_its_ids(rep
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
@@ -264,8 +258,7 @@ def test_a_defect_that_names_only_an_unknown_id_refines_and_labels_the_id_unknow
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},

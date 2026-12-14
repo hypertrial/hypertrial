@@ -16,7 +16,7 @@ from ..canonical import decode_json
 from .agents import OUTSIDE_PREMISE, Source
 from .cas import (
     BEHAVIOURAL,
-    EDITS,
+    REFINE_EDITS,
     AddClaim,
     AssumptionIn,
     Citable,
@@ -24,6 +24,7 @@ from .cas import (
     Content,
     CoverageIn,
     MergeIn,
+    SetAssumption,
     UpdateClaim,
     Wire,
     apply_edits,
@@ -504,10 +505,13 @@ def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
 
 
 LEFT_OUT_NOTE = (
-    "The contents of these in-scope lock files are not shown, so they need no claim. A claim may cite specific lines of one, "
-    "and the calls after that draft are shown those lines. A pinned version a claim relies on that the shown text cannot establish is an outside "
-    "premise. " + OUTSIDE_PREMISE
+    "The contents of these in-scope lock files are left out of the material, so they need no claim. A claim may cite "
+    "specific lines of one, and the calls after that draft are shown those lines. A claim that cites a whole lock file is "
+    "refused. A pinned version a claim relies on that the shown text cannot establish is an outside premise. "
+    + OUTSIDE_PREMISE
 )
+# The problem a claim that vanished without a merge entry is stored with, which the next refinement recognises.
+LOST_MERGE = "is not in the new version and has no merge entry"
 
 
 def _left_out(pinned: _Pinned) -> dict[str, dict[str, Any]]:
@@ -584,8 +588,7 @@ def _carried_merges(
     }
     carried = {prior: targets for prior, targets in carried.items() if targets}
     lost = [
-        f"claim {cid} is not in the new version and has no merge entry: merge it into the claims that absorb it, or "
-        "restate it"
+        f"claim {cid} {LOST_MERGE}: merge it into the claims that absorb it, or restate it"
         for cid in sorted(gone - set(carried) - set(given))
     ]
     return carried, lost
@@ -1079,49 +1082,62 @@ def _generate(
         **_left_out(pinned),
         "previous": _cas_artifact(content, current.version),
     }
-    edited = ctx.ask(
-        "generator",
-        "cas.refine",
-        artifact={**previous, "editVocabulary": EDITS.json_schema()},
-        schema=REFINE_SCHEMA,
-        sources=sources,
-        notes=notes,
-        parse=RefineOut.model_validate,
-    )
-    try:
-        return _edited(ctx, pinned, current, edited.edits), []
-    except ValueError as exc:
-        why = reason(exc)
+    if LOST_MERGE in notes:
+        # An edit cannot merge a claim that vanished in an earlier round, so the whole draft is asked for directly.
+        why = "a claim vanished without a merge entry, and an edit cannot give one"
+        whole_notes = notes
+    else:
+        edited = ctx.ask(
+            "generator",
+            "cas.refine",
+            artifact={**previous, "editVocabulary": REFINE_EDITS.json_schema()},
+            schema=REFINE_SCHEMA,
+            sources=sources,
+            notes=notes,
+            parse=RefineOut.model_validate,
+        )
+        try:
+            return _edited(ctx, pinned, current, edited.edits), []
+        except ValueError as exc:
+            why = reason(exc)
+        whole_notes = f"{notes}\nThe edits did not apply: {why}"
     whole = ctx.ask(
         "generator",
         "cas.refine.whole",
         artifact=previous,
         schema=DRAFT_SCHEMA,
         sources=sources,
-        notes=f"{notes}\nThe edits did not apply: {why}",
+        notes=whole_notes,
         parse=DraftOut.model_validate,
     )
+    # Journaled once the whole draft is answered, so a live audit tallies each fallback with its reason.
+    ctx.event("refine.fallback", note=why)
     return _bound(ctx, pinned, whole, current)
 
 
 def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]) -> Content:
     """The stored version with the edits applied, checked as a whole draft is. Raises ValueError with the reason the edits
-    do not stand: one does not decode, apply or validate, a removed claim has no merge, a claim the edits do not name
+    do not stand: one does not decode, apply or validate, a removed claim has no merge, a record the edits do not name
     changed, or nothing changed at all."""
     content = load(ctx, current)
-    edits = EDITS.validate_python([decode_json(text) for text in texts])
+    edits = REFINE_EDITS.validate_python([decode_json(text) for text in texts])
     edited = apply_edits(content, edits, pinned.citable())
     if edited == content:
         raise ValueError("the edits change nothing")
     _, lost = _carried_merges(ctx, current, {claim.id for claim in edited.claims}, edited.merges)
     if lost:
         raise ValueError("; ".join(lost))
-    named = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
-    before = {claim.id: claim_wire(claim, ids_of(content.assumptions)) for claim in content.claims}
-    after = ids_of(edited.assumptions)
+    # A record is changed when its digest is: a claim that cites a changed assumption changes too, as an amendment's does.
+    named_claims = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
+    named_assumptions = {edit.assumption.id for edit in edits if isinstance(edit, SetAssumption)}
+    before_claims = {claim.id: digest_of(claim) for claim in content.claims}
     for claim in edited.claims:
-        if claim.id not in named and claim_wire(claim, after) != before[claim.id]:
+        if claim.id not in named_claims and digest_of(claim) != before_claims.get(claim.id):
             raise ValueError(f"claim {claim.id} changed though no edit names it")
+    before_assumptions = {row.id: digest_of(row) for row in content.assumptions}
+    for row in edited.assumptions:
+        if row.id not in named_assumptions and digest_of(row) != before_assumptions.get(row.id):
+            raise ValueError(f"assumption {row.id} changed though no edit names it")
     return edited
 
 

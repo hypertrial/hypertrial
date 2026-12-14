@@ -5,10 +5,10 @@ import json
 
 from builders import audit as make_audit
 from helpers import CLAIM_EXAMPLES, NO_HITS, delta_from
-from test_scl_intent import BUDGET, QUALIFIED, material, run, tasks
+from test_scl_intent import BUDGET, INTENT, QUALIFIED, UNCLEAR, material, run, tasks
 
 from hypertrial.audit import cas
-from hypertrial.audit.agents import FakeBackend
+from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import read_meter
 from hypertrial.audit.records import AuditStatus, CasVersion
 from hypertrial.audit.store import Store
@@ -60,14 +60,17 @@ def store_at(path, root, revision, rounds=BUDGET["scl_rounds"]):
     return Store.create(path / "state", audit)
 
 
-def refined(tmp_path, root, revision, refine, *, draft=THREE, whole=None):
+def refined(
+    tmp_path, root, revision, refine, *, draft=THREE, whole=None, qualify=None, intent=None
+):
     """One audit: a draft that the qualifier refines once, then the scripted refinement answers."""
     store = store_at(tmp_path, root, revision)
     script = {
         "cas.draft": draft,
         "cas.challenge": NO_HITS,
-        "cas.qualify": [REFINE_C2, QUALIFIED],
+        "cas.qualify": [REFINE_C2, QUALIFIED] if qualify is None else qualify,
         "cas.refine": refine,
+        **(intent or {}),
     }
     if whole is not None:
         script["cas.refine.whole"] = whole
@@ -161,6 +164,8 @@ def test_an_unknown_id_is_one_whole_refinement_in_the_same_round(repo, tmp_path)
         "cas.challenge",
     ]
     assert read_meter(store).rounds["scl"] == 2  # the fallback is no round of its own
+    [event] = [event for event in store.events() if event.kind == "refine.fallback"]
+    assert "no claim c9 in this CAS version" in event.note
     whole = next(call for call in backend.calls if call.task == "cas.refine.whole")
     assert "no claim c9 in this CAS version" in material(whole.prompt)["notes"]
     assert stored(store)["claims"][1]["text"] == "Dequeue returns the oldest entry."
@@ -274,3 +279,153 @@ def test_a_fallback_that_also_fails_validation_goes_back_as_notes_for_the_next_r
         "which has 2 lines" in refines[1].prompt
     )  # the problem the fallback stored reached the next round
     assert read_meter(store).rounds["scl"] == 3
+
+
+def assumption(assumption_id, text="Clear keeps the queue's order.", depends_on=()):
+    return {
+        "id": assumption_id,
+        "text": text,
+        "justification": "The queue code shows it.",
+        "scope": "the queue",
+        "invalidatedWhen": "the queue is replaced",
+        "dependsOn": list(depends_on),
+    }
+
+
+def test_a_refinement_cannot_resolve_a_held_item(repo, tmp_path):
+    root, revision = repo
+    resolve = {
+        "edits": [
+            json.dumps(
+                {"op": "resolve_held", "index": 0, "resolution": "Order holds across a restart."}
+            )
+        ]
+    }
+    store, audit, backend = refined(
+        tmp_path,
+        root,
+        revision,
+        resolve,
+        whole=CHANGED,
+        qualify=[{**REFINE_C2, "unclearIntent": [UNCLEAR]}, QUALIFIED],
+        intent={"intent.infer": INTENT, "intent.judge": {"verdict": "insufficient", "notes": ""}},
+    )
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(backend) == [
+        "cas.draft",
+        "cas.qualify",
+        "intent.infer",
+        "intent.judge",
+        "cas.refine",
+        "cas.refine.whole",
+        "cas.qualify",
+        "cas.challenge",
+    ]
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert (
+        "resolve_held" not in refine.prompt
+    )  # the vocabulary the refinement is given has no such edit
+    [item] = stored(store)["held"]
+    assert item["resolution"] is None
+
+
+def test_edits_may_come_in_any_order_and_are_checked_as_one_version(repo, tmp_path):
+    root, revision = repo
+    ordered = {
+        "edits": [
+            json.dumps(
+                {
+                    "op": "add_claim",
+                    "claim": {
+                        **claim("c4", "Clear empties the queue."),
+                        "dependsOn": ["c5"],
+                        "assumptions": ["a2"],
+                    },
+                }
+            ),
+            json.dumps({"op": "set_assumption", "assumption": assumption("a2", depends_on=["a1"])}),
+            json.dumps({"op": "add_claim", "claim": claim("c5", "Clear keeps the queue's order.")}),
+            json.dumps({"op": "set_assumption", "assumption": assumption("a1")}),
+        ]
+    }
+
+    store, audit, backend = refined(tmp_path, root, revision, ordered)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert "cas.refine.whole" not in tasks(
+        backend
+    )  # nothing depends on the order the edits come in
+    assert ids(store) == ["c1", "c2", "c3", "c4", "c5"]  # claims keep the order they were added in
+    assert [row["id"] for row in stored(store)["assumptions"]] == ["a1", "a2"]  # dependencies first
+
+
+def test_a_changed_assumption_changes_the_claim_that_cites_it_and_must_be_named(repo, tmp_path):
+    root, revision = repo
+    cited = {**THREE["claims"][0], "assumptions": ["a1"]}
+    draft = {
+        "claims": [cited, THREE["claims"][1], THREE["claims"][2]],
+        "assumptions": [assumption("a1", "Clear keeps the queue's order.")],
+        "coverage": COVERAGE,
+    }
+    reworded = assumption("a1", "Clear keeps the queue's order for one restart.")
+    only_assumption = {"edits": [json.dumps({"op": "set_assumption", "assumption": reworded})]}
+    whole = {**draft, "assumptions": [reworded]}
+
+    store, audit, backend = refined(
+        tmp_path, root, revision, only_assumption, draft=draft, whole=whole
+    )
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert "cas.refine.whole" in tasks(
+        backend
+    )  # c1 cites a1, so c1 changed and the edit did not name it
+    [event] = [event for event in store.events() if event.kind == "refine.fallback"]
+    assert "claim c1 changed though no edit names it" in event.note
+    assert stored(store)["assumptions"][0]["text"] == reworded["text"]
+
+    both = {
+        "edits": [
+            json.dumps({"op": "set_assumption", "assumption": reworded}),
+            json.dumps({"op": "update_claim", "claim": cited}),
+        ]
+    }
+    store, audit, backend = refined(
+        tmp_path / "named", root, revision, both, draft=draft, whole=whole
+    )
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert "cas.refine.whole" not in tasks(backend)
+
+
+def test_a_resumed_round_replays_the_edits_and_is_counted_again(repo, tmp_path):
+    """Pinned as it is today: a hold mid-round resumes the step, which replays the answers already journaled and counts
+    the round again. The engine is not changed for it."""
+    root, revision = repo
+    store = store_at(tmp_path, root, revision)
+    held = FakeBackend(
+        {
+            "cas.draft": THREE,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [REFINE_C2, QUALIFIED],
+            "cas.refine": UNKNOWN_ID,
+            "cas.refine.whole": [AgentStop("the connection dropped"), CHANGED],
+        }
+    )
+    assert run(store, held).status is AuditStatus.HELD
+
+    resumed = FakeBackend(
+        {"cas.refine.whole": CHANGED, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
+    audit = run(store, resumed)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(resumed) == [
+        "cas.refine.whole",
+        "cas.qualify",
+        "cas.challenge",
+    ]  # the edits were replayed
+    assert (
+        read_meter(store).rounds["scl"] == 3
+    )  # two rounds were made; the resumed one is counted again
+    assert [event.kind for event in store.events()].count("refine.fallback") == 1

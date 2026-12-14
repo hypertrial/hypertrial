@@ -12,6 +12,7 @@ from test_scl_fas import (
     obligations_of,
     run,
 )
+from test_scl_intent import tasks
 
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.records import AuditStatus, CasVersion, FasVersion
@@ -33,6 +34,7 @@ TWO = {
 }
 ONE = {"claims": [claim("c1")], "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}]}
 ONE_MERGED = {**ONE, "merges": [{"prior": "c2", "into": ["c1"]}]}
+ONE_TIGHT = {**ONE, "claims": [{**claim("c1"), "text": "Claim c1 about the queue, tightened."}]}
 
 
 def test_a_merge_survives_a_refine_round_that_does_not_restate_it(repo, tmp_path):
@@ -41,8 +43,7 @@ def test_a_merge_survives_a_refine_round_that_does_not_restate_it(repo, tmp_path
     backend = FakeBackend(
         {
             "cas.draft": TWO,
-            "cas.refine": [delta_from(TWO, ONE_MERGED), delta_from(ONE_MERGED, ONE)],
-            "cas.refine.whole": ONE,
+            "cas.refine": [delta_from(TWO, ONE_MERGED), delta_from(ONE_MERGED, ONE_TIGHT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
@@ -74,7 +75,7 @@ def test_a_claim_that_vanishes_without_a_merge_is_a_note_for_the_next_round(repo
     backend = FakeBackend(
         {
             "cas.draft": TWO,
-            "cas.refine": [delta_from(TWO, ONE), delta_from(ONE, ONE_MERGED)],
+            "cas.refine": delta_from(TWO, ONE),
             "cas.refine.whole": [ONE, ONE_MERGED],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
@@ -91,8 +92,10 @@ def test_a_claim_that_vanishes_without_a_merge_is_a_note_for_the_next_round(repo
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    refines = [call for call in backend.calls if call.task == "cas.refine"]
-    assert "claim c2 is not in the new version and has no merge entry" in refines[1].prompt
+    # The edits cannot give c2 its merge, so the second round asks for the whole draft directly, with the note.
+    assert tasks(backend).count("cas.refine") == 1
+    whole = [call for call in backend.calls if call.task == "cas.refine.whole"]
+    assert "claim c2 is not in the new version and has no merge entry" in whole[1].prompt
     assert store.get(store.head().cas, CasVersion).merges == {"c2": ["c1"]}
 
 

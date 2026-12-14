@@ -234,8 +234,18 @@ def test_a_cas_edit_that_makes_a_claim_its_own_ancestor_is_refused_with_a_plain_
 def test_cas_get_exposes_the_assumptions_of_a_resolved_held_item(repo, state):
     root, _ = repo
     answers = {
-        "cas.refine": delta_from(DRAFT, DRAFT),
-        "cas.refine.whole": DRAFT,
+        "cas.refine": delta_from(
+            DRAFT,
+            {
+                **DRAFT,
+                "claims": [
+                    {
+                        **DRAFT["claims"][0],
+                        "text": "Queue entries are returned in arrival order, oldest first.",
+                    }
+                ],
+            },
+        ),
         "cas.challenge": NO_HITS,
         "cas.qualify": [
             {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},

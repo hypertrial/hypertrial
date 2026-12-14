@@ -31,6 +31,12 @@ DRAFT = {
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
 }
+TIGHTER = {
+    **DRAFT,
+    "claims": [
+        {**DRAFT["claims"][0], "text": "Queue entries are returned in arrival order, oldest first."}
+    ],
+}
 QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 QUESTION = "Does the queue keep arrival order across a restart?"
 UNCLEAR = {
@@ -97,8 +103,7 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
@@ -119,7 +124,6 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
         "intent.infer",
         "intent.judge",
         "cas.refine",
-        "cas.refine.whole",
         "cas.qualify",
         "cas.challenge",
     ]

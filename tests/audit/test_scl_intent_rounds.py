@@ -2,7 +2,17 @@
 inferred again when the qualifier raises it in a later round."""
 
 from helpers import NO_HITS, delta_from
-from test_scl_intent import DRAFT, INTENT, QUESTION, UNCLEAR, material, new_audit, run, tasks
+from test_scl_intent import (
+    DRAFT,
+    INTENT,
+    QUESTION,
+    TIGHTER,
+    UNCLEAR,
+    material,
+    new_audit,
+    run,
+    tasks,
+)
 
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.records import AuditStatus, CasVersion
@@ -16,8 +26,7 @@ def test_a_supported_intent_is_judged_with_its_assumptions_and_kept_resolved_on_
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
@@ -83,8 +92,7 @@ def test_the_qualifier_is_shown_the_open_questions_so_it_does_not_ask_them_again
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": delta_from(DRAFT, DRAFT),
-            "cas.refine.whole": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
