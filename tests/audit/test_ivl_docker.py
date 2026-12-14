@@ -7,8 +7,10 @@ import pytest
 from helpers import CLAIM_EXAMPLES, commit, git
 from test_ivl import (
     BACKLOG,
+    BACKLOG_CHECK,
     BOUND,
     REJECTS,
+    SHORT,
     TIE,
     WORKED,
     Z3,
@@ -71,6 +73,22 @@ DRAFT = {
         },
     ],
     "coverage": [{"path": QUEUE_FILE, "claimIds": ["c1", "c2", "c3"]}],
+}
+# seeded_target deletes enqueue's two guard lines, so the real revision's dequeue (46-53) is 44-51 in the seeded one. The engine
+# refuses a draft citing lines past the end of the file, so the seeded run needs its own draft.
+SEEDED_DRAFT = {
+    **DRAFT,
+    "claims": [
+        DRAFT["claims"][0],
+        {
+            **DRAFT["claims"][1],
+            "sources": [
+                {"path": QUEUE_FILE, "lines": [36, 44], "basis": "observation"},
+                {"path": QUEUE_FILE, "lines": [44, 51], "basis": "observation"},
+            ],
+        },
+        DRAFT["claims"][2],
+    ],
 }
 REAL_Z3 = {
     **Z3,
@@ -178,11 +196,15 @@ def test_a_contradiction_on_the_real_runner_is_reduced_to_the_steps_its_mismatch
     backend = Answering(
         script(
             **{
-                "cas.draft": DRAFT,
+                "cas.draft": SEEDED_DRAFT,
                 "checks.propose": [
                     {
                         "checks": [
-                            named_where_defined(WORKED, {"waiting_queue.QueueFull": QUEUE_FULL}),
+                            # SHORT's rejection carries two setup steps its mismatch does not need, so the reduction has work to do.
+                            # WORKED's own run would also show BACKLOG broken, after the rejection: that is no backlog finding,
+                            # so the clean BACKLOG_CHECK settles backlog, as in test_ivl's fake reduction test.
+                            named_where_defined(SHORT, {"waiting_queue.QueueFull": QUEUE_FULL}),
+                            BACKLOG_CHECK,
                             REAL_Z3,
                             named_where_defined(
                                 TIE,

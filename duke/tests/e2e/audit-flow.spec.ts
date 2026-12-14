@@ -311,7 +311,7 @@ test('a report with a supported bug shows the replay, and review is completed in
   await expect(page.getByText('Dequeue returns the oldest entry.', { exact: true })).toBeVisible();
   await expect(page.getByText('The second entry comes back as the last one.', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Replay', exact: true }).click();
-  const table = page.getByRole('table');
+  const table = page.getByRole('table', { name: /run 1$/ });
   await expect(table.getByRole('cell', { name: 'Returns "a"', exact: true })).toBeVisible();
   await expect(table.getByRole('cell', { name: 'Returns "b"' })).toBeVisible();
   await expect(table.locator('tr.mismatch')).toHaveCount(1);
