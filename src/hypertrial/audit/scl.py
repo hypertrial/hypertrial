@@ -7,6 +7,7 @@ Each round's checks are made by the engine and never by an agent; a failed check
 """
 
 from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import Field, ValidationError
@@ -71,6 +72,21 @@ from .records import AuditStatus as Status
 from .records import Source as Place
 
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
+# Lock files pin dependencies, not behaviour: the material leaves them out and no claim needs to cover them.
+LOCK_FILES = frozenset(
+    {
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "go.sum",
+        "composer.lock",
+    }
+)
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
 MAX_NEW_QUESTIONS = 2
 # Refinements an objection may send a claim or assumption back for; a further confirmed objection to it is disputed and held.
@@ -458,11 +474,17 @@ def _pinned(ctx: Context) -> _Pinned:
     )
 
 
+def _is_lock(path: str) -> bool:
+    return PurePosixPath(path).name in LOCK_FILES
+
+
 def _material(pinned: _Pinned) -> list[Source] | Hold:
-    """The text of every in-scope file that is UTF-8 text, so the Generator can cite or map each one. A file that is not
-    text is read by no agent. Too much text holds the audit: the scope must narrow."""
+    """The text of every in-scope file that is UTF-8 text, except a lock file, so the Generator can cite or map each one. A
+    file that is not text is read by no agent. Too much text holds the audit: the scope must narrow."""
     sources: list[Source] = []
     for item in pinned.in_scope:
+        if _is_lock(item.path):
+            continue
         try:
             sources.append(pinned.ctx.source(item.path))
         except ValueError:
@@ -479,6 +501,20 @@ def _material(pinned: _Pinned) -> list[Source] | Hold:
 
 def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
     return [{"path": item.path, "kind": item.kind} for item in pinned.in_scope]
+
+
+def _left_out(pinned: _Pinned) -> dict[str, list[dict[str, str]]]:
+    """The in-scope lock files the material leaves out, so the Discriminator and the Generator know they exist and why
+    they are not in the material. No key when there are none."""
+    left = [
+        {
+            "path": item.path,
+            "note": "a lock file, left out of the material: it needs no claim, though a claim may cite its lines",
+        }
+        for item in pinned.in_scope
+        if _is_lock(item.path)
+    ]
+    return {"leftOut": left} if left else {}
 
 
 def _coverage(
@@ -509,12 +545,13 @@ def _coverage(
         if item.path not in in_scope_paths:
             coverage[item.path] = Coverage(status=CoverageStatus.OUT_OF_SCOPE)
             continue
-        if item.path not in listed:
+        lock = _is_lock(item.path)
+        if item.path not in listed and not lock:
             problems.append(f"coverage for {item.path} is missing; it is set unresolved")
         mapped = list(dict.fromkeys(cid for cid in listed.get(item.path, []) if cid in ids))
         if mapped:
             coverage[item.path] = Coverage(status=CoverageStatus.MAPPED, claim_ids=mapped)
-        else:
+        elif not lock:  # an unmapped lock file has no entry: it is neither covered nor a gap
             coverage[item.path] = Coverage(status=CoverageStatus.UNRESOLVED)
     return coverage, problems
 
@@ -649,10 +686,14 @@ def draft_cas(ctx: Context) -> Status | Hold:
         repairs += 1
         current = ctx.get(digest, CasVersion)
 
-    sources = _dedupe([*material, *_cited(ctx, content.claims)])
+    # A cited range of a file the material sends whole is already in that text, so it is not sent again.
+    whole = {source.path for source in material}
+    cited = [source for source in _cited(ctx, content.claims) if source.path not in whole]
+    sources = _dedupe([*material, *cited])
     artifact: dict[str, Any] = {
         **_cas_artifact(content, version),
         "openQuestions": [item.question for item in content.held],
+        **_left_out(pinned),
     }
     if content.judged is not None:
         # The judge's memory: its own earlier objections, and the claims that differ from the CAS it last read.
@@ -1018,7 +1059,7 @@ def _generate(
     """The Generator's draft or refinement as content, with the problems the engine found in it."""
     if current is None:
         prior = _prior_cas(ctx)
-        artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned)}
+        artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned), **_left_out(pinned)}
         if prior is not None:
             artifact["prior"] = prior
         answer = ctx.ask(
@@ -1039,6 +1080,7 @@ def _generate(
             "cas.refine",
             artifact={
                 "scopeItems": _scope_items(pinned),
+                **_left_out(pinned),
                 "previous": _cas_artifact(load(ctx, current), current.version),
             },
             schema=DRAFT_SCHEMA,
