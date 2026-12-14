@@ -12,16 +12,21 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from .. import identity
+from ..canonical import decode_json
 from .agents import OUTSIDE_PREMISE, Source
 from .cas import (
     BEHAVIOURAL,
+    EDITS,
+    AddClaim,
     AssumptionIn,
     Citable,
     ClaimIn,
     Content,
     CoverageIn,
     MergeIn,
+    UpdateClaim,
     Wire,
+    apply_edits,
     assumption_wire,
     assumptions_wire,
     bind,
@@ -185,6 +190,15 @@ DRAFT_SCHEMA = _object(
         "merges": MERGES,
     }
 )
+# A refinement answers with edits to the stored version, each written as JSON text in apply_edits' vocabulary, as chat edits are.
+REFINE_SCHEMA = _object(
+    {
+        "edits": {
+            **_array(STRING),
+            "description": "each edit, as JSON text: one object of the editVocabulary schema, applied in order",
+        }
+    }
+)
 UNCLEAR_SCHEMA = _object(
     {
         "question": STRING,
@@ -323,6 +337,11 @@ class DraftOut(Wire):
     assumptions: list[AssumptionIn] = []
     coverage: list[CoverageIn] = []
     merges: list[MergeIn] = []
+
+
+class RefineOut(Wire):
+    # Each edit is decoded and applied by _edited; a malformed one is a failed refinement, not a hold.
+    edits: list[str] = []
 
 
 class Unclear(Wire):
@@ -1036,13 +1055,14 @@ def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[So
 def _generate(
     ctx: Context, pinned: _Pinned, material: list[Source], current: CasVersion | None
 ) -> tuple[Content, list[str]]:
-    """The Generator's draft or refinement as content, with the problems the engine found in it."""
+    """The Generator's draft or refinement as content, with the problems the engine found in it. A refinement answers with
+    edits to the stored version; one that does not stand is retried once, as a whole draft, in the same round."""
     if current is None:
         prior = _prior_cas(ctx)
         artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned), **_left_out(pinned)}
         if prior is not None:
             artifact["prior"] = prior
-        answer = ctx.ask(
+        draft = ctx.ask(
             "generator",
             "cas.draft",
             artifact=artifact,
@@ -1050,29 +1070,65 @@ def _generate(
             sources=material,
             parse=DraftOut.model_validate,
         )
-        held: list[HeldIntent] = []
-        disputes: dict[str, int] = {}
-        objections: list[Objection] = []
-        judged: str | None = None
-    else:
-        previous = load(ctx, current)
-        answer = ctx.ask(
-            "generator",
-            "cas.refine",
-            artifact={
-                "scopeItems": _scope_items(pinned),
-                **_left_out(pinned),
-                "previous": _cas_artifact(previous, current.version),
-            },
-            schema=DRAFT_SCHEMA,
-            sources=_with_cited(ctx, pinned, material, previous.claims),
-            notes=current.qualification.notes,
-            parse=DraftOut.model_validate,
-        )
-        held = list(current.held)
-        disputes = dict(current.disputes)
-        objections = list(current.objections)
-        judged = current.judged
+        return _bound(ctx, pinned, draft, None)
+    notes = current.qualification.notes
+    content = load(ctx, current)
+    sources = _with_cited(ctx, pinned, material, content.claims)
+    previous = {
+        "scopeItems": _scope_items(pinned),
+        **_left_out(pinned),
+        "previous": _cas_artifact(content, current.version),
+    }
+    edited = ctx.ask(
+        "generator",
+        "cas.refine",
+        artifact={**previous, "editVocabulary": EDITS.json_schema()},
+        schema=REFINE_SCHEMA,
+        sources=sources,
+        notes=notes,
+        parse=RefineOut.model_validate,
+    )
+    try:
+        return _edited(ctx, pinned, current, edited.edits), []
+    except ValueError as exc:
+        why = reason(exc)
+    whole = ctx.ask(
+        "generator",
+        "cas.refine.whole",
+        artifact=previous,
+        schema=DRAFT_SCHEMA,
+        sources=sources,
+        notes=f"{notes}\nThe edits did not apply: {why}",
+        parse=DraftOut.model_validate,
+    )
+    return _bound(ctx, pinned, whole, current)
+
+
+def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]) -> Content:
+    """The stored version with the edits applied, checked as a whole draft is. Raises ValueError with the reason the edits
+    do not stand: one does not decode, apply or validate, a removed claim has no merge, a claim the edits do not name
+    changed, or nothing changed at all."""
+    content = load(ctx, current)
+    edits = EDITS.validate_python([decode_json(text) for text in texts])
+    edited = apply_edits(content, edits, pinned.citable())
+    if edited == content:
+        raise ValueError("the edits change nothing")
+    _, lost = _carried_merges(ctx, current, {claim.id for claim in edited.claims}, edited.merges)
+    if lost:
+        raise ValueError("; ".join(lost))
+    named = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
+    before = {claim.id: claim_wire(claim, ids_of(content.assumptions)) for claim in content.claims}
+    after = ids_of(edited.assumptions)
+    for claim in edited.claims:
+        if claim.id not in named and claim_wire(claim, after) != before[claim.id]:
+            raise ValueError(f"claim {claim.id} changed though no edit names it")
+    return edited
+
+
+def _bound(
+    ctx: Context, pinned: _Pinned, answer: DraftOut, current: CasVersion | None
+) -> tuple[Content, list[str]]:
+    """A whole draft as content: its rows bound to records, its coverage and merges checked, with the problems found."""
     prior = [] if current is None else load(ctx, current).assumptions
     claims, assumptions, problems = bind(answer.claims, answer.assumptions, prior, pinned.citable())
     ids = {claim.id for claim in claims}
@@ -1085,6 +1141,7 @@ def _generate(
             prior: list(dict.fromkeys([*carried.get(prior, []), *merges.get(prior, [])]))
             for prior in {*carried, *merges}
         }
+    held = [] if current is None else list(current.held)
     kept = [
         item.model_copy(
             update={"affected_claim_ids": [cid for cid in item.affected_claim_ids if cid in ids]}
@@ -1097,9 +1154,9 @@ def _generate(
         held=kept,
         merges=merges,
         assumptions=assumptions,
-        disputes=disputes,
-        objections=objections,
-        judged=judged,
+        disputes={} if current is None else dict(current.disputes),
+        objections=[] if current is None else list(current.objections),
+        judged=None if current is None else current.judged,
     ), (problems + more + extra + lost)
 
 

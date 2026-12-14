@@ -4,7 +4,7 @@ person's edit, a re-audit seeded from the prior approved CAS, and inventory outs
 import json
 
 from builders import audit as make_audit
-from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
 
 from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -97,7 +97,8 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, DRAFT),
+            "cas.refine.whole": DRAFT,
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
@@ -118,6 +119,7 @@ def test_a_supported_intent_refines_the_cas_with_the_intent_as_a_note_and_then_q
         "intent.infer",
         "intent.judge",
         "cas.refine",
+        "cas.refine.whole",
         "cas.qualify",
         "cas.challenge",
     ]

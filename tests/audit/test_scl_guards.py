@@ -2,7 +2,7 @@
 deficiency that names no approved claim, and the gate on verification."""
 
 import pytest
-from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
 from test_scl_fas import CAS_QUALIFIED, FAS, QUALIFIED, approved, run
 from test_scl_intent import new_audit
 
@@ -61,7 +61,7 @@ def test_a_claim_citing_an_out_of_scope_file_is_a_note_and_the_round_refines(tmp
     backend = FakeBackend(
         {
             "cas.draft": cites_readme,
-            "cas.refine": QUEUE_ONLY,
+            "cas.refine": delta_from(cites_readme, QUEUE_ONLY),
             "cas.challenge": NO_HITS,
             "cas.qualify": CAS_QUALIFIED,
         }
@@ -105,7 +105,7 @@ def test_a_file_that_is_not_utf8_is_other_and_a_claim_citing_it_is_a_note(tmp_pa
     backend = FakeBackend(
         {
             "cas.draft": cites_bad,
-            "cas.refine": refined,
+            "cas.refine": delta_from(cites_bad, refined),
             "cas.challenge": NO_HITS,
             "cas.qualify": CAS_QUALIFIED,
         }
@@ -125,7 +125,7 @@ def test_an_empty_cas_cannot_qualify_and_is_refined(repo, tmp_path):
     backend = FakeBackend(
         {
             "cas.draft": empty,
-            "cas.refine": QUEUE_ONLY,
+            "cas.refine": delta_from(empty, QUEUE_ONLY),
             "cas.challenge": NO_HITS,
             "cas.qualify": CAS_QUALIFIED,
         }
@@ -149,7 +149,7 @@ def test_a_behavioural_claim_without_a_forbidden_example_is_a_draft_problem(repo
     backend = FakeBackend(
         {
             "cas.draft": no_forbidden,
-            "cas.refine": QUEUE_ONLY,
+            "cas.refine": delta_from(no_forbidden, QUEUE_ONLY),
             "cas.challenge": NO_HITS,
             "cas.qualify": CAS_QUALIFIED,
         }

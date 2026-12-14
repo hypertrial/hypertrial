@@ -2,7 +2,7 @@
 summary counts what is still held, and the view ranks held items and names each by its stored index."""
 
 import pytest
-from helpers import CLAIM_EXAMPLES, NO_HITS
+from helpers import CLAIM_EXAMPLES, NO_HITS, delta_from
 from pydantic import ValidationError
 from test_scl_intent import (
     DRAFT,
@@ -80,7 +80,8 @@ def test_a_supported_hit_sends_a_qualified_draft_back_to_refinement_with_its_rea
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, DRAFT),
+            "cas.refine.whole": DRAFT,
             "cas.challenge": {"hits": [HIT]},
             "cas.qualify": [
                 {"verdict": "qualified", "blockingDefects": []},
@@ -102,6 +103,7 @@ def test_a_supported_hit_sends_a_qualified_draft_back_to_refinement_with_its_rea
         "intent.infer",
         "intent.judge",
         "cas.refine",
+        "cas.refine.whole",
         "cas.qualify",
     ]
     refine = next(call for call in backend.calls if call.task == "cas.refine")
@@ -149,7 +151,8 @@ def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_p
     backend = FakeBackend(
         {
             "cas.draft": TWO_CLAIMS,
-            "cas.refine": TWO_CLAIMS,
+            "cas.refine": delta_from(TWO_CLAIMS, TWO_CLAIMS),
+            "cas.refine.whole": TWO_CLAIMS,
             "cas.challenge": [{"hits": [HIT]}, {"hits": []}],
             "cas.qualify": [
                 {"verdict": "qualified", "blockingDefects": []},
@@ -174,7 +177,8 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, DRAFT),
+            "cas.refine.whole": DRAFT,
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
@@ -193,6 +197,7 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
         "cas.draft",
         "cas.qualify",
         "cas.refine",
+        "cas.refine.whole",
         "cas.qualify",
         "cas.challenge",
     ]
