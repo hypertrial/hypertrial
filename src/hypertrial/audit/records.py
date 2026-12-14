@@ -644,6 +644,7 @@ class RunRecord(Record):
     outcome: RunOutcome
     limits: list[Text] = []  # what the run could not establish, such as a model-only result
     proof: ProofResult | None = None  # a proof run's result, in place of observations
+    seconds: float = Field(ge=0)  # wall-clock seconds the runner took
     depends: list[Digest]
 
     @model_validator(mode="after")
@@ -679,6 +680,7 @@ class NativeRun(Record):
     outcome: NativeOutcome
     returncode: int | None  # None when the command did not complete
     output: str  # the last characters of its combined output, or the reason it could not run; may be empty
+    seconds: float = Field(ge=0)  # wall-clock seconds the runner took
 
 
 class Critique(Record):
@@ -769,6 +771,16 @@ class Gap(Record):
     depends: list[Digest]
 
 
+class Cost(Record):
+    """What model calls and checker runs cost. A call or run shared by several obligations is split evenly across them, so
+    the counts may be fractions; the unattributed remainder holds what no obligation has."""
+
+    dollars: float = Field(default=0.0, ge=0)
+    model_calls: float = Field(default=0.0, ge=0)
+    checker_runs: float = Field(default=0.0, ge=0)
+    seconds: float = Field(default=0.0, ge=0)
+
+
 class ResultRow(Record):
     obligation: Ref
     cornerstone: bool
@@ -784,6 +796,7 @@ class ResultRow(Record):
     conflicts: list[
         Digest
     ] = []  # run and native-run digests that disagree with the result; shown, not routed
+    cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 
 class Report(Record):
@@ -801,6 +814,8 @@ class Report(Record):
     native: Digest | None = (
         None  # the target's own test run of this audit, when a command was given
     )
+    # the cost of calls and runs that name no obligation, such as SCL and FAS calls
+    unattributed: Cost
     state: ReportState
     frozen_digest: Digest | None = None  # the draft this published report freezes
     depends: list[Digest]

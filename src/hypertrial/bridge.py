@@ -1056,6 +1056,7 @@ class Bridge:
             "fas": report.fas,
             "summary": report.summary,
             "native": report.native,
+            "unattributed": report.unattributed.model_dump(mode="json"),
             "state": report.state,
             "total": len(entries),
             "offset": offset,

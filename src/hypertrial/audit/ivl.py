@@ -1,12 +1,13 @@
 """The Implementation Verification Loop: checks the pinned implementation against the FAS obligations, corroborates the
 bug findings, and hands the draft report to review.
 
-verify runs one round per call over a batch of up to MAX_BATCH open obligations, cornerstones first. The round proposes
+verify runs one round per call over a batch of up to MAX_BATCH open obligations, ranked by _order. The round proposes
 checks, qualifies them, stores the qualified ones with a Proposal, runs them through the trusted runner, proposes a finding
 from each obligation's runs and corroborates each finding. The engine checks every proposal before a Discriminator counts,
 and decides the outcome from the records: a contradiction is a bug only when a fresh run reproduces the mismatch and two
 separate Discriminators confirm it. An obligation is settled by a Gap or a corroborated finding; when every obligation is
-settled, the draft report is built. Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
+settled, the draft report is built. A budget stop ends the loop the same way: exhausted gives each open obligation a Gap that
+says how far it got. Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
 round replays its answers and stores the same records.
 """
 
@@ -24,7 +25,7 @@ from ..canonical import decode_json, json_bytes
 from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
 from .agents import Source
-from .cas import Wire, reason
+from .cas import Wire, reached, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
 from .ledger import (
@@ -687,6 +688,7 @@ def _native(ctx: Context, runner: Runner, image: str) -> None:
     command = ctx.audit.native_command
     if not command or Ledger(ctx).native() is not None:
         return
+    started = time.monotonic()
     fields = runner.run_native(
         Path(ctx.audit.repo),
         ctx.audit.revision,
@@ -694,7 +696,7 @@ def _native(ctx: Context, runner: Runner, image: str) -> None:
         command,
         timeout=execute.NATIVE_SECONDS,
     )
-    digest = ctx.put(NativeRun(command=command, **fields))
+    digest = ctx.put(NativeRun(command=command, seconds=time.monotonic() - started, **fields))
     ctx.event(NATIVE, digest)
 
 
@@ -985,6 +987,19 @@ def _proposal(
     )
 
 
+def _order(
+    ledger: Ledger, claims: Sequence[Claim], digest: str, obligation: Obligation
+) -> tuple[bool, int, int]:
+    """The rank a round takes an open obligation at, lowest first. Cornerstones come first; then the obligation whose
+    claims the most claims depend on, counting its own claims and every claim that depends on them through depends_on or
+    parent; then the obligation that the fewest proposal rounds have already asked about. Equal ranks keep the FAS order."""
+    return (
+        not obligation.cornerstone,
+        -len(reached(list(claims), obligation.claim_ids)),
+        len(ledger.proposals(digest)),
+    )
+
+
 def _unqualified_gaps(
     ctx: Context,
     ledger: Ledger,
@@ -1016,15 +1031,19 @@ def _unqualified_gaps(
 def execute_check(
     runner: Runner, audit: Audit, check: Check, image: str | None, *, timeout: int | None = None
 ) -> dict:
-    """The RunRecord fields of one run of a check: a trace runs in the target's image, a proof in its checker. The
-    timeout defaults to the loop's per-run limit for the check's kind."""
+    """The RunRecord fields of one run of a check, with the seconds the runner took: a trace runs in the target's image, a
+    proof in its checker. The timeout defaults to the loop's per-run limit for the check's kind."""
+    started = time.monotonic()
     if check.kind is CheckKind.TRACE:
-        seconds = TRACE_SECONDS if timeout is None else timeout
-        return runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=seconds)
-    seconds = PROOF_SECONDS if timeout is None else timeout
-    if check.kind is CheckKind.Z3:
-        return runner.run_z3(check, timeout=seconds)
-    return runner.run_lean(check, timeout=seconds)
+        limit = TRACE_SECONDS if timeout is None else timeout
+        fields = runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=limit)
+    else:
+        limit = PROOF_SECONDS if timeout is None else timeout
+        if check.kind is CheckKind.Z3:
+            fields = runner.run_z3(check, timeout=limit)
+        else:
+            fields = runner.run_lean(check, timeout=limit)
+    return {**fields, "seconds": time.monotonic() - started}
 
 
 def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunRecord:
@@ -1047,6 +1066,7 @@ def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunReco
             detail=fields["detail"] or status.value,
             counterexample=fields.get("counterexample"),
         ),
+        seconds=fields["seconds"],
         depends=[digest],
     )
 
@@ -1188,6 +1208,7 @@ def _exercise_problem(
 
 def _assess(
     ctx: Context,
+    digest: str,
     obligation: Obligation,
     material: list[Source],
     shown: list[dict[str, Any]],
@@ -1206,6 +1227,7 @@ def _assess(
         schema=ASSESS_SCHEMA,
         sources=material,
         parse=AssessOut.model_validate,
+        obligations=[digest],
     )
     assessed = Verdict(out.verdict)
     if assessed is not proposed:
@@ -1347,6 +1369,7 @@ def _finding(
         schema=FINDING_SCHEMA,
         sources=material,
         parse=FindingOut.model_validate,
+        obligations=[digest],
     )
     if answer.verdict == "open":
         return
@@ -1388,7 +1411,7 @@ def _finding(
                 _run_wire(primary, original, check, ref),
                 _run_wire(reproduction, again, check, ref),
             ]
-            critiques.append(_assess(ctx, obligation, material, shown, verdict, known, ref))
+            critiques.append(_assess(ctx, digest, obligation, material, shown, verdict, known, ref))
             judged = ctx.ask(
                 "discriminator",
                 "findings.corroborate",
@@ -1401,6 +1424,7 @@ def _finding(
                 schema=CORROBORATE_SCHEMA,
                 sources=material,
                 parse=CorroborateOut.model_validate,
+                obligations=[digest],
             )
             critiques.append(
                 Critique(
@@ -1417,7 +1441,9 @@ def _finding(
     else:  # supports
         shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
         everything = [_run_wire(d, run, check, ref) for d, run, check in history]
-        critiques.append(_assess(ctx, obligation, material, everything, verdict, known, ref))
+        critiques.append(
+            _assess(ctx, digest, obligation, material, everything, verdict, known, ref)
+        )
         judged = ctx.ask(
             "discriminator",
             "findings.confirm",
@@ -1430,6 +1456,7 @@ def _finding(
             schema=CONFIRM_SCHEMA,
             sources=material,
             parse=ConfirmOut.model_validate,
+            obligations=[digest],
         )
         trouble = (
             _exercise_problem(judged, known, cited, ref) if judged.verdict == "confirmed" else None
@@ -1522,6 +1549,36 @@ def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
     return Status.AWAITING_REVIEW
 
 
+def _stage(ledger: Ledger, digest: str, ref: str) -> tuple[GapLabel, str]:
+    """How far an open obligation got, from the records: a run that did not settle it, a check that was qualified but has
+    no run, a check blocked on a checker that is not ready, or no check at all."""
+    if ledger.runs_of(digest, ref):
+        return GapLabel.INCONCLUSIVE, "ran, not settled"
+    if ledger.checks(digest):
+        return GapLabel.UNATTEMPTED, "a check was qualified but not run"
+    kind = ledger.blocked_kind(digest, ref)
+    if kind is not None:
+        return GapLabel.UNATTEMPTED, f"its {kind} checker was not ready"
+    return GapLabel.UNATTEMPTED, "no check was proposed"
+
+
+def exhausted(ctx: Context, reason_text: str) -> Status:
+    """A budget stop ends verification: each open obligation gets a gap that names the budget and the stage it reached, and
+    the draft report is built. The records stored before the stop stay as they are and the report links them as usual."""
+    head = ctx.head()
+    if head.fas is None:
+        raise ValueError("there is no FAS to verify")
+    fas = ctx.get(head.fas, FasVersion)
+    ledger = Ledger(ctx)
+    for digest in fas.obligations:
+        obligation = ctx.get(digest, Obligation)
+        ref = ref_of(obligation)
+        if not ledger.settled(digest, ref):
+            label, stage = _stage(ledger, digest, ref)
+            _gap(ctx, digest, ref, label, f"{reason_text}; {stage}")
+    return _finished(ctx, fas.obligations)
+
+
 def _settle(
     ctx: Context,
     runner: Runner,
@@ -1591,10 +1648,10 @@ def _settle(
 
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
-    open obligations. A round in which a check's run errored repeats that check once and proposes nothing. A round
-    ends in another round, a returned FAS or CAS issue, or the draft report. A check's checker is probed where the check
-    would run: a check whose checker is missing is not run, and the audit holds only when every open obligation is
-    blocked on a missing checker."""
+    open obligations, the most consequential first (see _order). A round in which a check's run errored repeats that check
+    once and proposes nothing. A round ends in another round, a returned FAS or CAS issue, the draft report, or a budget
+    stop (see exhausted). A check's checker is probed where the check would run: a check whose checker is missing is not
+    run, and the audit holds only when every open obligation is blocked on a missing checker."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")
@@ -1607,7 +1664,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             pending.append((digest, obligation))
     if not pending:
         return _finished(ctx, fas.obligations)
-    batch = sorted(pending, key=lambda item: not item[1].cornerstone)[:MAX_BATCH]
+    claims = [ctx.get(digest, Claim) for digest in ctx.get(head.approved_cas, CasVersion).claims]
+    batch = sorted(pending, key=lambda item: _order(ledger, claims, *item))[:MAX_BATCH]
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
@@ -1647,6 +1705,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
     notes = _notes(ledger, batch)
+    batch_digests = [digest for digest, _ in batch]
     ctx.use_round()
     answer = ctx.ask(
         "generator",
@@ -1659,8 +1718,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         sources=_material(ctx, _claims(ctx, [obligation for _, obligation in batch])),
         notes=notes,
         parse=ProposeOut.model_validate,
+        obligations=batch_digests,
     )
-    batch_digests = [digest for digest, _ in batch]
     open_refs = {ref_of(obligation): digest for digest, obligation in pending}
     checks: list[Check] = []
     problems: list[str] = []
@@ -1697,17 +1756,20 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
 
     touched_refs = {ref for check in checks for ref in check.obligations}
-    asked = [obligation for _, obligation in pending if ref_of(obligation) in touched_refs]
+    asked = [
+        (digest, obligation) for digest, obligation in pending if ref_of(obligation) in touched_refs
+    ]
     qualified = ctx.ask(
         "discriminator",
         "checks.qualify",
         artifact={
-            "obligations": [_obligation_wire(obligation) for obligation in asked],
+            "obligations": [_obligation_wire(obligation) for _, obligation in asked],
             "checks": [_check_wire(check) for check in checks],
         },
         schema=QUALIFY_SCHEMA,
-        sources=_material(ctx, _claims(ctx, asked)),
+        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in asked])),
         parse=QualifyOut.model_validate,
+        obligations=[digest for digest, _ in asked],
     )
     cas_issues = [issue for issue in qualified.issues if issue.kind == "cas_issue"]
     approved = {

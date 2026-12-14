@@ -2,12 +2,14 @@
 
 build_draft runs once every obligation is settled, at the end of the Implementation Verification Loop. It stores the draft
 and makes it the head's report. A result whose inputs are stale is shown with fresh false, and it is a gap rather than
-an established result. Publishing, review and export are not here.
+an established result. Each result carries its cost, computed from the journal and the run records at build time. Publishing,
+review and export are not here.
 """
 
 from collections import Counter
 from typing import TYPE_CHECKING
 
+from ..canonical import decode_json
 from .ledger import Ledger, cut_step, passes, ref_of, unmatched, validated
 from .records import (
     Call,
@@ -16,6 +18,7 @@ from .records import (
     CheckKind,
     Claim,
     Construct,
+    Cost,
     Evidence,
     FasVersion,
     Finding,
@@ -126,6 +129,76 @@ def _noted(
     return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
+def _plus(total: Cost, cost: Cost, share: float = 1.0) -> Cost:
+    return Cost(
+        dollars=total.dollars + share * cost.dollars,
+        model_calls=total.model_calls + share * cost.model_calls,
+        checker_runs=total.checker_runs + share * cost.checker_runs,
+        seconds=total.seconds + share * cost.seconds,
+    )
+
+
+def _journal_calls(ctx: "Context") -> list[tuple[list[str], Cost]]:
+    """Each model call in the journal, with the refs of the obligations it names. Every settled call counts, whatever its
+    status, at its cost and at the seconds from its start to its settlement. A call that started and never settled counts at
+    its reservation, as the spend does, and has no seconds."""
+    started: dict[str, tuple[float, dict]] = {}  # call ID -> its start's time and note
+    calls: list[tuple[list[str], Cost]] = []
+    for event in ctx.events():
+        if event.kind == "agent.start":
+            start = decode_json(event.note)
+            started[start["call"]] = (event.at.timestamp(), start)
+        elif event.kind == "agent.call":
+            note = decode_json(event.note)
+            begun = started.pop(note["call"], None)
+            seconds = event.at.timestamp() - begun[0] if begun is not None else 0.0
+            calls.append(
+                (
+                    note.get("obligations", []),
+                    Cost(dollars=note["cost"], model_calls=1, seconds=seconds),
+                )
+            )
+    for _, start in started.values():
+        calls.append((start.get("obligations", []), Cost(dollars=start["reserve"], model_calls=1)))
+    return [
+        ([ref_of(ctx.get(digest, Obligation)) for digest in digests], cost)
+        for digests, cost in calls
+    ]
+
+
+def _runs(ctx: "Context") -> list[tuple[list[str], Cost]]:
+    """Each checker run the audit stored, with the refs of the obligations its check names, and the native run, which names
+    none. A run that was not kept, such as a shortened trace that did not reproduce, is not a record and is not counted."""
+    names = sorted({name for found in ctx.dependents().values() for name in found})
+    runs: list[tuple[list[str], Cost]] = []
+    for name in names:
+        try:
+            run = ctx.get(name, RunRecord)
+        except ValueError:
+            continue  # a record of another kind
+        check = ctx.get(run.check, Check)
+        runs.append((list(check.obligations), Cost(checker_runs=1, seconds=run.seconds)))
+    native = Ledger(ctx).native()
+    if native is not None:
+        runs.append(([], Cost(checker_runs=1, seconds=native[1].seconds)))
+    return runs
+
+
+def _costs(ctx: "Context", refs: set[str]) -> tuple[dict[str, Cost], Cost]:
+    """Each obligation's cost, by ref, and the unattributed remainder. A call or run is split evenly across the obligations
+    it names that have a row. One that names none has no row to go to: an SCL or FAS call, the native run, or a call for an
+    obligation no row covers. Attributed and unattributed cost add up to everything the audit spent and ran."""
+    costs = {ref: Cost() for ref in refs}
+    unattributed = Cost()
+    for names, cost in [*_journal_calls(ctx), *_runs(ctx)]:
+        owned = list(dict.fromkeys(ref for ref in names if ref in refs))
+        if not owned:
+            unattributed = _plus(unattributed, cost)
+        for ref in owned:
+            costs[ref] = _plus(costs[ref], cost, 1 / len(owned))
+    return costs, unattributed
+
+
 def build_draft(ctx: "Context") -> Report:
     """Store the draft report for the head's FAS and make it the head's report. Every obligation must be settled.
 
@@ -147,6 +220,8 @@ def build_draft(ctx: "Context") -> Report:
     claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
     gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
     notes = _prior_notes(ctx)
+    replaced = _replaced(ctx, current, stale)
+    costs, unattributed = _costs(ctx, {*current, *replaced})
     for digest in fas.obligations:
         obligation = ctx.get(digest, Obligation)
         ref = ref_of(obligation)
@@ -201,6 +276,7 @@ def build_draft(ctx: "Context") -> Report:
                         limits=reasons,
                         applicability="none",
                         fresh=digest not in stale,
+                        cost=costs[ref],
                     ),
                 )
             )
@@ -268,10 +344,11 @@ def build_draft(ctx: "Context") -> Report:
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,
                     replay=[] if kind is ResultKind.GAP else replay,
+                    cost=costs[ref],
                 ),
             )
         )
-    for ref, (digest, names) in _replaced(ctx, current, stale).items():
+    for ref, (digest, names) in replaced.items():
         # The report shows a replaced obligation's findings as stale rather than dropping them.
         obligation = ctx.get(digest, Obligation)
         findings.extend(names)
@@ -289,6 +366,7 @@ def build_draft(ctx: "Context") -> Report:
                 limits=[REPLACED],
                 applicability="none",
                 fresh=False,
+                cost=costs[ref],
             )
         )
     findings = list(dict.fromkeys(findings))
@@ -343,6 +421,7 @@ def build_draft(ctx: "Context") -> Report:
         rejected=rejected,
         gaps=gaps,
         native=native[0] if native else None,
+        unattributed=unattributed,
         state=ReportState.DRAFT,
         depends=depends,
     )

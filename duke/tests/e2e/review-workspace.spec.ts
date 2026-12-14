@@ -142,6 +142,15 @@ test('a result lists what it does not cover as separate items', async ({ page })
   await expect(facts.locator('li')).toHaveText(['Model only.']);
 });
 
+test('a result shows its cost in one line, and the report shows the cost no obligation holds', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await expect(page.getByText(/Cost Not Tied to an Obligation · \$0\.03 · 1 model call · 1 run · 12 s/)).toBeVisible();
+  await page.getByRole('button', { name: /model result with gap · o2@1/i }).click();
+  const facts = page.locator('.rw-facts > div', { has: page.getByText('Cost', { exact: true }) });
+  await expect(facts.locator('dd')).toHaveText('$0.04 · 2 model calls · 0 runs · 9 s');
+});
+
 test('rejected findings sit in a collapsed section, and opening it shows each review with its reason', async ({ page }) => {
   await reviewFixture(page, true);
   await page.goto(path);
@@ -556,6 +565,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
       fresh: true,
       replay: [],
       conflicts: [],
+      cost: { dollars: 0, model_calls: 0, checker_runs: 0, seconds: 0 },
     }));
     const obligations = results.map((_, i) => ({
       id: `o${i + 1}`,

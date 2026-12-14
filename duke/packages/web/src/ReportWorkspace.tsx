@@ -11,7 +11,7 @@ import { outcomeCounts, refOf } from './report-workspace-model';
 import { reviewLabel } from './report-model';
 import { ErrorNotice } from './ui';
 import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
-import { basisLabels } from './audit-model';
+import { basisLabels, costLine } from './audit-model';
 import './report-workspace.css';
 
 export function useReportPages(auditId: string, digest: string | undefined) {
@@ -303,6 +303,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           <>
             <p>{first.summary}</p>
             <p>
+              <strong>Cost Not Tied to an Obligation</strong> · {costLine(first.unattributed)}
+            </p>
+            <p>
               Scope · {first.scope.paths.length ? first.scope.paths.join(', ') : 'Whole repository'}
               {first.scope.note && ' · ' + first.scope.note}
             </p>
@@ -406,6 +409,10 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   <div>
                     <dt>Run Coverage</dt>
                     <dd>{result.concrete_coverage || 'Not recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Cost</dt>
+                    <dd>{costLine(result.cost)}</dd>
                   </div>
                   <div>
                     <dt>Not Covered</dt>

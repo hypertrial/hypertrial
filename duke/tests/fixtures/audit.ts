@@ -125,10 +125,10 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
   records.set(reportDigest, {
     audit: auditId, revision: head, scope: { paths: [], note: '' }, cas: digest('1'), fas: digest('6'), native: bug ? digest('n') : null, summary: bug ? 'One supported bug was found: the second entry comes back last.' : 'No supported bugs were found: each result holds within its coverage.',
     results: [
-      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [] },
-      { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [] },
+      { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [], cost: { dollars: 0.12, model_calls: 5, checker_runs: 3, seconds: 41 } },
+      { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [], cost: { dollars: 0.04, model_calls: 2, checker_runs: 0, seconds: 9 } },
     ],
-    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('f')], state: 'draft', frozen_digest: null,
+    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('f')], unattributed: { dollars: 0.03, model_calls: 1, checker_runs: 1, seconds: 12 }, state: 'draft', frozen_digest: null,
     depends: [],
   });
   return records;

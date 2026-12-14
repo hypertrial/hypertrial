@@ -91,6 +91,7 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
         concrete_coverage="none",
         limits=["Not checked"],
         applicability="implementation",
+        cost={},
     )
     report = Report(
         audit=audit_id,
@@ -103,6 +104,7 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
         findings=[],
         rejected=[],
         gaps=[gap],
+        unattributed={},
         state="draft",
         depends=[cas_digest, fas, gap],
     )
@@ -137,6 +139,7 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
         findings=[],
         rejected=[],
         gaps=[],
+        unattributed=page["unattributed"],
         state="draft",
         depends=[cas_digest, fas, run_digest],
     )
@@ -202,6 +205,7 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
         outcome="failed",
         returncode=1,
         output="1 failed",
+        seconds=0.5,
     )
     native_digest = store.put(native)
     row = ResultRow(
@@ -213,6 +217,7 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
         concrete_coverage="queue",
         limits=[],
         applicability="implementation",
+        cost={},
         fresh=True,
         replay=[],
         conflicts=[conflict, native_digest],
@@ -229,6 +234,7 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
         rejected=[],
         gaps=[],
         native=native_digest,
+        unattributed={},
         state="draft",
         depends=[cas_digest, fas, conflict, native_digest],
     )
@@ -297,6 +303,7 @@ def test_replaced_obligation_is_resolved_and_progress_tracks_current_inputs(repo
             concrete_coverage="none",
             limits=["gap"],
             applicability="none",
+            cost={},
             fresh=fresh,
         )
 
@@ -311,6 +318,7 @@ def test_replaced_obligation_is_resolved_and_progress_tracks_current_inputs(repo
         findings=[],
         rejected=[],
         gaps=[gap],
+        unattributed={},
         state="draft",
         depends=[cas_digest, fas, gap],
     )
@@ -338,7 +346,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
     from types import SimpleNamespace
 
     from hypertrial.audit.export import page
-    from hypertrial.audit.records import Gap, ResultRow
+    from hypertrial.audit.records import Cost, Gap, ResultRow
 
     run = {
         "check": "check",
@@ -380,6 +388,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
             concrete_coverage="bounded",
             limits=["limited"],
             applicability="implementation",
+            cost={},
             fresh=fresh,
             replay=list(replay),
         )
@@ -394,6 +403,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
         findings=[],
         rejected=[],
         gaps=["gap"],
+        unattributed=Cost(),
         results=[row("o1@1", "bug", True, ["a" * 64]), row("o2@1", "gap", False)],
     )
     document = page(Records(), report, "digest")
@@ -506,6 +516,7 @@ def linked_run(state, root, revision, *, linked=True):
         findings=[],
         rejected=[],
         gaps=[],
+        unattributed={},
         state="draft",
         depends=[cas_digest, fas, *([run_digest] if linked else [])],
     )
@@ -632,6 +643,7 @@ def test_a_changed_proof_status_is_one_difference_row_without_a_step():
             outcome=PROOF_OUTCOMES[status],
             limits=[],
             proof=ProofResult(status=status, detail="detail"),
+            seconds=0.0,
             depends=["a" * 64],
         )
 

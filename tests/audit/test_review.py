@@ -7,6 +7,7 @@ import pytest
 from test_ivl import (
     BACKLOG,
     BACKLOG_CHECK,
+    BUDGET,
     DROPPED,
     REJECTS,
     SHORT,
@@ -423,3 +424,39 @@ def test_a_stale_rejected_finding_is_left_out_of_the_draft(repo, tmp_path):
     draft = draft_now(store)
 
     assert kept[0] not in draft.rejected and kept[0] not in draft.depends
+
+
+def test_a_published_report_keeps_the_cost_it_was_built_with_after_more_spending(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "dollars": 100.0})
+    drive(store, Answering(script(), cost_per_call=1.0), FakeRunner())
+    state = state_of(store)
+    draft = store.head().report
+    built = store.get(draft, Report)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", draft)
+    audit_id = human.commit_decision(state, token, "review-1")
+
+    # A call made after publication is journaled, but it is not in the report built before it.
+    store.record_event(
+        "agent.call",
+        note=json.dumps(
+            {
+                "call": "later",
+                "role": "generator",
+                "task": "chat.answer",
+                "cost": 9.0,
+                "status": "succeeded",
+                "obligations": [],
+            }
+        ),
+    )
+
+    published = store.get(store.head().report, Report)
+    assert published.frozen_digest == draft
+    assert [row.cost for row in published.results] == [row.cost for row in built.results]
+    assert published.unattributed == built.unattributed
+    assert published.unattributed.dollars < 9
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    assert document["report"]["unattributed"] == built.unattributed.model_dump(mode="json")
+    page = (state / "reports" / audit_id / "report.html").read_text()
+    assert "<h2>Cost by obligation</h2>" in page and "Not tied to an obligation" in page

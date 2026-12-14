@@ -143,6 +143,33 @@ def _rejected(store: Store, name: str) -> str:
     )
 
 
+def _number(value: float) -> str:
+    """A count or a number of seconds in plain words: whole numbers without a trailing zero, shared counts to two places."""
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _cost_table(report: Report) -> str:
+    """Cost by obligation: each result's cost, the unattributed remainder, and the total of both."""
+    lines = [(row.obligation, row.cost.model_dump()) for row in report.results]
+    lines.append(("Not tied to an obligation", report.unattributed.model_dump()))
+    total = {field: sum(values[field] for _, values in lines) for field in lines[0][1]}
+
+    def cells(values: dict) -> str:
+        return (
+            f"<td>${values['dollars']:.2f}</td><td>{_number(values['model_calls'])}</td>"
+            f"<td>{_number(values['checker_runs'])}</td><td>{values['seconds']:.0f}</td>"
+        )
+
+    body = "".join(
+        f'<tr><th scope="row">{_text(name)}</th>{cells(values)}</tr>' for name, values in lines
+    )
+    return (
+        "<table><thead><tr><th>Obligation</th><th>Dollars</th><th>Model calls</th>"
+        f"<th>Checker runs</th><th>Seconds</th></tr></thead><tbody>{body}</tbody>"
+        f'<tfoot><tr><th scope="row">Total</th>{cells(total)}</tr></tfoot></table>'
+    )
+
+
 def page(store: Store, report: Report, digest: str) -> str:
     findings = [(name, store.get(name, Finding)) for name in report.findings]
     gaps = [(name, store.get(name, Gap)) for name in report.gaps]
@@ -239,6 +266,8 @@ header strong { color: var(--accent); } header p { max-width: 72ch; }
 code, pre, .digest { overflow-wrap: anywhere; word-break: break-word; }
 pre { white-space: pre-wrap; padding: .8rem; background: var(--panel); border-radius: .4rem; }
 ul { padding-left: 1.25rem; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); }
 .counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; padding: 0; list-style: none; }
 .counts li { padding: .75rem; background: var(--panel); border-radius: .5rem; font-size: .9rem; }
 .counts strong { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
@@ -272,6 +301,7 @@ summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
         f"<h2>Historical and stale results</h2><p>These results are retained as context; "
         f"they do not establish the current implementation.</p>{rows(historical)}"
         f"<h2>Rejected findings</h2>{rejected}"
+        f"<h2>Cost by obligation</h2>{_cost_table(report)}"
         f"<footer><h2>Report provenance</h2><p>Report digest <code>{_text(digest)}</code><br>"
         f"CAS <code>{_text(report.cas)}</code><br>FAS <code>{_text(report.fas)}</code></p></footer>"
         "</main></body></html>\n"
