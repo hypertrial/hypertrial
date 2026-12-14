@@ -15,7 +15,7 @@ from hypertrial.state import state_directory
 FIXTURE = json.loads((Path(__file__).parent / "fixtures/duke-bridge-v3.json").read_text())[
     "examples"
 ]
-QUALIFIED = {"verdict": "qualified"}
+QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 CLAIM = {
     "id": "c1",
     "text": "Queue entries are returned in arrival order.",

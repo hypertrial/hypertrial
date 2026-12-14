@@ -82,7 +82,10 @@ def test_a_supported_hit_sends_a_qualified_draft_back_to_refinement_with_its_rea
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
             "cas.challenge": {"hits": [HIT]},
-            "cas.qualify": [{"verdict": "qualified"}, {"verdict": "qualified"}],
+            "cas.qualify": [
+                {"verdict": "qualified", "blockingDefects": []},
+                {"verdict": "qualified", "blockingDefects": []},
+            ],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
         }
@@ -117,7 +120,7 @@ def test_an_unsupported_hit_is_held_with_its_kind_and_approval_is_still_possible
         {
             "cas.draft": DRAFT,
             "cas.challenge": {"hits": [overconstrained]},
-            "cas.qualify": {"verdict": "qualified"},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
         }
@@ -148,7 +151,10 @@ def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_p
             "cas.draft": TWO_CLAIMS,
             "cas.refine": TWO_CLAIMS,
             "cas.challenge": [{"hits": [HIT]}, {"hits": []}],
-            "cas.qualify": [{"verdict": "qualified"}, {"verdict": "qualified"}],
+            "cas.qualify": [
+                {"verdict": "qualified", "blockingDefects": []},
+                {"verdict": "qualified", "blockingDefects": []},
+            ],
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
         }
@@ -176,7 +182,7 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
                     "notes": "tighten c1",
                     "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1"}],
                 },
-                {"verdict": "qualified"},
+                {"verdict": "qualified", "blockingDefects": []},
             ],
         }
     )
@@ -199,7 +205,11 @@ def test_a_disagreement_with_two_sources_is_held_unjudged_and_shown_with_them(re
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified", "disagreements": [DISAGREEMENT]},
+            "cas.qualify": {
+                "verdict": "qualified",
+                "disagreements": [DISAGREEMENT],
+                "blockingDefects": [],
+            },
         }
     )
 
@@ -232,7 +242,11 @@ def test_a_disagreement_with_fewer_than_two_citable_sources_is_dropped_with_a_no
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified", "disagreements": [one_source]},
+            "cas.qualify": {
+                "verdict": "qualified",
+                "disagreements": [one_source],
+                "blockingDefects": [],
+            },
         }
     )
 
@@ -262,6 +276,7 @@ def test_the_approval_summary_counts_the_unresolved_held_items_and_how_many_are_
                     "verdict": "qualified",
                     "unclearIntent": [{**UNCLEAR, "material": False}],
                     "disagreements": [DISAGREEMENT],
+                    "blockingDefects": [],
                 },
                 "intent.infer": INTENT,
                 "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -381,7 +396,7 @@ def test_past_the_round_cap_the_hits_beyond_it_are_held_unjudged_and_shown(repo,
         {
             "cas.draft": DRAFT,
             "cas.challenge": {"hits": hits},
-            "cas.qualify": {"verdict": "qualified"},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
         }
@@ -407,7 +422,7 @@ def test_a_hit_on_a_claim_the_draft_does_not_have_is_held_unjudged_with_no_claim
         {
             "cas.draft": DRAFT,
             "cas.challenge": {"hits": [{**HIT, "claimId": "zz"}]},
-            "cas.qualify": {"verdict": "qualified"},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "supported", "notes": ""},
         }
@@ -431,7 +446,7 @@ def test_a_supported_verdict_with_a_blank_intent_is_held_unresolved_and_the_audi
         {
             "cas.draft": DRAFT,
             "cas.challenge": {"hits": [HIT]},
-            "cas.qualify": {"verdict": "qualified"},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             "intent.infer": {**INTENT, "intent": "   "},
             "intent.judge": {"verdict": "supported", "notes": ""},
         }
@@ -458,7 +473,11 @@ def test_a_disagreement_citing_one_place_twice_is_dropped_with_a_note(repo, tmp_
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified", "disagreements": [one_place]},
+            "cas.qualify": {
+                "verdict": "qualified",
+                "disagreements": [one_place],
+                "blockingDefects": [],
+            },
         }
     )
 

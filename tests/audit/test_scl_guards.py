@@ -3,7 +3,7 @@ deficiency that names no approved claim, and the gate on verification."""
 
 import pytest
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
-from test_scl_fas import FAS, QUALIFIED, approved, run
+from test_scl_fas import CAS_QUALIFIED, FAS, QUALIFIED, approved, run
 from test_scl_intent import new_audit
 
 from hypertrial.audit import inventory
@@ -63,7 +63,7 @@ def test_a_claim_citing_an_out_of_scope_file_is_a_note_and_the_round_refines(tmp
             "cas.draft": cites_readme,
             "cas.refine": QUEUE_ONLY,
             "cas.challenge": NO_HITS,
-            "cas.qualify": QUALIFIED,
+            "cas.qualify": CAS_QUALIFIED,
         }
     )
 
@@ -107,7 +107,7 @@ def test_a_file_that_is_not_utf8_is_other_and_a_claim_citing_it_is_a_note(tmp_pa
             "cas.draft": cites_bad,
             "cas.refine": refined,
             "cas.challenge": NO_HITS,
-            "cas.qualify": QUALIFIED,
+            "cas.qualify": CAS_QUALIFIED,
         }
     )
 
@@ -127,7 +127,7 @@ def test_an_empty_cas_cannot_qualify_and_is_refined(repo, tmp_path):
             "cas.draft": empty,
             "cas.refine": QUEUE_ONLY,
             "cas.challenge": NO_HITS,
-            "cas.qualify": QUALIFIED,
+            "cas.qualify": CAS_QUALIFIED,
         }
     )
 
@@ -151,7 +151,7 @@ def test_a_behavioural_claim_without_a_forbidden_example_is_a_draft_problem(repo
             "cas.draft": no_forbidden,
             "cas.refine": QUEUE_ONLY,
             "cas.challenge": NO_HITS,
-            "cas.qualify": QUALIFIED,
+            "cas.qualify": CAS_QUALIFIED,
         }
     )
 
@@ -179,7 +179,7 @@ def test_an_unknown_claim_needs_no_examples(repo, tmp_path):
         "coverage": QUEUE_ONLY["coverage"],
     }
     backend = FakeBackend(
-        {"cas.draft": unknown, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {"cas.draft": unknown, "cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED}
     )
 
     assert run(store, backend).status is AuditStatus.AWAITING_CAS_APPROVAL

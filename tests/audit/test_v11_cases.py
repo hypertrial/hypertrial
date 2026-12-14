@@ -52,14 +52,12 @@ from hypertrial.audit import execute, human, ivl, trace_harness
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
-    CasVersion,
     Check,
     CheckKind,
     Finding,
     FindingState,
     Obligation,
     ProofStatus,
-    QualStatus,
     Report,
     ReportState,
     ResultKind,
@@ -611,28 +609,3 @@ def test_case_10_a_missing_lean_image_continues_the_z3_batch_and_holds_only_the_
     assert fake.lean_runs == []
     assert not _gaps_for(store, BACKLOG)
     assert not [c for c in stored(store, Check) if c.kind is CheckKind.LEAN]
-
-
-# Regression, not a table row: two audits held at "Specification round limit reached: 20 rounds used" because the
-# Discriminator answered refine, with no blocking defect named, round after round.
-
-
-def test_case_11_a_refine_that_names_no_blocking_defect_qualifies_the_specification(repo, tmp_path):
-    """A refine verdict whose list of blocking defects is empty qualifies the CAS and does not refine it, so the
-    specification never reaches the round cap: the note records that no defect was named."""
-    root, revision = repo
-    store = new_store(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 20})
-    no_defect = {
-        "verdict": "refine",
-        "notes": "No blocking defect found in the claim set.",
-        "blockingDefects": [],
-    }
-    backend = Answering(script(**{"cas.qualify": no_defect}))
-
-    audit = drive(store, backend, FakeRunner())
-
-    assert "round limit" not in (audit.hold_reason or "")
-    assert backend.tasks("cas.refine") == []
-    approved = store.get(store.head().approved_cas, CasVersion)
-    assert approved.qualification.status is QualStatus.QUALIFIED
-    assert "named no blocking defect" in approved.qualification.notes

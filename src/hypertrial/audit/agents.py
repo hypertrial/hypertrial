@@ -30,6 +30,12 @@ LOCKED_RULE = (
     "Discriminator must not object to them, and each judges only the others."
 )
 MAX_PROMPT_BYTES = 400_000  # the whole prompt of one call: instructions, artifact and sources
+# The one exception to the sources rule, shared by the CAS rules and the qualify task.
+OUTSIDE_PREMISE = (
+    "An outside premise is a fact about the interpreter or library version, operating system, hardware, clock or time "
+    "limits, network, or an external service or tool, which the in-scope sources cannot establish. It is stated as an "
+    "assumption whose justification says it is unverified, and it never covers how the in-scope code behaves."
+)
 RULES = (
     "CAS rules: use the smallest defensible set of distinct claims for the scope, grouped under a few top-level claims "
     "(parent). Give each behaviour one canonical claim with a stable id, and link shared requirements and dependencies "
@@ -48,10 +54,11 @@ RULES = (
     "of the claim. Give each example an explicit starting condition and an explicit result, such as start 'queue holds "
     "A, B, C', action 'enqueue D', result 'QueueFull, contents unchanged', never a restatement of the claim. A claim of "
     "kind unknown needs no examples. Assumptions: state each premise a claim rests on once, as an assumption with an id, "
-    "its text, a justification from the sources (for a premise about the runtime, environment or an external system that "
-    "the sources cannot establish, the justification says it is unverified), the scope it applies to, and what would "
-    "invalidate it, all in plain "
-    "words. dependsOn lists the assumptions an assumption rests on. A claim cites an assumption by its id in its "
+    "its text, a justification from the sources, the scope it applies to, and what would invalidate it, all in plain "
+    "words. "
+    + OUTSIDE_PREMISE
+    + " dependsOn lists the assumptions an assumption rests on. A claim cites an assumption "
+    "by its id in its "
     "assumptions list and never restates the assumption as claim text. Every assumption must be cited by a claim, or "
     "depended on by an assumption that is. Cover every item in the scope "
     "list: map each item to the claim IDs that concern it; an item no claim concerns is unresolved."
@@ -84,11 +91,12 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
         "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
         "sources do not show, an unknown label on a claim that the cited sources settle, a claim that states unsupported "
-        "behaviour as intended, an assumption its justification does not support (unless it is a premise about the runtime, "
-        "environment or an external system that the sources cannot establish, stated as an assumption whose justification says "
-        "it is unverified), or an example that does not agree with its claim: check each example against the claim, and "
-        "its starting condition and result against the sources. A claim that rests on a fact the sources do not support, with "
-        "no assumption carrying that fact, is a blocking defect, and so is an assumption that contradicts the sources. Answer "
+        "behaviour as intended, an assumption its justification does not support, or an example that does not agree with "
+        "its claim: check each example against the claim, and its starting condition and result against the sources. "
+        + OUTSIDE_PREMISE
+        + " An outside premise stated that way is not a blocking defect, and the observation, assumption and example "
+        "items above do not apply to it. A claim or example that rests on an outside premise with no such assumption is a "
+        "blocking defect, and so is an assumption that contradicts the sources. Answer "
         "refine only when there is one, and list each blocking defect in blockingDefects, with the claim or assumption IDs it "
         "concerns and the defect and its fix in one sentence. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "

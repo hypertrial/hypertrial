@@ -6,6 +6,7 @@ from test_scl_fas import (
     AMEND_JUDGE_READY,
     AMENDED_C1,
     AMENDED_TEXT,
+    CAS_QUALIFIED,
     DEFICIENCY,
     DRAFT,
     FAS,
@@ -55,7 +56,7 @@ def test_the_approval_marks_stale_only_the_obligations_on_claims_the_new_cas_dro
     }
 
     human.edit_cas(store, store.head().cas, [{"op": "remove_claim", "id": "c2"}])
-    backend = FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED})
     assert run(store, backend).status is AuditStatus.AWAITING_CAS_APPROVAL
 
     approve(store, store.head().cas, "approve-2")
@@ -80,7 +81,7 @@ def test_an_edited_amendment_is_requalified_approved_and_derives_a_fas(repo_with
     assert store.get(store.head().audit, Audit).status is AuditStatus.DRAFTING_CAS
     assert store.head().cas == edited
 
-    backend = FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})
+    backend = FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED})
     assert run(store, backend).status is AuditStatus.AWAITING_CAS_APPROVAL
     assert [call.task for call in backend.calls] == ["cas.qualify", "cas.challenge"]
 
@@ -121,7 +122,7 @@ def test_an_amendment_that_rests_only_on_code_is_refused_before_judgment(repo_wi
             "cas.amend": code_only,
             "cas.amendment.judge": AMEND_JUDGE_READY,
             "cas.challenge": NO_HITS,
-            "cas.qualify": QUALIFIED,
+            "cas.qualify": CAS_QUALIFIED,
         }
     )
 
@@ -173,7 +174,7 @@ def test_an_edited_example_is_requalified_and_the_old_approval_does_not_carry_ov
     assert store.head().approved_cas == approved_cas
 
     assert (
-        run(store, FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": QUALIFIED})).status
+        run(store, FakeBackend({"cas.challenge": NO_HITS, "cas.qualify": CAS_QUALIFIED})).status
         is AuditStatus.AWAITING_CAS_APPROVAL
     )
     assert (

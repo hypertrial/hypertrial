@@ -160,10 +160,11 @@ FAS = {
     ]
 }
 QUALIFIED = {"verdict": "qualified"}
+CAS_QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 SCL = {
     "cas.draft": DRAFT,
     "cas.challenge": NO_HITS,
-    "cas.qualify": QUALIFIED,
+    "cas.qualify": CAS_QUALIFIED,
     "fas.derive": FAS,
     "fas.qualify": QUALIFIED,
 }
@@ -1809,6 +1810,7 @@ def test_a_held_intent_on_a_claim_reaches_the_report_as_a_gap_named_by_the_claim
                             "material": True,
                         }
                     ],
+                    "blockingDefects": [],
                 },
                 "intent.infer": {
                     "intent": "Arrival order survives a restart.",

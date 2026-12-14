@@ -97,7 +97,7 @@ def audit_at_approval(state, root, answers=None, **overrides):
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "qualified"},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             **(answers or {}),
         },
     )
@@ -237,8 +237,8 @@ def test_cas_get_exposes_the_assumptions_of_a_resolved_held_item(repo, state):
         "cas.refine": DRAFT,
         "cas.challenge": NO_HITS,
         "cas.qualify": [
-            {"verdict": "qualified", "unclearIntent": [UNCLEAR]},
-            {"verdict": "qualified"},
+            {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},
+            {"verdict": "qualified", "blockingDefects": []},
         ],
         "intent.infer": INTENT,
         "intent.judge": {"verdict": "supported", "notes": ""},

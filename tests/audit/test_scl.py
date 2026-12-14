@@ -4,12 +4,14 @@ hand-off to verification. Each answer is scripted per task, and the Discriminato
 import pytest
 from builders import audit as make_audit
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
-from test_scl_intent import material
+from test_scl_held import DISAGREEMENT
+from test_scl_intent import INTENT, UNCLEAR, material
 
-from hypertrial.audit import engine, human
+from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Engine, read_meter
 from hypertrial.audit.records import (
+    Audit,
     AuditStatus,
     CasVersion,
     FasVersion,
@@ -30,7 +32,7 @@ DRAFT = {
     ],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1"]}],
 }
-QUALIFIED = {"verdict": "qualified"}
+QUALIFIED = {"verdict": "qualified", "blockingDefects": []}
 FAS = {
     "obligations": [
         {
@@ -143,6 +145,7 @@ def test_a_refine_that_names_no_blocking_defect_qualifies_and_records_it(repo, t
             "cas.qualify": {
                 "verdict": "refine",
                 "notes": "No blocking defect found in the claim set.",
+                "blockingDefects": [],
             },
         }
     )
@@ -212,6 +215,119 @@ def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path
     refine = next(call for call in backend.calls if call.task == "cas.refine")
     assert "The Discriminator answered qualified but named a blocking defect." in refine.prompt
     assert "c1: c1 cites no line range for its order claim" in refine.prompt
+
+
+def test_a_defect_with_ids_and_no_text_still_refines_and_is_named_by_its_ids(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    defect = {"ids": ["c1"], "defect": " "}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [
+                {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert "c1: no description given" in refine.prompt
+
+
+def test_a_defect_that_names_only_an_unknown_id_refines_and_labels_the_id_unknown(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    defect = {"ids": ["c9"], "defect": "cites no line range"}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [
+                {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert "c9 (unknown ID): cites no line range" in refine.prompt
+
+
+def test_a_refine_overruled_to_qualified_still_acts_on_its_unclear_intent_and_disagreement(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {
+                "verdict": "refine",
+                "notes": "Restarts are unclear.",
+                "blockingDefects": [],
+                "unclearIntent": [UNCLEAR],
+                "disagreements": [DISAGREEMENT],
+            },
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "insufficient", "notes": "no evidence either way"},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    assert [call.task for call in backend.calls] == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.challenge",
+        "intent.infer",
+        "intent.judge",
+    ]
+    held = cas.view(store, store.head().cas)["held"]
+    assert sorted(item["kind"] for item in held) == ["disagreement", "question", "question"]
+    assert UNCLEAR["question"] in [item["question"] for item in held]
+
+
+def test_an_overruled_refine_is_held_for_the_approver_without_another_round(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {
+                "verdict": "refine",
+                "notes": "c1 cites no line range",
+                "blockingDefects": [],
+            },
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
+    (item,) = cas.view(store, store.head().cas)["held"]
+    assert item["question"] == (
+        "The Discriminator answered refine but named no blocking defect: c1 cites no line range"
+    )
+    _, _, summary = human.prepare_decision(
+        store.path.parent.parent, store, "cas.approval", store.head().cas
+    )
+    assert summary["heldItems"] == 1 and summary["materialHeldItems"] == 1
+    approve(store, store.head().cas)  # a held item does not block approval
+    assert store.get(store.head().audit, Audit).status is AuditStatus.DERIVING_FAS
 
 
 def test_an_engine_check_failure_is_fed_back_as_a_note(repo, tmp_path):
