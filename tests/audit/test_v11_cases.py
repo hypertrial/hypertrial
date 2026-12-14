@@ -5,6 +5,7 @@ the outcome the table states on the stored records or on the report view. A case
 xfail whose reason records the behaviour observed; its assertion is never weakened to pass.
 """
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -225,7 +226,10 @@ def test_case_02_an_empty_or_truncated_negative_sequence_is_refused_as_structura
     store = new_store(tmp_path, root, revision)
     complete = _sequence(WORKED_STEPS, {"d": DROPPED})
     bad = [] if shape == "empty" else complete[:-1]
-    refused = {**WORKED, "controls": {**WORKED["controls"], "known_bad": [bad]}}
+    refused = {
+        **WORKED,
+        "controls": json.dumps({**json.loads(WORKED["controls"]), "known_bad": [bad]}),
+    }
     backend = Answering(script(**{"checks.propose": [proposal(refused), worked_round()]}))
 
     audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))

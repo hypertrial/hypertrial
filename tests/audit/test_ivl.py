@@ -244,10 +244,12 @@ def _trace(check_id, obligations, steps, coverage, bad):
         "obligations": obligations,
         "coverage": coverage,
         "body": body,
-        "controls": {
-            "known_good": [_sequence(steps)],
-            "known_bad": [_sequence(steps, overrides) for overrides in bad],
-        },
+        "controls": json.dumps(
+            {
+                "known_good": [_sequence(steps)],
+                "known_bad": [_sequence(steps, overrides) for overrides in bad],
+            }
+        ),
     }
 
 
@@ -4184,14 +4186,20 @@ def _execution(prefix, rejected):
     return steps
 
 
+def _tagged(steps, execution):
+    return [{**step, "execution": execution} for step in steps]
+
+
 def _relation(check_id="queue-relation", **body_changes):
     """A relation: a rejected entry leaves the queue's order as it was, so the first entry out is the same with or without it."""
     body = {
         "entry_point": "waiting_queue.WaitingQueue",
         "premise": "a rejected entry leaves the queued entries in order",
         "premise_sources": [{"path": QUEUE_PATH, "lines": [15, 16]}],
-        "left": _execution("", rejected=False),
-        "right": _execution("r", rejected=True),
+        "steps": [
+            *_tagged(_execution("", rejected=False), "left"),
+            *_tagged(_execution("r", rejected=True), "right"),
+        ],
         "equal": [{"left": "deq1.o", "right": "rdeq1.o"}],
         **body_changes,
     }
@@ -4281,7 +4289,7 @@ def test_a_relation_that_meets_the_structural_rules_passes_them():
 @pytest.mark.parametrize(
     "changes, reason",
     [
-        ({"right": _execution("", rejected=False)}, "compares two different executions"),
+        ({"steps": _execution("", rejected=False)}, "names neither execution"),
         ({"equal": [{"left": "deq1.o", "right": "nope.o"}]}, "does not name a call observation"),
         ({"equal": [{"left": "mk.o", "right": "rdeq1.o"}]}, "does not name a call observation"),
         ({"premise": "  "}, "premise is blank"),
@@ -4291,6 +4299,14 @@ def test_a_relation_that_meets_the_structural_rules_passes_them():
 def test_a_relation_with_a_structural_fault_is_refused_before_any_run(changes, reason):
     with pytest.raises(ValueError, match=reason):
         ivl._body(ivl.CheckOut.model_validate(_relation(**changes)))
+
+
+def test_a_trace_step_that_names_an_execution_is_refused():
+    steps = [{**WORKED_STEPS[0], "execution": "left"}, *WORKED_STEPS[1:]]
+    with pytest.raises(ValueError, match="names an execution"):
+        ivl._body(
+            ivl.CheckOut.model_validate({**WORKED, "body": {**WORKED["body"], "steps": steps}})
+        )
 
 
 def test_a_relation_premise_must_cite_a_source_of_its_obligations_claims():
@@ -4366,7 +4382,16 @@ def test_a_relation_whose_paired_values_are_both_null_is_an_error_not_a_pass(rep
 
 def test_two_executions_that_differ_only_in_their_step_names_are_refused():
     with pytest.raises(ValueError, match="compares two different executions"):
-        ivl._body(ivl.CheckOut.model_validate(_relation(right=_execution("r", rejected=False))))
+        ivl._body(
+            ivl.CheckOut.model_validate(
+                _relation(
+                    steps=[
+                        *_tagged(_execution("", rejected=False), "left"),
+                        *_tagged(_execution("", rejected=False), "right"),
+                    ]
+                )
+            )
+        )
 
 
 def test_an_errored_relation_run_shows_no_agreement_or_mismatch_and_reproduces_nothing():

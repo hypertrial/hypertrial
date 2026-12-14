@@ -1,6 +1,7 @@
 """The Implementation Verification Loop on the real waiting-queue target, with the real trusted runner in Docker. The agents
 are scripted as in test_ivl.py, so this checks the verifier's evidence, not a model's judgement. Run by scripts/verify-docker."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -111,7 +112,13 @@ def named_where_defined(value, names: dict[str, str]):
     """The check with each name replaced by the one the real package reports: the module that defines the class, which
     for waiting-queue is queue.py, not the package that re-exports it."""
     if isinstance(value, dict):
-        return {key: named_where_defined(item, names) for key, item in value.items()}
+        # controls travel as JSON text, so its names are renamed inside that text
+        return {
+            key: json.dumps(named_where_defined(json.loads(item), names))
+            if key == "controls"
+            else named_where_defined(item, names)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [named_where_defined(item, names) for item in value]
     return names.get(value, value) if isinstance(value, str) else value
