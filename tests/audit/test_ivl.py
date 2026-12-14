@@ -254,6 +254,13 @@ def _trace(check_id, obligations, steps, coverage, bad):
 
 
 WORKED_STEPS = _steps(with_full=True)
+# The worked steps with the fill untagged: the rejection is the first step that tests a kept obligation in a narrowing.
+UNTESTED_FILL = [
+    step
+    if step["id"] not in ("a", "b", "c")
+    else {**step, "expect": {**step["expect"], "obligations": []}}
+    for step in WORKED_STEPS
+]
 # One known-bad sequence per obligation: the full queue's enqueue for REJECTS, the dequeue for BACKLOG.
 WORKED = _trace(
     "queue-trace",
@@ -3001,6 +3008,88 @@ def test_a_call_that_tests_only_a_dropped_obligation_makes_the_verdict_a_revisio
         in backend.tasks("checks.propose")[1].prompt
     )
     assert not [check for check in stored(store, Check) if check.obligations == [REJECTS]]
+
+
+def test_trailing_steps_that_test_only_a_dropped_obligation_are_removed_with_its_control(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    # The fill steps test nothing, so the rejection at d is the first step that tests a kept obligation; the steps after it
+    # test only the backlog, which the verdict does not qualify.
+    check = _trace(
+        "queue-trace",
+        [REJECTS, BACKLOG],
+        UNTESTED_FILL,
+        "fill, reject, drain",
+        [{"d": DROPPED}, {"deq1": _returns("X")}],
+    )
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(check, Z3, TIE), proposal(check, Z3, TIE)],
+                "checks.qualify": [
+                    _verdicts(
+                        {"id": "queue-trace", "obligations": [REJECTS]},
+                        {"id": "bound-z3"},
+                        {"id": "bound-trace"},
+                    ),
+                    qualify_all(),
+                ],
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    traces = [
+        check
+        for check in stored(store, Check)
+        if check.id == "queue-trace" and check.obligations == [REJECTS]
+    ]
+    assert traces
+    for trace in traces:
+        assert trace.body.steps[-1].id == "d"
+        assert [sequence[-1].step for sequence in trace.controls.known_bad] == ["d"]
+        assert all(len(sequence) == len(trace.body.steps) for sequence in trace.controls.known_good)
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def _narrowable(steps, bad):
+    """A trace check as the engine holds it after proposal: its body and controls read from the wire form."""
+    raw = _trace("queue-trace", [REJECTS, BACKLOG], steps, "fill, reject, drain", bad)
+    return Check(
+        id=raw["id"],
+        kind=CheckKind.TRACE,
+        obligations=raw["obligations"],
+        body=ivl._trace_body(ivl.BodyOut.model_validate(raw["body"])),
+        controls=ivl._controls(ivl.ControlsOut.model_validate(json.loads(raw["controls"]))),
+        depends=["a" * 64, "b" * 64],
+    )
+
+
+def test_a_dropped_only_step_before_a_kept_step_still_refuses_the_narrowing():
+    check = _narrowable(WORKED_STEPS, [{"d": DROPPED}, {"deq1": _returns("X")}])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape("step a tests only obligations this check was not qualified for"),
+    ):
+        ivl._narrowed(check, [REJECTS])
+
+
+def test_narrowing_that_leaves_a_kept_obligation_without_a_known_bad_sequence_is_refused():
+    # The fill steps test nothing, and the only known-bad sequence differs at the backlog step, which narrowing removes.
+    check = _narrowable(UNTESTED_FILL, [{"deq1": _returns("X")}])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            f"no known-bad sequence first differs at an observation of obligation {REJECTS}"
+        ),
+    ):
+        ivl._narrowed(check, [REJECTS])
 
 
 def test_a_qualified_verdict_with_no_obligations_keeps_every_tag(repo, tmp_path):
