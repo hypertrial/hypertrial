@@ -1074,17 +1074,27 @@ def _check(
 
 def _narrowed(check: Check, sound: list[str]) -> Check:
     """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A call that tests
-    only obligations dropped here is refused, since its mismatch would be a contradiction of a kept obligation it does not
-    test; a setup step that tests none stays. Raises ValueError when the narrowed check is not valid."""
+    only obligations dropped here is refused when a later step tests a kept one, since its mismatch would be a contradiction
+    of a kept obligation it does not test; a setup step that tests none stays. The steps after the last step that tests a
+    kept obligation are removed, which cannot change what earlier steps observe. Each control sequence is cut to the kept
+    steps, and a known-bad one stays only if it still differs at a step that tests a kept obligation. Raises ValueError when
+    the narrowed check is not valid, including when a kept obligation is left without a known-bad sequence."""
     if isinstance(check.body, RelationBody):
         raise ValueError("a relation tests all its obligations or none, so it cannot be narrowed")
     depends = [
         digest for ref, digest in zip(check.obligations, check.depends, strict=True) if ref in sound
     ]
     body = check.body
+    controls = check.controls
     if isinstance(body, TraceBody):
+        last = max(
+            index
+            for index, step in enumerate(body.steps)
+            if any(ref in sound for ref in step.expect.obligations)
+        )
         data = body.model_dump(mode="json")
-        for step, dumped in zip(body.steps, data["steps"], strict=True):
+        data["steps"] = data["steps"][: last + 1]
+        for step, dumped in zip(body.steps[: last + 1], data["steps"], strict=True):
             refs = [ref for ref in step.expect.obligations if ref in sound]
             if not refs and step.expect.obligations:
                 raise ValueError(
@@ -1092,12 +1102,24 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
                 )
             dumped["expect"]["obligations"] = refs
         body = TraceBody.model_validate(data)
+        tagged = {step.id for step in body.steps if step.expect.obligations}
+        controls = Controls(
+            known_good=[row[: last + 1] for row in controls.known_good],
+            known_bad=[
+                row[: last + 1]
+                for row in controls.known_bad
+                if tagged & set(execute._mismatched(body, row[: last + 1]))
+            ],
+        )
+        ok, reasons = execute.controls_ok(body, controls, sound)
+        if not ok:
+            raise ValueError("; ".join(reasons))
     return Check(
         id=check.id,
         kind=check.kind,
         obligations=sound,
         body=body,
-        controls=check.controls,
+        controls=controls,
         coverage=check.coverage,
         depends=depends,
     )
