@@ -170,7 +170,14 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": [{"verdict": "refine", "notes": "tighten c1"}, {"verdict": "qualified"}],
+            "cas.qualify": [
+                {
+                    "verdict": "refine",
+                    "notes": "tighten c1",
+                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1"}],
+                },
+                {"verdict": "qualified"},
+            ],
         }
     )
 

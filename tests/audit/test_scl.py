@@ -113,7 +113,14 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
             "cas.draft": DRAFT,
             "cas.refine": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": [{"verdict": "refine", "notes": "tighten c1 wording"}, QUALIFIED],
+            "cas.qualify": [
+                {
+                    "verdict": "refine",
+                    "notes": "tighten c1 wording",
+                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1 wording"}],
+                },
+                QUALIFIED,
+            ],
         }
     )
 
@@ -124,6 +131,87 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
     assert "tighten c1 wording" in refine.prompt
     assert all("tighten c1 wording" not in prompt for prompt in discriminator_prompts(backend))
     assert all('"notes"' not in prompt for prompt in discriminator_prompts(backend))
+
+
+def test_a_refine_that_names_no_blocking_defect_qualifies_and_records_it(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {
+                "verdict": "refine",
+                "notes": "No blocking defect found in the claim set.",
+            },
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    version = store.get(store.head().cas, CasVersion)
+    assert version.qualification.status is QualStatus.QUALIFIED
+    assert "named no blocking defect" in version.qualification.notes
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
+
+
+def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    defect = {"ids": ["c1"], "defect": "c1 cites no line range for its order claim"}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [
+                {"verdict": "refine", "notes": "cite it", "blockingDefects": [defect]},
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert [call.task for call in backend.calls] == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.refine",
+        "cas.qualify",
+        "cas.challenge",
+    ]
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert "c1: c1 cites no line range for its order claim" in refine.prompt
+
+
+def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    defect = {"ids": ["c1"], "defect": "c1 cites no line range for its order claim"}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": DRAFT,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [{"verdict": "qualified", "blockingDefects": [defect]}, QUALIFIED],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert [call.task for call in backend.calls] == [
+        "cas.draft",
+        "cas.qualify",
+        "cas.refine",
+        "cas.qualify",
+        "cas.challenge",
+    ]
+    refine = next(call for call in backend.calls if call.task == "cas.refine")
+    assert "The Discriminator answered qualified but named a blocking defect." in refine.prompt
+    assert "c1: c1 cites no line range for its order claim" in refine.prompt
 
 
 def test_an_engine_check_failure_is_fed_back_as_a_note(repo, tmp_path):
@@ -195,7 +283,11 @@ def test_the_round_cap_holds_a_draft_that_still_needs_refining(repo, tmp_path):
         {
             "cas.draft": DRAFT,
             "cas.challenge": NO_HITS,
-            "cas.qualify": {"verdict": "refine", "notes": "more"},
+            "cas.qualify": {
+                "verdict": "refine",
+                "notes": "more",
+                "blockingDefects": [{"ids": ["c1"], "defect": "more"}],
+            },
         }
     )
 
