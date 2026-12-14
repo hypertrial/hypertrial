@@ -8,6 +8,7 @@ Records are never rewritten. Every file is created with owner-only permissions a
 import os
 import secrets
 import shutil
+import threading
 from collections import deque
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -115,6 +116,11 @@ class Store:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        # The journal as this Store last left it: (inode, size). record_event trusts it only while the file still matches.
+        self._journal: tuple[int, int] | None = None
+        self._journal_lock = threading.Lock()
+        # Records are content-addressed, so a digest's depends never changes: (stat key, depends) by digest.
+        self._depends: dict[str, tuple[tuple[int, int, int, int], list[str]]] = {}
 
     @classmethod
     def create(cls, state: Path, audit: Audit) -> "Store":
@@ -235,22 +241,36 @@ class Store:
     def record_event(self, kind: str, record_digest: str = "", note: str = "") -> Event:
         event = Event(at=datetime.now(UTC), kind=kind, record=record_digest, note=note)
         line = json_bytes(event.model_dump(mode="json"))
-        fd = os.open(self.path / EVENTS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            data = b"".join(iter(lambda: os.read(fd, 65536), b""))
-            # A torn final line from an interrupted write is cut off; a complete one that lost its newline is terminated.
-            _, committed = _parse_events(data)
-            os.ftruncate(fd, committed)
-            os.lseek(fd, committed, os.SEEK_SET)
-            terminator = b"\n" if committed and not data[:committed].endswith(b"\n") else b""
-            view = memoryview(terminator + line)
-            while view:
-                view = view[os.write(fd, view) :]
-            full_sync(fd)
-        finally:
-            os.close(fd)
-        sync_directory(self.path)
+        with self._journal_lock:
+            fd = os.open(self.path / EVENTS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                status = os.fstat(fd)
+                # Precondition: every event writer holds run_lock (engine.py), so an unchanged journal was not written by another run. _journal_lock only orders threads sharing this Store.
+                known = self._journal == (status.st_ino, status.st_size)
+                self._journal = None
+                if known:
+                    committed, terminator = status.st_size, b""
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    data = b"".join(iter(lambda: os.read(fd, 65536), b""))
+                    # A torn final line from an interrupted write is cut off; a complete one that lost its newline is terminated.
+                    _, committed = _parse_events(data)
+                    os.ftruncate(fd, committed)
+                    terminator = (
+                        b"\n" if committed and not data[:committed].endswith(b"\n") else b""
+                    )
+                os.lseek(fd, committed, os.SEEK_SET)
+                view = memoryview(terminator + line)
+                while view:
+                    view = view[os.write(fd, view) :]
+                full_sync(fd)
+            finally:
+                os.close(fd)
+            # Only the full path can have created the file, so only it makes the directory entry durable: an append onto this
+            # Store's own last write changes the file's data and size, never a directory entry.
+            if not known:
+                sync_directory(self.path)
+            self._journal = (status.st_ino, committed + len(terminator) + len(line))
         return event
 
     def events(self) -> list[Event]:
@@ -280,7 +300,14 @@ class Store:
         """Each stored digest mapped to the digests of the records that list it in depends, in digest order."""
         dependents: dict[str, list[str]] = {}
         for name in self._names():
-            for dependency in decode_json(self._read(name), limit=MAX_RECORD).get("depends", []):
+            # A record is read again only when its file has changed since it was last read and verified.
+            info = self._file(name).stat()
+            key = (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            cached = self._depends.get(name)
+            if cached is None or cached[0] != key:
+                depends = decode_json(self._read(name), limit=MAX_RECORD).get("depends", [])
+                cached = self._depends[name] = (key, depends)
+            for dependency in cached[1]:
                 dependents.setdefault(dependency, []).append(name)
         return dependents
 

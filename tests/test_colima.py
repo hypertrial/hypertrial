@@ -308,3 +308,29 @@ def test_a_known_resource_that_differs_is_drift(monkeypatch):
     scripted(monkeypatch, detail={**DETAIL, "cpu": 2})
     status = colima.status()
     assert status["state"] == "drift" and status["next"] == "recreate_runner"
+
+
+VERSION_CALLS = [["colima", "version"], ["docker", "--version"], ["docker", "buildx", "version"]]
+
+
+def test_tool_versions_are_read_once_while_liveness_is_read_every_call(monkeypatch):
+    scripted(monkeypatch)
+    real_run = colima._run
+    calls = []
+
+    def counting(argv, timeout):
+        calls.append(argv)
+        return real_run(argv, timeout)
+
+    monkeypatch.setattr(colima, "_run", counting)
+    assert colima.status()["state"] == "running"
+    assert colima.status()["state"] == "running"
+    assert [argv for argv in calls if argv in VERSION_CALLS] == VERSION_CALLS
+    assert calls.count(["colima", "list", "--json"]) == 2
+
+
+def test_a_vm_that_stops_between_calls_is_reported(monkeypatch):
+    scripted(monkeypatch)
+    assert colima.status()["state"] == "running"
+    scripted(monkeypatch, profiles=[{"name": colima.PROFILE, "status": "Stopped"}])
+    assert colima.status()["state"] == "stopped"

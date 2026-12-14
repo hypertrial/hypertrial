@@ -7,6 +7,7 @@ which reports `mounts: null` even when Colima was started with `--mount none`.
 import json
 import os
 import subprocess
+import threading
 
 from . import process
 
@@ -49,10 +50,23 @@ def _run(argv: list[str], timeout: int) -> tuple[int, bytes, bytes]:
         return 127, b"", str(exc).encode()
 
 
+# Successful version reads only. A tool's version cannot change within one process.
+_VERSIONS: dict[tuple[str, ...], str] = {}
+_versions_lock = threading.Lock()
+
+
 def _first_line(argv: list[str]) -> str:
+    key = tuple(argv)
+    with _versions_lock:
+        if key in _VERSIONS:
+            return _VERSIONS[key]
     code, out, _ = _run(argv, 10)
     lines = out.decode("utf-8", "replace").strip().splitlines()
-    return lines[0] if code == 0 and lines else "unavailable"
+    if code != 0 or not lines:
+        return "unavailable"  # never cached: a tool installed later must be seen
+    with _versions_lock:
+        _VERSIONS[key] = lines[0]
+    return lines[0]
 
 
 def _mounts() -> str:

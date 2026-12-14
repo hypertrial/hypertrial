@@ -325,6 +325,64 @@ def test_key_is_absent_from_the_result(fake_messages):
     assert KEY not in json.dumps(result)
 
 
+def test_one_agent_reads_the_key_and_builds_its_client_once(fake_messages, monkeypatch):
+    reads, builds = [], []
+    read_key, build_client = agent_claude._api_key, agent_claude._client
+
+    def counted_key():
+        reads.append(True)
+        return read_key()
+
+    def counted_client(key):
+        builds.append(key)
+        return build_client(key)
+
+    monkeypatch.setattr(agent_claude, "_api_key", counted_key)
+    monkeypatch.setattr(agent_claude, "_client", counted_client)
+    fake_messages.reply(message_stream())
+    fake_messages.reply(message_stream())
+    agent = ClaudeAgent(MODEL)
+    assert run(agent=agent)["status"] == "succeeded"
+    assert run(agent=agent)["status"] == "succeeded"
+    assert len(reads) == 1 and builds == [KEY]
+    assert len(fake_messages.requests) == 2
+
+
+ROTATED_KEY = "sk-ant-test-rotated-0123456789abcdef"
+
+
+def test_a_key_rotated_in_settings_is_read_again_after_it_is_refused(fake_messages):
+    agent = ClaudeAgent(MODEL)
+    fake_messages.reply(message_stream())
+    assert run(agent=agent)["status"] == "succeeded"
+    keychain.store(keychain.ANTHROPIC, ROTATED_KEY)
+    fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
+    fake_messages.reply(message_stream())
+    assert run(agent=agent)["status"] == "succeeded"
+    keys = [request["headers"]["x-api-key"] for request in fake_messages.requests]
+    assert keys == [KEY, KEY, ROTATED_KEY]
+
+
+def test_a_refused_key_that_is_unchanged_fails_after_one_request(fake_messages):
+    fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
+    result = run()
+    assert result["status"] == "failed" and result["credential_rejected"] is True
+    assert len(fake_messages.requests) == 1
+
+
+def test_a_rotated_key_that_is_refused_too_fails_after_one_retry(fake_messages):
+    agent = ClaudeAgent(MODEL)
+    fake_messages.reply(message_stream())
+    assert run(agent=agent)["status"] == "succeeded"
+    keychain.store(keychain.ANTHROPIC, ROTATED_KEY)
+    fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
+    fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
+    result = run(agent=agent)
+    assert result["status"] == "failed" and result["credential_rejected"] is True
+    keys = [request["headers"]["x-api-key"] for request in fake_messages.requests]
+    assert keys == [KEY, KEY, ROTATED_KEY]
+
+
 @pytest.mark.parametrize("header", ["X-Api-Key", "x-api-key"])
 def test_environment_keys_are_neither_sent_nor_read(fake_messages, monkeypatch, header):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-should-not-leave-0123456789")
