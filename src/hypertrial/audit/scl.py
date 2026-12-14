@@ -1173,7 +1173,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     # Objections that name only locked obligations are out of scope this round: the FAS qualifies, and they stay as notes.
     blocking = {_id_of(oid) for oid in qualified.obligation_ids}
     if qualified.verdict != "qualified" and not (
-        blocking and blocking <= {_id_of(ref) for ref in locked}
+        qualified.verdict == "refine" and blocking and blocking <= {_id_of(ref) for ref in locked}
     ):
         notes = qualified.notes.strip() or FAS_FALLBACK
         if qualified.verdict == "cas_deficiency":
