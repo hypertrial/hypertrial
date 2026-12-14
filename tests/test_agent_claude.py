@@ -117,6 +117,15 @@ def message_stream(
     )
 
 
+def no_delta_stream():
+    """A message whose text arrives in its block start, so no content delta is sent."""
+    body = message_stream()
+    start, end = body.index(b"event: content_block_delta"), body.index(b"event: content_block_stop")
+    return (body[:start] + body[end:]).replace(
+        b'"text": ""', b'"text": ' + json.dumps(RESULT_TEXT).encode()
+    )
+
+
 def error_body(kind, message):
     return json.dumps({"type": "error", "error": {"type": kind, "message": message}}).encode(
         "utf-8"
@@ -317,6 +326,38 @@ def test_success_sends_pinned_request_and_returns_the_answer(fake_messages):
     event = result["events"][0]
     assert event["type"] == "message.completed" and event["message_id"] == "msg_1"
     assert event["model"] == MODEL and event["effort"] == "xhigh" and event["request_id"] == "req_1"
+
+
+def test_usage_and_first_delta_time_come_back_from_run(fake_messages):
+    fake_messages.reply(message_stream(usage={"input_tokens": 11, "output_tokens": 22}))
+    event = run()["events"][0]
+    assert event["usage"]["input_tokens"] == 11 and event["usage"]["output_tokens"] == 22
+    assert isinstance(event["first_delta_seconds"], float) and event["first_delta_seconds"] >= 0
+
+
+def test_a_call_with_no_delta_reports_no_delta_time(fake_messages):
+    fake_messages.reply(no_delta_stream())
+    result = run()
+    assert result["status"] == "succeeded", result
+    assert result["events"][0]["first_delta_seconds"] is None
+
+
+def test_a_billed_failure_after_deltas_keeps_its_usage_and_timing(fake_messages):
+    fake_messages.reply(message_stream(stop_reason="max_tokens", usage={"output_tokens": 22}))
+    result = run()
+    assert result["status"] == "failed" and result["usage"]["output_tokens"] == 22
+    assert isinstance(result["first_delta_seconds"], float)
+
+
+def test_a_retried_call_reports_the_attempt_that_succeeded(fake_messages):
+    fake_messages.reply(error_body("rate_limit_error", "slow down"), 429, {"retry-after": "0.01"})
+    fake_messages.reply(message_stream(usage={"input_tokens": 11, "output_tokens": 22}))
+    result = run()
+    assert result["status"] == "succeeded", result
+    assert len(fake_messages.requests) == 2
+    event = result["events"][0]
+    assert event["usage"]["output_tokens"] == 22
+    assert isinstance(event["first_delta_seconds"], float)
 
 
 def test_key_is_absent_from_the_result(fake_messages):
@@ -741,7 +782,10 @@ def test_claude_status_has_the_fixture_shape():
     assert agent_claude.claude_status() == fixture["examples"]["systemStatusWithApiKey"]["claude"]
 
 
-def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_messages, tmp_path):
+@pytest.mark.parametrize("streamed", [True, False])
+def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(
+    fake_messages, tmp_path, streamed
+):
     from datetime import UTC, datetime
 
     from hypertrial.audit import engine
@@ -750,7 +794,7 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_
     from hypertrial.audit.store import Store
     from hypertrial.cost import CostCap
 
-    fake_messages.reply(message_stream())
+    fake_messages.reply(message_stream() if streamed else no_delta_stream())
     audit = Audit(
         id="aud-1",
         repo=str(tmp_path),
@@ -789,3 +833,9 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(fake_
     cost = json.loads(call.note)["cost"]
     assert cost > 0 and call.record
     assert engine.settled_spend(store, engine.read_meter(store)) == pytest.approx(cost)
+    note = json.loads(call.note)
+    assert (note["input_tokens"], note["output_tokens"]) == (3, 4)  # BASE_USAGE
+    if streamed:
+        assert isinstance(note["first_delta_seconds"], float)
+    else:
+        assert "first_delta_seconds" not in note

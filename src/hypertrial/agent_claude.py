@@ -295,6 +295,8 @@ class ClaudeAgent:
                 "stop_reason": message.stop_reason,
                 "usage": usage,
                 "request_id": request_id,
+                # Seconds from just before this attempt's request to its first content delta of any kind; None if none came.
+                "first_delta_seconds": state.get("first_delta_seconds"),
             }
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
@@ -331,6 +333,7 @@ class ClaudeAgent:
                 "model": self.model,
                 "backend": "claude",
                 "usage": usage,
+                "first_delta_seconds": state.get("first_delta_seconds"),
             }
             if (
                 usage is None and state.get("attempt_sent")
@@ -399,6 +402,7 @@ class ClaudeAgent:
         deadline: float,
         state: dict[str, Any],
     ) -> tuple[anthropic.types.Message, str | None]:
+        started = time.monotonic()
         with client.messages.stream(
             model=self.model,
             max_tokens=max_tokens,
@@ -410,7 +414,8 @@ class ClaudeAgent:
                 "format": {"type": "json_schema", "schema": _supported_schema(schema)},
             },
         ) as stream:
-            state.update(stream=stream, attempt_sent=True)  # entering the stream sent the request
+            # Entering the stream sent the request. A retry is a new attempt, so its first-delta time starts again.
+            state.update(stream=stream, attempt_sent=True, first_delta_seconds=None)
             with self._lock:
                 self._streams.add(stream)
             try:
@@ -427,6 +432,9 @@ class ClaudeAgent:
                         event.type == "message_start"
                     ):  # billed from here on: a failure is never retried
                         state["started"] = True
+                    # The first content delta of any kind: with adaptive thinking, usually a thinking delta.
+                    if event.type == "content_block_delta" and state["first_delta_seconds"] is None:
+                        state["first_delta_seconds"] = time.monotonic() - started
                 try:
                     message = stream.get_final_message()
                 except (
