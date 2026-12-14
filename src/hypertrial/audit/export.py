@@ -9,24 +9,49 @@ import json
 import shutil
 from pathlib import Path
 
-from ..canonical import json_bytes
+from pydantic import ValidationError
+
+from ..canonical import decode_json, digest, json_bytes
 from ..state import write_record
 from .records import (
+    DIGEST,
+    Assumption,
+    CasVersion,
     Check,
+    Claim,
+    FasVersion,
     Finding,
     Gap,
     Guidance,
+    NativeRun,
+    Obligation,
     Observed,
     Report,
     RunRecord,
     TraceBody,
     same_outcome,
 )
-from .store import Store
+from .store import MAX_RECORD, Store
 
 REPORTS = "reports"
 HTML_NAME = "report.html"
 JSON_NAME = "report.json"
+# The record kinds a report's dependency walk reaches. Their fields tell them apart, so a record validates as one kind.
+KINDS = (
+    Assumption,
+    Claim,
+    CasVersion,
+    Obligation,
+    FasVersion,
+    Check,
+    RunRecord,
+    NativeRun,
+    Finding,
+    Guidance,
+    Gap,
+    Report,
+)
+KINDS_BY_NAME = {kind.__name__: kind for kind in KINDS}
 
 
 def html_path(state: Path, audit_id: str) -> Path:
@@ -351,10 +376,112 @@ def remove(state: Path, audit_id: str) -> None:
     shutil.rmtree(state / REPORTS / audit_id, ignore_errors=True)
 
 
+def _kind(data: dict) -> str:
+    """The name of the one record kind the content validates as. Stored kinds differ in their fields, so no record matches two."""
+    matches = []
+    for kind in KINDS:
+        try:
+            kind.model_validate(data)
+        except ValueError:
+            continue
+        matches.append(kind.__name__)
+    if len(matches) != 1:
+        raise ValueError(f"a record matches {matches or 'no record kind'}")
+    return matches[0]
+
+
 def write(state: Path, store: Store, audit_id: str, report: Report, digest: str) -> None:
-    """Write the published report's page and JSON, replacing any earlier export of this audit."""
+    """Write the published report's page and JSON, replacing any earlier export of this audit.
+
+    The JSON names the report's digest, lists the stale digests among its records, and holds each record as its kind and its
+    content. Its digests are the SHA-256 of the canonical content, so verify() can check it without the store.
+    """
     folder = state / REPORTS / audit_id
     folder.mkdir(parents=True, exist_ok=True)
-    document = {"report": report.model_dump(mode="json"), "records": linked_records(store, report)}
+    records = {digest: store.read_json(digest), **linked_records(store, report)}
+    stale = store.stale()
+    document = {
+        "report": digest,
+        "stale": sorted(name for name in records if name in stale),
+        "records": {name: {"kind": _kind(data), "record": data} for name, data in records.items()},
+    }
     write_record(folder / JSON_NAME, json_bytes(document))
     write_record(folder / HTML_NAME, page(store, report, digest).encode())
+
+
+def _identity(name: str, content: dict) -> str:
+    """The checker identity a run names, as the run records carry it: its image, tool versions, harness and checker."""
+    tool: dict = content["tool"] if isinstance(content.get("tool"), dict) else {}
+    values = {
+        "image": content.get("image"),
+        "package_version": tool.get("package_version"),
+        "package_digest": tool.get("package_digest"),
+        "harness_sha256": tool.get("harness_sha256"),
+        "checker": tool.get("checker"),
+    }
+    return f"identity {name} {json_bytes(values).decode().rstrip()}"
+
+
+def verify(path: Path) -> tuple[list[str], int]:
+    """Check an exported report.json without a store: each record's digest, each dependency, the report record, and which
+    records are stale. Returns the lines to print, the last a summary, and how many records are changed, missing or invalid.
+    A file that is not a report export is refused with ValueError."""
+    try:
+        document = decode_json(path.read_bytes(), limit=MAX_RECORD)
+    except ValueError as exc:
+        raise ValueError(f"{path} is not a report export: {exc}") from None
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"report", "stale", "records"}
+        or not isinstance(document["report"], str)
+        or not DIGEST.fullmatch(document["report"])
+        or not isinstance(document["stale"], list)
+        or not all(isinstance(name, str) for name in document["stale"])
+        or not isinstance(document["records"], dict)
+    ):
+        raise ValueError(f"{path} is not a report export")
+    records: dict = document["records"]
+    changed: list[str] = []
+    invalid: list[str] = []
+    missing: dict[str, list[str]] = {}
+    identities: list[str] = []
+    for name in sorted(records):
+        entry = records[name]
+        if not (
+            isinstance(entry, dict)
+            and set(entry) == {"kind", "record"}
+            and isinstance(entry["record"], dict)
+        ):
+            invalid.append(f"invalid {name}: not a record with its kind and content")
+            continue
+        content = entry["record"]
+        if digest(json_bytes(content)) != name:
+            changed.append(name)
+        kind = KINDS_BY_NAME.get(entry["kind"]) if isinstance(entry["kind"], str) else None
+        if kind is None:
+            invalid.append(f"invalid {name}: unknown record kind {entry['kind']!r}")
+        else:
+            try:
+                kind.model_validate(content)
+            except ValidationError as exc:
+                reason = "; ".join(error["msg"] for error in exc.errors())
+                invalid.append(f"invalid {name}: {reason}")
+        dependencies = content.get("depends", [])
+        for dependency in dependencies if isinstance(dependencies, list) else []:
+            if isinstance(dependency, str) and dependency not in records:
+                missing.setdefault(dependency, []).append(name)
+        if entry["kind"] in ("RunRecord", "NativeRun"):
+            identities.append(_identity(name, content))
+    if document["report"] not in records:
+        missing.setdefault(document["report"], []).append("the export")
+    stale = [name for name in sorted(document["stale"]) if name in records]
+    lines = [
+        *(f"changed {name}" for name in changed),
+        *(f"missing {name} (named by {', '.join(named)})" for name, named in missing.items()),
+        *invalid,
+        *(f"stale {name}" for name in stale),
+        *identities,
+        f"checked {len(records)} records: {len(changed)} changed, {len(missing)} missing, "
+        f"{len(invalid)} invalid, {len(stale)} stale",
+    ]
+    return lines, len(changed) + len(missing) + len(invalid)

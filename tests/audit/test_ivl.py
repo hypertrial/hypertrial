@@ -17,6 +17,7 @@ from builders import obligation as make_obligation
 from builders import run as make_run
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
+from hypertrial import canonical
 from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
@@ -3533,7 +3534,7 @@ def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path
     audit_id = store.get(store.head().audit, Audit).id
     document = json.loads((state / "reports" / audit_id / "report.json").read_text())
     assert report.native in document["records"]
-    assert document["records"][report.native]["outcome"] == "passed"
+    assert document["records"][report.native]["record"]["outcome"] == "passed"
     assert set(row.conflicts) <= set(document["records"])
     page = export.page(store, report, digest)
     assert "Conflicting evidence" in page
@@ -3553,6 +3554,124 @@ def test_the_export_names_no_audit_record_and_no_repository_path(repo, tmp_path)
     assert store.head().audit not in json.loads(exported)["records"]
     assert str(root) not in exported
     assert str(root) not in export.page(store, report, digest)
+
+
+def _exported(repo, tmp_path):
+    """The bug audit, exported: its store and the path of its report.json."""
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    audit_id = store.get(store.head().audit, Audit).id
+    digest = store.head().report
+    export.write(state, store, audit_id, store.get(digest, Report), digest)
+    return store, state / "reports" / audit_id / "report.json"
+
+
+def _edit_export(path, change):
+    document = json.loads(path.read_text())
+    change(document)
+    path.write_text(json.dumps(document))
+
+
+def _named_by(document, name):
+    return [
+        other
+        for other, entry in document["records"].items()
+        if name in entry["record"].get("depends", [])
+    ]
+
+
+def test_a_real_export_verifies_clean_and_names_the_identity_of_each_run(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+
+    lines, problems = export.verify(path)
+
+    assert problems == 0
+    assert lines[-1].endswith("0 changed, 0 missing, 0 invalid, 0 stale")
+    assert any(line.startswith("identity ") and '"image"' in line for line in lines)
+
+
+def test_one_altered_byte_in_a_record_fails_verification_naming_it(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    victim = None
+
+    def flip(document):
+        nonlocal victim
+        victim = next(name for name, e in document["records"].items() if e["kind"] == "Claim")
+        record = document["records"][victim]["record"]
+        record["text"] = record["text"][:-1] + chr(ord(record["text"][-1]) ^ 1)
+
+    _edit_export(path, flip)
+
+    lines, problems = export.verify(path)
+    assert problems == 1 and f"changed {victim}" in lines
+
+
+def test_a_deleted_record_fails_verification_naming_it_and_what_names_it(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    victim, named = None, []
+
+    def delete(document):
+        nonlocal victim, named
+        victim = next(name for name, e in document["records"].items() if e["kind"] == "Claim")
+        named = _named_by(document, victim)
+        del document["records"][victim]
+
+    _edit_export(path, delete)
+
+    lines, problems = export.verify(path)
+    assert problems == 1
+    [line] = [line for line in lines if line.startswith(f"missing {victim} ")]
+    assert named and all(name in line for name in named)
+
+
+def test_a_record_that_does_not_validate_is_invalid_and_named(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    content = {"unexpected": True}
+    name = canonical.digest(canonical.json_bytes(content))
+
+    _edit_export(path, lambda d: d["records"].update({name: {"kind": "Claim", "record": content}}))
+
+    lines, problems = export.verify(path)
+    assert problems == 1
+    assert any(line.startswith(f"invalid {name}: ") for line in lines)
+
+
+def test_a_stale_record_is_listed_and_does_not_fail_verification(repo, tmp_path):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    audit_id = store.get(store.head().audit, Audit).id
+    digest = store.head().report
+    claim = store.get(store.head().approved_cas, CasVersion).claims[0]
+    store.mark_stale(claim)
+    export.write(state, store, audit_id, store.get(digest, Report), digest)
+
+    lines, problems = export.verify(state / "reports" / audit_id / "report.json")
+
+    assert problems == 0
+    assert f"stale {store.head().approved_cas}" in lines
+
+
+def test_the_report_verify_command_exits_0_clean_1_altered_and_2_when_refused(repo, tmp_path):
+    from typer.testing import CliRunner
+
+    from hypertrial.cli import app
+
+    _, path = _exported(repo, tmp_path)
+    runner = CliRunner()
+    clean = runner.invoke(app, ["report", "verify", str(path)])
+    assert clean.exit_code == 0 and "0 changed" in clean.output
+
+    victim = next(
+        name for name, e in json.loads(path.read_text())["records"].items() if e["kind"] == "Claim"
+    )
+    _edit_export(path, lambda d: d["records"][victim]["record"].update(text="altered"))
+    altered = runner.invoke(app, ["report", "verify", str(path)])
+    assert altered.exit_code == 1 and f"changed {victim}" in altered.output
+
+    other = tmp_path / "other.json"
+    other.write_text('{"records": {}}')
+    refused = runner.invoke(app, ["report", "verify", str(other)])
+    assert refused.exit_code == 2 and "is not a report export" in refused.output
 
 
 # A proof whose model names a class no trace constructs, so no trace can tie it.

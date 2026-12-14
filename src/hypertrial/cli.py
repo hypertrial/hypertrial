@@ -15,7 +15,7 @@ from uuid import uuid4
 import typer
 
 from . import colima, process
-from .audit import mutate
+from .audit import export, mutate
 from .audit.records import Detection
 from .bridge import Bridge, clear_secret, identity, secret_status, serve, set_secret
 from .canonical import json_bytes
@@ -27,10 +27,12 @@ image_app = typer.Typer(no_args_is_help=True)
 settings_app = typer.Typer(no_args_is_help=True)
 api_key_app = typer.Typer(no_args_is_help=True)
 audit_app = typer.Typer(no_args_is_help=True)
+report_app = typer.Typer(no_args_is_help=True)
 app.add_typer(system_app, name="system", help="Check the runner VM and Hypertrial's identity.")
 app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
 app.add_typer(image_app, name="image", help="Build a repository's runner image.")
 app.add_typer(audit_app, name="audit", help="Check an audit's evidence against seeded mutations.")
+app.add_typer(report_app, name="report", help="Check a published report's export.")
 app.add_typer(settings_app, name="settings", help="Set the Claude API key.")
 settings_app.add_typer(
     api_key_app, name="api-key", help="Keep the Claude API key in the macOS Keychain."
@@ -235,6 +237,22 @@ def audit_mutate(
     typer.echo(f"detected {detected} of {len(rows)} ({invalid} invalid)")
     if result.total > len(rows):
         typer.echo(f"skipped {result.total - len(rows)} candidates beyond --limit {limit}")
+
+
+@report_app.command("verify")
+def report_verify(
+    path: Annotated[Path, typer.Argument(help="A report.json export.")],
+) -> None:
+    """Check an exported report.json without the store: each record's digest and dependencies, the report record, and the stale records. Exits 1 on a changed, missing or invalid record."""
+    try:
+        lines, problems = export.verify(path)
+    except _USER_ERRORS as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from None
+    for line in lines:
+        typer.echo(line)
+    if problems:
+        raise typer.Exit(1)
 
 
 @api_key_app.command(
