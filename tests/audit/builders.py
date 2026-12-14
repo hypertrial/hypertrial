@@ -203,7 +203,12 @@ def finding(**changes) -> Finding:
 
 
 TWO_POSITIVE = [
-    {"agent": "findings.corroborate.1", "verdict": "reproduced"},
+    {
+        "agent": "findings.assess.1",
+        "verdict": "reproduced",
+        "blind": True,
+        "assessed": "contradicts",
+    },
     {"agent": "findings.corroborate.2", "verdict": "witness_confirmed"},
 ]
 

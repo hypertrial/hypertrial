@@ -740,6 +740,12 @@ class Finding(Record):
             raise ValueError("a finding's proposer cannot critique it")
         if self.state is not FindingState.CORROBORATED:
             return self
+        if not any(
+            critique.blind and critique.assessed is self.verdict for critique in self.critiques
+        ):
+            raise ValueError(
+                "a corroborated finding's blind review must assess the finding's verdict"
+            )
         if self.verdict is Verdict.CONTRADICTS:
             # A bug needs its reproduction and two separate Discriminators, both of which must be positive.
             agents = {critique.agent for critique in self.critiques}

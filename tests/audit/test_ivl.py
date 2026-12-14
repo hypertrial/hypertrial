@@ -641,11 +641,11 @@ def new_store(tmp_path, root, revision, budget=None, paths=(), native_command=()
     return Store.create(tmp_path / "state", audit)
 
 
-def run_engine(store, backend, fake):
+def run_engine(store, backend, fake, clock=lambda: 0.0):
     state = store.path.parent.parent
     engine_ = Engine(
         store,
-        clock=lambda: 0.0,
+        clock=clock,
         cancelled=lambda: None,
         approvals=engine.JournalApprovals(state, store.path.name),
         steps={
@@ -656,15 +656,15 @@ def run_engine(store, backend, fake):
     return engine_.run(lambda audit, spent: backend)
 
 
-def drive(store, backend, fake, request_id="approve-1"):
+def drive(store, backend, fake, request_id="approve-1", clock=lambda: 0.0):
     """Run until the audit rests. The CAS is approved at its gate, as a person would, and the run resumes. A state
     directory's decisions share one journal, so a second audit in it approves under its own request ID."""
-    audit = run_engine(store, backend, fake)
+    audit = run_engine(store, backend, fake, clock)
     if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
         state = store.path.parent.parent
         token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
         human.commit_decision(state, token, request_id)
-        audit = run_engine(store, backend, fake)
+        audit = run_engine(store, backend, fake, clock)
     return audit
 
 
@@ -3240,6 +3240,159 @@ def test_a_rejected_or_supported_finding_is_not_reduced(repo, tmp_path):
     assert {f.state for f in findings} >= {FindingState.REJECTED, FindingState.CORROBORATED}
     assert all(f.reduced is None for f in findings)
     assert not [name for name in fake.trace_runs if name.endswith(" reduced")]
+
+
+def _digests_shown(prompt):
+    return [item["digest"] for item in material(prompt)["artifact"].get("runs", [])]
+
+
+def test_an_errored_run_superseded_by_its_rerun_is_left_out_of_the_blind_review(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}, errors_once={BACKLOG_CHECK["id"]}))
+
+    (backlog_check,) = [
+        d for d, check in named(store, Check).items() if check.id == BACKLOG_CHECK["id"]
+    ]
+    runs = {d: run for d, run in named(store, RunRecord).items() if run.check == backlog_check}
+    errored = [d for d, run in runs.items() if run.outcome is RunOutcome.ERROR]
+    passed = [d for d, run in runs.items() if run.outcome is RunOutcome.PASSED]
+    assert errored and passed
+    blind = [
+        call
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    # The rerun has passed, so the errored run it superseded is left out of the review that follows.
+    shown = _digests_shown(blind[-1].prompt)
+    assert set(passed) <= set(shown) and not set(errored) & set(shown)
+    found = [f for f in stored(store, Finding) if f.statement == f"The runs meet {BACKLOG}."]
+    assert FindingState.CORROBORATED in [f.state for f in found]
+
+
+def test_a_lone_errored_run_stays_in_the_blind_review_and_a_repeated_digest_is_shown_once():
+    check = make_check(id="chk1")
+    errored = make_run(check="c" * 64, outcome="error")
+    passed = make_run(check="c" * 64, outcome="passed", unattempted=[])
+    history = [("1" * 64, errored, check)]
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG)] == ["1" * 64]
+
+    history = [("1" * 64, errored, check), ("2" * 64, passed, check)]
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG)] == ["2" * 64]
+    reproduction = ("3" * 64, passed, check)
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG, reproduction)] == [
+        "2" * 64,
+        "3" * 64,
+    ]
+    assert [
+        item["digest"] for item in ivl._blind_runs(history, BACKLOG, ("2" * 64, passed, check))
+    ] == ["2" * 64]
+
+
+def test_the_contradiction_blind_review_shows_each_run_once_with_its_reproduction(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    blind = [
+        call
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == REJECTS
+    ]
+    shown = _digests_shown(blind[0].prompt)
+    assert len(shown) == len(set(shown))
+    assert finding.reproduction in shown and set(finding.runs) - {finding.reduced} <= set(shown)
+
+
+class Expiring(Answering):
+    """Answers as Answering; once the corroboration is answered, the wall clock has run out."""
+
+    def __init__(self, script_, clock):
+        super().__init__(script_)
+        self.clock = clock
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        answer = super().send(role, task, system, prompt, schema, timeout_seconds)
+        if task == "findings.corroborate":
+            self.clock.now = 10**6
+        return answer
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_with_no_time_left_the_reduction_runs_nothing_and_the_finding_is_kept(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    clock = Clock()
+    backend = Expiring(
+        script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}), clock
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    drive(store, backend, fake, clock=clock)
+
+    assert not [name for name in fake.trace_runs if name.endswith(" reduced")]
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced is None
+
+
+class Failing(FakeRunner):
+    """A runner that fails on every smallest-reproduction run and runs the rest normally."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if check.qualification.notes.startswith("reduced from"):
+            raise RuntimeError("the runner is down")
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_runner_failure_during_the_reduction_keeps_the_corroborated_finding(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        Failing(defects={"d": DROPPED}),
+    )
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced is None
+
+
+def test_a_smallest_reproduction_is_not_evidence_for_another_obligation_or_row(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    # The reduction runs after every review, so no artifact shows it.
+    assert all(finding.reduced not in _digests_shown(call.prompt) for call in backend.calls)
+    obligation = {ref_of(store.get(d, Obligation)): d for d in named(store, Obligation)}
+    ledger = Ledger(context(store))
+    backlog, rejects = obligation[BACKLOG], obligation[REJECTS]
+    # The reduced check tests the backlog as well as the rejection, so only the evidence query keeps its run out.
+    reduced_check = store.get(finding.reduced, RunRecord).check
+    assert reduced_check in [d for d, _ in ledger.checks(backlog)]
+    assert finding.reduced not in [d for d, _, _ in ledger.runs_of(backlog, BACKLOG)]
+    assert finding.reduced not in [d for d, _, _ in ledger.fresh_runs_of(backlog, BACKLOG)]
+    assert finding.reproduction in [d for d, _, _ in ledger.runs_of(rejects, REJECTS)]
+    report = store.get(store.head().report, Report)
+    for row in report.results:
+        if row.obligation != REJECTS:
+            assert finding.reduced not in [*row.replay, *row.conflicts]
 
 
 def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path):

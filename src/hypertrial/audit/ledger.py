@@ -137,11 +137,13 @@ class Ledger:
         return self._all(check, RunRecord)
 
     def runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
-        """Every run of a check that tests the obligation, with its digest and its check."""
+        """Every run of a check that tests the obligation, with its digest and its check. A smallest reproduction is left
+        out: it shows one mismatch of a shorter trace, so it is no evidence for the other obligations that trace tests."""
         found = []
         for check_digest, check in self.checks(obligation):
             for run_digest, run in self.runs(check_digest):
-                found.append((run_digest, run, check))
+                if not self.smallest_reproduction(run_digest):
+                    found.append((run_digest, run, check))
         return found
 
     def fresh_runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
@@ -149,9 +151,13 @@ class Ledger:
         return [item for item in self.runs_of(obligation, ref) if item[0] not in self._stale]
 
     def smallest_reproduction(self, run_digest: str) -> bool:
-        """Whether a finding's smallest reproduction is this run. Such a run shows the mismatch of a shorter trace, so it
-        says nothing about how far a run got."""
+        """Whether a finding's smallest reproduction is this run."""
         return any(finding.reduced == run_digest for _, finding in self._all(run_digest, Finding))
+
+    def checked_run(self, run_digest: str) -> tuple[RunRecord, Check]:
+        """A run and its check by digest, including a smallest reproduction that runs_of leaves out."""
+        run = self._ctx.get(run_digest, RunRecord)
+        return run, self._ctx.get(run.check, Check)
 
     def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
         """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each

@@ -248,6 +248,15 @@ def build_draft(ctx: "Context") -> Report:
         bugs = [item for item in corroborated if item[1].verdict is Verdict.CONTRADICTS]
         supports = [item for item in corroborated if item[1].verdict is Verdict.SUPPORTS]
         chosen = bugs or supports
+        # A bug's replay names its smallest reproduction, which the evidence of the obligation leaves out.
+        runs.update(
+            {
+                run: ledger.checked_run(run)
+                for _, finding in chosen
+                for run in finding.runs
+                if run not in runs
+            }
+        )
         if not chosen and not obligation_gaps:
             raise ValueError(
                 f"{ref} has no result yet: the report is drafted once every obligation is settled"

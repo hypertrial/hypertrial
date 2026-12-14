@@ -77,9 +77,22 @@ def _observed(matched: bool) -> list[dict]:
             verdict="supports",
             state="corroborated",
             critiques=[
-                {"agent": "findings.confirm.1", "verdict": "confirmed"},
+                {
+                    "agent": "findings.assess.1",
+                    "verdict": "confirmed",
+                    "blind": True,
+                    "assessed": "supports",
+                },
                 {"agent": "findings.confirm.2", "verdict": "confirmed"},
             ],
+        ),
+        # A smallest reproduction is one of a corroborated contradiction's runs.
+        finding(
+            state="corroborated",
+            runs=[FAKE_DIGEST, OTHER_DIGEST],
+            reproduction=FAKE_DIGEST,
+            reduced=OTHER_DIGEST,
+            critiques=TWO_POSITIVE,
         ),
         finding(state="rejected", critiques=[{"agent": "engine", "verdict": "rejected"}]),
         finding(
@@ -271,6 +284,49 @@ def test_result_rows_default_to_not_fresh():
             critiques=[TWO_POSITIVE[0], {"agent": "d2", "verdict": "rejected"}],
         ),
         lambda: finding(state="corroborated", reproduction=OTHER_DIGEST, critiques=TWO_POSITIVE),
+        # A corroborated finding's blind review assesses its verdict.
+        lambda: finding(
+            state="corroborated",
+            reproduction=FAKE_DIGEST,
+            critiques=[
+                {
+                    "agent": "findings.assess.1",
+                    "verdict": "reproduced",
+                    "blind": True,
+                    "assessed": "open",
+                },
+                TWO_POSITIVE[1],
+            ],
+        ),
+        lambda: finding(
+            state="corroborated", reproduction=FAKE_DIGEST, critiques=[TWO_POSITIVE[1]] * 2
+        ),
+        # A smallest reproduction is one of the runs, of a corroborated contradiction only.
+        lambda: finding(
+            state="corroborated",
+            reproduction=FAKE_DIGEST,
+            reduced=OTHER_DIGEST,
+            critiques=TWO_POSITIVE,
+        ),
+        lambda: finding(
+            state="rejected",
+            reduced=FAKE_DIGEST,
+            critiques=[{"agent": "d2", "verdict": "rejected"}],
+        ),
+        lambda: finding(
+            verdict="supports",
+            state="corroborated",
+            reduced=FAKE_DIGEST,
+            critiques=[
+                {
+                    "agent": "findings.assess.1",
+                    "verdict": "confirmed",
+                    "blind": True,
+                    "assessed": "supports",
+                },
+                {"agent": "findings.confirm.2", "verdict": "confirmed"},
+            ],
+        ),
         lambda: finding(
             verdict="supports",
             state="corroborated",

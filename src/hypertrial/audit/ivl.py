@@ -1253,6 +1253,25 @@ def _assess(
     )
 
 
+def _blind_runs(
+    history: list[tuple[str, RunRecord, Check]],
+    ref: str,
+    reproduction: tuple[str, RunRecord, Check] | None = None,
+) -> list[dict[str, Any]]:
+    """The runs the blind review is shown, the same whichever verdict was proposed: the obligation's fresh runs, without an
+    errored run that a non-errored run of its check superseded, then the reproduction, each run once."""
+    answered = {run.check for _, run, _ in history if run.outcome is not RunOutcome.ERROR}
+    unique: dict[str, tuple[RunRecord, Check]] = {}
+    for digest, run, check in [
+        *history,
+        *([reproduction] if reproduction is not None else []),
+    ]:
+        if run.outcome is RunOutcome.ERROR and run.check in answered:
+            continue
+        unique.setdefault(digest, (run, check))
+    return [_run_wire(digest, run, check, ref) for digest, (run, check) in unique.items()]
+
+
 def _same_mismatch(
     run: RunRecord, check: Check, again: RunRecord, shorter: Check, ref: str
 ) -> bool:
@@ -1278,12 +1297,29 @@ def _without_step(controls: Controls, step_id: str) -> Controls:
 def _reduce(
     ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
 ) -> str | None:
+    """The smallest reproduction's run digest, or None when no step could be removed. The reduction is optional, so a
+    failure of any kind leaves the corroborated finding without one. A failure between the two stores leaves the shorter
+    check without its run: no evidence, but a check of the obligation that the loop has not run."""
+    try:
+        kept = _shrink(ctx, runner, image, run, check, ref)
+        if kept is None:
+            return None
+        shorter, again = kept
+        ctx.put(shorter)
+        return ctx.put(again)
+    except Exception:
+        return None
+
+
+def _shrink(
+    ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
+) -> tuple[Check, RunRecord] | None:
     """Shorten a corroborated trace contradiction to the steps its mismatch needs. One pass, from the last step to the
     first: the cut step is kept, and so is a construct step that a kept call names as its receiver (a call's only reference
     to an earlier step; its arguments are literal values). Each other step is removed with its observations, and the
     shorter trace must pass the structural checks a proposed check passes. It is run once on the same revision and image,
-    and the removal is kept when the run shows the same mismatch. No model is called. Stores the shortest check that was
-    kept and its run, and returns the run's digest, or None when no step could be removed."""
+    each run within the wall-clock budget left, and the removal is kept when the run shows the same mismatch. No model is
+    called. Returns the shortest check kept and its run, or None."""
     body = check.body
     if not isinstance(body, TraceBody):
         return None
@@ -1296,7 +1332,8 @@ def _reduce(
     kept: tuple[Check, RunRecord] | None = None
     runs_left = REDUCE_RUNS
     for step in reversed(body.steps):
-        if runs_left == 0:
+        seconds = ctx.seconds_left()
+        if runs_left == 0 or seconds < 1:
             break
         needed = {item.receiver for item in steps if isinstance(item, Call)}
         if step.id == cut or (isinstance(step, Construct) and step.id in needed):
@@ -1328,17 +1365,14 @@ def _reduce(
             continue
         runs_left -= 1
         shorter_digest = digest_of(json_bytes(shorter.model_dump(mode="json")))
-        again = run_record(
-            ctx.audit, shorter_digest, shorter, execute_check(runner, ctx.audit, shorter, image)
+        fields = execute_check(
+            runner, ctx.audit, shorter, image, timeout=min(TRACE_SECONDS, int(seconds))
         )
+        again = run_record(ctx.audit, shorter_digest, shorter, fields)
         if _same_mismatch(run, check, again, shorter, ref):
             steps, controls = left, left_controls
             kept = (shorter, again)
-    if kept is None:
-        return None
-    shorter, again = kept
-    ctx.put(shorter)
-    return ctx.put(again)
+    return kept
 
 
 def _finding(
@@ -1407,11 +1441,12 @@ def _finding(
                 )
             )
         else:
+            blind = _blind_runs(history, ref, (reproduction, again, check))
+            critiques.append(_assess(ctx, digest, obligation, material, blind, verdict, known, ref))
             shown = [
                 _run_wire(primary, original, check, ref),
                 _run_wire(reproduction, again, check, ref),
             ]
-            critiques.append(_assess(ctx, digest, obligation, material, shown, verdict, known, ref))
             judged = ctx.ask(
                 "discriminator",
                 "findings.corroborate",
@@ -1440,9 +1475,10 @@ def _finding(
                     runs.append(reduced)
     else:  # supports
         shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
-        everything = [_run_wire(d, run, check, ref) for d, run, check in history]
         critiques.append(
-            _assess(ctx, digest, obligation, material, everything, verdict, known, ref)
+            _assess(
+                ctx, digest, obligation, material, _blind_runs(history, ref), verdict, known, ref
+            )
         )
         judged = ctx.ask(
             "discriminator",
@@ -1614,11 +1650,7 @@ def _settle(
             continue
         if any(check_digest not in rerunning for check_digest, _ in ledger.due_reruns(digest)):
             continue
-        runs = [
-            item
-            for item in ledger.runs_of(digest, ref)
-            if not ledger.smallest_reproduction(item[0])
-        ]
+        runs = ledger.runs_of(digest, ref)
         # A run that reached the obligation without settling it is inconclusive; one that stopped short left it unattempted.
         reached = any(_reached(run, check, ref) for _, run, check in runs)
         limits = list(dict.fromkeys(limit for _, run, _ in runs for limit in run.limits))
