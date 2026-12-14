@@ -29,16 +29,22 @@ from .records import (
     Event,
     FasVersion,
     Finding,
+    FindingState,
     Gap,
+    Guidance,
     Handoff,
     Head,
     Inventory,
+    MutationControl,
+    MutationRun,
     Obligation,
     Proposal,
     Record,
+    RelationBody,
     Report,
     ReportState,
     RunRecord,
+    Verdict,
 )
 
 AUDITS = "audits"
@@ -342,14 +348,37 @@ class Store:
                     self._load(obligation, Obligation)
                 for check in record.checks:
                     self._load(check, Check)
+            case MutationControl():
+                for item in record.outcomes:
+                    self._load(item.check, Check)
+            case MutationRun():
+                if not self._load(record.control, MutationControl).healthy:
+                    raise ValueError("a mutation is compared with a healthy control")
+                for item in record.outcomes:
+                    self._load(item.check, Check)
             case RunRecord():
-                self._load(record.check, Check)
+                check = self._load(record.check, Check)
+                if isinstance(check.body, RelationBody) and record.pairs != check.body.equal:
+                    raise ValueError("a relation run has the pairs its check names")
             case Finding():
                 covered: set[str] = set()
                 for run in record.runs:
                     covered.update(self._load(self._load(run, RunRecord).check, Check).obligations)
                 if record.obligation not in covered:
                     raise ValueError(f"no check of the finding's runs tests {record.obligation}")
+            case Guidance():
+                finding = self._load(record.finding, Finding)
+                if record.witness != (finding.reduced or finding.reproduction):
+                    raise ValueError(
+                        "guidance's witness is its finding's smallest reproduction or reproduction"
+                    )
+                if _ref(self._load(record.obligation, Obligation)) != finding.obligation:
+                    raise ValueError("guidance is for the obligation its finding is on")
+                if (
+                    finding.state is not FindingState.CORROBORATED
+                    or finding.verdict is not Verdict.CONTRADICTS
+                ):
+                    raise ValueError("guidance is for a corroborated contradiction")
             case Gap():
                 known = set().union(*(self._keys(dependency) for dependency in record.depends))
                 if record.ref not in known:
@@ -368,6 +397,8 @@ class Store:
                 for row in record.results:
                     for run in row.replay:
                         self._load(run, RunRecord)
+                    for guidance in row.guidance:
+                        self._load(guidance, Guidance)
                 if record.frozen_digest is not None:
                     frozen = self._load(record.frozen_digest, Report)
                     if frozen.state is not ReportState.DRAFT:

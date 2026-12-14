@@ -47,17 +47,26 @@ export interface CritiqueRecord {
   assessed: 'supports' | 'contradicts' | 'open' | null;
 }
 export interface GapRecord { ref: string; label: 'inconclusive' | 'unsupported' | 'unattempted'; reason: string }
+type CheckStep = { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } };
 export interface CheckRecord {
   id: string;
-  kind: 'trace' | 'z3' | 'lean';
-  body: { steps?: { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } }[] };
+  kind: 'trace' | 'relation' | 'z3' | 'lean';
+  body: {
+    steps?: CheckStep[];
+    // A relation's two executions, its premise, and the pairs of call observations that must hold the same value.
+    left?: CheckStep[];
+    right?: CheckStep[];
+    premise?: string;
+    equal?: { left: string; right: string }[];
+  };
 }
 export type ProofStatus = 'validated' | 'refuted' | 'unknown' | 'rejected' | 'incomplete';
 export interface RunRecord {
   check: string;
   outcome: 'passed' | 'failed' | 'error' | 'stopped';
-  observations: { step: string; observation: string; observed: Outcome; matched: boolean }[];
+  observations: { step: string; observation: string; observed: Outcome; matched: boolean; sha256?: string | null }[];
   unattempted: string[];
+  pairs?: { left: string; right: string }[];
   proof: { status: ProofStatus; detail: string } | null;
 }
 
@@ -72,9 +81,11 @@ export interface ReportView {
   gaps: GapLine[];
 }
 export interface ReplayStep { step: string; observation: string; obligations: string[]; expected: string; observed: string | null; matched: boolean | null }
-// What a replay shows for one run: its steps, a proof's status, or a gap when the run or its check cannot be read.
+export interface ComparedPair { left: string; right: string; leftValue: string; rightValue: string; same: boolean }
+// What a replay shows for one run: its steps, a relation's compared pairs, a proof's status, or a gap when the run or its check cannot be read.
 export type ReplayView =
   | { kind: 'steps'; outcome: RunRecord['outcome']; steps: ReplayStep[] }
+  | { kind: 'pairs'; outcome: RunRecord['outcome']; pairs: ComparedPair[] }
   | { kind: 'proof'; outcome: RunRecord['outcome']; status: ProofStatus }
   | { kind: 'gap'; reason: string };
 
@@ -91,16 +102,17 @@ export function describeOutcome(outcome: Outcome): string {
   return outcome.kind === 'returns' ? `Returns ${JSON.stringify(outcome.value)}` : `Raises ${outcome.exception}`;
 }
 
-// The sections of a report. A bug is a corroborated finding that contradicts its obligation and whose result is not stale. The
+// The sections of a report. A bug is a corroborated finding that contradicts its obligation, whose result is a bug and is not stale. The
 // statements come from the obligations and findings the report names, and a result or gap whose record is missing keeps its reference as its text.
 export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: (GapRecord & { digest: string })[] }): ReportView {
   const statement = (ref: string) => data.obligations[ref] ?? ref;
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
+  const bugs = new Set(report.results.filter(row => row.result === 'bug').map(row => row.obligation));
   const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits, replay: row.replay });
   return {
     summary: report.summary,
     bugs: data.findings
-      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && !stale.has(finding.obligation))
+      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && bugs.has(finding.obligation) && !stale.has(finding.obligation))
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),
@@ -108,14 +120,42 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
   };
 }
 
-// Each step of the check, paired with what the run observed for it. A step the run never reached has no observation.
-export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
-  const observed = new Map(run.observations.map(item => [item.step, item]));
-  return (check.body.steps ?? []).map(step => {
+function observedBy(run: RunRecord) {
+  return new Map(run.observations.map(item => [item.step, item]));
+}
+
+function stepRows(steps: CheckStep[], observed: ReturnType<typeof observedBy>): ReplayStep[] {
+  return steps.map(step => {
     const seen = observed.get(step.id);
     return {
       step: step.id, observation: step.expect.observation, obligations: step.expect.obligations,
       expected: describeOutcome(step.expect.outcome), observed: seen ? describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null,
+    };
+  });
+}
+
+// Each step of the check, paired with what the run observed for it. A step the run never reached has no observation.
+export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
+  return stepRows(check.body.steps ?? [], observedBy(run));
+}
+
+// A relation's two executions, each step paired with what the run observed for it.
+export function relationSides(check: CheckRecord, run: RunRecord): [ReplayStep[], ReplayStep[]] {
+  const observed = observedBy(run);
+  return [stepRows(check.body.left ?? [], observed), stepRows(check.body.right ?? [], observed)];
+}
+
+// The pairs a relation compared, with the value each side observed, and whether the two values are the same.
+export function comparedPairs(run: RunRecord): ComparedPair[] {
+  const observed = new Map(run.observations.map(item => [item.observation, item]));
+  return (run.pairs ?? []).map(pair => {
+    const left = observed.get(pair.left);
+    const right = observed.get(pair.right);
+    return {
+      left: pair.left, right: pair.right,
+      leftValue: left ? describeOutcome(left.observed) : 'Not reached',
+      rightValue: right ? describeOutcome(right.observed) : 'Not reached',
+      same: !!left && !!right && JSON.stringify([left.observed, left.sha256]) === JSON.stringify([right.observed, right.sha256]),
     };
   });
 }
@@ -131,11 +171,12 @@ export function replaySummary(differences: number): string {
   return differences === 0 ? 'Replay matched the recorded run.' : `Replay differs from the recorded run in ${differences} place(s).`;
 }
 
-// A proof run has no steps, so it is shown by its status. A run or check that is missing is a gap, in words.
+// A proof run has no steps, so it is shown by its status; a relation run is shown by its pairs. A run or check that is missing is a gap, in words.
 export function replayView(run: RunRecord | undefined, check: CheckRecord | undefined): ReplayView {
   if (!run) return { kind: 'gap', reason: 'The run could not be read.' };
   if (run.proof) return { kind: 'proof', outcome: run.outcome, status: run.proof.status };
   if (!check) return { kind: 'gap', reason: 'The check this run replays could not be read.' };
+  if (check.kind === 'relation') return { kind: 'pairs', outcome: run.outcome, pairs: comparedPairs(run) };
   return { kind: 'steps', outcome: run.outcome, steps: replaySteps(check, run) };
 }
 

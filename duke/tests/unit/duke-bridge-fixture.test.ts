@@ -87,6 +87,13 @@ describe('shared Hypertrial bridge fixture', () => {
     expect(() => validateBridgeResult('report.evidence', { run, check })).not.toThrow();
     expect(() => validateBridgeResult('report.evidence', { run, check: { ...check, body: { ...check.body, model_of: [{ ...link, lines: [1] }] } } })).toThrow();
   });
+  it('validates a report view whose supported bug carries its proposed fix, and refuses a fix without its witness run', () => {
+    const page = valueOf(fixture.examples.reportView) as Record<string, any>;
+    const fix = { digest: 'a'.repeat(64), finding: 'b'.repeat(64), obligation: 'c'.repeat(64), witness: 'd'.repeat(64), proposal: 'Raise QueueFull when the queue is full.' };
+    const view = { ...page, guidance: [fix], results: page.results.map((row: Record<string, unknown>) => ({ ...row, guidance: [fix.digest] })) };
+    expect(() => validateBridgeResult('report.view', view)).not.toThrow();
+    expect(() => validateBridgeResult('report.view', { ...view, guidance: [{ ...fix, witness: undefined }] })).toThrow();
+  });
   it('accepts the empty result of audit.delete', () => {
     expect(validateBridgeResult('audit.delete', null)).toBeNull();
   });

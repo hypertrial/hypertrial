@@ -15,6 +15,8 @@ from uuid import uuid4
 import typer
 
 from . import colima, process
+from .audit import mutate
+from .audit.records import Detection
 from .bridge import Bridge, clear_secret, identity, secret_status, serve, set_secret
 from .canonical import json_bytes
 
@@ -24,9 +26,11 @@ runner_app = typer.Typer(no_args_is_help=True)
 image_app = typer.Typer(no_args_is_help=True)
 settings_app = typer.Typer(no_args_is_help=True)
 api_key_app = typer.Typer(no_args_is_help=True)
+audit_app = typer.Typer(no_args_is_help=True)
 app.add_typer(system_app, name="system", help="Check the runner VM and Hypertrial's identity.")
 app.add_typer(runner_app, name="runner", help="Manage the dedicated Docker runner VM.")
 app.add_typer(image_app, name="image", help="Build a repository's runner image.")
+app.add_typer(audit_app, name="audit", help="Check an audit's evidence against seeded mutations.")
 app.add_typer(settings_app, name="settings", help="Set the Claude API key.")
 settings_app.add_typer(
     api_key_app, name="api-key", help="Keep the Claude API key in the macOS Keychain."
@@ -186,6 +190,51 @@ def image_build(
             _print({"status": "pass", **_operation(ctx, "runner.image.build", params)})
     except _USER_ERRORS as exc:
         _error(exc)
+
+
+_DETECTION_WORDS = {
+    Detection.DETECTED: "yes",
+    Detection.UNDETECTED: "no",
+    Detection.INVALID: "invalid",
+}
+
+
+@audit_app.command("mutate")
+def audit_mutate(
+    ctx: typer.Context,
+    audit: Annotated[str, typer.Argument(help="Audit ID.")],
+    limit: Annotated[
+        int, typer.Option(help="Most mutations to run.", min=1)
+    ] = mutate.DEFAULT_LIMIT,
+) -> None:
+    """Seed mutations of the audit's pinned source, after a healthy control, and show which passing checks detect them."""
+    try:
+        result = mutate.run(ctx.obj["state"], audit, limit=limit)
+    except _USER_ERRORS as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    header = ("Mutation", "Location", "Detected", "By check")
+    rows = [
+        (
+            f"{item.candidate.original} -> {item.candidate.mutated}",
+            f"{item.candidate.path}:{item.candidate.line}:{item.candidate.column}",
+            _DETECTION_WORDS[item.record.detection],
+            ", ".join(item.failed_by),
+        )
+        for item in result.mutations
+    ]
+    widths = [max(len(str(row[index])) for row in [header, *rows]) for index in range(len(header))]
+    for row in [header, *rows]:
+        typer.echo(
+            "  ".join(
+                str(cell).ljust(width) for cell, width in zip(row, widths, strict=True)
+            ).rstrip()
+        )
+    detected = sum(item.record.detection is Detection.DETECTED for item in result.mutations)
+    invalid = sum(item.record.detection is Detection.INVALID for item in result.mutations)
+    typer.echo(f"detected {detected} of {len(rows)} ({invalid} invalid)")
+    if result.total > len(rows):
+        typer.echo(f"skipped {result.total - len(rows)} candidates beyond --limit {limit}")
 
 
 @api_key_app.command(

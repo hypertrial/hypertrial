@@ -27,6 +27,7 @@ from .audit.records import (
     FasVersion,
     Finding,
     Gap,
+    Guidance,
     Inventory,
     NativeRun,
     Obligation,
@@ -1067,6 +1068,7 @@ class Bridge:
                 **base,
                 "next": offset + count if offset + count < len(entries) else None,
                 "results": [],
+                "guidance": [],
                 "obligations": [],
                 "findings": [],
                 "rejected": [],
@@ -1078,6 +1080,14 @@ class Bridge:
                 if isinstance(item, ResultRow):
                     value["results"].append(item.model_dump(mode="json"))
                     refs.add(item.obligation)
+                    for name in item.guidance:
+                        try:
+                            record = store.get(name, Guidance)
+                            value["guidance"].append(
+                                {**record.model_dump(mode="json"), "digest": name}
+                            )
+                        except (OSError, ValueError):
+                            value["missing"].append(name)
                 else:
                     try:
                         record = store.get(item, Gap if kind == "gap" else Finding)

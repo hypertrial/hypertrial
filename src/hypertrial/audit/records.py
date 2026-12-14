@@ -128,8 +128,13 @@ class Evidence(StrEnum):
 
 class CheckKind(StrEnum):
     TRACE = "trace"
+    RELATION = "relation"
     Z3 = "z3"
     LEAN = "lean"
+
+
+# The kinds whose runs execute the target's code: a trace, and a relation's two traces.
+BEHAVIORAL_KINDS = frozenset({CheckKind.TRACE, CheckKind.RELATION})
 
 
 class RunOutcome(StrEnum):
@@ -161,6 +166,19 @@ class NativeOutcome(StrEnum):
     PASSED = "passed"
     FAILED = "failed"
     ERROR = "error"  # the command did not run to completion; the output names the reason
+
+
+class MutationOperator(StrEnum):
+    COMPARISON = (
+        "comparison"  # a comparison operator flipped to its neighbour: < to <=, == to !=, and so on
+    )
+    CONSTANT = "constant"  # an integer constant shifted up by one
+
+
+class Detection(StrEnum):
+    DETECTED = "detected"  # at least one check failed on the mutant
+    UNDETECTED = "undetected"  # no check failed on the mutant
+    INVALID = "invalid"  # the mutant does not compile, or no check ran it to a result
 
 
 class Verdict(StrEnum):
@@ -534,6 +552,21 @@ class Call(Record):
 Step = Annotated[Construct | Call, Field(discriminator="op")]
 
 
+def _sequence(steps: list[Step]) -> None:
+    """The rules a sequence of steps keeps, for a trace and for each side of a relation: unique IDs, and every call on an
+    object an earlier construct step built."""
+    _unique((step.id for step in steps), "step ID")
+    _unique((step.expect.observation for step in steps), "observation ID")
+    built: set[str] = set()
+    for step in steps:
+        if isinstance(step, Construct):
+            built.add(step.id)
+        elif step.receiver not in built:
+            raise ValueError(
+                f"call {step.id} has no earlier construct for receiver {step.receiver}"
+            )
+
+
 class TraceBody(Record):
     entry_point: Text
     initial_state: dict[str, JsonValue] = {}
@@ -541,15 +574,67 @@ class TraceBody(Record):
 
     @model_validator(mode="after")
     def _steps(self) -> Self:
-        _unique((step.id for step in self.steps), "step ID")
-        _unique((step.expect.observation for step in self.steps), "observation ID")
-        built: set[str] = set()
-        for step in self.steps:
-            if isinstance(step, Construct):
-                built.add(step.id)
-            elif step.receiver not in built:
+        _sequence(self.steps)
+        return self
+
+
+class Pair(Record):
+    left: Ident  # the ID of a call observation on the left side
+    right: Ident  # the ID of a call observation on the right side
+
+
+def _behaviour(steps: list[Step]) -> list[dict[str, object]]:
+    """An execution's steps as they run: IDs and expectations left out, and a call's receiver as its construct's position."""
+    position = {step.id: index for index, step in enumerate(steps)}
+    return [
+        {
+            **step.model_dump(exclude={"id", "expect"}),
+            **({"receiver": position[step.receiver]} if isinstance(step, Call) else {}),
+        }
+        for step in steps
+    ]
+
+
+class RelationBody(Record):
+    """Two executions of one entry point, each run in fresh state, whose paired call observations must hold the same value.
+    It states a relation when no exact output is derivable from the claim, but two executions must agree."""
+
+    entry_point: Text
+    premise: Text  # why the two executions must agree, in words
+    premise_sources: list[Source] = Field(
+        min_length=1
+    )  # where the premise is stated: a source of the obligation's claims
+    left: list[Step] = Field(min_length=1)
+    right: list[Step] = Field(min_length=1)
+    equal: list[Pair] = Field(min_length=1)
+
+    @property
+    def steps(self) -> list[Step]:
+        """Both executions' steps, the left first."""
+        return [*self.left, *self.right]
+
+    @model_validator(mode="after")
+    def _relation(self) -> Self:
+        if not self.premise.strip():
+            raise ValueError("a relation's premise is blank")
+        _sequence(self.left)
+        _sequence(self.right)
+        if _behaviour(self.left) == _behaviour(self.right):
+            raise ValueError(
+                "a relation compares two different executions, and these are identical"
+            )
+        _unique((step.id for step in self.steps), "step ID across both executions")
+        _unique(
+            (step.expect.observation for step in self.steps),
+            "observation ID across both executions",
+        )
+        _unique(((pair.left, pair.right) for pair in self.equal), "pair")
+        left = {step.expect.observation for step in self.left if isinstance(step, Call)}
+        right = {step.expect.observation for step in self.right if isinstance(step, Call)}
+        for pair in self.equal:
+            if pair.left not in left or pair.right not in right:
                 raise ValueError(
-                    f"call {step.id} has no earlier construct for receiver {step.receiver}"
+                    f"pair {pair.left}/{pair.right} does not name a call observation on each side"
                 )
         return self
 
@@ -575,7 +660,7 @@ class Check(Record):
     id: Ident
     kind: CheckKind
     obligations: list[Ref] = Field(min_length=1)
-    body: TraceBody | ProofBody
+    body: TraceBody | RelationBody | ProofBody
     controls: Controls = Field(default_factory=Controls)
     coverage: str = ""
     qualification: Qualification = Field(default_factory=Qualification)
@@ -583,9 +668,16 @@ class Check(Record):
 
     @model_validator(mode="after")
     def _consistent(self) -> Self:
-        if isinstance(self.body, TraceBody) != (self.kind is CheckKind.TRACE):
+        bodies = {
+            CheckKind.TRACE: TraceBody,
+            CheckKind.RELATION: RelationBody,
+            CheckKind.Z3: ProofBody,
+            CheckKind.LEAN: ProofBody,
+        }
+        if not isinstance(self.body, bodies[self.kind]):
             raise ValueError(
-                "a trace check needs a trace body; z3 and lean checks need a proof body"
+                "a trace check needs a trace body, a relation check a relation body; "
+                "z3 and lean checks need a proof body"
             )
         if self.kind is CheckKind.LEAN and getattr(self.body, "theorem", None) is None:
             raise ValueError("a lean check names the approved theorem it proves")
@@ -619,6 +711,22 @@ class Observed(Record):
     matched: bool
 
 
+def same_outcome(left: Observed, right: Observed) -> bool:
+    """Whether two observations hold the same returned value, by the digest of its full canonical JSON. A raise has no digest,
+    and neither does a value JSON cannot carry, so neither is ever the same."""
+    return left.sha256 is not None and left.sha256 == right.sha256
+
+
+def uncompared(left: Observed, right: Observed) -> bool:
+    """Whether a relation's pair compares no value: an observation that raised, one whose value JSON cannot carry, or two
+    nulls. A relation run with such a pair is an error, never a pass or a failure."""
+    if any(isinstance(item.observed, Raises) or item.sha256 is None for item in (left, right)):
+        return True
+    return all(
+        isinstance(item.observed, Returns) and item.observed.value is None for item in (left, right)
+    )
+
+
 class ProofResult(Record):
     status: ProofStatus
     detail: Text
@@ -643,6 +751,8 @@ class RunRecord(Record):
     unattempted: list[Ident] = []  # step IDs never reached
     outcome: RunOutcome
     limits: list[Text] = []  # what the run could not establish, such as a model-only result
+    # a relation run: the pairs it compared, whose observed values decide its outcome; its observations are both sides'
+    pairs: list[Pair] = []
     proof: ProofResult | None = None  # a proof run's result, in place of observations
     seconds: float = Field(ge=0)  # wall-clock seconds the runner took
     depends: list[Digest]
@@ -665,11 +775,31 @@ class RunRecord(Record):
         attempted = {item.step for item in self.observations}
         if attempted & set(self.unattempted):
             raise ValueError("a step cannot be both observed and unattempted")
+        if self.pairs:
+            return self._relation_outcome()
         all_matched = all(item.matched for item in self.observations)
         if self.outcome is RunOutcome.PASSED and (self.unattempted or not all_matched):
             raise ValueError("a passed run has no unattempted steps and every observation matched")
         if self.outcome is RunOutcome.FAILED and all_matched:
             raise ValueError("a failed run has at least one unmatched observation")
+        return self
+
+    def _relation_outcome(self) -> Self:
+        """A relation run's outcome follows from its pairs: a failed run has a pair that differs, and a passed one ran every
+        step and has every pair the same. A pair that compares no value makes the run an error. An errored run needs no more
+        than its reason."""
+        if self.outcome not in (RunOutcome.PASSED, RunOutcome.FAILED):
+            return self
+        seen = {item.observation: item for item in self.observations}
+        if any(pair.left not in seen or pair.right not in seen for pair in self.pairs):
+            raise ValueError("a relation run's pairs name observations it does not hold")
+        if any(uncompared(seen[pair.left], seen[pair.right]) for pair in self.pairs):
+            raise ValueError("a relation run with a pair that compares no value is an error")
+        differs = any(not same_outcome(seen[pair.left], seen[pair.right]) for pair in self.pairs)
+        if self.outcome is RunOutcome.PASSED and (self.unattempted or differs):
+            raise ValueError("a passed relation run ran every step and has every pair the same")
+        if self.outcome is RunOutcome.FAILED and not differs:
+            raise ValueError("a failed relation run has a pair that differs")
         return self
 
 
@@ -681,6 +811,57 @@ class NativeRun(Record):
     returncode: int | None  # None when the command did not complete
     output: str  # the last characters of its combined output, or the reason it could not run; may be empty
     seconds: float = Field(ge=0)  # wall-clock seconds the runner took
+
+
+class CheckOutcome(Record):
+    check: Digest  # the Check record that ran
+    outcome: RunOutcome
+
+
+class MutationControl(Record):
+    """The unmutated copy's run of the selected checks. A mutation is compared with it only when every check passed."""
+
+    revision: ObjectId  # the audit's pinned commit, which the copy was made from
+    image: Text  # the runner image the checks ran in
+    outcomes: list[CheckOutcome] = Field(min_length=1)
+    depends: list[Digest]  # the checks the outcomes name
+
+    @model_validator(mode="after")
+    def _checks(self) -> Self:
+        if self.depends != [item.check for item in self.outcomes]:
+            raise ValueError("depends must list the checks the outcomes name")
+        return self
+
+    @property
+    def healthy(self) -> bool:
+        return all(item.outcome is RunOutcome.PASSED for item in self.outcomes)
+
+
+class MutationRun(Record):
+    """One seeded alteration of the pinned source, and how the selected checks answered it."""
+
+    operator: MutationOperator
+    path: RelPath
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)  # 1-based, in characters
+    original: Text  # the text the mutation replaced
+    mutated: Text  # the text it put in its place
+    control: Digest  # the MutationControl record the mutation was compared with
+    outcomes: list[CheckOutcome]  # the checks run on the mutant; empty when it did not compile
+    detection: Detection
+    reason: str = ""  # why the mutant is invalid
+    depends: list[Digest]  # the control, then the checks run
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != [self.control, *(item.check for item in self.outcomes)]:
+            raise ValueError("depends must list the control, then the checks run")
+        failed = any(item.outcome is RunOutcome.FAILED for item in self.outcomes)
+        if (self.detection is Detection.DETECTED) != failed:
+            raise ValueError("a mutation is detected exactly when a check failed on it")
+        if self.detection is Detection.INVALID and not self.reason:
+            raise ValueError("an invalid mutation names its reason")
+        return self
 
 
 class Critique(Record):
@@ -770,6 +951,26 @@ class Finding(Record):
         return self
 
 
+class Guidance(Record):
+    """A proposed fix for one supported bug: what to change and why, in plain words. It is a proposal only: no change is
+    applied, and the engine never touches the target. Its witness is the finding's smallest reproduction, else its
+    reproduction."""
+
+    finding: Digest  # the corroborated contradiction the fix is proposed for
+    obligation: Digest  # the Obligation record: the requirement the bug breaks
+    witness: Digest  # the run that shows the mismatch; one of the finding's runs
+    proposal: Text
+    depends: list[Digest]
+
+    @model_validator(mode="after")
+    def _depends(self) -> Self:
+        if self.depends != [self.finding, self.obligation, self.witness]:
+            raise ValueError(
+                "depends must list the finding, obligation and witness digests, in order"
+            )
+        return self
+
+
 class Gap(Record):
     ref: Text  # an obligation ref or a claim ID
     label: GapLabel
@@ -802,6 +1003,8 @@ class ResultRow(Record):
     conflicts: list[
         Digest
     ] = []  # run and native-run digests that disagree with the result; shown, not routed
+    # Guidance records for this row's supported bugs; shown, not applied
+    guidance: list[Digest] = []
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 
@@ -829,9 +1032,10 @@ class Report(Record):
     @property
     def expected_depends(self) -> list[str]:
         """The digests this report rests on, in order: CAS, FAS, findings, rejected findings, gaps, replay runs, conflicts,
-        the native run, then the draft."""
+        guidance, the native run, then the draft."""
         replay = [digest for row in self.results for digest in row.replay]
         conflicts = [digest for row in self.results for digest in row.conflicts]
+        guidance = [digest for row in self.results for digest in row.guidance]
         expected = [
             self.cas,
             self.fas,
@@ -840,6 +1044,7 @@ class Report(Record):
             *self.gaps,
             *replay,
             *conflicts,
+            *guidance,
         ]
         if self.native is not None:
             expected.append(self.native)

@@ -13,19 +13,23 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..canonical import json_bytes
 from .records import (
+    BEHAVIORAL_KINDS,
     Call,
     Check,
     CheckKind,
     Finding,
     FindingState,
     Gap,
+    Guidance,
     NativeRun,
     ProofStatus,
     Proposal,
     Record,
+    RelationBody,
     RunOutcome,
     RunRecord,
     TraceBody,
+    same_outcome,
 )
 
 if TYPE_CHECKING:
@@ -41,8 +45,8 @@ def ref_of(obligation) -> str:
 
 
 def expecting_steps(check: Check, ref: str) -> list[str]:
-    """The IDs of a trace's call steps that expect the obligation ref; empty for a proof. Setup never tests one."""
-    if not isinstance(check.body, TraceBody):
+    """The IDs of a trace's or a relation's call steps that expect the obligation ref; empty for a proof. Setup never tests one."""
+    if not isinstance(check.body, (TraceBody, RelationBody)):
         return []
     return [
         step.id
@@ -59,6 +63,42 @@ def cut_step(run: RunRecord, check: Check) -> str | None:
         return None
     matched = {item.step for item in run.observations if item.matched}
     return next((step.id for step in check.body.steps if step.id not in matched), None)
+
+
+def _paired(run: RunRecord) -> tuple[set[str], set[str]]:
+    """The observation IDs of a relation run's pairs that hold the same value, and those of the pairs that differ. An errored
+    run shows neither."""
+    if run.outcome is RunOutcome.ERROR:
+        return set(), set()
+    seen = {item.observation: item for item in run.observations}
+    same: set[str] = set()
+    differ: set[str] = set()
+    for pair in run.pairs:
+        if pair.left in seen and pair.right in seen:
+            group = same if same_outcome(seen[pair.left], seen[pair.right]) else differ
+            group.update((pair.left, pair.right))
+    return same, differ
+
+
+def agreeing(run: RunRecord, check: Check) -> set[str]:
+    """The observation IDs a run shows agreeing: a trace's matched observations, or a relation's observations in pairs that
+    hold the same value. An errored run shows none."""
+    if run.outcome is RunOutcome.ERROR:
+        return set()
+    if isinstance(check.body, RelationBody):
+        return _paired(run)[0]
+    return {item.observation for item in run.observations if item.matched}
+
+
+def standing(run: RunRecord, check: Check) -> set[str]:
+    """The observation IDs that show a mismatch able to contradict: a trace's cut observation when it did not match, or a
+    relation's observations in pairs that differ. A proof, and an errored run, shows none."""
+    if run.outcome is RunOutcome.ERROR:
+        return set()
+    if isinstance(check.body, RelationBody):
+        return _paired(run)[1]
+    cut = cut_step(run, check)
+    return {item.observation for item in run.observations if item.step == cut and not item.matched}
 
 
 def _from_cut(check: Check, cut: str | None) -> set[str]:
@@ -78,6 +118,8 @@ def passes(run: RunRecord, check: Check, ref: str) -> bool:
     if run.proof is not None:
         return run.proof.status is ProofStatus.VALIDATED
     expected = set(expecting_steps(check, ref))
+    if isinstance(check.body, RelationBody):
+        return run.outcome is RunOutcome.PASSED and bool(expected)
     return bool(expected) and not expected & _from_cut(check, cut_step(run, check))
 
 
@@ -98,15 +140,17 @@ def validated(run: RunRecord) -> bool:
 
 
 def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
-    """The run's cut step, when it is a mismatch of one of the obligation's steps, as (observation ID, observed outcome):
-    what a reproduction must match again, the same observation with the same observed value. Only the cut can contradict:
-    an unattempted cut contradicts nothing, and a later mismatch contradicts nothing."""
-    cut = cut_step(run, check)
+    """The run's standing mismatches of the obligation's steps, as (observation ID, observed outcome, sha256): what a
+    reproduction must match again, the same observation with the same observed value. A trace's only standing mismatch is
+    its cut, so an unattempted cut contradicts nothing, and a later mismatch contradicts nothing. An errored run has none."""
+    if run.outcome is RunOutcome.ERROR:
+        return frozenset()
     steps = set(expecting_steps(check, ref))
+    shown = standing(run, check)
     return frozenset(
         (item.observation, json_bytes(item.observed.model_dump(mode="json")).decode(), item.sha256)
         for item in run.observations
-        if item.step == cut and item.step in steps and not item.matched
+        if item.observation in shown and item.step in steps
     )
 
 
@@ -159,6 +203,15 @@ class Ledger:
         run = self._ctx.get(run_digest, RunRecord)
         return run, self._ctx.get(run.check, Check)
 
+    def is_bug(self, finding: Finding, ref: str) -> bool:
+        """Whether the report classes a corroborated contradiction as a bug: one of its runs is a trace or relation with a
+        standing mismatch of the obligation. A refuted proof alone is a model result."""
+        for run_digest in finding.runs:
+            run, check = self.checked_run(run_digest)
+            if check.kind in BEHAVIORAL_KINDS and unmatched(run, check, ref):
+                return True
+        return False
+
     def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
         """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each
         of them again before it proposes new checks. The rerun's record can differ from the errored run, so the test is
@@ -178,6 +231,10 @@ class Ledger:
                 if finding.obligation == ref:
                     seen[name] = finding
         return list(seen.items())
+
+    def guidance(self, finding: str) -> list[tuple[str, Guidance]]:
+        """The Guidance records proposed for a finding."""
+        return self._all(finding, Guidance)
 
     def native(self) -> tuple[str, NativeRun] | None:
         """The target's own test run of this audit, found by its journal event; None until it has run."""

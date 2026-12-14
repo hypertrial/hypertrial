@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from ..canonical import decode_json
 from .ledger import Ledger, cut_step, passes, ref_of, unmatched, validated
 from .records import (
+    BEHAVIORAL_KINDS,
     Call,
     CasVersion,
     Check,
@@ -129,6 +130,16 @@ def _noted(
     return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
+def _guidance(ledger: Ledger, ref: str, bugs: list[tuple[str, Finding]]) -> list[str]:
+    """The Guidance records proposed for a row's supported bugs, in finding order. Only a finding the report classes as a bug."""
+    return [
+        digest
+        for name, finding in bugs
+        if ledger.is_bug(finding, ref)
+        for digest, _ in ledger.guidance(name)
+    ]
+
+
 def _plus(total: Cost, cost: Cost, share: float = 1.0) -> Cost:
     return Cost(
         dollars=total.dollars + share * cost.dollars,
@@ -202,8 +213,8 @@ def _costs(ctx: "Context", refs: set[str]) -> tuple[dict[str, Cost], Cost]:
 def build_draft(ctx: "Context") -> Report:
     """Store the draft report for the head's FAS and make it the head's report. Every obligation must be settled.
 
-    A result is a corroborated contradiction (a bug) or corroborated support, and only a trace contradiction is a bug. A
-    refuted proof is a model result. Support on an obligation whose evidence is proof needs a validated proof, and it is
+    A result is a corroborated contradiction (a bug) or corroborated support, and only a trace or relation contradiction is a
+    bug. A refuted proof is a model result. Support on an obligation whose evidence is proof needs a validated proof, and it is
     established only when a passing trace exercises the operation the proof's model stands for.
     """
     head = ctx.head()
@@ -262,7 +273,7 @@ def build_draft(ctx: "Context") -> Report:
                 f"{ref} has no result yet: the report is drafted once every obligation is settled"
             )
         replay = list(dict.fromkeys(run for _, finding in chosen for run in finding.runs))
-        proofs = [run for run in replay if runs[run][1].kind is not CheckKind.TRACE]
+        proofs = [run for run in replay if runs[run][1].kind not in BEHAVIORAL_KINDS]
         proven = any(validated(runs[run][0]) for run in proofs)
         if not chosen or (obligation.evidence is Evidence.PROOF and not proven and not bugs):
             reasons = [ctx.get(name, Gap).reason for name in obligation_gaps] or [
@@ -292,12 +303,8 @@ def build_draft(ctx: "Context") -> Report:
             continue
         unexercised = False  # a proof names its model's operation and no trace exercises it
         if bugs:
-            # A bug is a trace whose observation did not match and was reproduced; a refuted proof alone is a model result.
-            trace_bug = any(
-                runs[run][1].kind is CheckKind.TRACE and bool(unmatched(*runs[run], ref))
-                for _, finding in bugs
-                for run in finding.runs
-            )
+            # A bug is a trace or relation whose observations did not match and was reproduced; a refuted proof alone is a model result.
+            trace_bug = any(ledger.is_bug(finding, ref) for _, finding in bugs)
             kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
         else:
             ties, loose = _tying(runs, ref, replay, stale)
@@ -349,6 +356,7 @@ def build_draft(ctx: "Context") -> Report:
                     formal_coverage=_coverage(runs, replay, trace=False),
                     concrete_coverage=_coverage(runs, replay, trace=True),
                     conflicts=_conflicts(runs, ref, kind, replay, stale, native),
+                    guidance=_guidance(ledger, ref, bugs) if fresh else [],
                     limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,
@@ -401,6 +409,7 @@ def build_draft(ctx: "Context") -> Report:
             f"{tally}"
         )
     conflicts_all = [digest for row in rows for digest in row.conflicts]
+    guidance_all = [digest for row in rows for digest in row.guidance]
     native_digests: list[str] = [] if native is None else [native[0]]
     depends = list(
         dict.fromkeys(
@@ -412,6 +421,7 @@ def build_draft(ctx: "Context") -> Report:
                 *gaps,
                 *replay_all,
                 *conflicts_all,
+                *guidance_all,
                 *native_digests,
             ]
         )
@@ -492,8 +502,9 @@ def _links(check: Check) -> list[ModelLink]:
 
 
 def _coverage(runs: dict[str, tuple[RunRecord, Check]], replay: list[str], *, trace: bool) -> str:
-    """The coverage of the replayed trace checks (trace) or proof checks, sorted and joined; none when there is no such check."""
-    checks = [runs[run][1] for run in replay if (runs[run][1].kind is CheckKind.TRACE) is trace]
+    """The coverage of the replayed behavioural checks, traces and relations (trace), or proof checks, sorted and joined;
+    none when there is no such check."""
+    checks = [runs[run][1] for run in replay if (runs[run][1].kind in BEHAVIORAL_KINDS) is trace]
     if not checks:
         return "none"
     return "; ".join(sorted({check.coverage for check in checks if check.coverage})) or "not stated"

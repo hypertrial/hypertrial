@@ -2,6 +2,7 @@ import type { NativeEvidence, ReportEvidence, ReportPage } from '@hypertrial/con
 
 export type Obligation = ReportPage['obligations'][number];
 export type Result = ReportPage['results'][number];
+export type Guidance = ReportPage['guidance'][number];
 export type { ReportPage } from '@hypertrial/contracts';
 export const refOf = (o: Obligation) => `${o.id}@${o.version}`;
 export const uniqueObligations = (items: Obligation[]) => [...new Map(items.map((item) => [refOf(item), item])).values()];
@@ -106,7 +107,7 @@ export function changedInputs(left: ReportEvidence[], right: ReportEvidence[]): 
       'expected observations',
       (e) => (e.check.kind === 'trace' ? e.check.body.steps.map((step) => step.expect.outcome) : null),
     ],
-    ['proof body', (e) => (e.check.kind !== 'trace' ? e.check.body : null)],
+    ['check body', (e) => (e.check.kind === 'trace' ? null : e.check.body)],
     ['execution environment', (e) => [e.run.image, e.run.tool]],
   ];
   for (const [label, read] of fields) {

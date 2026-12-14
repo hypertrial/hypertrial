@@ -228,31 +228,40 @@ export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).stri
 
 const stringList = z.array(z.string());
 const costSchema = z.object({ dollars: z.number().nonnegative(), model_calls: z.number().nonnegative(), checker_runs: z.number().nonnegative(), seconds: z.number().nonnegative() }).strict();
-const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: stringList, applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema), conflicts: z.array(sha256Schema), cost: costSchema }).passthrough();
+const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: stringList, applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema), conflicts: z.array(sha256Schema), guidance: z.array(sha256Schema), cost: costSchema }).passthrough();
 const obligationRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), version: z.number().int().positive(), statement: z.string(), assumptions: stringList, evidence: z.enum(['behavioral', 'proof']), claim_ids: stringList, cornerstone: z.boolean() }).passthrough();
 const findingRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), obligation: z.string(), verdict: z.enum(['supports', 'contradicts', 'open']), state: z.enum(['candidate', 'corroborated', 'rejected']), statement: z.string(), runs: z.array(sha256Schema), reproduction: sha256Schema.nullable(), reduced: sha256Schema.nullable() }).passthrough();
+const guidanceRecordSchema = z.object({ digest: sha256Schema, finding: sha256Schema, obligation: sha256Schema, witness: sha256Schema, proposal: z.string().min(1) }).passthrough();
 const critiqueRecordSchema = z.object({ agent: z.string().min(1), verdict: z.enum(['reproduced', 'witness_confirmed', 'confirmed', 'rejected']), notes: z.string(), blind: z.boolean(), assessed: z.enum(['supports', 'contradicts', 'open']).nullable() }).passthrough();
 const rejectedFindingSchema = findingRecordSchema.extend({ critiques: z.array(critiqueRecordSchema) });
 const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string() }).passthrough();
-const reportPageSchema = z.object({ digest: sha256Schema, revision: commitIdSchema, scope: scopeWireSchema, cas: sha256Schema, fas: sha256Schema, summary: z.string(), state: z.enum(['draft', 'published']), total: z.number().int().nonnegative(), offset: z.number().int().nonnegative(), next: z.number().int().nonnegative().nullable(), results: z.array(resultRecordSchema), obligations: z.array(obligationRecordSchema), findings: z.array(findingRecordSchema), rejected: z.array(rejectedFindingSchema), gaps: z.array(gapRecordSchema), missing: z.array(z.string()), native: sha256Schema.nullable(), unattributed: costSchema }).strict();
+const reportPageSchema = z.object({ digest: sha256Schema, revision: commitIdSchema, scope: scopeWireSchema, cas: sha256Schema, fas: sha256Schema, summary: z.string(), state: z.enum(['draft', 'published']), total: z.number().int().nonnegative(), offset: z.number().int().nonnegative(), next: z.number().int().nonnegative().nullable(), results: z.array(resultRecordSchema), guidance: z.array(guidanceRecordSchema), obligations: z.array(obligationRecordSchema), findings: z.array(findingRecordSchema), rejected: z.array(rejectedFindingSchema), gaps: z.array(gapRecordSchema), missing: z.array(z.string()), native: sha256Schema.nullable(), unattributed: costSchema }).strict();
 const outcomeSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('returns'), value: z.unknown() }).passthrough(), z.object({ kind: z.literal('raises'), exception: z.string() }).passthrough()]);
 const traceStep = z.object({
   id: z.string(), args: z.array(z.unknown()),
   expect: z.object({ observation: z.string(), obligations: stringList, outcome: outcomeSchema }),
 }).passthrough();
+const executionStep = z.discriminatedUnion('op', [
+  traceStep.extend({ op: z.literal('construct'), target: z.string() }),
+  traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),
+]);
 const traceBody = z.object({
   entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()),
-  steps: z.array(z.discriminatedUnion('op', [
-    traceStep.extend({ op: z.literal('construct'), target: z.string() }),
-    traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),
-  ])).min(1),
+  steps: z.array(executionStep).min(1),
+}).passthrough();
+const pairSchema = z.object({ left: z.string(), right: z.string() }).passthrough();
+// A relation's two executions are traces of one entry point; its pairs name a call observation on each side.
+const relationBody = z.object({
+  entry_point: z.string(), premise: z.string(),
+  premise_sources: z.array(z.object({ path: z.string(), lines: z.tuple([z.number(), z.number()]).nullable().optional() }).passthrough()),
+  left: z.array(executionStep).min(1), right: z.array(executionStep).min(1), equal: z.array(pairSchema).min(1),
 }).passthrough();
 const observationSchema = z.object({ step: z.string(), observation: z.string(), observed: outcomeSchema, matched: z.boolean() }).passthrough();
 const proofStatusSchema = z.enum(['validated', 'refuted', 'unknown', 'rejected', 'incomplete']);
 const runSchema = z.object({
   check: sha256Schema, outcome: z.enum(['passed', 'failed', 'error', 'stopped']),
   observations: z.array(observationSchema),
-  unattempted: stringList, limits: stringList.optional(),
+  unattempted: stringList, limits: stringList.optional(), pairs: z.array(pairSchema).optional(),
   // A proof run records the checker that decided it; a trace run records null.
   tool: z.object({ checker: z.record(z.string(), z.unknown()).nullable().optional() }).passthrough(),
   proof: z.object({
@@ -264,6 +273,7 @@ const modelLinkSchema = z.object({ path: z.string(), lines: z.tuple([z.number(),
 const proofBodySchema = z.object({ stated_property: z.string(), theorem: z.string().nullable().optional(), assumptions: stringList, model_of: z.array(modelLinkSchema) }).passthrough();
 const checkSchema = z.discriminatedUnion('kind', [
   z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.literal('relation'), body: relationBody }).passthrough(),
   z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: proofBodySchema }).passthrough(),
 ]);
 const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();

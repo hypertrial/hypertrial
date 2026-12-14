@@ -30,6 +30,7 @@ const result = (id: string, fresh: boolean, kind: Result['result'] = 'establishe
   fresh,
   replay: [],
   conflicts: [],
+  guidance: [],
   cost: { dollars: 0, model_calls: 0, checker_runs: 0, seconds: 0 },
 });
 describe('report comparison pairing', () => {

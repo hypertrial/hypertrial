@@ -11,7 +11,17 @@ from pathlib import Path
 
 from ..canonical import json_bytes
 from ..state import write_record
-from .records import Check, Finding, Gap, Report, RunRecord, TraceBody
+from .records import (
+    Check,
+    Finding,
+    Gap,
+    Guidance,
+    Observed,
+    Report,
+    RunRecord,
+    TraceBody,
+    same_outcome,
+)
 from .store import Store
 
 REPORTS = "reports"
@@ -43,6 +53,25 @@ def _text(value: object) -> str:
 
 def _json(value: object) -> str:
     return html.escape(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def _pairs(run: dict) -> str:
+    """A relation run's pairs: the value each side observed, and whether the two are the same. A pair with a side not reached
+    compares nothing."""
+    seen = {item["observation"]: item for item in run.get("observations", [])}
+    rows = []
+    for pair in run.get("pairs", []):
+        left, right = seen.get(pair["left"]), seen.get(pair["right"])
+        if left and right:
+            same = same_outcome(Observed.model_validate(left), Observed.model_validate(right))
+            shown = f"<code>{_json(left['observed'])}</code> and <code>{_json(right['observed'])}</code>"
+            verdict = "same" if same else "differs"
+        else:
+            shown, verdict = "one side was not reached", "not compared"
+        rows.append(
+            f"<li><code>{_text(pair['left'])}</code> and <code>{_text(pair['right'])}</code>: {shown}, {verdict}</li>"
+        )
+    return f"<h4>Compared pairs</h4><ul>{''.join(rows)}</ul>" if rows else ""
 
 
 def _trace_steps(store: Store, run_name: str) -> int:
@@ -109,7 +138,7 @@ def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -
         f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
         f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
         f"Check: <code>{_text(check_digest or 'unavailable')}</code></p>"
-        f"{mismatches}{unreached}"
+        f"{mismatches}{_pairs(run)}{unreached}"
         f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre>"
         f"<h4>Complete check and trace or proof</h4>{check_record}</details>"
     )
@@ -196,6 +225,9 @@ def page(store: Store, report: Report, digest: str) -> str:
                     [*row.replay, *(name for _, item in linked_findings for name in item.runs)]
                 )
             )
+            fixes = {
+                item.finding: item for item in (store.get(name, Guidance) for name in row.guidance)
+            }
             descriptions = "".join(
                 f"<li><strong>{_text(item.verdict)} · {_text(item.state)}</strong>: "
                 f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span>'
@@ -203,6 +235,12 @@ def page(store: Store, report: Report, digest: str) -> str:
                     f" Smallest reproduction {_text(item.reduced)}: "
                     f"{_trace_steps(store, item.reduced)} of {_trace_steps(store, item.reproduction)} steps."
                     if item.reduced and item.reproduction
+                    else ""
+                )
+                + (
+                    f"<p><strong>Proposed fix (not applied)</strong> · requirement {_text(row.obligation)} · "
+                    f"witness run <code>{_text(fixes[name].witness)}</code></p><p>{_text(fixes[name].proposal)}</p>"
+                    if name in fixes
                     else ""
                 )
                 + "</li>"
