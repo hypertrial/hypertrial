@@ -581,3 +581,144 @@ def test_a_settled_obligation_is_kept_by_every_refinement_round_of_the_same_cas(
     statements = [store.get(digest, Obligation).statement for digest in fas.obligations]
     assert OBLIGATION_1["statement"] in statements
     assert changed["obligations"][0]["statement"] not in statements
+
+
+def settled_o1_refinement(store, monkeypatch, qualify, refine=FAS_REFINED):
+    """Derive the FAS, then refine it, with o1 at version 1 settled by a corroborated finding. The ledger's corroboration
+    is stubbed, as in the lock test above: a real finding needs a whole check chain."""
+    monkeypatch.setattr(scl.Ledger, "corroborated", lambda self, digest, ref: ref == "o1@1")
+    backend = FakeBackend({"fas.derive": FAS, "fas.refine": refine, "fas.qualify": qualify})
+    return backend, run(store, backend)
+
+
+def test_a_blocking_objection_that_names_only_a_locked_obligation_qualifies_the_fas(
+    repo_with_doc, tmp_path, monkeypatch
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved_cas = approved(store)
+
+    backend, audit = settled_o1_refinement(
+        store,
+        monkeypatch,
+        [
+            {
+                "verdict": "refine",
+                "notes": "o2 must say the item comes back unchanged",
+                "obligationIds": ["o2"],
+            },
+            {"verdict": "refine", "notes": "o1 must say more", "obligationIds": ["o1"]},
+        ],
+    )
+
+    assert tasks(backend) == ["fas.derive", "fas.qualify", "fas.refine", "fas.qualify"]
+    assert audit.resume_from is AuditStatus.VERIFYING
+    head = store.head()
+    assert head.fas is not None
+    fas = store.get(head.fas, FasVersion)
+    assert fas.cas == approved_cas and fas.qualification.status is QualStatus.QUALIFIED
+    # kept on the record as a note, not a block
+    assert fas.qualification.notes == "o1 must say more"
+    versions = {id_: item.version for id_, item in obligations_of(store, head.fas).items()}
+    assert versions == {"o1": 1, "o2": 2}  # the locked o1 is unchanged
+    assert "handoff" in kinds(store)
+
+
+def test_a_blocking_objection_that_names_an_unlocked_obligation_still_blocks(
+    repo_with_doc, tmp_path, monkeypatch
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+
+    backend, audit = settled_o1_refinement(
+        store,
+        monkeypatch,
+        [
+            {
+                "verdict": "refine",
+                "notes": "o2 must say the item comes back unchanged",
+                "obligationIds": ["o2"],
+            },
+            {"verdict": "refine", "notes": "o1 and o2 must change", "obligationIds": ["o1", "o2"]},
+            QUALIFIED,
+        ],
+        refine=[FAS_REFINED, FAS_REFINED],
+    )
+
+    assert tasks(backend) == [
+        "fas.derive",
+        "fas.qualify",
+        "fas.refine",
+        "fas.qualify",
+        "fas.refine",
+        "fas.qualify",
+    ]  # the mixed objection blocked, so a further round ran
+    assert audit.resume_from is AuditStatus.VERIFYING
+
+
+def test_the_derive_and_qualify_requests_list_the_locked_refs(repo_with_doc, tmp_path, monkeypatch):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+
+    backend, _ = settled_o1_refinement(
+        store,
+        monkeypatch,
+        [
+            {"verdict": "refine", "notes": "o2 must say more", "obligationIds": ["o2"]},
+            QUALIFIED,
+        ],
+    )
+
+    derive = next(call for call in backend.calls if call.task == "fas.derive")
+    refine = next(call for call in backend.calls if call.task == "fas.refine")
+    first_qualify, second_qualify = [call for call in backend.calls if call.task == "fas.qualify"]
+    assert material(derive.prompt)["artifact"]["locked"] == []  # no FAS yet, so nothing is locked
+    assert material(refine.prompt)["artifact"]["locked"] == ["o1@1"]
+    assert material(first_qualify.prompt)["artifact"]["locked"] == []
+    assert material(second_qualify.prompt)["artifact"]["locked"] == ["o1@1"]
+    for call in (refine, second_qualify):
+        assert "settled by corroborated findings" in call.prompt  # the rule is stated to both roles
+
+
+def test_a_refusal_carries_the_discriminators_last_objection_into_the_next_refinement(
+    repo_with_doc, tmp_path, monkeypatch
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+    reversed_o1 = {
+        "obligations": [
+            {**OBLIGATION_1, "statement": "Queue entries are returned in reverse."},
+            OBLIGATION_2,
+        ]
+    }  # changes the locked o1, so the engine refuses it
+
+    backend, audit = settled_o1_refinement(
+        store,
+        monkeypatch,
+        [
+            {
+                "verdict": "refine",
+                "notes": "o2 must say the item comes back unchanged",
+                "obligationIds": ["o2"],
+            },
+            QUALIFIED,
+        ],
+        refine=[reversed_o1, FAS_REFINED],
+    )
+
+    assert tasks(backend) == [
+        "fas.derive",
+        "fas.qualify",
+        "fas.refine",
+        "fas.refine",
+        "fas.qualify",
+    ]
+    second_refine = [call for call in backend.calls if call.task == "fas.refine"][1]
+    notes = material(second_refine.prompt)["notes"]
+    assert "corroborated finding" in notes  # the engine's refusal
+    # the Discriminator's last objection, which the refusal must not drop
+    assert "o2 must say the item comes back unchanged" in notes
+    assert audit.resume_from is AuditStatus.VERIFYING

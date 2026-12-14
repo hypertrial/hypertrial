@@ -279,6 +279,10 @@ FAS_QUALIFY_SCHEMA = _object(
     {
         "verdict": _choice("qualified", "refine", "cas_deficiency"),
         "notes": STRING,
+        "obligationIds": {
+            **STRINGS,
+            "description": "for refine: the IDs of the obligations the blocking defects concern",
+        },
         "deficiencies": {
             **_array(_object({"claimIds": STRINGS, "reason": STRING})),
             "description": "for cas_deficiency: the approved claim IDs concerned, each with the reason",
@@ -376,6 +380,7 @@ class DeficiencyOut(Wire):
 class FasQualifyOut(Wire):
     verdict: Literal["qualified", "refine", "cas_deficiency"]
     notes: str = ""
+    obligation_ids: list[str] = []
     deficiencies: list[DeficiencyOut] = []
 
 
@@ -1027,6 +1032,7 @@ def _store_fas(
     version: int,
     versions: dict[str, int],
     qualification: Qualification,
+    objection: str = "",
 ) -> str:
     digests = [ctx.put(obligation) for obligation in obligations]
     return ctx.put(
@@ -1037,6 +1043,7 @@ def _store_fas(
             merges=merges,
             versions=versions,
             qualification=qualification,
+            objection=objection,
             depends=[cas, *digests],
         )
     )
@@ -1070,10 +1077,28 @@ def derive_fas(ctx: Context) -> Status | Hold:
     ctx.use_round()
     cited = _cited(ctx, content.claims)
     previous = [ctx.get(d, Obligation) for d in fas.obligations] if fas is not None else []
+    ledger = Ledger(ctx)
+    settled = (
+        frozenset(
+            obligation.id
+            for digest, obligation in zip(fas.obligations, previous, strict=True)
+            if ledger.corroborated(digest, ref_of(obligation))
+        )
+        if fas is not None
+        else frozenset()
+    )
+    same_cas = fas is not None and fas.cas == head.approved_cas
+    # A refinement of the same CAS carries its settled obligations unchanged, so they are locked for this round.
+    locked = (
+        [ref_of(obligation) for obligation in previous if obligation.id in settled]
+        if same_cas
+        else []
+    )
     artifact = {
         "claims": claims_wire(content),
         "assumptions": _assumption_texts(content),
         "previous": [_obligation_wire(obligation) for obligation in previous],
+        "locked": locked,
     }
     refining = (
         fas is not None
@@ -1089,17 +1114,6 @@ def derive_fas(ctx: Context) -> Status | Hold:
         notes=fas.qualification.notes if refining and fas is not None else None,
         parse=FasOut.model_validate,
     )
-    ledger = Ledger(ctx)
-    settled = (
-        frozenset(
-            obligation.id
-            for digest, obligation in zip(fas.obligations, previous, strict=True)
-            if ledger.corroborated(digest, ref_of(obligation))
-        )
-        if fas is not None
-        else frozenset()
-    )
-    same_cas = fas is not None and fas.cas == head.approved_cas
     records, merges, reasons, problems = _obligations(
         answer, content, digests, previous, fas, settled if same_cas else frozenset()
     )
@@ -1118,6 +1132,8 @@ def derive_fas(ctx: Context) -> Status | Hold:
                 ctx.mark_stale(digest)
     version = 1 if fas is None else fas.version + 1
     versions = _versions(fas, records)
+    # The Discriminator's last objection rides with each refusal, so the next refinement sees both.
+    objection = fas.objection if fas is not None else ""
     if problems:
         digest = _store_fas(
             ctx,
@@ -1126,7 +1142,8 @@ def derive_fas(ctx: Context) -> Status | Hold:
             merges,
             version=version,
             versions=versions,
-            qualification=Qualification(notes="\n".join(problems)),
+            qualification=Qualification(notes="\n".join([*problems, objection]).strip()),
+            objection=objection,
         )
         ctx.set_fas(digest)
         return Status.DERIVING_FAS
@@ -1140,6 +1157,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
             "obligations": [_obligation_wire(obligation) for obligation in records],
             "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
             "assumptions": _assumption_texts(content),
+            "locked": locked,
         },
         schema=FAS_QUALIFY_SCHEMA,
         sources=_cited(ctx, cited_claims),
@@ -1152,7 +1170,11 @@ def derive_fas(ctx: Context) -> Status | Hold:
     )
     if qualified.verdict == "cas_deficiency" and deficient:
         return _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
-    if qualified.verdict != "qualified":
+    # Objections that name only locked obligations are out of scope this round: the FAS qualifies, and they stay as notes.
+    blocking = {_id_of(oid) for oid in qualified.obligation_ids}
+    if qualified.verdict != "qualified" and not (
+        blocking and blocking <= {_id_of(ref) for ref in locked}
+    ):
         notes = qualified.notes.strip() or FAS_FALLBACK
         if qualified.verdict == "cas_deficiency":
             notes += " A cas_deficiency must name the approved claims it concerns, so it was treated as a refinement."
@@ -1164,6 +1186,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
             version=version,
             versions=versions,
             qualification=Qualification(notes=notes),
+            objection=notes,
         )
         ctx.set_fas(digest)
         return Status.DERIVING_FAS
