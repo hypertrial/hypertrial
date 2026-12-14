@@ -276,7 +276,19 @@ const checkSchema = z.discriminatedUnion('kind', [
   z.object({ id: z.string(), kind: z.literal('relation'), body: relationBody }).passthrough(),
   z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: proofBodySchema }).passthrough(),
 ]);
-const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();
+// A step difference carries the observations; a proof difference, with no step, carries the two statuses; an environment
+// difference names its field (image, or tool.<name>) and carries the two values.
+const replayValueSchema = z.union([observationSchema, z.string(), z.record(z.string(), z.unknown()), z.null()]);
+const replayDifferenceSchema = z.object({
+  step: z.string().nullable(), observation: z.string().nullable(), field: z.string().nullable(),
+  recorded: replayValueSchema, replayed: replayValueSchema,
+}).strict();
+// A stored replay of a run: its fresh run, or the reason it could not run. The first difference is differences[0].
+const replaySchema = z.object({
+  digest: sha256Schema, run: sha256Schema, replayed: runSchema.nullable(), unavailable: z.string().nullable(),
+  differences: z.array(replayDifferenceSchema), depends: z.array(sha256Schema),
+}).passthrough();
+const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema, replays: z.array(replaySchema) }).strict();
 // A native run is the target's own test run. It is not a trace or proof run, so it has no check and no replay.
 const nativeEvidenceSchema = z.object({
   native: z.object({
@@ -285,14 +297,9 @@ const nativeEvidenceSchema = z.object({
   }).passthrough(),
 }).strict();
 const reportEvidenceSchema = z.union([runEvidenceSchema, nativeEvidenceSchema]);
-// A step difference carries the observations; a proof difference, with no step, carries the two statuses.
-const replayDifferenceSchema = z.object({
-  step: z.string().nullable(), observation: z.string().nullable(),
-  recorded: z.union([observationSchema, proofStatusSchema, z.null()]), replayed: z.union([observationSchema, proofStatusSchema, z.null()]),
-}).strict();
 const reportReplaySchema = z.object({
   recorded: runSchema, check: checkSchema, replayed: runSchema.nullable(),
-  differences: z.array(replayDifferenceSchema), missing: z.string().nullable(),
+  differences: z.array(replayDifferenceSchema), missing: z.string().nullable(), replay: sha256Schema,
 }).strict();
 const sourceExcerptSchema = z.object({ revision: commitIdSchema, path: z.string().min(1), first: z.number().int().positive(), last: z.number().int().positive(), total: z.number().int().nonnegative(), text: z.string() }).strict();
 const casHistorySchema = z.object({ versions: z.array(z.object({ digest: sha256Schema, version: z.number().int().positive(), status: z.string() }).strict()), partial: z.boolean() }).strict();

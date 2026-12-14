@@ -84,6 +84,7 @@ describe('evidence fields', () => {
         },
       },
       run: { check: 'hash', tool: { checker: null }, outcome: 'stopped', observations: [], unattempted: ['s'], proof: null },
+      replays: [],
     } satisfies ReportEvidence;
     const fields = evidenceFields(evidence);
     expect(fields.steps[0]).toMatchObject({ op: 'call', receiver: 'c', method: 'f', args: [1] });
@@ -109,6 +110,7 @@ describe('evidence fields', () => {
         unattempted: [],
         proof: { status: 'refuted', detail: 'Refuted', counterexample: 'x = 0' },
       },
+      replays: [],
     } satisfies ReportEvidence;
     expect(evidenceFields(evidence)).toMatchObject({
       body: { stated_property: 'x > 0', model_of: [{ path: 'x.py', operation: 'add' }] },
@@ -148,6 +150,7 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
         },
       },
       run: { check: 'hash', tool: { checker: null }, outcome: 'passed', observations: [], unattempted: [], proof: null },
+      replays: [],
     }) satisfies ReportEvidence;
   expect(changedInputs([trace(1)], [trace(2)])).toEqual(['operations or arguments']);
   expect(changedInputs([trace(1)], [trace(1, { size: 2 })])).toEqual(['initial state']);

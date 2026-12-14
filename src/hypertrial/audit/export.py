@@ -26,6 +26,7 @@ from .records import (
     NativeRun,
     Obligation,
     Observed,
+    Replay,
     Report,
     RunRecord,
     TraceBody,
@@ -49,6 +50,7 @@ KINDS = (
     Finding,
     Guidance,
     Gap,
+    Replay,
     Report,
 )
 KINDS_BY_NAME = {kind.__name__: kind for kind in KINDS}
@@ -59,7 +61,8 @@ def html_path(state: Path, audit_id: str) -> Path:
 
 
 def linked_records(store: Store, report: Report) -> dict[str, dict]:
-    """Every record the report depends on, transitively, as the JSON it is stored as."""
+    """Every record the report depends on, transitively, as the JSON it is stored as, and the replays of those runs. A replay
+    is not a dependency of the report, so it is found through its run."""
     found: dict[str, dict] = {}
     pending = list(report.depends)
     while pending:
@@ -69,6 +72,9 @@ def linked_records(store: Store, report: Report) -> dict[str, dict]:
         data = store.read_json(name)
         found[name] = data
         pending.extend(data.get("depends", []))
+    for name, replay in store.replays():
+        if replay.run in found and name not in found:
+            found[name] = store.read_json(name)
     return found
 
 
@@ -97,6 +103,23 @@ def _pairs(run: dict) -> str:
             f"<li><code>{_text(pair['left'])}</code> and <code>{_text(pair['right'])}</code>: {shown}, {verdict}</li>"
         )
     return f"<h4>Compared pairs</h4><ul>{''.join(rows)}</ul>" if rows else ""
+
+
+def _replays(store: Store, run: str) -> str:
+    """The replays of a run, newest last: each one's outcome, and its first difference when it differs."""
+    rows = []
+    for name, replay in store.replays():
+        if replay.run != run:
+            continue
+        if replay.unavailable is not None:
+            outcome = f"could not run: {_text(replay.unavailable)}"
+        elif replay.differences:
+            first = replay.differences[0].model_dump(mode="json")
+            outcome = f"differs; first difference <code>{_json(first)}</code>"
+        else:
+            outcome = "matched the recorded run"
+        rows.append(f'<li>Replay <span class="digest">{_text(name)}</span>: {outcome}</li>')
+    return f"<h4>Replays</h4><ul>{''.join(rows)}</ul>" if rows else ""
 
 
 def _trace_steps(store: Store, run_name: str) -> int:
@@ -163,7 +186,7 @@ def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -
         f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
         f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
         f"Check: <code>{_text(check_digest or 'unavailable')}</code></p>"
-        f"{mismatches}{_pairs(run)}{unreached}"
+        f"{mismatches}{_pairs(run)}{_replays(store, name)}{unreached}"
         f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre>"
         f"<h4>Complete check and trace or proof</h4>{check_record}</details>"
     )

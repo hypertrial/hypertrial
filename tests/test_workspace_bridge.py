@@ -156,6 +156,7 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
     assert bridge.call("report.evidence", {**params, "digest": linked_digest}) == {
         "run": run,
         "check": check,
+        "replays": [],
     }
 
 
@@ -243,6 +244,7 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
     assert bridge.call("report.evidence", {**params, "run": conflict}) == {
         "run": run,
         "check": {**example["check"], "depends": [obligation]},
+        "replays": [],
     }
     assert bridge.call("report.evidence", {**params, "run": native_digest}) == {
         "native": native.model_dump(mode="json")
@@ -370,6 +372,9 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
         def get(self, name, kind):
             return Gap(ref="o1@1", label="inconclusive", reason="<gap>", depends=[])
 
+        def replays(self):
+            return []
+
         def read_json(self, name):
             steps = [
                 {"id": "other", "expect": {"obligations": ["o2@1"]}},
@@ -423,11 +428,23 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
 
 class ReplayRunner:
     """The trusted runner's seam: a trace's one step returns `value`, or the replay stops before it. `built` says whether
-    the recorded image is still built; `unreachable` is why the runner is down; `delay` slows each trace run."""
+    the recorded image is still built; `unreachable` is why the runner is down; `delay` slows each trace run. `image` and
+    `package_digest` are the environment a run reports when they differ from the recorded one's."""
 
-    def __init__(self, value=None, *, stopped=False, built=True, unreachable=None, delay=0):
+    def __init__(
+        self,
+        value=None,
+        *,
+        stopped=False,
+        built=True,
+        unreachable=None,
+        delay=0,
+        image=None,
+        package_digest="9" * 64,  # the recorded example's identity
+    ):
         self.value, self.stopped, self.built = value, stopped, built
         self.unreachable, self.delay = unreachable, delay
+        self.image, self.package_digest = image, package_digest
         self.runs, self.prepared, self.timeouts = 0, 0, []
 
     def prepare_image(self, repo, revision):
@@ -443,10 +460,10 @@ class ReplayRunner:
         self.runs += 1
         self.timeouts.append(timeout)
         time.sleep(self.delay)
-        tool = {"package_version": "1.0.0", "package_digest": "a" * 64}
+        tool = {"package_version": "1.0.0", "package_digest": self.package_digest}
         base = {
             "revision": revision,
-            "image": image,
+            "image": self.image or image,
             "entry_point": check.body.entry_point,
             "limits": [],
             "tool": tool,
@@ -522,10 +539,6 @@ def linked_run(state, root, revision, *, linked=True):
     )
     bridge.runner = ReplayRunner()
     return bridge, audit_id, store.put(report), run_digest
-
-
-def _state_files(state):
-    return {path: path.read_bytes() for path in sorted(state.rglob("*")) if path.is_file()}
 
 
 def test_replay_of_an_unchanged_trace_matches_the_recorded_run(repo, state):
@@ -649,20 +662,93 @@ def test_a_changed_proof_status_is_one_difference_row_without_a_step():
 
     rows = _differences(proof(ProofStatus.VALIDATED), proof(ProofStatus.REFUTED))
     assert rows == [
-        {"step": None, "observation": None, "recorded": "validated", "replayed": "refuted"}
+        {
+            "step": None,
+            "observation": None,
+            "field": None,
+            "recorded": "validated",
+            "replayed": "refuted",
+        }
     ]
     assert _differences(proof(ProofStatus.VALIDATED), proof(ProofStatus.VALIDATED)) == []
 
 
-def test_replay_stores_nothing(repo, state):
+def test_replay_records_an_image_and_tool_difference_as_rows(repo, state):
     root, revision = repo
     bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
+    bridge.runner = ReplayRunner(image="sha256:" + "2" * 64, package_digest="8" * 64)
+
+    replay = bridge.call("report.replay", params)
+
+    image, tool = replay["differences"]
+    assert image["field"] == "image" and image["recorded"] == "python:3.12"
+    assert image["replayed"] == "sha256:" + "2" * 64
+    assert tool["field"] == "tool.package_digest" and tool["recorded"] == "9" * 64
+    assert tool["replayed"] == "8" * 64
+    assert bridge.call("report.evidence", params)["replays"][0]["differences"] == [image, tool]
+
+
+def test_replay_is_stored_under_its_run_and_listed_newest_last(repo, state):
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
+    bridge.runner = ReplayRunner(unreachable="The runner VM is not running")
+    first = bridge.call("report.replay", params)
+    bridge.runner = ReplayRunner()
+    second = bridge.call("report.replay", params)
+
+    listed = bridge.call("report.evidence", params)["replays"]
+
+    assert [item["digest"] for item in listed] == [first["replay"], second["replay"]]
+    assert listed[0]["replayed"] is None and listed[0]["unavailable"] == first["missing"]
+    assert listed[1]["unavailable"] is None and listed[1]["differences"] == []
+
+
+def test_a_stored_replay_is_not_evidence_for_its_check_or_obligation(repo, state):
+    from hypertrial.audit.records import RunRecord
+    from hypertrial.audit.store import Store
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
     bridge.runner = ReplayRunner(value="changed")
-    before = _state_files(state)
+
+    replay = bridge.call("report.replay", params)
+
+    store = Store.open(state, audit_id)
+    dependents = store.dependents()
+    check = store.get(run_digest, RunRecord).check
+    # The ledger reads runs from the dependents of a check and findings from those of a run; a replay is neither.
+    assert replay["replay"] not in dependents.get(check, [])
+    assert replay["replay"] in dependents[run_digest]
+    with pytest.raises(ValueError):
+        store.get(replay["replay"], RunRecord)
+
+
+def test_a_replay_leaves_the_published_report_digest_unchanged(repo, state):
+    from hypertrial.audit.records import Report
+    from hypertrial.audit.store import Store
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    store = Store.open(state, audit_id)
+    draft = store.get(digest, Report)
+    published = Report.model_validate(
+        {
+            **draft.model_dump(mode="json"),
+            "state": "published",
+            "frozen_digest": digest,
+            "depends": [*draft.depends, digest],
+        }
+    )
+    published_digest = store.put(published)
+    store.set_head(report=published_digest)
 
     bridge.call("report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest})
 
-    assert _state_files(state) == before
+    assert store.head().report == published_digest
+    assert store.put(published) == published_digest
 
 
 def test_replay_is_refused_while_a_run_holds_the_audit(repo, state):

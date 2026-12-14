@@ -971,6 +971,44 @@ class Guidance(Record):
         return self
 
 
+class Difference(Record):
+    """One way a replay differs from its recorded run: an observation's value or match, a proof's status, or an environment
+    field both runs record."""
+
+    step: Ident | None = (
+        None  # an observation's step; None for a proof status or an environment field
+    )
+    observation: Ident | None = None
+    field: Text | None = (
+        None  # an environment field: image, or tool.<name> for a tool identity field
+    )
+    recorded: JsonValue  # the recorded value; None when the recorded run has no such step
+    replayed: JsonValue  # the replayed value; None when the replay has no such step
+
+
+class Replay(Record):
+    """A later run of a recorded run's check, against the revision and environment that run captured. It compares the two, or
+    names why the check could not run. It is a comparison, not evidence: no obligation depends on it and no report lists it.
+    The journal records each replay of a run, in order."""
+
+    run: Digest  # the recorded RunRecord that was replayed
+    replayed: RunRecord | None = None  # the fresh run; None when it could not run
+    unavailable: Text | None = None  # the plain reason it could not run
+    # the observation rows in step order, then the environment fields that differ; the first row is the first difference
+    differences: list[Difference] = []
+    depends: list[Digest]  # the recorded run
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != [self.run]:
+            raise ValueError("depends must list the recorded run digest")
+        if (self.replayed is None) == (self.unavailable is None):
+            raise ValueError("a replay holds either its fresh run or the reason it could not run")
+        if self.replayed is None and self.differences:
+            raise ValueError("a replay that could not run has no differences")
+        return self
+
+
 class Gap(Record):
     ref: Text  # an obligation ref or a claim ID
     label: GapLabel

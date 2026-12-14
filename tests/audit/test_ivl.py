@@ -62,7 +62,7 @@ from hypertrial.audit.records import (
     Verdict,
 )
 from hypertrial.audit.report import REPLACED, build_draft
-from hypertrial.audit.store import Store
+from hypertrial.audit.store import REPLAY, Store
 
 BUDGET = {"dollars": 5.0, "wall_clock_seconds": 3600, "scl_rounds": 3, "ivl_rounds": 5}
 QUEUE_PATH = "src/waiting_queue/__init__.py"
@@ -3649,6 +3649,31 @@ def test_a_stale_record_is_listed_and_does_not_fail_verification(repo, tmp_path)
 
     assert problems == 0
     assert f"stale {store.head().approved_cas}" in lines
+
+
+def test_the_export_lists_a_stored_replay_under_its_run_and_leaves_the_report_unchanged(
+    repo, tmp_path
+):
+    from hypertrial.audit.records import Replay
+
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    audit_id = store.get(store.head().audit, Audit).id
+    digest = store.head().report
+    report = store.get(digest, Report)
+    run = store.get(report.findings[0], Finding).runs[0]
+    replay = store.put(Replay(run=run, unavailable="The runner VM is not running", depends=[run]))
+    store.record_event(REPLAY, replay)
+
+    export.write(state, store, audit_id, report, digest)
+
+    path = state / "reports" / audit_id / "report.json"
+    document = json.loads(path.read_text())
+    assert document["records"][replay]["kind"] == "Replay"
+    assert document["records"][replay]["record"]["run"] == run
+    assert export.verify(path)[1] == 0
+    assert "could not run: The runner VM is not running" in export.page(store, report, digest)
+    assert store.put(report) == digest
 
 
 def test_the_report_verify_command_exits_0_clean_1_altered_and_2_when_refused(repo, tmp_path):

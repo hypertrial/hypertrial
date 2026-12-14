@@ -31,6 +31,7 @@ from .audit.records import (
     Inventory,
     NativeRun,
     Obligation,
+    Replay,
     Report,
     ReportState,
     ResultKind,
@@ -38,7 +39,7 @@ from .audit.records import (
     RunRecord,
     Scope,
 )
-from .audit.store import Store, list_audits
+from .audit.store import REPLAY, Store, list_audits
 from .canonical import decode_json, json_bytes
 from .cost import CostCap
 from .runtime import git
@@ -465,7 +466,8 @@ def repo_refs(repo):
 
 def _differences(recorded, replayed):
     """The observations whose observed value or match differ, the steps attempted in one run and not the other, and a
-    proof whose status differs (a row with no step)."""
+    proof whose status differs (a row with no step). Then each image or tool identity field the runs record differently,
+    as a row with a field and no step."""
     before = {item.step: item for item in recorded.observations}
     after = {item.step: item for item in replayed.observations}
     rows = []
@@ -475,6 +477,7 @@ def _differences(recorded, replayed):
                 {
                     "step": None,
                     "observation": None,
+                    "field": None,
                     "recorded": recorded.proof.status.value,
                     "replayed": replayed.proof.status.value,
                 }
@@ -488,11 +491,36 @@ def _differences(recorded, replayed):
             {
                 "step": step,
                 "observation": next(item.observation for item in (old, new) if item is not None),
+                "field": None,
                 "recorded": None if old is None else old.model_dump(mode="json"),
                 "replayed": None if new is None else new.model_dump(mode="json"),
             }
         )
+    environment = {"image": (recorded.image, replayed.image)}
+    old_tool = recorded.tool.model_dump(mode="json")
+    new_tool = replayed.tool.model_dump(mode="json")
+    environment.update({f"tool.{name}": (old_tool[name], new_tool[name]) for name in old_tool})
+    for field, (old, new) in environment.items():
+        if old != new:
+            rows.append(
+                {
+                    "step": None,
+                    "observation": None,
+                    "field": field,
+                    "recorded": old,
+                    "replayed": new,
+                }
+            )
     return rows
+
+
+def _replays(store, run):
+    """The stored replays of a run, newest last, each with its digest."""
+    return [
+        {**replay.model_dump(mode="json"), "digest": name}
+        for name, replay in store.replays()
+        if replay.run == run
+    ]
 
 
 class Bridge:
@@ -1191,22 +1219,40 @@ class Bridge:
             check = store.get(record.check, Check)
         except (OSError, ValueError) as exc:
             raise BridgeNotFound("Evidence is unavailable") from exc
-        return {"run": record.model_dump(mode="json"), "check": check.model_dump(mode="json")}
+        return {
+            "run": record.model_dump(mode="json"),
+            "check": check.model_dump(mode="json"),
+            "replays": _replays(store, run),
+        }
 
     def report_replay(self, params):
-        """A fresh run of a linked run's check, beside the recorded one. Nothing is stored; missing material is a gap."""
+        """A fresh run of a linked run's check, beside the recorded one. The replay is stored under its run, whether it ran
+        or not; missing material is a gap, which the replay names."""
         store, record, check = self._linked_run(params)
+        run = _string(params, "run", maximum=64)
         audit = store.get(store.head().audit, Audit)
         self.ensure_no_audit_run(state_directory(self.state))
         # Refused while a run holds the lock; none starts until the replay ends.
         with _run_lock(store):
-            run, missing = ivl.replay(self.runner, audit, record, check)
+            replayed, missing = ivl.replay(self.runner, audit, record, check)
+            differences = [] if replayed is None else _differences(record, replayed)
+            name = store.put(
+                Replay(
+                    run=run,
+                    replayed=replayed,
+                    unavailable=missing,
+                    differences=differences,
+                    depends=[run],
+                )
+            )
+            store.record_event(REPLAY, name)
         return {
             "recorded": record.model_dump(mode="json"),
             "check": check.model_dump(mode="json"),
-            "replayed": None if run is None else run.model_dump(mode="json"),
-            "differences": [] if run is None else _differences(record, run),
+            "replayed": None if replayed is None else replayed.model_dump(mode="json"),
+            "differences": differences,
             "missing": missing,
+            "replay": name,
         }
 
     def source_excerpt(self, params):
