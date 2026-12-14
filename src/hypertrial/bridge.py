@@ -39,6 +39,7 @@ from .audit.records import (
     RunRecord,
     Scope,
 )
+from .audit.report import ranked_gaps
 from .audit.store import REPLAY, Store, list_audits
 from .canonical import decode_json, json_bytes
 from .cost import CostCap
@@ -1074,7 +1075,7 @@ class Bridge:
         entries = (
             [("result", row) for row in report.results]
             + [("finding", name) for name in report.findings]
-            + [("gap", name) for name in report.gaps]
+            + [("gap", row) for row in ranked_gaps(store, report)]
             + [("rejected", name) for name in report.rejected]
         )
         base = {
@@ -1116,10 +1117,24 @@ class Bridge:
                             )
                         except (OSError, ValueError):
                             value["missing"].append(name)
+                elif isinstance(item, tuple):  # a gap, with its rank
+                    name, cornerstone, affected = item
+                    try:
+                        record = store.get(name, Gap)
+                        value["gaps"].append(
+                            {
+                                **record.model_dump(mode="json"),
+                                "digest": name,
+                                "cornerstone": cornerstone,
+                                "affected_claims": affected,
+                            }
+                        )
+                    except (OSError, ValueError):
+                        value["missing"].append(name)
                 else:
                     try:
-                        record = store.get(item, Gap if kind == "gap" else Finding)
-                        key = {"finding": "findings", "rejected": "rejected", "gap": "gaps"}[kind]
+                        record = store.get(item, Finding)
+                        key = {"finding": "findings", "rejected": "rejected"}[kind]
                         value[key].append({**record.model_dump(mode="json"), "digest": item})
                     except (OSError, ValueError):
                         value["missing"].append(item)

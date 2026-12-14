@@ -32,6 +32,7 @@ from .records import (
     TraceBody,
     same_outcome,
 )
+from .report import ranked_gaps
 from .store import MAX_RECORD, Store
 
 REPORTS = "reports"
@@ -249,7 +250,10 @@ def _cost_table(report: Report) -> str:
 
 def page(store: Store, report: Report, digest: str) -> str:
     findings = [(name, store.get(name, Finding)) for name in report.findings]
-    gaps = [(name, store.get(name, Gap)) for name in report.gaps]
+    gaps = [
+        (name, store.get(name, Gap), cornerstone, affected)
+        for name, cornerstone, affected in ranked_gaps(store, report)
+    ]
     current = [row for row in report.results if row.fresh]
     historical = [row for row in report.results if not row.fresh]
     counts = (
@@ -329,9 +333,10 @@ def page(store: Store, report: Report, digest: str) -> str:
 
     gap_items = (
         "".join(
-            f"<li><strong>{_text(gap.ref)} · {_text(gap.label)}</strong>: {_text(gap.reason)} "
-            f'<span class="digest">Gap {_text(name)}</span></li>'
-            for name, gap in gaps
+            f"<li><strong>{'Cornerstone · ' if cornerstone else ''}{_text(gap.ref)} · {_text(gap.label)}</strong>: "
+            f'{_text(gap.reason)} <span class="digest">Affected claims: {len(affected)} '
+            f'({_text(", ".join(affected))})</span> <span class="digest">Gap {_text(name)}</span></li>'
+            for name, gap, cornerstone, affected in gaps
         )
         or "<li>None recorded.</li>"
     )

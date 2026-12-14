@@ -10,6 +10,7 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
+from .cas import reached
 from .ledger import Ledger, cut_step, passes, ref_of, unmatched, validated
 from .records import (
     BEHAVIORAL_KINDS,
@@ -41,6 +42,7 @@ from .records import (
     TraceBody,
     Verdict,
 )
+from .store import Store
 
 if TYPE_CHECKING:
     from .engine import Context
@@ -208,6 +210,45 @@ def _costs(ctx: "Context", refs: set[str]) -> tuple[dict[str, Cost], Cost]:
         for ref in owned:
             costs[ref] = _plus(costs[ref], cost, 1 / len(owned))
     return costs, unattributed
+
+
+def _gap_obligation(store: Store, gap: Gap) -> Obligation | None:
+    """The obligation that a gap's ref names, when one of the gap's dependencies is that obligation; None for a claim gap."""
+    for dependency in gap.depends:
+        try:
+            obligation = store.get(dependency, Obligation)
+        except (OSError, ValueError):
+            continue
+        if ref_of(obligation) == gap.ref:
+            return obligation
+    return None
+
+
+def ranked_gaps(store: Store, report: Report) -> list[tuple[str, bool, list[str]]]:
+    """The report's gaps, most consequential first: a cornerstone gap before a peripheral one, then the gap that affects the
+    most claims, then the report's order. Each comes with whether it is cornerstone and the claim IDs it affects: the claims of
+    its obligation or its claim, and every claim reached from them. A claim gap is cornerstone when a cornerstone obligation of
+    the FAS rests on a claim it affects."""
+    claims = [store.get(digest, Claim) for digest in store.get(report.cas, CasVersion).claims]
+    cornerstone_claims: set[str] = set()
+    for digest in store.get(report.fas, FasVersion).obligations:
+        obligation = store.get(digest, Obligation)
+        if obligation.cornerstone:
+            cornerstone_claims.update(obligation.claim_ids)
+    ranked = []
+    for name in report.gaps:
+        try:
+            gap = store.get(name, Gap)
+        except (OSError, ValueError):
+            ranked.append((name, False, []))  # reported as missing by the view, and ranked last
+            continue
+        obligation = _gap_obligation(store, gap)
+        affected = sorted(reached(claims, obligation.claim_ids if obligation else [gap.ref]))
+        cornerstone = (
+            obligation.cornerstone if obligation else bool(cornerstone_claims & set(affected))
+        )
+        ranked.append((name, cornerstone, affected))
+    return sorted(ranked, key=lambda row: (not row[1], -len(row[2])))
 
 
 def build_draft(ctx: "Context") -> Report:

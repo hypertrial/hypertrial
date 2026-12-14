@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_bridge_review_chat import audit_at_approval
+from test_bridge_review_chat import CHILD, audit_at_approval
 from test_bridge_review_chat import repo as repo
 from test_bridge_review_chat import state as state
 
@@ -43,6 +43,89 @@ def test_history_progress_and_edit_marker(repo, state):
     bridge.call("cas.edit", {"auditId": audit_id, "baseDigest": digest, "edits": []})
     assert bridge.call("audit.get", {"auditId": audit_id})["needsRecheck"] is True
     assert bridge.call("audit.list", {})["audits"][0]["needsRecheck"] is True
+
+
+def gapped_report(state, root, revision):
+    """A draft report whose three gaps are listed low, mid, core: core is cornerstone on c2, mid's obligation reaches c1 and c2,
+    and low's obligation names only c2. The bridge, its audit ID, the store and the report digest."""
+    from hypertrial.audit.records import CasVersion, Claim, FasVersion, Gap, Obligation, Report
+    from hypertrial.audit.store import Store
+
+    bridge, audit_id = audit_at_approval(state, root, {"cas.draft": CHILD})
+    store = Store.open(state, audit_id)
+    cas = store.head().cas
+    claims = {store.get(digest, Claim).id: digest for digest in store.get(cas, CasVersion).claims}
+
+    def obligation(name, claim, cornerstone):
+        return store.put(
+            Obligation(
+                id=name,
+                version=1,
+                statement=f"{name} holds",
+                claim_ids=[claim],
+                cornerstone=cornerstone,
+                evidence="behavioral",
+                depends=[claims[claim]],
+            )
+        )
+
+    low, mid = obligation("low", "c2", False), obligation("mid", "c1", False)
+    core = obligation("core", "c2", True)
+    fas = store.put(
+        FasVersion(version=1, cas=cas, obligations=[low, mid, core], depends=[cas, low, mid, core])
+    )
+    gaps = [
+        store.put(
+            Gap(ref=f"{name}@1", label="inconclusive", reason=f"{name} is open", depends=[digest])
+        )
+        for name, digest in (("low", low), ("mid", mid), ("core", core))
+    ]
+    digest = store.put(
+        Report(
+            audit=audit_id,
+            revision=revision,
+            scope={"paths": [], "note": ""},
+            cas=cas,
+            fas=fas,
+            summary="Three gaps.",
+            results=[],
+            findings=[],
+            rejected=[],
+            gaps=gaps,
+            unattributed={},
+            state="draft",
+            depends=[cas, fas, *gaps],
+        )
+    )
+    return bridge, audit_id, store, digest
+
+
+def test_gaps_rank_cornerstone_first_then_by_the_claims_they_affect(repo, state):
+    root, revision = repo
+    bridge, audit_id, _, digest = gapped_report(state, root, revision)
+
+    view = bridge.call("report.view", {"auditId": audit_id, "digest": digest})
+
+    assert [(gap["ref"], gap["cornerstone"], gap["affected_claims"]) for gap in view["gaps"]] == [
+        ("core@1", True, ["c2"]),
+        ("mid@1", False, ["c1", "c2"]),
+        ("low@1", False, ["c2"]),
+    ]
+    assert view["gaps"][0]["reason"] == "core is open"
+
+
+def test_the_export_marks_cornerstone_gaps_and_counts_their_claims(repo, state):
+    from hypertrial.audit import export
+    from hypertrial.audit.records import Report
+
+    root, revision = repo
+    _, _, store, digest = gapped_report(state, root, revision)
+
+    page = export.page(store, store.get(digest, Report), digest)
+
+    assert page.count("Cornerstone · core@1") == 1 and "Cornerstone · mid" not in page
+    assert page.index("core@1") < page.index("mid@1") < page.index("low@1")
+    assert "Affected claims: 2 (c1, c2)" in page and "Affected claims: 1 (c2)" in page
 
 
 def test_report_pages_and_rejects_unlinked_evidence(repo, state):
@@ -348,7 +431,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
     from types import SimpleNamespace
 
     from hypertrial.audit.export import page
-    from hypertrial.audit.records import Cost, Gap, ResultRow
+    from hypertrial.audit.records import CasVersion, Cost, FasVersion, Gap, ResultRow
 
     run = {
         "check": "check",
@@ -370,6 +453,10 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
 
     class Records:
         def get(self, name, kind):
+            if kind is CasVersion:
+                return SimpleNamespace(claims=[])
+            if kind is FasVersion:
+                return SimpleNamespace(obligations=[])
             return Gap(ref="o1@1", label="inconclusive", reason="<gap>", depends=[])
 
         def replays(self):
