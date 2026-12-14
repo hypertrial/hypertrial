@@ -9,9 +9,12 @@ ones that run. Nothing here calls a model.
 
 import ast
 import bisect
+import io
 import re
+import stat
 import subprocess
 import tempfile
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -97,6 +100,30 @@ def _offset(text: str, starts: list[int], line: int, column: int) -> int:
     return begin + len(text[begin:finish].encode()[:column].decode())
 
 
+def _operators(text: str, starts: list[int]) -> list[tuple[int, int, str]]:
+    """Each operator token of a file as (start, end, text) offsets, in order. tokenize leaves comments, strings and line breaks
+    out of operators, so a comparison's text inside a comment is never taken for one."""
+    found = []
+    for token in tokenize.generate_tokens(io.StringIO(text).readline):
+        if token.type == tokenize.OP:
+            begin = starts[token.start[0] - 1] + token.start[1]
+            finish = starts[token.end[0] - 1] + token.end[1]
+            found.append((begin, finish, token.string))
+    return found
+
+
+def _operator(
+    operators: list[tuple[int, int, str]], original: str, gap: int, stop: int
+) -> tuple[int, int] | None:
+    """The span of the operator with the given text that lies between two operands, from the offset gap to stop."""
+    for start, end, string in operators[bisect.bisect_left(operators, (gap,)) :]:
+        if start >= stop:
+            return None
+        if string == original:
+            return start, end
+    return None
+
+
 def _position(starts: list[int], offset: int) -> tuple[int, int]:
     line = bisect.bisect_right(starts, offset)
     return line, offset - starts[line - 1] + 1
@@ -111,6 +138,7 @@ def _seeded(path: str, text: str) -> list[Candidate]:
     except SyntaxError as exc:
         raise ValueError(f"{path} does not parse, so it cannot be mutated: {exc.msg}") from exc
     starts = _line_starts(text)
+    operators = _operators(text, starts)
     found: list[Candidate] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare):
@@ -121,10 +149,8 @@ def _seeded(path: str, text: str) -> list[Candidate]:
                 original, mutated = _FLIPS[type(op)]
                 gap = _offset(text, starts, *_end_position(bounds[index]))
                 stop = _offset(text, starts, bounds[index + 1].lineno, bounds[index + 1].col_offset)
-                # The operator's own text lies between its operands: < is not the start of <=, and > is not of >=.
-                pattern = re.escape(original) + ("(?!=)" if original in ("<", ">") else "")
-                match = re.compile(pattern).search(text, gap, stop)
-                if match is None:
+                span = _operator(operators, original, gap, stop)
+                if span is None:
                     continue
                 found.append(
                     _candidate(
@@ -132,8 +158,7 @@ def _seeded(path: str, text: str) -> list[Candidate]:
                         path,
                         text,
                         MutationOperator.COMPARISON,
-                        match.start(),
-                        match.end(),
+                        *span,
                         mutated,
                     )
                 )
@@ -250,8 +275,11 @@ def _materialise(root: Path, tree: dict[str, tuple[int, bytes]]) -> None:
     for path, (mode, data) in tree.items():
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        target.chmod(mode)
+        if stat.S_ISLNK(mode):  # the blob is the link's target, and a link takes no mode
+            target.symlink_to(data.decode())
+        else:
+            target.write_bytes(data)
+            target.chmod(mode)
 
 
 def _commit(root: Path, message: str) -> str:
@@ -274,11 +302,12 @@ def _outcomes(
 
 
 def _detection(outcomes: list[CheckOutcome]) -> tuple[Detection, str]:
-    """Detected when a check failed. An error is not detection: when every check errored, nothing ran the mutant to a result."""
+    """Detected when a check failed. An error or a stop is not detection: when every check errored or stopped, nothing ran the
+    mutant to a result."""
     results = [item.outcome for item in outcomes]
     if RunOutcome.FAILED in results:
         return Detection.DETECTED, ""
-    if results and all(result is RunOutcome.ERROR for result in results):
+    if results and all(result in (RunOutcome.ERROR, RunOutcome.STOPPED) for result in results):
         return Detection.INVALID, "no check ran the mutant to a result"
     return Detection.UNDETECTED, ""
 
@@ -349,6 +378,7 @@ def run(
                     "Its record is stored and no mutation ran."
                 )
             # shortcut: each mutant runs every selected check in turn, so a run takes up to limit x checks x the trace limit; run the checks of all mutants in one harness call when that is too slow.
+            # shortcut: mutation runs take no budget or cancel gate, so their cost and time sit outside the audit's; gate them when a mutate run must stay within the audit's budget.
             for candidate in found[:limit]:
                 try:
                     mutated = candidate.apply(texts[candidate.path])

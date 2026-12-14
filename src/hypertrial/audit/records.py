@@ -583,6 +583,18 @@ class Pair(Record):
     right: Ident  # the ID of a call observation on the right side
 
 
+def _behaviour(steps: list[Step]) -> list[dict[str, object]]:
+    """An execution's steps as they run: IDs and expectations left out, and a call's receiver as its construct's position."""
+    position = {step.id: index for index, step in enumerate(steps)}
+    return [
+        {
+            **step.model_dump(exclude={"id", "expect"}),
+            **({"receiver": position[step.receiver]} if isinstance(step, Call) else {}),
+        }
+        for step in steps
+    ]
+
+
 class RelationBody(Record):
     """Two executions of one entry point, each run in fresh state, whose paired call observations must hold the same value.
     It states a relation when no exact output is derivable from the claim, but two executions must agree."""
@@ -605,12 +617,12 @@ class RelationBody(Record):
     def _relation(self) -> Self:
         if not self.premise.strip():
             raise ValueError("a relation's premise is blank")
-        if self.left == self.right:
+        _sequence(self.left)
+        _sequence(self.right)
+        if _behaviour(self.left) == _behaviour(self.right):
             raise ValueError(
                 "a relation compares two different executions, and these are identical"
             )
-        _sequence(self.left)
-        _sequence(self.right)
         _unique((step.id for step in self.steps), "step ID across both executions")
         _unique(
             (step.expect.observation for step in self.steps),
@@ -700,11 +712,19 @@ class Observed(Record):
 
 
 def same_outcome(left: Observed, right: Observed) -> bool:
-    """Whether two observations hold the same value: the same exception class, or the same returned value by the digest of
-    its full canonical JSON. A returned value with no digest is never the same, since JSON cannot carry it."""
-    if isinstance(left.observed, Raises) or isinstance(right.observed, Raises):
-        return left.observed == right.observed
+    """Whether two observations hold the same returned value, by the digest of its full canonical JSON. A raise has no digest,
+    and neither does a value JSON cannot carry, so neither is ever the same."""
     return left.sha256 is not None and left.sha256 == right.sha256
+
+
+def uncompared(left: Observed, right: Observed) -> bool:
+    """Whether a relation's pair compares no value: an observation that raised, one whose value JSON cannot carry, or two
+    nulls. A relation run with such a pair is an error, never a pass or a failure."""
+    if any(isinstance(item.observed, Raises) or item.sha256 is None for item in (left, right)):
+        return True
+    return all(
+        isinstance(item.observed, Returns) and item.observed.value is None for item in (left, right)
+    )
 
 
 class ProofResult(Record):
@@ -766,12 +786,15 @@ class RunRecord(Record):
 
     def _relation_outcome(self) -> Self:
         """A relation run's outcome follows from its pairs: a failed run has a pair that differs, and a passed one ran every
-        step and has every pair the same. An errored run needs no more than its reason."""
+        step and has every pair the same. A pair that compares no value makes the run an error. An errored run needs no more
+        than its reason."""
         if self.outcome not in (RunOutcome.PASSED, RunOutcome.FAILED):
             return self
         seen = {item.observation: item for item in self.observations}
         if any(pair.left not in seen or pair.right not in seen for pair in self.pairs):
             raise ValueError("a relation run's pairs name observations it does not hold")
+        if any(uncompared(seen[pair.left], seen[pair.right]) for pair in self.pairs):
+            raise ValueError("a relation run with a pair that compares no value is an error")
         differs = any(not same_outcome(seen[pair.left], seen[pair.right]) for pair in self.pairs)
         if self.outcome is RunOutcome.PASSED and (self.unattempted or differs):
             raise ValueError("a passed relation run ran every step and has every pair the same")

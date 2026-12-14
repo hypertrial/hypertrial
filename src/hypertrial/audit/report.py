@@ -130,9 +130,14 @@ def _noted(
     return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
 
 
-def _guidance(ledger: Ledger, bugs: list[tuple[str, Finding]]) -> list[str]:
-    """The Guidance records proposed for a row's supported bugs, in finding order."""
-    return [digest for name, _ in bugs for digest, _ in ledger.guidance(name)]
+def _guidance(ledger: Ledger, ref: str, bugs: list[tuple[str, Finding]]) -> list[str]:
+    """The Guidance records proposed for a row's supported bugs, in finding order. Only a finding the report classes as a bug."""
+    return [
+        digest
+        for name, finding in bugs
+        if ledger.is_bug(finding, ref)
+        for digest, _ in ledger.guidance(name)
+    ]
 
 
 def _plus(total: Cost, cost: Cost, share: float = 1.0) -> Cost:
@@ -299,11 +304,7 @@ def build_draft(ctx: "Context") -> Report:
         unexercised = False  # a proof names its model's operation and no trace exercises it
         if bugs:
             # A bug is a trace or relation whose observations did not match and was reproduced; a refuted proof alone is a model result.
-            trace_bug = any(
-                runs[run][1].kind in BEHAVIORAL_KINDS and bool(unmatched(*runs[run], ref))
-                for _, finding in bugs
-                for run in finding.runs
-            )
+            trace_bug = any(ledger.is_bug(finding, ref) for _, finding in bugs)
             kind = ResultKind.BUG if trace_bug else ResultKind.MODEL_RESULT_WITH_GAP
         else:
             ties, loose = _tying(runs, ref, replay, stale)
@@ -355,7 +356,7 @@ def build_draft(ctx: "Context") -> Report:
                     formal_coverage=_coverage(runs, replay, trace=False),
                     concrete_coverage=_coverage(runs, replay, trace=True),
                     conflicts=_conflicts(runs, ref, kind, replay, stale, native),
-                    guidance=_guidance(ledger, bugs) if fresh else [],
+                    guidance=_guidance(ledger, ref, bugs) if fresh else [],
                     limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
                     fresh=fresh,

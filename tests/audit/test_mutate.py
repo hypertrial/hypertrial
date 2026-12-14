@@ -1,5 +1,6 @@
 """Seeded mutations: the operators, and the run against a fake runner that fails a check on a seeded signature."""
 
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from hypertrial.audit.records import (
 )
 from hypertrial.audit.store import Store
 from hypertrial.cli import app
+from hypertrial.runtime import source_tree
 
 IMAGE = "sha256:" + "1" * 64
 SOURCE = """LIMIT = 3
@@ -96,6 +98,13 @@ def test_candidates_come_in_path_line_and_column_order():
     ]
 
 
+def test_an_operator_inside_a_comment_between_the_operands_is_not_a_candidate():
+    text = "x = (a  # a < b\n     < c)\n"
+    [candidate] = mutate.candidates({"m.py": text})
+    assert (candidate.line, candidate.original, candidate.mutated) == (2, "<", "<=")
+    assert candidate.apply(text) == "x = (a  # a < b\n     <= c)\n"
+
+
 def test_a_file_that_does_not_parse_cannot_be_mutated():
     with pytest.raises(ValueError, match="does not parse"):
         mutate.candidates({"m.py": "def f(:\n"})
@@ -103,11 +112,12 @@ def test_a_file_that_does_not_parse_cannot_be_mutated():
 
 class SeededRunner:
     """A trusted runner whose checks read the source at the revision they are given. The copy with the comparison mutation
-    fails, as a real trace would; `errors_on` names a source text whose runs are errors."""
+    fails, as a real trace would; `errors_on` names a source text whose runs are errors, and `stops_on` one whose runs stop."""
 
-    def __init__(self, *, fail_control=False, errors_on=None):
+    def __init__(self, *, fail_control=False, errors_on=None, stops_on=None):
         self.fail_control = fail_control
         self.errors_on = errors_on
+        self.stops_on = stops_on
         self.seen: list[str] = []  # the source each run read
 
     def prepare_image(self, repo, revision):
@@ -118,6 +128,8 @@ class SeededRunner:
         self.seen.append(text)
         if self.errors_on is not None and self.errors_on in text:
             return {"outcome": RunOutcome.ERROR}
+        if self.stops_on is not None and self.stops_on in text:
+            return {"outcome": RunOutcome.STOPPED}
         failed = self.fail_control or SEEDED in text
         return {"outcome": RunOutcome.FAILED if failed else RunOutcome.PASSED}
 
@@ -132,6 +144,19 @@ def repo(tmp_path):
     (root / "src").mkdir()
     (root / "src" / "queue.py").write_text(SOURCE)
     return root, commit(root)
+
+
+def test_a_tracked_symlink_is_copied_as_a_link(tmp_path, repo):
+    root, _ = repo
+    (root / "src" / "alias.py").symlink_to("queue.py")
+    revision = commit(root)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+
+    mutate._materialise(copy, source_tree(root, revision))
+
+    assert os.readlink(copy / "src" / "alias.py") == "queue.py"
+    assert (copy / "src" / "queue.py").read_text() == SOURCE
 
 
 def _passed(check_digest):
@@ -301,6 +326,19 @@ def test_a_mutant_that_does_not_compile_is_invalid_and_runs_nothing(tmp_path, re
     assert mutation.record.reason.startswith("does not compile")
     assert mutation.record.outcomes == []
     assert runner.seen == [SOURCE]
+
+
+def test_a_mutant_whose_checks_all_stop_is_invalid_as_one_whose_checks_error_is(tmp_path, repo):
+    root, revision = repo
+    state = tmp_path / "state"
+    _audit(state, root, revision)
+    runner = SeededRunner(stops_on="LIMIT = 4")
+
+    result = mutate.run(state, "aud-1", runner=runner)
+
+    constant, _ = (item.record for item in result.mutations)
+    assert constant.detection is Detection.INVALID
+    assert [item.outcome for item in constant.outcomes] == [RunOutcome.STOPPED]
 
 
 def test_a_mutant_whose_checks_all_error_is_invalid_and_an_error_is_not_detection(tmp_path, repo):

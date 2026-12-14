@@ -142,7 +142,7 @@ function Execution({ steps }: { steps: ReplayStep[] }) {
       {steps.map((step) => (
         <li key={step.step}>
           <code>{step.step}</code>
-          <Outcomes step={step} />
+          <Outcomes step={step} expected={false} />
           <small>
             {step.observation} · {step.obligations.join(', ')}
           </small>
@@ -152,14 +152,17 @@ function Execution({ steps }: { steps: ReplayStep[] }) {
   );
 }
 
-// Replayed is set only beside a replay; null is a step the replay did not reach.
-function Outcomes({ step, replayed }: { step: ReplayStep; replayed?: string | null }) {
+// Replayed is set only beside a replay; null is a step the replay did not reach. A relation's executions show no expected outcome,
+// since a relation's expectations are guesses that do not decide it.
+function Outcomes({ step, replayed, expected = true }: { step: ReplayStep; replayed?: string | null; expected?: boolean }) {
   return (
     <div className="rw-outcomes">
-      <div>
-        <span>Expected</span>
-        <code>{step.expected}</code>
-      </div>
+      {expected && (
+        <div>
+          <span>Expected</span>
+          <code>{step.expected}</code>
+        </div>
+      )}
       <div>
         <span>{replayed === undefined ? 'Observed' : 'Recorded'}</span>
         <code>{step.observed ?? 'Not reached'}</code>

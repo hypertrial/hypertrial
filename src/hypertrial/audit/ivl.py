@@ -88,6 +88,7 @@ from .records import (
     TraceBody,
     Verdict,
     same_outcome,
+    uncompared,
 )
 from .records import AuditStatus as Status
 from .records import Source as Place
@@ -648,8 +649,11 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
     the outcome the step expected, and what it observed. tests_obligation marks the steps that expect the obligation; the
     rest are the context that shows how the trace reached them, such as the construct and the fill before a rejection.
     The list ends at the last step that expects the obligation and keeps at most CONTEXT_ROWS context rows, the nearest
-    ones, so a long trace cannot fill the prompt."""
+    ones, so a long trace cannot fill the prompt. A relation's expectations are guesses, so it sends no expected or matched
+    value; it sends each pair with whether the two sides hold the same value."""
     steps = set(expecting_steps(check, ref))
+    relation = isinstance(check.body, RelationBody)
+    seen = {item.observation: item for item in run.observations}
     last = max((i for i, item in enumerate(run.observations) if item.step in steps), default=-1)
     shown = run.observations[: last + 1] if last >= 0 else run.observations
     context = [i for i, item in enumerate(shown) if item.step not in steps]
@@ -669,9 +673,15 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
                 "step_id": item.step,
                 "observation_id": item.observation,
                 **_step_wire(by_id[item.step]),
-                "expected": item.expected.model_dump(mode="json"),
+                **(
+                    {}
+                    if relation
+                    else {
+                        "expected": item.expected.model_dump(mode="json"),
+                        "matched": item.matched,
+                    }
+                ),
                 "observed": item.observed.model_dump(mode="json"),
-                "matched": item.matched,
                 "tests_obligation": item.step in steps,
             }
             for i, item in enumerate(shown)
@@ -679,6 +689,15 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
         ],
         "context_omitted": len(dropped),
         "unattempted": [step for step in run.unattempted if step in steps],
+        "pairs": [
+            {
+                "left": pair.left,
+                "right": pair.right,
+                "same": same_outcome(seen[pair.left], seen[pair.right]),
+            }
+            for pair in run.pairs
+            if pair.left in seen and pair.right in seen
+        ],
         "proof": run.proof.model_dump(mode="json") if run.proof is not None else None,
     }
 
@@ -1211,7 +1230,8 @@ def _relation_run(
 ) -> dict:
     """The RunRecord fields of a relation run. Each execution runs once as a trace of the entry point, in fresh state. The run
     passes when both ran every step and every pair holds the same value, fails when a pair differs, and errors when an
-    execution could not run to its end. A step's own expectation does not decide a relation."""
+    execution could not run to its end or a pair compares no value (a raise, or two nulls). A step's own expectation does
+    not decide a relation."""
     body = check.body
     if not isinstance(body, RelationBody):
         raise ValueError("a relation run needs a relation check")
@@ -1230,20 +1250,16 @@ def _relation_run(
     left, right = sides
     observations = [*left["observations"], *right["observations"]]
     seen = {item.observation: item for item in observations}
-    paired = {name for pair in body.equal for name in (pair.left, pair.right)}
-    # A paired value that JSON cannot carry is not comparable, so the relation cannot be judged.
+    pairs = [
+        (seen[pair.left], seen[pair.right])
+        for pair in body.equal
+        if pair.left in seen and pair.right in seen
+    ]
+    # A pair that compares no value cannot be judged, so the relation is incomplete.
     incomplete = any(
         side["outcome"] is RunOutcome.ERROR or side["unattempted"] for side in sides
-    ) or any(
-        item.observation in paired and isinstance(item.observed, Returns) and item.sha256 is None
-        for item in observations
-    )
-    differs = any(
-        pair.left in seen
-        and pair.right in seen
-        and not same_outcome(seen[pair.left], seen[pair.right])
-        for pair in body.equal
-    )
+    ) or any(uncompared(first, second) for first, second in pairs)
+    differs = any(not same_outcome(first, second) for first, second in pairs)
     if incomplete:
         outcome = RunOutcome.ERROR
     else:
@@ -1318,7 +1334,10 @@ def _mismatched(run: RunRecord, check: Check, ref: str) -> bool:
 
 
 def _reproduces(run: RunRecord, check: Check, again: RunRecord, ref: str) -> bool:
-    """Whether a fresh run shows the same mismatch: the same unmatched observations, or the same refutation."""
+    """Whether a fresh run shows the same mismatch: the same unmatched observations, or the same refutation. An errored fresh
+    run shows nothing."""
+    if again.outcome is RunOutcome.ERROR:
+        return False
     if run.proof is not None or again.proof is not None:
         return (
             run.proof is not None
@@ -1801,16 +1820,19 @@ def _held(
 
 
 def _guide(ctx: Context, ledger: Ledger, obligations: Sequence[str]) -> None:
-    """A proposed fix for each supported bug: a corroborated contradiction that is not stale. A budget stop skips the rest, so
-    the report is still built; any other stop, such as a cancel, holds the audit as a call does."""
+    """A proposed fix for each supported bug: a corroborated contradiction that is not stale, and that the report classes as a
+    bug. A budget stop skips the rest, so the report is still built; any other stop, such as a cancel, holds the audit as a
+    call does."""
     stale = ctx.stale()
     for digest in obligations:
         obligation = ctx.get(digest, Obligation)
-        for name, finding in ledger.findings(digest, ref_of(obligation)):
+        ref = ref_of(obligation)
+        for name, finding in ledger.findings(digest, ref):
             if (
                 name in stale
                 or finding.state is not FindingState.CORROBORATED
                 or finding.verdict is not Verdict.CONTRADICTS
+                or not ledger.is_bug(finding, ref)
             ):
                 continue
             stop = ctx.gate()
@@ -1850,7 +1872,11 @@ def _propose_fix(
             parse=GuidanceOut.model_validate,
             obligations=[digest],
         )
-    except AgentStop:
+    except AgentStop as exc:
+        # A cancel holds the audit as it does at any step; a budget stop or a failed answer only skips this fix.
+        stop = ctx.gate()
+        if stop is not None and stop.action is not HoldAction.RAISE_BUDGET:
+            raise AgentStop(stop.reason, stop.action) from exc
         return
     proposal = answer.proposal.strip()
     if (

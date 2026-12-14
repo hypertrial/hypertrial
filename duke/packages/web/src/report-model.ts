@@ -81,9 +81,11 @@ export interface ReportView {
   gaps: GapLine[];
 }
 export interface ReplayStep { step: string; observation: string; obligations: string[]; expected: string; observed: string | null; matched: boolean | null }
-// What a replay shows for one run: its steps, a proof's status, or a gap when the run or its check cannot be read.
+export interface ComparedPair { left: string; right: string; leftValue: string; rightValue: string; same: boolean }
+// What a replay shows for one run: its steps, a relation's compared pairs, a proof's status, or a gap when the run or its check cannot be read.
 export type ReplayView =
   | { kind: 'steps'; outcome: RunRecord['outcome']; steps: ReplayStep[] }
+  | { kind: 'pairs'; outcome: RunRecord['outcome']; pairs: ComparedPair[] }
   | { kind: 'proof'; outcome: RunRecord['outcome']; status: ProofStatus }
   | { kind: 'gap'; reason: string };
 
@@ -100,16 +102,17 @@ export function describeOutcome(outcome: Outcome): string {
   return outcome.kind === 'returns' ? `Returns ${JSON.stringify(outcome.value)}` : `Raises ${outcome.exception}`;
 }
 
-// The sections of a report. A bug is a corroborated finding that contradicts its obligation and whose result is not stale. The
+// The sections of a report. A bug is a corroborated finding that contradicts its obligation, whose result is a bug and is not stale. The
 // statements come from the obligations and findings the report names, and a result or gap whose record is missing keeps its reference as its text.
 export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: (GapRecord & { digest: string })[] }): ReportView {
   const statement = (ref: string) => data.obligations[ref] ?? ref;
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
+  const bugs = new Set(report.results.filter(row => row.result === 'bug').map(row => row.obligation));
   const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits, replay: row.replay });
   return {
     summary: report.summary,
     bugs: data.findings
-      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && !stale.has(finding.obligation))
+      .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && bugs.has(finding.obligation) && !stale.has(finding.obligation))
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),
@@ -143,7 +146,7 @@ export function relationSides(check: CheckRecord, run: RunRecord): [ReplayStep[]
 }
 
 // The pairs a relation compared, with the value each side observed, and whether the two values are the same.
-export function comparedPairs(run: RunRecord): { left: string; right: string; leftValue: string; rightValue: string; same: boolean }[] {
+export function comparedPairs(run: RunRecord): ComparedPair[] {
   const observed = new Map(run.observations.map(item => [item.observation, item]));
   return (run.pairs ?? []).map(pair => {
     const left = observed.get(pair.left);
@@ -168,11 +171,12 @@ export function replaySummary(differences: number): string {
   return differences === 0 ? 'Replay matched the recorded run.' : `Replay differs from the recorded run in ${differences} place(s).`;
 }
 
-// A proof run has no steps, so it is shown by its status. A run or check that is missing is a gap, in words.
+// A proof run has no steps, so it is shown by its status; a relation run is shown by its pairs. A run or check that is missing is a gap, in words.
 export function replayView(run: RunRecord | undefined, check: CheckRecord | undefined): ReplayView {
   if (!run) return { kind: 'gap', reason: 'The run could not be read.' };
   if (run.proof) return { kind: 'proof', outcome: run.outcome, status: run.proof.status };
   if (!check) return { kind: 'gap', reason: 'The check this run replays could not be read.' };
+  if (check.kind === 'relation') return { kind: 'pairs', outcome: run.outcome, pairs: comparedPairs(run) };
   return { kind: 'steps', outcome: run.outcome, steps: replaySteps(check, run) };
 }
 

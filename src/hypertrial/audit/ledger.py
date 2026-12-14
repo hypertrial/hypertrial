@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..canonical import json_bytes
 from .records import (
+    BEHAVIORAL_KINDS,
     Call,
     Check,
     CheckKind,
@@ -65,7 +66,10 @@ def cut_step(run: RunRecord, check: Check) -> str | None:
 
 
 def _paired(run: RunRecord) -> tuple[set[str], set[str]]:
-    """The observation IDs of a relation run's pairs that hold the same value, and those of the pairs that differ."""
+    """The observation IDs of a relation run's pairs that hold the same value, and those of the pairs that differ. An errored
+    run shows neither."""
+    if run.outcome is RunOutcome.ERROR:
+        return set(), set()
     seen = {item.observation: item for item in run.observations}
     same: set[str] = set()
     differ: set[str] = set()
@@ -78,7 +82,9 @@ def _paired(run: RunRecord) -> tuple[set[str], set[str]]:
 
 def agreeing(run: RunRecord, check: Check) -> set[str]:
     """The observation IDs a run shows agreeing: a trace's matched observations, or a relation's observations in pairs that
-    hold the same value."""
+    hold the same value. An errored run shows none."""
+    if run.outcome is RunOutcome.ERROR:
+        return set()
     if isinstance(check.body, RelationBody):
         return _paired(run)[0]
     return {item.observation for item in run.observations if item.matched}
@@ -86,7 +92,9 @@ def agreeing(run: RunRecord, check: Check) -> set[str]:
 
 def standing(run: RunRecord, check: Check) -> set[str]:
     """The observation IDs that show a mismatch able to contradict: a trace's cut observation when it did not match, or a
-    relation's observations in pairs that differ. A proof shows none."""
+    relation's observations in pairs that differ. A proof, and an errored run, shows none."""
+    if run.outcome is RunOutcome.ERROR:
+        return set()
     if isinstance(check.body, RelationBody):
         return _paired(run)[1]
     cut = cut_step(run, check)
@@ -134,7 +142,9 @@ def validated(run: RunRecord) -> bool:
 def unmatched(run: RunRecord, check: Check, ref: str) -> frozenset[tuple[str, str, str | None]]:
     """The run's standing mismatches of the obligation's steps, as (observation ID, observed outcome, sha256): what a
     reproduction must match again, the same observation with the same observed value. A trace's only standing mismatch is
-    its cut, so an unattempted cut contradicts nothing, and a later mismatch contradicts nothing."""
+    its cut, so an unattempted cut contradicts nothing, and a later mismatch contradicts nothing. An errored run has none."""
+    if run.outcome is RunOutcome.ERROR:
+        return frozenset()
     steps = set(expecting_steps(check, ref))
     shown = standing(run, check)
     return frozenset(
@@ -192,6 +202,15 @@ class Ledger:
         """A run and its check by digest, including a smallest reproduction that runs_of leaves out."""
         run = self._ctx.get(run_digest, RunRecord)
         return run, self._ctx.get(run.check, Check)
+
+    def is_bug(self, finding: Finding, ref: str) -> bool:
+        """Whether the report classes a corroborated contradiction as a bug: one of its runs is a trace or relation with a
+        standing mismatch of the obligation. A refuted proof alone is a model result."""
+        for run_digest in finding.runs:
+            run, check = self.checked_run(run_digest)
+            if check.kind in BEHAVIORAL_KINDS and unmatched(run, check, ref):
+                return True
+        return False
 
     def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
         """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each

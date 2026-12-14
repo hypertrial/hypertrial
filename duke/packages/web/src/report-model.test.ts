@@ -14,8 +14,12 @@ const bug: FindingRecord = { id: 'f1', obligation: 'o1@1', verdict: 'contradicts
 
 describe('buildReportView', () => {
   it('lists a corroborated contradiction as a supported bug, and nothing else', () => {
-    const view = buildReportView(report, { obligations, findings: [bug, { ...bug, id: 'f2', state: 'candidate' }], gaps: [] });
+    const buggy = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, result: 'bug' as const } : row) };
+    const view = buildReportView(buggy, { obligations, findings: [bug, { ...bug, id: 'f2', state: 'candidate' }], gaps: [] });
     expect(view.bugs).toEqual([{ id: 'f1', obligation: 'Dequeue returns the oldest entry.', finding: 'The oldest entry is skipped.', runs: ['r'.repeat(64)] }]);
+  });
+  it('does not list a corroborated contradiction as a bug when its result is not a bug', () => {
+    expect(buildReportView(report, { obligations, findings: [bug], gaps: [] }).bugs).toEqual([]);
   });
   it('shows no supported bugs when no finding is corroborated', () => {
     expect(buildReportView(report, { obligations, findings: [], gaps: [] }).bugs).toEqual([]);
@@ -83,6 +87,17 @@ describe('replayView', () => {
   const run: RunRecord = { check: 'k', outcome: 'passed', unattempted: [], proof: null, observations: [{ step: 's1', observation: 'e1', observed: { kind: 'returns', value: null }, matched: true }] };
   it('shows a trace run as its steps', () => {
     expect(replayView(run, check)).toEqual({ kind: 'steps', outcome: 'passed', steps: [{ step: 's1', observation: 'e1', obligations: ['o1@1'], expected: 'Returns null', observed: 'Returns null', matched: true }] });
+  });
+  it('shows a relation run by its compared pairs, since its executions are not replayed as steps', () => {
+    const relation: CheckRecord = { id: 'k2', kind: 'relation', body: { left: [], right: [], premise: 'p', equal: [{ left: 'l1.o', right: 'r1.o' }] } };
+    const pairs: RunRecord = {
+      check: 'k2', outcome: 'failed', unattempted: [], proof: null, pairs: [{ left: 'l1.o', right: 'r1.o' }],
+      observations: [
+        { step: 'l1', observation: 'l1.o', observed: { kind: 'returns', value: 'a' }, matched: true },
+        { step: 'r1', observation: 'r1.o', observed: { kind: 'returns', value: 'b' }, matched: true },
+      ],
+    };
+    expect(replayView(pairs, relation)).toEqual({ kind: 'pairs', outcome: 'failed', pairs: [{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "b"', same: false }] });
   });
   it('shows a proof run by its status, with no steps', () => {
     const proof: RunRecord = { ...run, check: 'z', observations: [], proof: { status: 'refuted', detail: 'A counterexample.' }, outcome: 'failed' };

@@ -20,7 +20,15 @@ from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
-from hypertrial.audit.ledger import Ledger, passes, ref_of, starting_failure, unmatched
+from hypertrial.audit.ledger import (
+    Ledger,
+    agreeing,
+    passes,
+    ref_of,
+    standing,
+    starting_failure,
+    unmatched,
+)
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
@@ -332,8 +340,28 @@ def _tested(run):
     return [item for item in run["observations"] if item["tests_obligation"]]
 
 
+def _differs(run, item):
+    """Whether a tested observation mismatches: an unmatched step of a trace, or an observation in a relation's differing pair.
+    A relation's wire carries no matched flag, only its pairs."""
+    if run["kind"] == "relation":
+        return any(
+            not pair["same"] and item["observation_id"] in (pair["left"], pair["right"])
+            for pair in run["pairs"]
+        )
+    return not item["matched"]
+
+
+def _agrees(run, item):
+    if run["kind"] == "relation":
+        return any(
+            pair["same"] and item["observation_id"] in (pair["left"], pair["right"])
+            for pair in run["pairs"]
+        )
+    return item["matched"]
+
+
 def _mismatched(run):
-    return any(not item["matched"] for item in _tested(run))
+    return any(_differs(run, item) for item in _tested(run))
 
 
 def _refuted(run):
@@ -341,7 +369,10 @@ def _refuted(run):
 
 
 def _passes_trace(run):
-    """The fake's reading of the cut rule: every tested step matched and came before the run's first step that did not."""
+    """The fake's reading of the cut rule: every tested step matched and came before the run's first step that did not. A
+    relation passes when every pair is the same."""
+    if run["kind"] == "relation":
+        return bool(run["pairs"]) and all(pair["same"] for pair in run["pairs"])
     observations = run["observations"]
     cut = next((i for i, item in enumerate(observations) if not item["matched"]), len(observations))
     tested = [i for i, item in enumerate(observations) if item["tests_obligation"]]
@@ -362,7 +393,7 @@ def finding_for(material):
             "cited": [
                 {"step": item["step_id"], "observation": item["observation_id"]}
                 for item in _tested(run)
-                if not item["matched"]
+                if _differs(run, item)
             ],
             "statement": f"The run shows {ref} broken.",
         }
@@ -411,7 +442,7 @@ def corroborate(material):
 def confirm(material):
     """Confirms a supports finding: the matched steps the runs show exercise the obligation, and name them."""
     runs = material["artifact"]["runs"]
-    matched = [item["step_id"] for run in runs for item in _tested(run) if item["matched"]]
+    matched = [item["step_id"] for run in runs for item in _tested(run) if _agrees(run, item)]
     proven = any(run["proof"] and run["proof"]["status"] == "validated" for run in runs)
     return {
         "verdict": "confirmed",
@@ -660,12 +691,12 @@ def new_store(tmp_path, root, revision, budget=None, paths=(), native_command=()
     return Store.create(tmp_path / "state", audit)
 
 
-def run_engine(store, backend, fake, clock=lambda: 0.0):
+def run_engine(store, backend, fake, clock=lambda: 0.0, cancelled=lambda: None):
     state = store.path.parent.parent
     engine_ = Engine(
         store,
         clock=clock,
-        cancelled=lambda: None,
+        cancelled=cancelled,
         approvals=engine.JournalApprovals(state, store.path.name),
         steps={
             **engine.DEFAULT_STEPS,
@@ -675,15 +706,15 @@ def run_engine(store, backend, fake, clock=lambda: 0.0):
     return engine_.run(lambda audit, spent: backend)
 
 
-def drive(store, backend, fake, request_id="approve-1", clock=lambda: 0.0):
+def drive(store, backend, fake, request_id="approve-1", clock=lambda: 0.0, cancelled=lambda: None):
     """Run until the audit rests. The CAS is approved at its gate, as a person would, and the run resumes. A state
     directory's decisions share one journal, so a second audit in it approves under its own request ID."""
-    audit = run_engine(store, backend, fake, clock)
+    audit = run_engine(store, backend, fake, clock, cancelled)
     if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
         state = store.path.parent.parent
         token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
         human.commit_decision(state, token, request_id)
-        audit = run_engine(store, backend, fake, clock)
+        audit = run_engine(store, backend, fake, clock, cancelled)
     return audit
 
 
@@ -3987,6 +4018,175 @@ def test_a_relation_whose_execution_errors_is_an_error_run_and_no_finding_rests_
     for finding in stored(store, Finding):
         if finding.obligation == BACKLOG and finding.state is FindingState.CORROBORATED:
             assert not any(store.get(digest, RunRecord).pairs for digest in finding.runs)
+
+
+def _raised(name):
+    return {"kind": "raises", "exception": name}
+
+
+def _relation_runs(store):
+    return [run for run in stored(store, RunRecord) if run.pairs]
+
+
+def _drive_relation(repo, tmp_path, defects):
+    """Drive the relation check with its trace unseeded, so only the relation's own paired calls carry the defects."""
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+    drive(store, backend, FakeRunner(defects=defects, clean=("queue-trace",)))
+    return store
+
+
+def test_a_relation_whose_paired_calls_both_raise_is_an_error_not_a_pass(repo, tmp_path):
+    store = _drive_relation(
+        repo, tmp_path, {"deq1": _raised("AttributeError"), "rdeq1": _raised("AttributeError")}
+    )
+
+    assert _relation_runs(store) and all(
+        run.outcome is RunOutcome.ERROR for run in _relation_runs(store)
+    )
+
+
+def test_a_relation_whose_paired_call_raises_on_one_side_is_an_error_not_a_failure(repo, tmp_path):
+    store = _drive_relation(repo, tmp_path, {"rdeq1": _raised("AttributeError")})
+
+    assert _relation_runs(store) and all(
+        run.outcome is RunOutcome.ERROR for run in _relation_runs(store)
+    )
+
+
+def test_a_relation_whose_paired_values_are_both_null_is_an_error_not_a_pass(repo, tmp_path):
+    null = {"kind": "returns", "value": None}
+    store = _drive_relation(repo, tmp_path, {"deq1": null, "rdeq1": null})
+
+    assert _relation_runs(store) and all(
+        run.outcome is RunOutcome.ERROR for run in _relation_runs(store)
+    )
+
+
+def test_two_executions_that_differ_only_in_their_step_names_are_refused():
+    with pytest.raises(ValueError, match="compares two different executions"):
+        ivl._body(ivl.CheckOut.model_validate(_relation(right=_execution("r", rejected=False))))
+
+
+def test_an_errored_relation_run_shows_no_agreement_or_mismatch_and_reproduces_nothing():
+    check = Check(
+        id="queue-relation",
+        kind=CheckKind.RELATION,
+        obligations=[BACKLOG],
+        body=ivl._body(ivl.CheckOut.model_validate(_relation())),
+        depends=["d" * 64],
+    )
+
+    def pair_run(outcome):
+        observations = [
+            {
+                "step": step,
+                "observation": f"{step}.o",
+                "expected": {"kind": "returns", "value": "A"},
+                "observed": {"kind": "returns", "value": value},
+                "sha256": trace_harness.digest(value),
+                "matched": matched,
+            }
+            for step, value, matched in (("deq1", "A", True), ("rdeq1", "X", False))
+        ]
+        return make_run(
+            check="d" * 64,
+            outcome=outcome,
+            observations=observations,
+            unattempted=[],
+            pairs=[{"left": "deq1.o", "right": "rdeq1.o"}],
+        )
+
+    failed, errored = pair_run("failed"), pair_run("error")
+
+    assert standing(failed, check)
+    assert standing(errored, check) == set()
+    assert agreeing(errored, check) == set()
+    assert unmatched(errored, check, BACKLOG) == frozenset()
+    assert not ivl._reproduces(failed, check, errored, BACKLOG)
+
+
+def test_a_refuted_proof_contradiction_is_a_model_result_and_gets_no_guidance(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def propose(material):
+        if material["artifact"]["obligation"]["ref"] != BOUND:
+            return finding_for(material)
+        runs = material["artifact"]["runs"]
+        refuted = next(run for run in runs if run["proof"] and run["proof"]["status"] == "refuted")
+        passing = next(run for run in runs if run["kind"] == "trace" and run["outcome"] == "passed")
+        return {
+            "verdict": "contradicts",
+            "runs": [refuted["digest"], passing["digest"]],
+            "cited": [],
+            "statement": "The bound is refuted.",
+        }
+
+    backend = Answering(script(**{"checks.propose": [worked_round()], "findings.propose": propose}))
+    audit = drive(store, backend, FakeRunner(z3="refuted"))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+    assert [
+        finding
+        for finding in stored(store, Finding)
+        if finding.obligation == BOUND and finding.state is FindingState.CORROBORATED
+    ]
+    assert backend.tasks("guidance.propose") == []
+    assert stored(store, Guidance) == []
+
+
+class CancelledWhileGuiding(Answering):
+    """The user cancels while a guidance call is in flight: that call fails, and the cancel holds every later step."""
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        if task == "guidance.propose":
+            self.cancel_all()
+        return super().send(role, task, system, prompt, schema, timeout_seconds)
+
+
+def test_a_cancel_during_a_guidance_call_holds_the_audit_and_builds_no_report(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = CancelledWhileGuiding(script())
+
+    audit = drive(
+        store,
+        backend,
+        FakeRunner(defects={"d": DROPPED}),
+        cancelled=lambda: "Cancelled by the user" if backend.cancelled else None,
+    )
+
+    assert audit.status is AuditStatus.HELD
+    assert audit.hold_reason == "Cancelled by the user"
+    assert store.head().report is None
+
+
+def test_the_export_lists_the_compared_pairs_of_a_relation_run(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+    drive(store, backend, FakeRunner(defects={"rdeq1": _returns("X")}))
+    digest = store.head().report
+
+    page = export.page(store, store.get(digest, Report), digest)
+
+    assert "Compared pairs" in page and "differs" in page
+
+
+def test_a_relation_run_is_sent_to_reviewers_as_its_pairs_not_its_guessed_outcomes(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+    drive(store, backend, FakeRunner(defects={"rdeq1": _returns("X")}))
+    run = next(run for run in _relation_runs(store) if run.outcome is RunOutcome.FAILED)
+
+    wire = ivl._run_wire("d" * 64, run, store.get(run.check, Check), BACKLOG)
+
+    assert all("expected" not in item and "matched" not in item for item in wire["observations"])
+    assert wire["pairs"] == [{"left": "deq1.o", "right": "rdeq1.o", "same": False}]
 
 
 def test_a_supported_bug_gets_one_guidance_naming_its_requirement_and_smallest_reproduction(

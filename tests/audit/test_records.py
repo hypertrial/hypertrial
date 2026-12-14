@@ -458,12 +458,12 @@ def test_a_construct_step_that_names_an_obligation_is_rejected():
 
 
 def _relation_run(outcome, *, differ, pairs=({"left": "lo", "right": "ro"},)):
-    """A relation run with one observation on each side. The right value's digest differs when differ is set."""
+    """A relation run with one returned value on each side. The right value's digest differs when differ is set."""
     left = {
         "step": "l1",
         "observation": "lo",
-        "expected": {"kind": "returns", "value": None},
-        "observed": {"kind": "returns", "value": None},
+        "expected": {"kind": "returns", "value": 1},
+        "observed": {"kind": "returns", "value": 1},
         "sha256": FAKE_DIGEST,
         "matched": True,
     }

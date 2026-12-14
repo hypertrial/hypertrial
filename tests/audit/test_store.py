@@ -21,7 +21,19 @@ from builders import (
 )
 
 from hypertrial import state as state_module
-from hypertrial.audit.records import Audit, Claim, Finding, Report
+from hypertrial.audit.records import (
+    Audit,
+    CheckOutcome,
+    Claim,
+    Detection,
+    Finding,
+    Guidance,
+    MutationControl,
+    MutationOperator,
+    MutationRun,
+    Report,
+    RunOutcome,
+)
 from hypertrial.audit.store import Store, list_audits
 from hypertrial.canonical import json_bytes
 
@@ -542,3 +554,130 @@ def test_a_torn_final_event_is_ignored_and_cut_off_by_the_next_event(store):
     store.record_event("step", note="next")
     assert [event.note for event in store.events() if event.kind == "step"] == ["first", "next"]
     assert store.torn_tail() is False
+
+
+def test_a_mutation_is_compared_with_a_healthy_control_and_its_outcomes_name_stored_checks(
+    store, chain
+):
+    failing = store.put(
+        MutationControl(
+            revision="a" * 40,
+            image="sha256:abc",
+            outcomes=[CheckOutcome(check=chain["chk"], outcome=RunOutcome.FAILED)],
+            depends=[chain["chk"]],
+        )
+    )
+    mutation = {
+        "operator": MutationOperator.COMPARISON,
+        "path": "src/queue.py",
+        "line": 1,
+        "column": 1,
+        "original": "<",
+        "mutated": "<=",
+        "outcomes": [],
+        "detection": Detection.UNDETECTED,
+        "depends": [failing],
+    }
+    with pytest.raises(ValueError, match="healthy control"):
+        store.put(MutationRun(control=failing, **mutation))
+    with pytest.raises(ValueError, match="not a stored Check"):
+        store.put(
+            MutationControl(
+                revision="a" * 40,
+                image="sha256:abc",
+                outcomes=[CheckOutcome(check=chain["obl"], outcome=RunOutcome.PASSED)],
+                depends=[chain["obl"]],
+            )
+        )
+    healthy = store.put(
+        MutationControl(
+            revision="a" * 40,
+            image="sha256:abc",
+            outcomes=[CheckOutcome(check=chain["chk"], outcome=RunOutcome.PASSED)],
+            depends=[chain["chk"]],
+        )
+    )
+    store.put(MutationRun(control=healthy, **{**mutation, "depends": [healthy]}))
+
+
+def test_a_relation_run_has_the_pairs_its_check_names(store, chain):
+    def call(step, receiver, observation, arg):
+        expect = {
+            "observation": observation,
+            "obligations": ["o1@1"],
+            "outcome": {"kind": "returns", "value": None},
+        }
+        return {
+            "op": "call",
+            "id": step,
+            "receiver": receiver,
+            "method": "put",
+            "args": [arg],
+            "expect": expect,
+        }
+
+    def execution(prefix, args):
+        construct = {
+            "op": "construct",
+            "id": f"{prefix}mk",
+            "target": "queue.Queue",
+            "args": [],
+            "expect": {
+                "observation": f"{prefix}mk.o",
+                "obligations": [],
+                "outcome": {"kind": "returns", "value": None},
+            },
+        }
+        calls = [call(f"{prefix}{arg}", f"{prefix}mk", f"{prefix}{arg}.o", arg) for arg in args]
+        return [construct, *calls]
+
+    relation = store.put(
+        check(
+            id="rel",
+            kind="relation",
+            depends=[chain["obl"]],
+            body={
+                "entry_point": "queue.Queue",
+                "premise": "a put leaves the queue as it was",
+                "premise_sources": [{"path": "src/queue.py"}],
+                "left": execution("", [1]),
+                "right": execution("r", [1, 2]),
+                "equal": [{"left": "1.o", "right": "r1.o"}],
+            },
+        )
+    )
+    with pytest.raises(ValueError, match="pairs its check names"):
+        store.put(
+            run(
+                check=relation,
+                outcome="error",
+                observations=[],
+                unattempted=[],
+                pairs=[{"left": "1.o", "right": "r9.o"}],
+            )
+        )
+    store.put(
+        run(
+            check=relation,
+            outcome="error",
+            observations=[],
+            unattempted=[],
+            pairs=[{"left": "1.o", "right": "r1.o"}],
+        )
+    )
+
+
+def test_guidance_is_only_for_a_corroborated_contradiction(store, chain):
+    candidate = store.put(
+        finding(id="f2", state="candidate", reproduction=chain["run"], runs=[chain["run"]])
+    )
+    with pytest.raises(ValueError, match="corroborated contradiction"):
+        store.put(
+            Guidance(
+                finding=candidate,
+                obligation=chain["obl"],
+                witness=chain["run"],
+                proposal="Raise QueueFull when the queue is full.",
+                depends=[candidate, chain["obl"], chain["run"]],
+            )
+        )

@@ -131,5 +131,19 @@ function Replay({ auditId, name, runs }: { auditId: string; name: string; runs: 
         </tr>)}</tbody>
       </table>}
     </>}
+    {view.kind === 'pairs' && <>
+      <p className="claim-meta">Run {index + 1}: {outcomeLabels[view.outcome]}</p>
+      {view.pairs.length === 0 && <p className="claim-meta">This run compares no pairs.</p>}
+      {view.pairs.length > 0 && <table className="replay-table" aria-label={`${name}, run ${index + 1}`}>
+        <thead><tr><th>Left</th><th>Left Value</th><th>Right</th><th>Right Value</th><th>Result</th></tr></thead>
+        <tbody>{view.pairs.map(pair => <tr key={`${pair.left}:${pair.right}`} className={pair.same ? undefined : 'mismatch'}>
+          <td data-label="Left"><code>{pair.left}</code></td>
+          <td data-label="Left Value">{pair.leftValue}</td>
+          <td data-label="Right"><code>{pair.right}</code></td>
+          <td data-label="Right Value">{pair.rightValue}</td>
+          <td data-label="Result">{pair.same ? 'Same' : 'Differs'}</td>
+        </tr>)}</tbody>
+      </table>}
+    </>}
   </div>)}</div>;
 }
