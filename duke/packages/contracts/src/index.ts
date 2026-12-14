@@ -234,7 +234,7 @@ const findingRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(
 const guidanceRecordSchema = z.object({ digest: sha256Schema, finding: sha256Schema, obligation: sha256Schema, witness: sha256Schema, proposal: z.string().min(1) }).passthrough();
 const critiqueRecordSchema = z.object({ agent: z.string().min(1), verdict: z.enum(['reproduced', 'witness_confirmed', 'confirmed', 'rejected']), notes: z.string(), blind: z.boolean(), assessed: z.enum(['supports', 'contradicts', 'open']).nullable() }).passthrough();
 const rejectedFindingSchema = findingRecordSchema.extend({ critiques: z.array(critiqueRecordSchema) });
-const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string() }).passthrough();
+const gapRecordSchema = z.object({ digest: sha256Schema, ref: z.string(), label: z.enum(['inconclusive', 'unsupported', 'unattempted']), reason: z.string(), cornerstone: z.boolean(), affected_claims: stringList }).passthrough();
 const reportPageSchema = z.object({ digest: sha256Schema, revision: commitIdSchema, scope: scopeWireSchema, cas: sha256Schema, fas: sha256Schema, summary: z.string(), state: z.enum(['draft', 'published']), total: z.number().int().nonnegative(), offset: z.number().int().nonnegative(), next: z.number().int().nonnegative().nullable(), results: z.array(resultRecordSchema), guidance: z.array(guidanceRecordSchema), obligations: z.array(obligationRecordSchema), findings: z.array(findingRecordSchema), rejected: z.array(rejectedFindingSchema), gaps: z.array(gapRecordSchema), missing: z.array(z.string()), native: sha256Schema.nullable(), unattributed: costSchema }).strict();
 const outcomeSchema = z.discriminatedUnion('kind', [z.object({ kind: z.literal('returns'), value: z.unknown() }).passthrough(), z.object({ kind: z.literal('raises'), exception: z.string() }).passthrough()]);
 const traceStep = z.object({
@@ -272,11 +272,23 @@ const runSchema = z.object({
 const modelLinkSchema = z.object({ path: z.string(), lines: z.tuple([z.number(), z.number()]).nullable().optional(), target: z.string(), operation: z.string(), transitions: z.string() }).passthrough();
 const proofBodySchema = z.object({ stated_property: z.string(), theorem: z.string().nullable().optional(), assumptions: stringList, model_of: z.array(modelLinkSchema) }).passthrough();
 const checkSchema = z.discriminatedUnion('kind', [
-  z.object({ id: z.string(), kind: z.literal('trace'), body: traceBody }).passthrough(),
-  z.object({ id: z.string(), kind: z.literal('relation'), body: relationBody }).passthrough(),
-  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), body: proofBodySchema }).passthrough(),
+  z.object({ id: z.string(), kind: z.literal('trace'), obligations: stringList, body: traceBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.literal('relation'), obligations: stringList, body: relationBody }).passthrough(),
+  z.object({ id: z.string(), kind: z.enum(['z3', 'lean']), obligations: stringList, body: proofBodySchema }).passthrough(),
 ]);
-const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema }).strict();
+// A step difference carries the observations; a proof difference, with no step, carries the two statuses; an environment
+// difference names its field (image, or tool.<name>) and carries the two values.
+const replayValueSchema = z.union([observationSchema, z.string(), z.record(z.string(), z.unknown()), z.null()]);
+const replayDifferenceSchema = z.object({
+  step: z.string().nullable(), observation: z.string().nullable(), field: z.string().nullable(),
+  recorded: replayValueSchema, replayed: replayValueSchema,
+}).strict();
+// A stored replay of a run: its fresh run, or the reason it could not run. Its first observation or proof difference is the first row with no field.
+const replaySchema = z.object({
+  digest: sha256Schema, run: sha256Schema, replayed: runSchema.nullable(), unavailable: z.string().nullable(),
+  differences: z.array(replayDifferenceSchema), depends: z.array(sha256Schema),
+}).passthrough();
+const runEvidenceSchema = z.object({ run: runSchema, check: checkSchema, replays: z.array(replaySchema) }).strict();
 // A native run is the target's own test run. It is not a trace or proof run, so it has no check and no replay.
 const nativeEvidenceSchema = z.object({
   native: z.object({
@@ -285,14 +297,9 @@ const nativeEvidenceSchema = z.object({
   }).passthrough(),
 }).strict();
 const reportEvidenceSchema = z.union([runEvidenceSchema, nativeEvidenceSchema]);
-// A step difference carries the observations; a proof difference, with no step, carries the two statuses.
-const replayDifferenceSchema = z.object({
-  step: z.string().nullable(), observation: z.string().nullable(),
-  recorded: z.union([observationSchema, proofStatusSchema, z.null()]), replayed: z.union([observationSchema, proofStatusSchema, z.null()]),
-}).strict();
 const reportReplaySchema = z.object({
   recorded: runSchema, check: checkSchema, replayed: runSchema.nullable(),
-  differences: z.array(replayDifferenceSchema), missing: z.string().nullable(),
+  differences: z.array(replayDifferenceSchema), missing: z.string().nullable(), replay: sha256Schema,
 }).strict();
 const sourceExcerptSchema = z.object({ revision: commitIdSchema, path: z.string().min(1), first: z.number().int().positive(), last: z.number().int().positive(), total: z.number().int().nonnegative(), text: z.string() }).strict();
 const casHistorySchema = z.object({ versions: z.array(z.object({ digest: sha256Schema, version: z.number().int().positive(), status: z.string() }).strict()), partial: z.boolean() }).strict();

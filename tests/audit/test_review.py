@@ -94,7 +94,9 @@ def test_completing_the_review_publishes_the_draft_and_exports_it(repo, tmp_path
     for name in ("report.html", "report.json"):
         assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
     document = json.loads((folder / "report.json").read_text())
-    assert document["report"]["state"] == "published" and draft in document["records"]
+    published_entry = document["records"][document["report"]]
+    assert published_entry["kind"] == "Report" and published_entry["record"]["state"] == "published"
+    assert draft in document["records"]
     assert "<h2>Rejected findings</h2><p>None.</p>" in (folder / "report.html").read_text()
 
     detail = Bridge(state).call("audit.get", {"auditId": audit_id})
@@ -402,7 +404,7 @@ def test_a_rejected_finding_is_kept_in_the_draft_and_survives_publication(repo, 
     for digest, item in rejected.items():
         assert digest in document["records"]
         assert (
-            document["records"][digest]["critiques"][-1]["notes"]
+            document["records"][digest]["record"]["critiques"][-1]["notes"]
             == "the witness is a test artifact"
         )
         assert all(run in document["records"] for run in item.runs)
@@ -457,6 +459,7 @@ def test_a_published_report_keeps_the_cost_it_was_built_with_after_more_spending
     assert published.unattributed == built.unattributed
     assert published.unattributed.dollars < 9
     document = json.loads((state / "reports" / audit_id / "report.json").read_text())
-    assert document["report"]["unattributed"] == built.unattributed.model_dump(mode="json")
+    exported = document["records"][document["report"]]["record"]
+    assert exported["unattributed"] == built.unattributed.model_dump(mode="json")
     page = (state / "reports" / audit_id / "report.html").read_text()
     assert "<h2>Cost by obligation</h2>" in page and "Not tied to an obligation" in page

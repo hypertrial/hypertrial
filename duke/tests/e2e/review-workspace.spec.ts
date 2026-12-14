@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { FakeAudits, assumptions, auditId, casView, claims, detail, head, reportDigest, reportRecords } from '../fixtures/audit';
+import { FakeAudits, assumptions, auditId, casView, claims, detail, head, reportDigest, reportGaps, reportRecords } from '../fixtures/audit';
 import { project, runningSystem, snapshot } from '../fixtures/ui';
 
 const path = `/projects/${project.id}/audits/${auditId}`;
@@ -91,7 +91,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
           obligations,
           findings: [{ ...records.get('e'.repeat(64)), digest: 'e'.repeat(64) }],
           rejected: [{ ...records.get('0'.repeat(64)), digest: '0'.repeat(64) }],
-          gaps: [{ ...records.get('f'.repeat(64)), digest: 'f'.repeat(64) }],
+          gaps: reportGaps(records),
           missing: missing ? ['missing-run'] : [],
         },
       });
@@ -100,11 +100,12 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
       const recorded = records.get(url.searchParams.get('run') ?? 'd'.repeat(64))!;
       // A native run is not a run: it has no check to show or replay.
       if ('command' in recorded) return route.fulfill({ json: { native: recorded } });
-      return route.fulfill({ json: { run: recorded, check: records.get(String((recorded as { check: string }).check)) } });
+      const replays = fake.replays.filter((item) => item.run === url.searchParams.get('run'));
+      return route.fulfill({ json: { run: recorded, check: records.get(String((recorded as { check: string }).check)), replays } });
     }
     return route.fallback();
   });
-  return { fake, progress, mutations };
+  return { fake, progress, mutations, records };
 }
 
 test('claim review persists selection and reviewed marker without changing audit facts', async ({ page }) => {
@@ -125,7 +126,7 @@ test('report distinguishes model-only and stale outcomes and exposes unreached e
   await page.goto(path);
   await expect(page.getByText('One supported bug was found: the second entry comes back last.')).toBeVisible();
   await page.getByRole('button', { name: 'Show Evidence' }).first().click();
-  await expect(page.getByText(/Not reached/)).toBeVisible();
+  await expect(page.getByText(/Not reached/).first()).toBeVisible();
   await page.getByRole('button', { name: /model result with gap · o2@1/i }).click();
   await expect(page.getByText('Out of date', { exact: true })).toBeVisible();
   await expect(page.getByText(/original specification mapping is unavailable/)).toBeVisible();
@@ -225,7 +226,7 @@ test('a proof run shows its checked statement beside the obligation, its assumpt
   // The bug row's replayed run is served as this proof, so the proof section is the one under test.
   await page.route('**/api/v1/audits/*/evidence**', (route) =>
     new URL(route.request().url()).searchParams.get('run') === 'd'.repeat(64)
-      ? route.fulfill({ json: { run, check } })
+      ? route.fulfill({ json: { run, check, replays: [] } })
       : route.fallback()
   );
   await page.goto(path);
@@ -422,26 +423,30 @@ test('a chat citation to an older claim with identical text opens the exact link
   await expect(page).toHaveURL(path);
 });
 
-test('a replay shows whether a recorded run still holds, which steps differ, and what is missing', async ({ page }) => {
+test('a run lists its stored replays newest last, with environment differences and unavailable reasons, and a new replay joins them', async ({ page }) => {
   const { fake } = await reviewFixture(page, true);
   const records = reportRecords();
   const check = records.get('c'.repeat(64))!;
   const recorded = records.get('d'.repeat(64))!;
   await page.goto(path);
-  await page.getByRole('button', { name: 'Show Evidence' }).first().click();
+  await page.getByRole('button', { name: 'Show Evidence for Run dddddddddd' }).first().click();
+  const list = page.locator('.rw-replays li');
+  await expect(list).toHaveCount(2);
+  await expect(list.nth(0)).toContainText('Environment differs; observations match.');
+  await expect(list.nth(0)).toContainText('Environment · image · recorded python:3.12 · replayed python:3.13');
+  await expect(list.nth(1)).toHaveAttribute('data-unavailable', 'true');
+  await expect(list.nth(1)).toContainText('Unavailable · The runner VM is not running');
+
   const replay = page.getByRole('button', { name: 'Replay Run dddddddddd' }).first();
-
-  fake.replay = { recorded, check, replayed: recorded, differences: [], missing: null };
-  await replay.click();
-  await expect(page.getByText('Replay matched the recorded run.')).toBeVisible();
-  await expect(page.getByText('Differs', { exact: true })).toHaveCount(0);
-
   const changed = structuredClone(recorded);
   changed.observations[1].observed = { kind: 'returns', value: 'a' };
   changed.observations[1].matched = true;
-  fake.replay = { recorded, check, replayed: changed, differences: [{ step: 's2', observation: 'e2', recorded: recorded.observations[1], replayed: changed.observations[1] }], missing: null };
+  fake.replay = { recorded, check, replayed: changed, differences: [{ step: 's2', observation: 'e2', field: null, recorded: recorded.observations[1], replayed: changed.observations[1] }], missing: null };
   await replay.click();
-  await expect(page.getByText('Replay differs from the recorded run in 1 place(s).')).toBeVisible();
+  await expect(list).toHaveCount(3);
+  await expect(list.nth(2)).toContainText('First difference · step s2');
+  await expect(page.locator('.rw-record span[aria-live="polite"]')).toHaveText('First difference · step s2');
+  await expect(list.nth(2)).toContainText('Step s2 · e2 · recorded Returns "b" · replayed Returns "a"');
   await expect(page.locator('.rw-trace li').nth(1).getByText('Differs', { exact: true })).toBeVisible();
   await expect(page.locator('.rw-trace li').nth(0).getByText('Differs', { exact: true })).toHaveCount(0);
   await expect(page.locator('.rw-trace li').nth(1).getByText('Replayed')).toBeVisible();
@@ -449,9 +454,105 @@ test('a replay shows whether a recorded run still holds, which steps differ, and
   const gap = 'The runner cannot replay this check: The runner VM is not running';
   fake.replay = { recorded, check, replayed: null, differences: [], missing: gap };
   await replay.click();
-  await expect(page.getByText(gap)).toBeVisible();
+  await expect(list).toHaveCount(4);
+  await expect(list.nth(3)).toContainText(`Unavailable · ${gap}`);
+  await expect(page.locator('.rw-trace li').nth(1).getByText('Differs', { exact: true })).toBeVisible();
   await expect(page.getByText('Recorded Trace')).toBeVisible();
   await expect(replay).toBeEnabled();
+});
+
+test('a finding walks to its obligation, the claim and its pinned source, and back from the claim to the obligation and its run', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await page.getByRole('button', { name: /Finding · f1/ }).click();
+  await page.locator('.rw-detail p', { hasText: 'Obligation · ' }).getByRole('button', { name: 'o1@1', exact: true }).click();
+  await expect(page.locator('.rw-result-label')).toContainText('o1@1');
+  const mapping = page.locator('.rw-mapping');
+  await expect(mapping).toContainText('Queue entries are ordered by arrival.');
+  await mapping.locator('details summary', { hasText: 'src/queue.py' }).click();
+  await mapping.getByRole('button', { name: 'View Pinned Source' }).click();
+  await expect(mapping).toContainText('class Queue:');
+
+  await mapping.getByRole('button', { name: 'o1@1', exact: true }).click();
+  await page.locator('.rw-detail .rw-evidence').first().getByRole('button', { name: 'Show Evidence' }).click();
+  const evidence = page.locator('.rw-detail .rw-record').first();
+  await expect(evidence.getByRole('button', { name: 'f1', exact: true })).toBeVisible();
+  await evidence.getByRole('button', { name: 'f1', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Finding · f1' })).toBeVisible();
+});
+
+test('a result states its method from its runs, and an established result observed only in traces says so', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get(reportDigest)!.results[0].result = 'established';
+  await page.goto(path);
+  const method = page.locator('.rw-facts > div', { has: page.getByText('Method', { exact: true }) });
+  await expect(method).toContainText('Trace');
+  await expect(method).toContainText('Observed within the executions run, not proven for all inputs.');
+  await expect(page.getByText('Established within the recorded checks and their limits.')).toHaveCount(0);
+});
+
+test('a link to an item the filters hide clears the filters and opens that item', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await page.getByLabel('Filter Items').selectOption('bug');
+  await page.getByRole('button', { name: 'Show Evidence for Run dddddddddd' }).first().click();
+  await page.locator('.rw-detail .rw-record').first().getByRole('button', { name: 'f1', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Finding · f1' })).toBeVisible();
+  await expect(page.getByLabel('Filter Items')).toHaveValue('all');
+});
+
+test('the observed-only note waits for every run and is withheld when one run fails', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get(reportDigest)!.results[0].result = 'established';
+  // The reduced run is the second run of the result; the first run's trace loads before it fails.
+  await page.route('**/api/v1/audits/*/evidence**', (route) =>
+    new URL(route.request().url()).searchParams.get('run') === '2'.repeat(64)
+      ? route.fulfill({ status: 500, json: { error: 'Evidence unavailable.' } })
+      : route.fallback()
+  );
+  await page.goto(path);
+  const method = page.locator('.rw-facts > div', { has: page.getByText('Method', { exact: true }) });
+  await expect(method).toContainText('Unavailable');
+  await expect(method).not.toContainText('Observed within the executions run');
+});
+
+test('a result states its evidence standard beside its verdict', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const standard = page.locator('.rw-facts > div', { has: page.getByText('Evidence Standard', { exact: true }) });
+  await expect(standard).toContainText('Behavioral · observed in executions, not proven for every input');
+});
+
+test('a claim gap is labelled as a claim, not as an obligation', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get('p'.repeat(64))!.ref = 'c1';
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Gap Record · c1' }).click();
+  await expect(page.locator('.rw-detail p', { hasText: 'Claim · c1' })).toBeVisible();
+  await expect(page.locator('.rw-detail p', { hasText: 'Obligation · ' })).toHaveCount(0);
+});
+
+test('a gap record shows the assumptions of its obligation', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get('7'.repeat(64))!.assumptions = ['A1'];
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Gap Record · o1@1' }).click();
+  await expect(page.getByText('Assumptions · A1')).toBeVisible();
+});
+
+test('a cornerstone gap is marked and lists its affected claims, apart from a peripheral gap', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const cornerstone = page.getByRole('button', { name: /Cornerstone Gap Record · o1@1/ });
+  const peripheral = page.getByRole('button', { name: /^Gap Record · o2@1/ });
+  await expect(peripheral).toBeVisible();
+  await cornerstone.click();
+  await expect(page.locator('.rw-detail .rw-cornerstone')).toHaveText('Cornerstone');
+  await expect(page.locator('.rw-detail p', { hasText: 'Affected Claims · 1' })).toBeVisible();
+  await expect(page.locator('.rw-mapping')).toContainText('Queue entries are ordered by arrival.');
+  await peripheral.click();
+  await expect(page.locator('.rw-detail .rw-cornerstone')).toHaveCount(0);
+  await expect(page.locator('.rw-mapping')).toContainText('Each entry is returned once.');
 });
 
 test('the highlighted mismatch belongs to the selected obligation in a shared trace', async ({ page }) => {
@@ -463,7 +564,7 @@ test('the highlighted mismatch belongs to the selected obligation in a shared tr
   check.body.steps[0].expect.obligations = ['other@1'];
   run.observations[0].matched = false;
   run.observations[0].observed = { kind: 'raises', exception: 'ValueError' };
-  await page.route('**/api/v1/audits/*/evidence**', (route) => route.fulfill({ json: { check, run } }));
+  await page.route('**/api/v1/audits/*/evidence**', (route) => route.fulfill({ json: { check, run, replays: [] } }));
   await page.goto(path);
   await expect(page.getByText('First mismatch · s2')).toBeVisible();
   await page.getByRole('button', { name: 'Show Evidence' }).first().click();
@@ -667,7 +768,7 @@ test('comparison shows scope and trace input differences, limits reports to this
     const isPrior = new URL(route.request().url()).pathname.includes(priorId);
     const check = structuredClone(records.get('c'.repeat(64))!);
     check.body.initial_state = { input: isPrior ? 'before' : 'after' };
-    return route.fulfill({ json: { run: records.get('d'.repeat(64)), check } });
+    return route.fulfill({ json: { run: records.get('d'.repeat(64)), check, replays: [] } });
   });
   await page.goto(`/projects/${project.id}/compare?to=${auditId}`);
   await expect(page.getByText(/Scope changed/)).toBeVisible();

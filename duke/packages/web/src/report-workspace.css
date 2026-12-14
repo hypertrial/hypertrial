@@ -8,6 +8,9 @@
 .rw-selectors label { display: grid; gap: .4rem; }
 .rw-evidence { margin: .75rem 0; }
 .rw-conflict { color: var(--warning); font-weight: 600; }
+.rw-cornerstone { padding: .1rem .4rem; border-radius: var(--radius); background: var(--warning-tint); color: var(--warning); font-weight: 650; }
+.rw-replays li { margin-block: .5rem; }
+.rw-replays li[data-unavailable=true] strong { color: var(--warning); }
 .rw-trace div { border-left: 2px solid currentColor; padding-left: .75rem; margin: .75rem 0; }
 .rw-trace dd { margin: .25rem 0; }
 @media (max-width: 700px) { .rw-columns, .rw-selectors { grid-template-columns: 1fr; } }

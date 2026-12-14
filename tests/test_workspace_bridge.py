@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_bridge_review_chat import audit_at_approval
+from test_bridge_review_chat import CHILD, audit_at_approval
 from test_bridge_review_chat import repo as repo
 from test_bridge_review_chat import state as state
 
@@ -43,6 +43,89 @@ def test_history_progress_and_edit_marker(repo, state):
     bridge.call("cas.edit", {"auditId": audit_id, "baseDigest": digest, "edits": []})
     assert bridge.call("audit.get", {"auditId": audit_id})["needsRecheck"] is True
     assert bridge.call("audit.list", {})["audits"][0]["needsRecheck"] is True
+
+
+def gapped_report(state, root, revision):
+    """A draft report whose three gaps are listed low, mid, core: core is cornerstone on c2, mid's obligation reaches c1 and c2,
+    and low's obligation names only c2. The bridge, its audit ID, the store and the report digest."""
+    from hypertrial.audit.records import CasVersion, Claim, FasVersion, Gap, Obligation, Report
+    from hypertrial.audit.store import Store
+
+    bridge, audit_id = audit_at_approval(state, root, {"cas.draft": CHILD})
+    store = Store.open(state, audit_id)
+    cas = store.head().cas
+    claims = {store.get(digest, Claim).id: digest for digest in store.get(cas, CasVersion).claims}
+
+    def obligation(name, claim, cornerstone):
+        return store.put(
+            Obligation(
+                id=name,
+                version=1,
+                statement=f"{name} holds",
+                claim_ids=[claim],
+                cornerstone=cornerstone,
+                evidence="behavioral",
+                depends=[claims[claim]],
+            )
+        )
+
+    low, mid = obligation("low", "c2", False), obligation("mid", "c1", False)
+    core = obligation("core", "c2", True)
+    fas = store.put(
+        FasVersion(version=1, cas=cas, obligations=[low, mid, core], depends=[cas, low, mid, core])
+    )
+    gaps = [
+        store.put(
+            Gap(ref=f"{name}@1", label="inconclusive", reason=f"{name} is open", depends=[digest])
+        )
+        for name, digest in (("low", low), ("mid", mid), ("core", core))
+    ]
+    digest = store.put(
+        Report(
+            audit=audit_id,
+            revision=revision,
+            scope={"paths": [], "note": ""},
+            cas=cas,
+            fas=fas,
+            summary="Three gaps.",
+            results=[],
+            findings=[],
+            rejected=[],
+            gaps=gaps,
+            unattributed={},
+            state="draft",
+            depends=[cas, fas, *gaps],
+        )
+    )
+    return bridge, audit_id, store, digest
+
+
+def test_gaps_rank_cornerstone_first_then_by_the_claims_they_affect(repo, state):
+    root, revision = repo
+    bridge, audit_id, _, digest = gapped_report(state, root, revision)
+
+    view = bridge.call("report.view", {"auditId": audit_id, "digest": digest})
+
+    assert [(gap["ref"], gap["cornerstone"], gap["affected_claims"]) for gap in view["gaps"]] == [
+        ("core@1", True, ["c2"]),
+        ("mid@1", False, ["c1", "c2"]),
+        ("low@1", False, ["c2"]),
+    ]
+    assert view["gaps"][0]["reason"] == "core is open"
+
+
+def test_the_export_marks_cornerstone_gaps_and_counts_their_claims(repo, state):
+    from hypertrial.audit import export
+    from hypertrial.audit.records import Report
+
+    root, revision = repo
+    _, _, store, digest = gapped_report(state, root, revision)
+
+    page = export.page(store, store.get(digest, Report), digest)
+
+    assert page.count("Cornerstone · core@1") == 1 and "Cornerstone · mid" not in page
+    assert page.index("core@1") < page.index("mid@1") < page.index("low@1")
+    assert "Affected claims: 2 (c1, c2)" in page and "Affected claims: 1 (c2)" in page
 
 
 def test_report_pages_and_rejects_unlinked_evidence(repo, state):
@@ -156,6 +239,7 @@ def test_report_pages_and_rejects_unlinked_evidence(repo, state):
     assert bridge.call("report.evidence", {**params, "digest": linked_digest}) == {
         "run": run,
         "check": check,
+        "replays": [],
     }
 
 
@@ -243,6 +327,7 @@ def test_evidence_opens_a_conflicting_run_and_native_run_and_refuses_any_other(r
     assert bridge.call("report.evidence", {**params, "run": conflict}) == {
         "run": run,
         "check": {**example["check"], "depends": [obligation]},
+        "replays": [],
     }
     assert bridge.call("report.evidence", {**params, "run": native_digest}) == {
         "native": native.model_dump(mode="json")
@@ -346,7 +431,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
     from types import SimpleNamespace
 
     from hypertrial.audit.export import page
-    from hypertrial.audit.records import Cost, Gap, ResultRow
+    from hypertrial.audit.records import CasVersion, Cost, FasVersion, Gap, ResultRow
 
     run = {
         "check": "check",
@@ -368,7 +453,14 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
 
     class Records:
         def get(self, name, kind):
+            if kind is CasVersion:
+                return SimpleNamespace(claims=[])
+            if kind is FasVersion:
+                return SimpleNamespace(obligations=[])
             return Gap(ref="o1@1", label="inconclusive", reason="<gap>", depends=[])
+
+        def replays(self):
+            return []
 
         def read_json(self, name):
             steps = [
@@ -423,11 +515,23 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
 
 class ReplayRunner:
     """The trusted runner's seam: a trace's one step returns `value`, or the replay stops before it. `built` says whether
-    the recorded image is still built; `unreachable` is why the runner is down; `delay` slows each trace run."""
+    the recorded image is still built; `unreachable` is why the runner is down; `delay` slows each trace run. `image` and
+    `package_digest` are the environment a run reports when they differ from the recorded one's."""
 
-    def __init__(self, value=None, *, stopped=False, built=True, unreachable=None, delay=0):
+    def __init__(
+        self,
+        value=None,
+        *,
+        stopped=False,
+        built=True,
+        unreachable=None,
+        delay=0,
+        image=None,
+        package_digest="9" * 64,  # the recorded example's identity
+    ):
         self.value, self.stopped, self.built = value, stopped, built
         self.unreachable, self.delay = unreachable, delay
+        self.image, self.package_digest = image, package_digest
         self.runs, self.prepared, self.timeouts = 0, 0, []
 
     def prepare_image(self, repo, revision):
@@ -443,10 +547,10 @@ class ReplayRunner:
         self.runs += 1
         self.timeouts.append(timeout)
         time.sleep(self.delay)
-        tool = {"package_version": "1.0.0", "package_digest": "a" * 64}
+        tool = {"package_version": "1.0.0", "package_digest": self.package_digest}
         base = {
             "revision": revision,
-            "image": image,
+            "image": self.image or image,
             "entry_point": check.body.entry_point,
             "limits": [],
             "tool": tool,
@@ -502,7 +606,14 @@ def linked_run(state, root, revision, *, linked=True):
     )
     check = {**EXAMPLES["reportEvidence"]["check"], "depends": [obligation]}
     check_digest = store.put(Check.model_validate(check))
-    run = {**EXAMPLES["reportEvidence"]["run"], "revision": revision, "check": check_digest}
+    # The recorded run passed its one step, as the trusted runner replays it, so an unchanged replay has no difference.
+    run = {
+        **EXAMPLES["reportEvidence"]["run"],
+        "revision": revision,
+        "check": check_digest,
+        "outcome": "passed",
+        "unattempted": [],
+    }
     run_digest = store.put(RunRecord.model_validate({**run, "depends": [check_digest]}))
     row = {**page["results"][0], "replay": [run_digest] if linked else []}
     report = Report(
@@ -522,10 +633,6 @@ def linked_run(state, root, revision, *, linked=True):
     )
     bridge.runner = ReplayRunner()
     return bridge, audit_id, store.put(report), run_digest
-
-
-def _state_files(state):
-    return {path: path.read_bytes() for path in sorted(state.rglob("*")) if path.is_file()}
 
 
 def test_replay_of_an_unchanged_trace_matches_the_recorded_run(repo, state):
@@ -552,7 +659,9 @@ def test_replay_shows_the_observation_that_now_differs(repo, state):
         "report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest}
     )
 
-    [difference] = replay["differences"]
+    outcome, difference = replay["differences"]
+    assert outcome["field"] == "outcome" and outcome["recorded"] == "passed"
+    assert outcome["replayed"] == "failed"
     assert difference["step"] == "s1" and difference["observation"] == "empty"
     assert difference["recorded"]["observed"]["value"] is None
     assert difference["replayed"]["observed"]["value"] == "changed"
@@ -569,10 +678,39 @@ def test_replay_shows_a_step_the_replay_did_not_attempt(repo, state):
         "report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest}
     )
 
-    [difference] = replay["differences"]
+    outcome, difference = replay["differences"]
+    assert outcome["field"] == "outcome" and outcome["replayed"] == "stopped"
     assert difference["step"] == "s1" and difference["replayed"] is None
     assert difference["recorded"]["matched"] is True
     assert replay["replayed"]["unattempted"] == ["s1"]
+
+
+def test_a_replay_whose_outcome_differs_is_a_difference_even_when_observations_match(repo, state):
+    from hypertrial.audit.records import RunOutcome, RunRecord
+    from hypertrial.bridge import _differences
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    recorded = RunRecord.model_validate(
+        bridge.call("report.evidence", {"auditId": audit_id, "digest": digest, "run": run_digest})[
+            "run"
+        ]
+    )
+
+    rows = _differences(
+        recorded.model_copy(update={"outcome": RunOutcome.ERROR}),
+        recorded.model_copy(update={"outcome": RunOutcome.PASSED}),
+    )
+
+    assert rows == [
+        {
+            "step": None,
+            "observation": None,
+            "field": "outcome",
+            "recorded": "error",
+            "replayed": "passed",
+        }
+    ]
 
 
 def test_replay_refuses_a_run_the_report_does_not_link(repo, state):
@@ -631,7 +769,7 @@ def test_replay_passes_the_replay_limit_and_gaps_a_run_that_does_not_finish(
     assert replay["missing"] == "The replay did not finish in 0.05 seconds"
 
 
-def test_a_changed_proof_status_is_one_difference_row_without_a_step():
+def test_a_changed_proof_status_is_a_row_without_a_step_before_the_outcome_row():
     from hypertrial.audit.records import PROOF_OUTCOMES, ProofResult, ProofStatus, RunRecord
     from hypertrial.bridge import _differences
 
@@ -649,20 +787,100 @@ def test_a_changed_proof_status_is_one_difference_row_without_a_step():
 
     rows = _differences(proof(ProofStatus.VALIDATED), proof(ProofStatus.REFUTED))
     assert rows == [
-        {"step": None, "observation": None, "recorded": "validated", "replayed": "refuted"}
+        {
+            "step": None,
+            "observation": None,
+            "field": None,
+            "recorded": "validated",
+            "replayed": "refuted",
+        },
+        {
+            "step": None,
+            "observation": None,
+            "field": "outcome",
+            "recorded": "passed",
+            "replayed": "failed",
+        },
     ]
     assert _differences(proof(ProofStatus.VALIDATED), proof(ProofStatus.VALIDATED)) == []
 
 
-def test_replay_stores_nothing(repo, state):
+def test_replay_records_an_image_and_tool_difference_as_rows(repo, state):
     root, revision = repo
     bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
+    bridge.runner = ReplayRunner(image="sha256:" + "2" * 64, package_digest="8" * 64)
+
+    replay = bridge.call("report.replay", params)
+
+    image, tool = replay["differences"]
+    assert image["field"] == "image" and image["recorded"] == "python:3.12"
+    assert image["replayed"] == "sha256:" + "2" * 64
+    assert tool["field"] == "tool.package_digest" and tool["recorded"] == "9" * 64
+    assert tool["replayed"] == "8" * 64
+    assert bridge.call("report.evidence", params)["replays"][0]["differences"] == [image, tool]
+
+
+def test_replay_is_stored_under_its_run_and_listed_newest_last(repo, state):
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
+    bridge.runner = ReplayRunner(unreachable="The runner VM is not running")
+    first = bridge.call("report.replay", params)
+    bridge.runner = ReplayRunner()
+    second = bridge.call("report.replay", params)
+
+    listed = bridge.call("report.evidence", params)["replays"]
+
+    assert [item["digest"] for item in listed] == [first["replay"], second["replay"]]
+    assert listed[0]["replayed"] is None and listed[0]["unavailable"] == first["missing"]
+    assert listed[1]["unavailable"] is None and listed[1]["differences"] == []
+
+
+def test_a_stored_replay_is_not_evidence_for_its_check_or_obligation(repo, state):
+    from hypertrial.audit.records import RunRecord
+    from hypertrial.audit.store import Store
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    params = {"auditId": audit_id, "digest": digest, "run": run_digest}
     bridge.runner = ReplayRunner(value="changed")
-    before = _state_files(state)
+
+    replay = bridge.call("report.replay", params)
+
+    store = Store.open(state, audit_id)
+    dependents = store.dependents()
+    check = store.get(run_digest, RunRecord).check
+    # The ledger reads runs from the dependents of a check and findings from those of a run; a replay is neither.
+    assert replay["replay"] not in dependents.get(check, [])
+    assert replay["replay"] in dependents[run_digest]
+    with pytest.raises(ValueError):
+        store.get(replay["replay"], RunRecord)
+
+
+def test_a_replay_leaves_the_published_report_digest_unchanged(repo, state):
+    from hypertrial.audit.records import Report
+    from hypertrial.audit.store import Store
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    store = Store.open(state, audit_id)
+    draft = store.get(digest, Report)
+    published = Report.model_validate(
+        {
+            **draft.model_dump(mode="json"),
+            "state": "published",
+            "frozen_digest": digest,
+            "depends": [*draft.depends, digest],
+        }
+    )
+    published_digest = store.put(published)
+    store.set_head(report=published_digest)
 
     bridge.call("report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest})
 
-    assert _state_files(state) == before
+    assert store.head().report == published_digest
+    assert store.put(published) == published_digest
 
 
 def test_replay_is_refused_while_a_run_holds_the_audit(repo, state):

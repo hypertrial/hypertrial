@@ -35,6 +35,7 @@ from hypertrial.audit.records import (
     Guidance,
     Head,
     InventoryItem,
+    Replay,
     Report,
     Returns,
     RunRecord,
@@ -413,6 +414,17 @@ def test_guidance_depends_on_its_finding_obligation_and_witness_in_that_order():
         Guidance.model_validate(data | {"depends": ["b" * 64, "a" * 64, "c" * 64]})
     with pytest.raises(ValidationError):
         Guidance.model_validate(data | {"proposal": ""})
+
+
+def test_a_replay_holds_either_its_fresh_run_or_the_reason_it_could_not_run():
+    data = {"run": "a" * 64, "unavailable": "The runner VM is not running", "depends": ["a" * 64]}
+    assert Replay.model_validate(data).unavailable == "The runner VM is not running"
+    with pytest.raises(ValidationError):
+        Replay.model_validate(data | {"depends": ["b" * 64]})
+    with pytest.raises(ValidationError):
+        Replay.model_validate(data | {"unavailable": None})
+    with pytest.raises(ValidationError):
+        Replay.model_validate(data | {"differences": [{"recorded": 1, "replayed": 2}]})
 
 
 def test_a_finding_needs_a_proposer():

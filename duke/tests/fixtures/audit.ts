@@ -120,6 +120,8 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
     depends: [digest('d')],
   });
   records.set(digest('f'), { ref: 'o2@1', label: 'unattempted', reason: 'No trace reaches this model yet.', depends: [] });
+  // A cornerstone gap: the cornerstone obligation o1 has no trace that observes its last entry.
+  records.set(digest('p'), { ref: 'o1@1', label: 'inconclusive', reason: 'No trace observes the last entry.', depends: [] });
   // The target's own tests, which passed: a native run that disagrees with a supported bug is shown as a conflict.
   records.set(digest('n'), { command: ['uv', 'run', 'pytest', 'tests/unit'], revision: head, image: 'python:3.12', outcome: 'passed', returncode: 0, output: '3 passed in 0.12s', depends: [digest('4')] });
   records.set(reportDigest, {
@@ -128,7 +130,7 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
       { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [], guidance: bug ? [digest('h')] : [], cost: { dollars: 0.12, model_calls: 5, checker_runs: 3, seconds: 41 } },
       { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [], guidance: [], cost: { dollars: 0.04, model_calls: 2, checker_runs: 0, seconds: 9 } },
     ],
-    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('f')], unattributed: { dollars: 0.03, model_calls: 1, checker_runs: 1, seconds: 12 }, state: 'draft', frozen_digest: null,
+    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('p'), digest('f')], unattributed: { dollars: 0.03, model_calls: 1, checker_runs: 1, seconds: 12 }, state: 'draft', frozen_digest: null,
     // The proposed fix for the supported bug: a proposal, shown as one, that rests on its finding, requirement and witness run.
     guidance: bug ? [{ digest: digest('h'), finding: digest('e'), obligation: digest('b'), witness: digest('d'), proposal: 'Raise QueueFull when the queue is full instead of returning None.' }] : [],
     depends: [],
@@ -136,10 +138,29 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
   return records;
 }
 
+// The report's gaps as the report view returns them: ranked, cornerstone first, each with the claims it affects.
+export function reportGaps(records: Map<string, Json>): Json[] {
+  return [
+    { ...records.get(digest('p')), digest: digest('p'), cornerstone: true, affected_claims: ['c1'] },
+    { ...records.get(digest('f')), digest: digest('f'), cornerstone: false, affected_claims: ['c2'] },
+  ];
+}
+
+// The replays stored under run d, newest last: one that ran and differs only in its image, and one the runner could not run.
+export function storedReplays(): Json[] {
+  const recorded = reportRecords().get(digest('d'))!;
+  return [
+    { digest: digest('r'), run: digest('d'), replayed: { ...recorded, image: 'python:3.13' }, unavailable: null, differences: [{ step: null, observation: null, field: 'image', recorded: 'python:3.12', replayed: 'python:3.13' }], depends: [digest('d')] },
+    { digest: digest('q'), run: digest('d'), replayed: null, unavailable: 'The runner VM is not running', differences: [], depends: [digest('d')] },
+  ];
+}
+
 export class FakeAudits {
   readonly audits = new Map<string, Json>();
   readonly casViews = new Map<string, Json>();
   readonly records = new Map<string, Json>();
+  // The replays stored under each run, newest last, as the evidence of a run lists them.
+  readonly replays: Json[] = storedReplays();
   readonly chats = new Map<string, Json[]>();
   readonly requests: { method: string; path: string; body?: Json }[] = [];
   needs: unknown[] = [];
@@ -150,7 +171,7 @@ export class FakeAudits {
   private issued = 0;
   // While set, a run stays in its preparation until releasePreparation(), so the page can show the step Duke is taking.
   holdPreparation = false;
-  // The answer to a replay of a run. A replay stores nothing, so the records do not change; a spec sets the answer it needs.
+  // The answer to the next replay of a run. The replay is stored under its run, as the engine stores it; a spec sets the answer it needs.
   replay: Json | null = null;
   // A decision token is single use and names the digest it was prepared for.
   private readonly tokens = new Map<string, { auditId: string; kind: string; digest: string; used: boolean }>();
@@ -269,7 +290,12 @@ export class FakeAudits {
         return reply({ ...audit, cancelRequested: true });
       }
       if (action === 'budget') { audit.budget = body; return reply(audit); }
-      if (action === 'replay') return this.replay ? reply(this.replay) : reply({ error: 'Replay is unavailable.' }, 409);
+      if (action === 'replay') {
+        if (!this.replay) return reply({ error: 'Replay is unavailable.' }, 409);
+        const name = digest(String(this.replays.length + 1));
+        this.replays.push({ digest: name, run: body!.run, replayed: this.replay.replayed, unavailable: this.replay.missing, differences: this.replay.differences, depends: [body!.run] });
+        return reply({ ...this.replay, replay: name });
+      }
       // The exported page and Finder's reveal of its file: both exist only for an audit with an export.
       if (action === 'report.html' || action === 'reveal') {
         if (!audit.report?.htmlPath) return reply({ error: 'This audit has no exported report.' }, 404);

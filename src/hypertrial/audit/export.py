@@ -9,24 +9,53 @@ import json
 import shutil
 from pathlib import Path
 
-from ..canonical import json_bytes
+from pydantic import ValidationError
+
+from ..canonical import decode_json, digest, json_bytes
 from ..state import write_record
 from .records import (
+    DIGEST,
+    Assumption,
+    CasVersion,
     Check,
+    Claim,
+    FasVersion,
     Finding,
     Gap,
     Guidance,
+    NativeRun,
+    Obligation,
     Observed,
+    Replay,
     Report,
     RunRecord,
     TraceBody,
     same_outcome,
+    uncompared,
 )
-from .store import Store
+from .report import ranked_gaps
+from .store import MAX_RECORD, Store
 
 REPORTS = "reports"
 HTML_NAME = "report.html"
 JSON_NAME = "report.json"
+# The record kinds a report's dependency walk reaches. Their fields tell them apart, so a record validates as one kind.
+KINDS = (
+    Assumption,
+    Claim,
+    CasVersion,
+    Obligation,
+    FasVersion,
+    Check,
+    RunRecord,
+    NativeRun,
+    Finding,
+    Guidance,
+    Gap,
+    Replay,
+    Report,
+)
+KINDS_BY_NAME = {kind.__name__: kind for kind in KINDS}
 
 
 def html_path(state: Path, audit_id: str) -> Path:
@@ -34,7 +63,8 @@ def html_path(state: Path, audit_id: str) -> Path:
 
 
 def linked_records(store: Store, report: Report) -> dict[str, dict]:
-    """Every record the report depends on, transitively, as the JSON it is stored as."""
+    """Every record the report depends on, transitively, as the JSON it is stored as, and the replays of those runs. A replay
+    is not a dependency of the report, so it is found through its run."""
     found: dict[str, dict] = {}
     pending = list(report.depends)
     while pending:
@@ -44,6 +74,9 @@ def linked_records(store: Store, report: Report) -> dict[str, dict]:
         data = store.read_json(name)
         found[name] = data
         pending.extend(data.get("depends", []))
+    for name, replay in store.replays():
+        if replay.run in found and name not in found:
+            found[name] = store.read_json(name)
     return found
 
 
@@ -56,22 +89,50 @@ def _json(value: object) -> str:
 
 
 def _pairs(run: dict) -> str:
-    """A relation run's pairs: the value each side observed, and whether the two are the same. A pair with a side not reached
-    compares nothing."""
+    """A relation run's pairs: the value each side observed, and whether the two are the same. A pair with a side not reached,
+    or one that compares no value (a raise, a value with no digest, two nulls), is not compared."""
     seen = {item["observation"]: item for item in run.get("observations", [])}
     rows = []
     for pair in run.get("pairs", []):
         left, right = seen.get(pair["left"]), seen.get(pair["right"])
-        if left and right:
-            same = same_outcome(Observed.model_validate(left), Observed.model_validate(right))
-            shown = f"<code>{_json(left['observed'])}</code> and <code>{_json(right['observed'])}</code>"
-            verdict = "same" if same else "differs"
-        else:
+        if left is None or right is None:
             shown, verdict = "one side was not reached", "not compared"
+        else:
+            sides = Observed.model_validate(left), Observed.model_validate(right)
+            shown = f"<code>{_json(left['observed'])}</code> and <code>{_json(right['observed'])}</code>"
+            if uncompared(*sides):
+                verdict = "not compared"
+            else:
+                verdict = "same" if same_outcome(*sides) else "differs"
         rows.append(
             f"<li><code>{_text(pair['left'])}</code> and <code>{_text(pair['right'])}</code>: {shown}, {verdict}</li>"
         )
     return f"<h4>Compared pairs</h4><ul>{''.join(rows)}</ul>" if rows else ""
+
+
+def _replays(replays: list[tuple[str, Replay]]) -> str:
+    """The replays of a run, newest last: each one's outcome, and its first observation or proof difference when it differs.
+    Only an outcome or environment difference leaves the observations matching, and the words say which."""
+    rows = []
+    for name, replay in replays:
+        first = next((item for item in replay.differences if item.field is None), None)
+        if replay.unavailable is not None:
+            outcome = f"could not run: {_text(replay.unavailable)}"
+        elif first is not None:
+            outcome = (
+                f"differs; first difference <code>{_json(first.model_dump(mode='json'))}</code>"
+            )
+        elif replay.differences:
+            kind = (
+                "outcome"
+                if any(item.field == "outcome" for item in replay.differences)
+                else "environment"
+            )
+            outcome = f"{kind} differs; observations match"
+        else:
+            outcome = "matched the recorded run"
+        rows.append(f'<li>Replay <span class="digest">{_text(name)}</span>: {outcome}</li>')
+    return f"<h4>Replays</h4><ul>{''.join(rows)}</ul>" if rows else ""
 
 
 def _trace_steps(store: Store, run_name: str) -> int:
@@ -80,8 +141,15 @@ def _trace_steps(store: Store, run_name: str) -> int:
     return len(body.steps) if isinstance(body, TraceBody) else 0
 
 
-def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -> str:
-    """One linked run, with its comparisons and complete stored records."""
+def _evidence(
+    store: Store,
+    name: str,
+    obligation: str,
+    replays: dict[str, list[tuple[str, Replay]]],
+    *,
+    label: str = "Run",
+) -> str:
+    """One linked run, with its comparisons, its replays and complete stored records."""
     try:
         run = store.read_json(name)
     except (OSError, ValueError):
@@ -138,13 +206,13 @@ def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -
         f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
         f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
         f"Check: <code>{_text(check_digest or 'unavailable')}</code></p>"
-        f"{mismatches}{_pairs(run)}{unreached}"
+        f"{mismatches}{_pairs(run)}{_replays(replays.get(name, []))}{unreached}"
         f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre>"
         f"<h4>Complete check and trace or proof</h4>{check_record}</details>"
     )
 
 
-def _rejected(store: Store, name: str) -> str:
+def _rejected(store: Store, name: str, replays: dict[str, list[tuple[str, Replay]]]) -> str:
     """One rejected finding: its obligation, its proposed verdict and statement, each review with its reason, and its runs."""
     finding = store.get(name, Finding)
     reviews = "".join(
@@ -158,6 +226,7 @@ def _rejected(store: Store, name: str) -> str:
             store,
             run,
             finding.obligation,
+            replays,
             label="Reproduction run" if run == finding.reproduction else "Run",
         )
         for run in finding.runs
@@ -200,8 +269,14 @@ def _cost_table(report: Report) -> str:
 
 
 def page(store: Store, report: Report, digest: str) -> str:
+    replays: dict[str, list[tuple[str, Replay]]] = {}
+    for name, replay in store.replays():  # one journal read, indexed by the run each replay checks
+        replays.setdefault(replay.run, []).append((name, replay))
     findings = [(name, store.get(name, Finding)) for name in report.findings]
-    gaps = [(name, store.get(name, Gap)) for name in report.gaps]
+    gaps = [
+        (name, store.get(name, Gap), cornerstone, affected)
+        for name, cornerstone, affected in ranked_gaps(store, report)
+    ]
     current = [row for row in report.results if row.fresh]
     historical = [row for row in report.results if not row.fresh]
     counts = (
@@ -255,6 +330,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                     store,
                     name,
                     row.obligation,
+                    replays,
                     label="Smallest reproduction run"
                     if name in smallest
                     else "Reproduction run"
@@ -265,7 +341,9 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             if not evidence:
                 evidence = "<p>No linked runs were recorded for this result.</p>"
-            conflicting = "".join(_evidence(store, name, row.obligation) for name in row.conflicts)
+            conflicting = "".join(
+                _evidence(store, name, row.obligation, replays) for name in row.conflicts
+            )
             conflict_html = f"<h4>Conflicting evidence</h4>{conflicting}" if conflicting else ""
             cards.append(
                 f"<article><h3>{_text(row.obligation)}</h3>"
@@ -281,13 +359,16 @@ def page(store: Store, report: Report, digest: str) -> str:
 
     gap_items = (
         "".join(
-            f"<li><strong>{_text(gap.ref)} · {_text(gap.label)}</strong>: {_text(gap.reason)} "
-            f'<span class="digest">Gap {_text(name)}</span></li>'
-            for name, gap in gaps
+            f"<li><strong>{'Cornerstone · ' if cornerstone else ''}{_text(gap.ref)} · {_text(gap.label)}</strong>: "
+            f'{_text(gap.reason)} <span class="digest">Affected claims: {len(affected)} '
+            f'({_text(", ".join(affected))})</span> <span class="digest">Gap {_text(name)}</span></li>'
+            for name, gap, cornerstone, affected in gaps
         )
         or "<li>None recorded.</li>"
     )
-    rejected = "".join(_rejected(store, name) for name in report.rejected) or "<p>None.</p>"
+    rejected = (
+        "".join(_rejected(store, name, replays) for name in report.rejected) or "<p>None.</p>"
+    )
     scope = ", ".join(report.scope.paths) or "the whole revision"
     # The server permits static inline CSS; the document remains readable without it.
     style = """<style>
@@ -351,10 +432,164 @@ def remove(state: Path, audit_id: str) -> None:
     shutil.rmtree(state / REPORTS / audit_id, ignore_errors=True)
 
 
+def _kind(data: dict) -> str:
+    """The name of the one record kind the content validates as. Stored kinds differ in their fields, so no record matches two."""
+    matches = []
+    for kind in KINDS:
+        try:
+            kind.model_validate(data)
+        except ValueError:
+            continue
+        matches.append(kind.__name__)
+    if len(matches) != 1:
+        raise ValueError(f"a record matches {matches or 'no record kind'}")
+    return matches[0]
+
+
 def write(state: Path, store: Store, audit_id: str, report: Report, digest: str) -> None:
-    """Write the published report's page and JSON, replacing any earlier export of this audit."""
+    """Write the published report's page and JSON, replacing any earlier export of this audit.
+
+    The JSON names the report's digest, lists the stale digests among its records, names the replays of each run it holds, and
+    holds each record as its kind and its content. Its digests are the SHA-256 of the canonical content, so verify() can check it
+    without the store.
+    """
     folder = state / REPORTS / audit_id
     folder.mkdir(parents=True, exist_ok=True)
-    document = {"report": report.model_dump(mode="json"), "records": linked_records(store, report)}
+    records = {digest: store.read_json(digest), **linked_records(store, report)}
+    stale = store.stale()
+    replays: dict[str, list[str]] = {}
+    for name, replay in store.replays():
+        if name in records:
+            replays.setdefault(replay.run, []).append(name)
+    document = {
+        "report": digest,
+        "stale": sorted(name for name in records if name in stale),
+        "replays": replays,
+        "records": {name: {"kind": _kind(data), "record": data} for name, data in records.items()},
+    }
     write_record(folder / JSON_NAME, json_bytes(document))
     write_record(folder / HTML_NAME, page(store, report, digest).encode())
+
+
+def _identity(name: str, content: dict) -> str:
+    """The checker identity a run names, as the run records carry it: its image, tool versions, harness and checker."""
+    tool: dict = content["tool"] if isinstance(content.get("tool"), dict) else {}
+    values = {
+        "image": content.get("image"),
+        "package_version": tool.get("package_version"),
+        "package_digest": tool.get("package_digest"),
+        "harness_sha256": tool.get("harness_sha256"),
+        "checker": tool.get("checker"),
+    }
+    return f"identity {name!r} {json_bytes(values).decode().rstrip()}"
+
+
+def _depends(content: dict) -> list[str]:
+    """The digests a record names in depends; a malformed list names none."""
+    dependencies = content.get("depends", [])
+    if not isinstance(dependencies, list):
+        return []
+    return [name for name in dependencies if isinstance(name, str)]
+
+
+def verify(path: Path) -> tuple[list[str], int]:
+    """Check an exported report.json without a store: each record's digest, each dependency, the report record, the records the
+    report does not reach, the replays it names, and which records are stale. Returns the lines to print, the last a summary, and
+    how many records are changed, missing, extra or invalid. A file that is not a report export is refused with ValueError."""
+    try:
+        document = decode_json(path.read_bytes(), limit=MAX_RECORD)
+    except ValueError as exc:
+        raise ValueError(f"{path} is not a report export: {exc}") from None
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"report", "stale", "replays", "records"}
+        or not isinstance(document["report"], str)
+        or not DIGEST.fullmatch(document["report"])
+        or not isinstance(document["stale"], list)
+        or not all(isinstance(name, str) for name in document["stale"])
+        or not isinstance(document["replays"], dict)
+        or not all(
+            isinstance(names, list) and all(isinstance(name, str) for name in names)
+            for names in document["replays"].values()
+        )
+        or not isinstance(document["records"], dict)
+    ):
+        raise ValueError(f"{path} is not a report export")
+    records: dict = document["records"]
+    report = document["report"]
+    changed: list[str] = []
+    invalid: list[str] = []
+    missing: dict[str, list[str]] = {}
+    identities: list[str] = []
+    contents: dict[str, dict] = {}  # the well-formed records by digest
+    for name in sorted(records):
+        entry = records[name]
+        if not (
+            isinstance(entry, dict)
+            and set(entry) == {"kind", "record"}
+            and isinstance(entry["record"], dict)
+        ):
+            invalid.append(f"invalid {name!r}: not a record with its kind and content")
+            continue
+        content = contents[name] = entry["record"]
+        if digest(json_bytes(content)) != name:
+            changed.append(name)
+        kind = KINDS_BY_NAME.get(entry["kind"]) if isinstance(entry["kind"], str) else None
+        if kind is None:
+            invalid.append(f"invalid {name!r}: unknown record kind {entry['kind']!r}")
+        else:
+            try:
+                kind.model_validate(content)
+            except ValidationError as exc:
+                reason = "; ".join(error["msg"] for error in exc.errors())
+                invalid.append(f"invalid {name!r}: {reason}")
+        for dependency in _depends(content):
+            if dependency not in records:
+                missing.setdefault(dependency, []).append(repr(name))
+        if entry["kind"] in ("RunRecord", "NativeRun"):
+            identities.append(_identity(name, content))
+    if report not in records:
+        missing.setdefault(report, []).append("the export")
+    elif report in contents and (
+        records[report]["kind"] != "Report" or contents[report].get("state") != "published"
+    ):
+        invalid.append(f"invalid {report!r}: the export does not name a published report")
+    for names in document["replays"].values():
+        for name in names:
+            if name not in records:
+                missing.setdefault(name, []).append("the export")
+    # shortcut: the stale list is not bound by a digest, so verify checks only that each name is a record here, not that it
+    # is stale; upgrade when the export signs its stale set.
+    stale: list[str] = []
+    for name in sorted(document["stale"]):
+        if name in records:
+            stale.append(name)
+        else:
+            invalid.append(f"invalid {name!r}: stale, but not a record of this export")
+    # The records the report reaches through depends. Any other record is extra, except a replay of a reached run.
+    reached: set[str] = set()
+    pending = [report]
+    while pending:
+        name = pending.pop()
+        if name in contents and name not in reached:
+            reached.add(name)
+            pending.extend(_depends(contents[name]))
+    extra: list[str] = []
+    for name in sorted(contents):
+        run = contents[name].get("run")
+        if name in reached or (
+            records[name]["kind"] == "Replay" and isinstance(run, str) and run in reached
+        ):
+            continue
+        extra.append(f"extra {name!r}")
+    lines = [
+        *(f"changed {name!r}" for name in changed),
+        *(f"missing {name!r} (named by {', '.join(named)})" for name, named in missing.items()),
+        *extra,
+        *invalid,
+        *(f"stale {name!r}" for name in stale),
+        *identities,
+        f"checked {len(records)} records: {len(changed)} changed, {len(missing)} missing, {len(extra)} extra, "
+        f"{len(invalid)} invalid, {len(stale)} stale",
+    ]
+    return lines, len(changed) + len(missing) + len(extra) + len(invalid)

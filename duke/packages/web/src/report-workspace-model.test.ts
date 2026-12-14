@@ -3,13 +3,20 @@ import type { ReportEvidence } from '@hypertrial/contracts';
 import {
   changedInputs,
   checkerText,
+  differenceText,
   evidenceFields,
+  findingsOfRun,
+  methodLabel,
   nativeOutcomeLabel,
+  obligationsOfClaim,
+  observedOnly,
   outcomeCounts,
   pairObligations,
   partitionObligations,
+  replaySummary,
   type Obligation,
   type Result,
+  type StoredReplay,
 } from './report-workspace-model';
 
 const obligation = (
@@ -68,6 +75,7 @@ describe('evidence fields', () => {
       check: {
         id: 'check',
         kind: 'trace',
+        obligations: ['o1@1'],
         body: {
           entry_point: 'mod.C',
           initial_state: { x: 1 },
@@ -84,6 +92,7 @@ describe('evidence fields', () => {
         },
       },
       run: { check: 'hash', tool: { checker: null }, outcome: 'stopped', observations: [], unattempted: ['s'], proof: null },
+      replays: [],
     } satisfies ReportEvidence;
     const fields = evidenceFields(evidence);
     expect(fields.steps[0]).toMatchObject({ op: 'call', receiver: 'c', method: 'f', args: [1] });
@@ -94,6 +103,7 @@ describe('evidence fields', () => {
       check: {
         id: 'check',
         kind: 'z3',
+        obligations: ['o1@1'],
         body: {
           source: '(assert false)',
           stated_property: 'x > 0',
@@ -109,6 +119,7 @@ describe('evidence fields', () => {
         unattempted: [],
         proof: { status: 'refuted', detail: 'Refuted', counterexample: 'x = 0' },
       },
+      replays: [],
     } satisfies ReportEvidence;
     expect(evidenceFields(evidence)).toMatchObject({
       body: { stated_property: 'x > 0', model_of: [{ path: 'x.py', operation: 'add' }] },
@@ -133,6 +144,7 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
       check: {
         id: 'check',
         kind: 'trace',
+        obligations: ['o1@1'],
         body: {
           entry_point: 'Queue',
           initial_state: initial,
@@ -148,6 +160,7 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
         },
       },
       run: { check: 'hash', tool: { checker: null }, outcome: 'passed', observations: [], unattempted: [], proof: null },
+      replays: [],
     }) satisfies ReportEvidence;
   expect(changedInputs([trace(1)], [trace(2)])).toEqual(['operations or arguments']);
   expect(changedInputs([trace(1)], [trace(1, { size: 2 })])).toEqual(['initial state']);
@@ -160,4 +173,64 @@ it('compares recorded inputs even when the outcome and coverage match', () => {
   remapped.check.body.steps[0].expect.obligations = ['o2@1'];
   expect(changedInputs([trace(1)], [remapped])).toEqual(['obligation mapping']);
   expect(changedInputs([], [trace(1)])).toBeNull();
+});
+
+describe('methodLabel and observedOnly', () => {
+  it('names the check kinds the runs used, in a fixed order, and says when none were recorded', () => {
+    expect(methodLabel(['lean', 'trace', 'trace'])).toBe('Trace, Lean');
+    expect(methodLabel(['relation'])).toBe('Relation');
+    expect(methodLabel([])).toBe('None recorded');
+  });
+  it('observes only a result whose runs are all traces or relations', () => {
+    expect(observedOnly(['trace', 'relation'])).toBe(true);
+    expect(observedOnly(['trace', 'z3'])).toBe(false);
+    expect(observedOnly([])).toBe(false);
+  });
+});
+
+describe('link targets', () => {
+  it('links a claim to the obligations that cite it, and a run to the findings that rest on it', () => {
+    const cited = { ...obligation('o1'), claim_ids: ['c1'] };
+    const other = { ...obligation('o2'), claim_ids: ['c2'] };
+    expect(obligationsOfClaim('c1', [cited, other])).toEqual(['o1@1']);
+    expect(obligationsOfClaim('c3', [cited, other])).toEqual([]);
+    const findings = [
+      { digest: 'f', runs: ['r1'] },
+      { digest: 'g', runs: ['r2', 'r1'] },
+    ];
+    expect(findingsOfRun('r1', findings).map((item) => item.digest)).toEqual(['f', 'g']);
+    expect(findingsOfRun('r3', findings)).toEqual([]);
+  });
+});
+
+const replayOf = (overrides: Record<string, unknown>) =>
+  ({ digest: 'r'.repeat(64), run: 'd'.repeat(64), replayed: null, unavailable: null, differences: [], depends: [], ...overrides }) as StoredReplay;
+const imageRow = { step: null, observation: null, field: 'image', recorded: 'python:3.12', replayed: 'python:3.13' };
+const outcomeRow = { step: null, observation: null, field: 'outcome', recorded: 'error', replayed: 'passed' };
+const stepRow = {
+  step: 's2',
+  observation: 'e2',
+  field: null,
+  recorded: { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'b' }, matched: false },
+  replayed: { step: 's2', observation: 'e2', observed: { kind: 'returns', value: 'a' }, matched: true },
+};
+
+describe('replaySummary and differenceText', () => {
+  it('states the unavailable reason, a match, or the first observation difference, and leaves environment rows apart', () => {
+    expect(replaySummary(replayOf({ unavailable: 'The runner VM is not running' }))).toBe('Unavailable · The runner VM is not running');
+    expect(replaySummary(replayOf({}))).toBe('Matched the recorded run.');
+    expect(replaySummary(replayOf({ differences: [imageRow] }))).toBe('Environment differs; observations match.');
+    expect(replaySummary(replayOf({ differences: [outcomeRow] }))).toBe('Outcome differs; observations match.');
+    expect(replaySummary(replayOf({ differences: [outcomeRow, imageRow] }))).toBe('Outcome differs; observations match.');
+    expect(replaySummary(replayOf({ differences: [imageRow, stepRow] }))).toBe('First difference · step s2');
+    expect(replaySummary(replayOf({ differences: [{ step: null, observation: null, field: null, recorded: 'validated', replayed: 'refuted' }] }))).toBe(
+      'Differs in proof status.'
+    );
+  });
+  it('words each difference with its recorded and replayed values', () => {
+    expect(differenceText(imageRow as never)).toBe('image · recorded python:3.12 · replayed python:3.13');
+    expect(differenceText(stepRow as never)).toBe('Step s2 · e2 · recorded Returns "b" · replayed Returns "a"');
+    expect(differenceText({ ...stepRow, replayed: null } as never)).toBe('Step s2 · e2 · recorded Returns "b" · replayed Not reached');
+    expect(differenceText(outcomeRow as never)).toBe('Run outcome · recorded error · replayed passed');
+  });
 });

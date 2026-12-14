@@ -41,6 +41,7 @@ from .records import (
     Proposal,
     Record,
     RelationBody,
+    Replay,
     Report,
     ReportState,
     RunRecord,
@@ -52,6 +53,9 @@ RECORDS = "records"
 EVENTS = "events.jsonl"
 HEAD = "head.json"
 STALE = "stale.json"
+REPLAY = (
+    "replay"  # the journal's event kind for a replay of a run; the event's record is the Replay
+)
 MAX_RECORD = 16_000_000  # bytes; a report can hold many rows
 # Head pointers and the record kind each must name. The audit pointer is always set.
 POINTERS = (
@@ -256,6 +260,15 @@ class Store:
             return []
         return _parse_events(data)[0]
 
+    def replays(self) -> list[tuple[str, Replay]]:
+        """Every stored replay, newest last. A replay made again with the same content is listed at its latest event."""
+        ordered: dict[str, None] = {}
+        for event in self.events():
+            if event.kind == REPLAY:
+                ordered.pop(event.record, None)
+                ordered[event.record] = None
+        return [(name, self.get(name, Replay)) for name in ordered]
+
     def stale(self) -> frozenset[str]:
         try:
             data = (self.path / STALE).read_bytes()
@@ -383,6 +396,10 @@ class Store:
                 known = set().union(*(self._keys(dependency) for dependency in record.depends))
                 if record.ref not in known:
                     raise ValueError(f"gap ref {record.ref} is not one of its dependencies")
+            case Replay():
+                recorded = self._load(record.run, RunRecord)
+                if record.replayed is not None and record.replayed.check != recorded.check:
+                    raise ValueError("a replay runs the check its recorded run ran")
             case Handoff():
                 self._load(record.inventory, Inventory)
                 self._load(record.cas, CasVersion)

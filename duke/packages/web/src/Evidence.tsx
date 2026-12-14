@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { NativeEvidence, ReportEvidence } from '@hypertrial/contracts';
 import { getEvidence, replayEvidence } from './api';
-import { comparedPairs, proofLabels, relationSides, replayDiffSteps, replaySteps, replaySummary, type ReplayStep } from './report-model';
-import { checkerText, evidenceFields, nativeOutcomeLabel, operationLabel } from './report-workspace-model';
+import { comparedPairs, proofLabels, relationSides, replayDiffSteps, replaySteps, type ReplayStep } from './report-model';
+import { checkerText, differenceText, evidenceFields, findingsOfRun, nativeOutcomeLabel, operationLabel, replaySummary } from './report-workspace-model';
 import { ErrorNotice } from './ui';
 
 export const evidenceQuery = (auditId: string, digest: string, run: string) => ({
@@ -12,6 +12,38 @@ export const evidenceQuery = (auditId: string, digest: string, run: string) => (
   staleTime: Infinity,
   retry: false,
 });
+
+// Where a run's links lead in the report. A result opens by its obligation reference, a finding by its digest.
+export interface ReportLinks {
+  open: (id: string) => void;
+  // Whether the report holds a result for an obligation reference. A reference it does not hold reads as plain text.
+  reachable: (ref: string) => boolean;
+  // The report's findings, so a run lists the findings that rest on it.
+  findings: { digest: string; id: string; runs: string[] }[];
+}
+
+// An obligation reference, opened as its result when the report holds one.
+export function Reference({ id, links }: { id: string; links?: ReportLinks }) {
+  if (!links?.reachable(id)) return <code>{id}</code>;
+  return (
+    <button className="text-button" onClick={() => links.open(id)}>
+      <code>{id}</code>
+    </button>
+  );
+}
+
+export function References({ refs, links }: { refs: string[]; links?: ReportLinks }) {
+  return (
+    <>
+      {refs.map((ref, i) => (
+        <span key={`${i}:${ref}`}>
+          {i > 0 && ', '}
+          <Reference id={ref} links={links} />
+        </span>
+      ))}
+    </>
+  );
+}
 
 interface EvidenceProps {
   auditId: string;
@@ -22,8 +54,9 @@ interface EvidenceProps {
   // The obligation's statement, shown beside a proof's checked statement so a weaker theorem is visible.
   statement?: string;
   highlightFor?: string;
+  links?: ReportLinks;
 }
-export function EvidenceView({ auditId, digest, runs, conflicts = [], statement, highlightFor }: EvidenceProps) {
+export function EvidenceView({ auditId, digest, runs, conflicts = [], statement, highlightFor, links }: EvidenceProps) {
   const replayed = [...new Set(runs)];
   const conflicting = [...new Set(conflicts)].filter((run) => !replayed.includes(run));
   if (!replayed.length && !conflicting.length) return <p>No evidence runs are recorded.</p>;
@@ -37,10 +70,11 @@ export function EvidenceView({ auditId, digest, runs, conflicts = [], statement,
           run={run}
           statement={statement}
           highlightFor={i === 0 ? highlightFor : undefined}
+          links={links}
         />
       ))}
       {conflicting.map((run) => (
-        <EvidenceRun key={`conflict:${digest}:${run}`} auditId={auditId} digest={digest} run={run} statement={statement} conflicting />
+        <EvidenceRun key={`conflict:${digest}:${run}`} auditId={auditId} digest={digest} run={run} statement={statement} conflicting links={links} />
       ))}
     </>
   );
@@ -53,6 +87,7 @@ function EvidenceRun({
   statement,
   conflicting = false,
   highlightFor,
+  links,
 }: Omit<EvidenceProps, 'runs' | 'conflicts'> & { run: string; conflicting?: boolean }) {
   const [open, setOpen] = useState(false);
   const query = useQuery({ ...evidenceQuery(auditId, digest, run), enabled: open || !!highlightFor });
@@ -69,7 +104,12 @@ function EvidenceRun({
         </div>
       )}
       <div className="section-actions">
-        <button className="button secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button
+          className="button secondary"
+          aria-expanded={open}
+          aria-label={`${open ? 'Hide' : 'Show'} Evidence for Run ${run.slice(0, 10)}`}
+          onClick={() => setOpen(!open)}
+        >
           {open ? 'Hide Evidence' : 'Show Evidence'}
         </button>
         <code title={run}>Run {run.slice(0, 10)}</code>
@@ -95,6 +135,7 @@ function EvidenceRun({
           runDigest={run}
           statement={statement}
           replayable={!conflicting}
+          links={links}
         />
       )}
     </div>
@@ -102,7 +143,7 @@ function EvidenceRun({
 }
 
 // A relation's premise, its two executions as trace steps, and each pair it compared with the values the two sides observed.
-function RelationDetails({ check, run }: { check: Extract<ReportEvidence['check'], { kind: 'relation' }>; run: ReportEvidence['run'] }) {
+function RelationDetails({ check, run, links }: { check: Extract<ReportEvidence['check'], { kind: 'relation' }>; run: ReportEvidence['run']; links?: ReportLinks }) {
   const [left, right] = relationSides(check, run);
   return (
     <>
@@ -120,15 +161,15 @@ function RelationDetails({ check, run }: { check: Extract<ReportEvidence['check'
         Entry point <code>{check.body.entry_point}</code>
       </p>
       <strong>Left Execution</strong>
-      <Execution steps={left} />
+      <Execution steps={left} links={links} />
       <strong>Right Execution</strong>
-      <Execution steps={right} />
+      <Execution steps={right} links={links} />
       <strong>Compared Pairs</strong>
       <ul>
         {comparedPairs(run).map((pair) => (
           <li key={`${pair.left}:${pair.right}`} data-same={String(pair.same)}>
             <code>{pair.left}</code> observed {pair.leftValue} · <code>{pair.right}</code> observed {pair.rightValue} ·{' '}
-            {pair.same ? 'Same' : <span className="rw-differs">Differs</span>}
+            {!pair.compared ? 'Not compared' : pair.same ? 'Same' : <span className="rw-differs">Differs</span>}
           </li>
         ))}
       </ul>
@@ -136,7 +177,7 @@ function RelationDetails({ check, run }: { check: Extract<ReportEvidence['check'
   );
 }
 
-function Execution({ steps }: { steps: ReplayStep[] }) {
+function Execution({ steps, links }: { steps: ReplayStep[]; links?: ReportLinks }) {
   return (
     <ol className="rw-trace">
       {steps.map((step) => (
@@ -144,7 +185,7 @@ function Execution({ steps }: { steps: ReplayStep[] }) {
           <code>{step.step}</code>
           <Outcomes step={step} expected={false} />
           <small>
-            {step.observation} · {step.obligations.join(', ')}
+            {step.observation} · <References refs={step.obligations} links={links} />
           </small>
         </li>
       ))}
@@ -205,6 +246,7 @@ function EvidenceDetails({
   runDigest,
   statement,
   replayable,
+  links,
 }: {
   auditId: string;
   digest: string;
@@ -213,13 +255,21 @@ function EvidenceDetails({
   runDigest: string;
   statement?: string;
   replayable: boolean;
+  links?: ReportLinks;
 }) {
-  const { check, run } = evidence;
+  const { check, run, replays } = evidence;
   const fields = evidenceFields(evidence);
-  // A replay re-runs the recorded check on the pinned revision. Its result is shown here and not stored.
-  const replay = useMutation({ mutationFn: () => replayEvidence(auditId, digest, runDigest) });
-  const result = replay.data;
-  const compared = check.kind === 'trace' && result?.replayed ? replayDiffSteps(check, run, result.replayed, result.differences) : undefined;
+  const queryClient = useQueryClient();
+  // A replay re-runs the recorded check on the pinned revision and is stored under this run, so the list reloads to show it.
+  const replay = useMutation({
+    mutationFn: () => replayEvidence(auditId, digest, runDigest),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: evidenceQuery(auditId, digest, runDigest).queryKey }),
+  });
+  // The newest stored replay that ran is the one the recorded run is compared with.
+  const ran = replays.filter((item) => item.replayed);
+  const latest = ran[ran.length - 1];
+  const compared = check.kind === 'trace' && latest?.replayed ? replayDiffSteps(check, run, latest.replayed, latest.differences) : undefined;
+  const findings = links ? findingsOfRun(runDigest, links.findings) : [];
   return (
     <section className="rw-record">
       {replayable && (
@@ -232,14 +282,51 @@ function EvidenceDetails({
           >
             Replay
           </button>
-          <span aria-live="polite">{replay.isPending && 'Replaying…'}</span>
+          <span aria-live="polite">
+            {replay.isPending
+              ? 'Replaying…'
+              : replay.data && replaySummary({ unavailable: replay.data.missing, differences: replay.data.differences })}
+          </span>
         </div>
       )}
       <ErrorNotice error={replay.error} />
-      {result?.replayed && <p role="status">{replaySummary(result.differences.length)}</p>}
-      {result && !result.replayed && (
-        <p className="notice" role="status">
-          {result.missing ?? 'The replay produced no run.'}
+      {replays.length > 0 && (
+        <>
+          <h4>Replays</h4>
+          <ol className="rw-replays">
+            {replays.map((item) => {
+              const first = item.differences.find((difference) => difference.field === null);
+              const outcome = item.differences.find((difference) => difference.field === 'outcome');
+              return (
+                <li key={item.digest} data-unavailable={String(item.unavailable !== null)}>
+                  <code title={item.digest}>Replay {item.digest.slice(0, 10)}</code> · <strong>{replaySummary(item)}</strong>
+                  {first && <p>{differenceText(first)}</p>}
+                  {outcome && <p>{differenceText(outcome)}</p>}
+                  {item.differences
+                    .filter((difference) => difference.field !== null && difference.field !== 'outcome')
+                    .map((difference, i) => (
+                      <p key={i}>Environment · {differenceText(difference)}</p>
+                    ))}
+                </li>
+              );
+            })}
+          </ol>
+        </>
+      )}
+      <p>
+        Obligations · <References refs={check.obligations} links={links} />
+      </p>
+      {findings.length > 0 && (
+        <p>
+          Findings ·{' '}
+          {findings.map((item, i) => (
+            <span key={item.digest}>
+              {i > 0 && ', '}
+              <button className="text-button" onClick={() => links?.open(item.digest)}>
+                {item.id}
+              </button>
+            </span>
+          ))}
         </p>
       )}
       {check.kind === 'trace' ? (
@@ -267,7 +354,7 @@ function EvidenceDetails({
                   </div>
                   <Outcomes step={step} replayed={diff?.replayed} />
                   <small>
-                    {step.observation} · {step.obligations.join(', ')}
+                    {step.observation} · <References refs={step.obligations} links={links} />
                   </small>
                 </li>
               );
@@ -275,7 +362,7 @@ function EvidenceDetails({
           </ol>
         </>
       ) : check.kind === 'relation' ? (
-        <RelationDetails check={check} run={run} />
+        <RelationDetails check={check} run={run} links={links} />
       ) : (
         <>
           <h4>{check.kind === 'lean' ? 'Lean Proof' : 'Z3 Proof'}</h4>
@@ -285,10 +372,10 @@ function EvidenceDetails({
               <p>{statement}</p>
             </>
           )}
-          {result?.replayed ? (
+          {latest?.replayed ? (
             <>
               <p>Recorded · {proofText(run.proof)}</p>
-              <p>Replayed · {proofText(result.replayed.proof)}</p>
+              <p>Replayed · {proofText(latest.replayed.proof)}</p>
             </>
           ) : (
             <p>{proofText(run.proof)}</p>

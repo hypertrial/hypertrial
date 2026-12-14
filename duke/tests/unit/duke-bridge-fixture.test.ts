@@ -69,7 +69,7 @@ describe('shared Hypertrial bridge fixture', () => {
   });
   it('validates a report.replay result that replays the reportEvidence example', () => {
     const evidence = valueOf(fixture.examples.reportEvidence) as { run: unknown; check: unknown };
-    const replay = { recorded: evidence.run, check: evidence.check, replayed: evidence.run, differences: [], missing: null };
+    const replay = { recorded: evidence.run, check: evidence.check, replayed: evidence.run, differences: [], missing: null, replay: 'a'.repeat(64) };
     expect(() => validateBridgeResult('report.replay', replay)).not.toThrow();
     expect(() => validateBridgeResult('report.replay', { ...replay, replayed: null, missing: 'The replay did not finish in 0.05 seconds' })).not.toThrow();
   });
@@ -84,8 +84,8 @@ describe('shared Hypertrial bridge fixture', () => {
     const link = { path: 'src/queue.py', lines: [1, 2], target: 'Queue', operation: 'enqueue', transitions: 'appends the entry' };
     const check = { id: 'z1', kind: 'z3', obligations: ['o1@1'], body: { source: '(check-sat)', stated_property: 'Entries keep arrival order.', assumptions: ['One producer'], model_of: [link] } };
     const run = { check: 'a'.repeat(64), outcome: 'passed', observations: [], unattempted: [], tool: { checker: { engine: 'z3', version: '4.13.4' } }, proof: { status: 'validated', detail: 'proved' } };
-    expect(() => validateBridgeResult('report.evidence', { run, check })).not.toThrow();
-    expect(() => validateBridgeResult('report.evidence', { run, check: { ...check, body: { ...check.body, model_of: [{ ...link, lines: [1] }] } } })).toThrow();
+    expect(() => validateBridgeResult('report.evidence', { run, check, replays: [] })).not.toThrow();
+    expect(() => validateBridgeResult('report.evidence', { run, check: { ...check, body: { ...check.body, model_of: [{ ...link, lines: [1] }] } }, replays: [] })).toThrow();
   });
   it('validates a report view whose supported bug carries its proposed fix, and refuses a fix without its witness run', () => {
     const page = valueOf(fixture.examples.reportView) as Record<string, any>;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildReportView, comparedPairs, readReplay, relationSides, replayDiffSteps, replaySteps, replaySummary, replayView, reviewLabel, type CheckRecord, type CritiqueRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
+import { buildReportView, comparedPairs, readReplay, relationSides, replayDiffSteps, replaySteps, replayView, reviewLabel, type CheckRecord, type CritiqueRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
 
 const report: ReportRecord = {
   audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], rejected: [], gaps: [],
@@ -93,11 +93,11 @@ describe('replayView', () => {
     const pairs: RunRecord = {
       check: 'k2', outcome: 'failed', unattempted: [], proof: null, pairs: [{ left: 'l1.o', right: 'r1.o' }],
       observations: [
-        { step: 'l1', observation: 'l1.o', observed: { kind: 'returns', value: 'a' }, matched: true },
-        { step: 'r1', observation: 'r1.o', observed: { kind: 'returns', value: 'b' }, matched: true },
+        { step: 'l1', observation: 'l1.o', observed: { kind: 'returns', value: 'a' }, matched: true, sha256: 'h1' },
+        { step: 'r1', observation: 'r1.o', observed: { kind: 'returns', value: 'b' }, matched: true, sha256: 'h2' },
       ],
     };
-    expect(replayView(pairs, relation)).toEqual({ kind: 'pairs', outcome: 'failed', pairs: [{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "b"', same: false }] });
+    expect(replayView(pairs, relation)).toEqual({ kind: 'pairs', outcome: 'failed', pairs: [{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "b"', compared: true, same: false }] });
   });
   it('shows a proof run by its status, with no steps', () => {
     const proof: RunRecord = { ...run, check: 'z', observations: [], proof: { status: 'refuted', detail: 'A counterexample.' }, outcome: 'failed' };
@@ -157,13 +157,6 @@ describe('replayDiffSteps', () => {
   });
 });
 
-describe('replaySummary', () => {
-  it('says whether the replay matched, and how many places differ', () => {
-    expect(replaySummary(0)).toBe('Replay matched the recorded run.');
-    expect(replaySummary(2)).toBe('Replay differs from the recorded run in 2 place(s).');
-  });
-});
-
 describe('reviewLabel', () => {
   const critique = (fields: Partial<CritiqueRecord>): CritiqueRecord => ({ agent: 'findings.corroborate.2', verdict: 'reproduced', notes: '', blind: false, assessed: null, ...fields });
   it('names a blind review with the verdict the reviewer reached on its own', () => {
@@ -191,7 +184,20 @@ describe('relationSides and comparedPairs', () => {
   });
 
   it('names each compared pair with the value each side observed, and whether they are the same', () => {
-    expect(comparedPairs(run('a'))).toEqual([{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "a"', same: true }]);
-    expect(comparedPairs(run('b'))).toEqual([{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "b"', same: false }]);
+    expect(comparedPairs(run('a'))).toEqual([{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "a"', compared: true, same: true }]);
+    expect(comparedPairs(run('b'))).toEqual([{ left: 'l1.o', right: 'r1.o', leftValue: 'Returns "a"', rightValue: 'Returns "b"', compared: true, same: false }]);
+  });
+
+  it('compares no value when a side raised, has no digest, or both sides are null', () => {
+    const pair = (left: RunRecord['observations'][number], right: RunRecord['observations'][number]) =>
+      comparedPairs({ ...run('a'), observations: [left, right] })[0];
+    const raised = { step: 'l1', observation: 'l1.o', observed: { kind: 'raises' as const, exception: 'ValueError' }, matched: false, sha256: null };
+    const undigested = { ...observation('l1.o', 'a', 'h1'), sha256: null };
+    const nullValue = (name: string) => ({ ...observation(name, 'a', 'h1'), observed: { kind: 'returns' as const, value: null } });
+    expect(pair(raised, observation('r1.o', 'a', 'h1'))).toMatchObject({ compared: false, same: false, leftValue: 'Raises ValueError' });
+    expect(pair(undigested, observation('r1.o', 'a', 'h1'))).toMatchObject({ compared: false, same: false });
+    expect(pair(observation('l1.o', 'a', 'h1'), { ...observation('r1.o', 'a', 'h1'), sha256: null })).toMatchObject({ compared: false, same: false });
+    expect(pair(nullValue('l1.o'), nullValue('r1.o'))).toMatchObject({ compared: false, same: false });
+    expect(pair(nullValue('l1.o'), observation('r1.o', 'a', 'h1'))).toMatchObject({ compared: true, same: false });
   });
 });
