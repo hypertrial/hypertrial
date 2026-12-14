@@ -434,3 +434,52 @@ def test_the_env_option_reaches_the_container_as_env_flags(monkeypatch):
         "PYTHONPATH=/work/src:/work",
         "UV_NO_SYNC=1",
     ]
+
+
+def test_the_image_probe_runs_once_per_process(monkeypatch):
+    probes = []
+
+    def fake_container(self, profile, argv, archive, **kwargs):
+        probes.append(argv)
+        return {"code": 0, "abnormal": None, "stdout": "Python 3.12.0\naarch64\n"}
+
+    monkeypatch.setattr(
+        worker_docker_module,
+        "inspect_image",
+        lambda context, ref: {"image_id": PINNED_IMAGE, "platform": "linux/arm64"},
+    )
+    monkeypatch.setattr(
+        worker_docker_module, "engine_info", lambda context: {"engine_version": "29"}
+    )
+    monkeypatch.setattr(DockerWorker, "_container", fake_container)
+    first = DockerWorker(PROFILE)._tools(PROFILE)
+    second = DockerWorker(PROFILE)._tools(PROFILE)
+    assert len(probes) == 1
+    assert first["versions"] == second["versions"] == "Python 3.12.0\naarch64"
+
+
+def test_the_source_archive_is_built_once_for_a_commit(repo, monkeypatch):
+    rev = git(repo, "rev-parse", "HEAD")
+    builds = []
+    real_source_tree = worker_docker_module.source_tree
+
+    def counting(root, revision):
+        builds.append(revision)
+        return real_source_tree(root, revision)
+
+    monkeypatch.setattr(worker_docker_module, "source_tree", counting)
+    monkeypatch.setattr(DockerWorker, "_tools", lambda self, profile: {})
+    monkeypatch.setattr(
+        DockerWorker,
+        "_container",
+        lambda self, profile, argv, archive, **kwargs: {
+            "name": "n",
+            "code": 0,
+            "stdout": "",
+            "stderr": "",
+            "abnormal": None,
+        },
+    )
+    for _ in range(2):
+        assert DockerWorker(PROFILE).run(repo, rev, ["true"])["status"] == "succeeded"
+    assert builds == [rev]

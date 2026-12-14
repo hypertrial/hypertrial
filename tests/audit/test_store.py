@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import os
 import stat
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from builders import (
 )
 
 from hypertrial import state as state_module
+from hypertrial.audit import store as store_module
 from hypertrial.audit.records import (
     Audit,
     CheckOutcome,
@@ -554,6 +556,84 @@ def test_a_torn_final_event_is_ignored_and_cut_off_by_the_next_event(store):
     store.record_event("step", note="next")
     assert [event.note for event in store.events() if event.kind == "step"] == ["first", "next"]
     assert store.torn_tail() is False
+
+
+def test_later_events_on_one_store_do_not_reread_the_journal(store, monkeypatch):
+    parse = store_module._parse_events
+    parsed = []
+
+    def counted(data):
+        parsed.append(data)
+        return parse(data)
+
+    monkeypatch.setattr(store_module, "_parse_events", counted)
+    for note in ["one", "two", "three", "four"]:
+        store.record_event("step", note=note)
+    # The first append reads and repairs the journal; the rest append and sync.
+    assert len(parsed) == 1
+    assert [event.note for event in store.events() if event.kind == "step"] == [
+        "one",
+        "two",
+        "three",
+        "four",
+    ]
+
+
+def test_a_torn_tail_is_cut_off_by_the_first_append_of_a_new_store(store):
+    store.record_event("step", note="first")
+    journal = store.path / "events.jsonl"
+    with journal.open("ab") as handle:
+        handle.write(b'{"at": "2026-12-11T12:00:0')
+    Store(store.path).record_event("step", note="next")
+    assert b'"at": "2026-12-11T12:00:0' not in journal.read_bytes()
+    assert [event.note for event in store.events() if event.kind == "step"] == ["first", "next"]
+
+
+def test_an_event_another_store_appends_is_kept_in_order(store):
+    store.record_event("step", note="first")
+    Store(store.path).record_event("step", note="other")
+    store.record_event("step", note="last")
+    assert [event.note for event in store.events() if event.kind == "step"] == [
+        "first",
+        "other",
+        "last",
+    ]
+
+
+def test_dependents_reads_a_record_again_only_when_it_is_new_or_changed(store, chain, monkeypatch):
+    reads = []
+    read = Store._read
+
+    def counted(self, record_digest):
+        reads.append(record_digest)
+        return read(self, record_digest)
+
+    monkeypatch.setattr(Store, "_read", counted)
+    first = store.dependents()
+    assert len(reads) == len(list((store.path / "records").glob("*.json")))
+
+    reads.clear()
+    assert store.dependents() == first
+    assert reads == []
+
+    added = store.put(claim(id="c3", text="New."))
+    assert store.dependents() == first
+    assert reads == [added]
+
+    reads.clear()
+    os.utime(store.path / "records" / f"{chain['c1']}.json", ns=(1, 1))
+    assert store.dependents() == first
+    assert reads == [chain["c1"]]
+
+    # Same size and same mtime, changed content: the ctime and inode still differ, so the record is read and rejected.
+    path = store.path / "records" / f"{chain['c1']}.json"
+    data = path.read_bytes()
+    changed = data.replace(b'"c1"', b'"c9"', 1)
+    assert len(changed) == len(data) and changed != data
+    path.write_bytes(changed)
+    os.utime(path, ns=(1, 1))
+    with pytest.raises(ValueError, match="does not match its digest"):
+        store.dependents()
 
 
 def test_a_mutation_is_compared_with_a_healthy_control_and_its_outcomes_name_stored_checks(

@@ -31,6 +31,16 @@ def open_child_gate():
     process.reopen()
 
 
+@pytest.fixture(autouse=True)
+def fresh_process_caches(monkeypatch):
+    """The process-wide caches (tool versions, probe output, source archive) start empty in every test."""
+    from hypertrial import colima, worker_docker
+
+    monkeypatch.setattr(colima, "_VERSIONS", {})
+    monkeypatch.setattr(worker_docker, "_PROBES", {})
+    monkeypatch.setattr(worker_docker, "_ARCHIVE", None)
+
+
 # A stand-in for /usr/bin/security: it logs argv and stdin, keeps items in a JSON store keyed by service/account,
 # and uses the real exit codes (44 for not found). Only -i reads commands from stdin.
 FAKE_SECURITY = r"""

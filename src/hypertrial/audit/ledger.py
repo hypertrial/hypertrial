@@ -161,8 +161,9 @@ class Ledger:
         self._ctx = ctx
         self._dependents = ctx.dependents()
         self._stale = ctx.stale()
-        self._reruns = {event.record for event in ctx.events() if event.kind == RERUN}
-        self._natives = [event.record for event in ctx.events() if event.kind == NATIVE]
+        events = ctx.events()
+        self._reruns = {event.record for event in events if event.kind == RERUN}
+        self._natives = [event.record for event in events if event.kind == NATIVE]
 
     def _all(self, digest: str, kind: type[T]) -> list[tuple[str, T]]:
         found: list[tuple[str, T]] = []

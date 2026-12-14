@@ -82,7 +82,7 @@ NO_KEY = "No Claude sign-in or API key: run ant auth login, or add an API key in
 
 
 def _api_key() -> str | None:
-    """The key is read from the Keychain at call time; environment variables are never a source of it."""
+    """The key is read from the Keychain once per ClaudeAgent, and again after its key is refused; environment variables are never a source of it."""
     return keychain.read(keychain.ANTHROPIC)
 
 
@@ -201,6 +201,29 @@ class ClaudeAgent:
         self._streams: set[MessageStream] = set()
         # shortcut: the flag is never cleared, so a reused agent stays cancelled; clear it per run if agents are reused.
         self._cancelled = threading.Event()
+        # Guards the key and client below. Separate from _lock, which cancel_all takes while a Keychain read may be blocked.
+        self._client_lock = threading.Lock()
+        self._key: str | None = None
+        self._client: anthropic.Anthropic | None = None
+
+    def _connection(self) -> tuple[str | None, anthropic.Anthropic]:
+        """The key and client of the first call, reused by every later call until the key is refused."""
+        with self._client_lock:
+            if self._client is None:
+                key = _api_key()
+                # Raises without a key or sign-in; nothing is kept, so the next call tries again.
+                self._client = _client(key)
+                self._key = key
+            return self._key, self._client
+
+    def _forget(self) -> None:
+        """Drop the key and client, and close the client, so the next call reads the Keychain again. Calls on one agent run
+        one at a time, so no call is using the client that is closed."""
+        with self._client_lock:
+            client, self._key, self._client = self._client, None, None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
 
     def cancel_all(self) -> None:
         self._cancelled.set()
@@ -227,10 +250,24 @@ class ClaudeAgent:
         try:
             if self._cancelled.is_set():
                 raise _Cancelled("operation cancelled")
-            key = _api_key()
-            message, request_id = self._send(
-                key, system, prompt, schema, max_tokens, deadline, state
-            )
+            key, client = self._connection()
+            try:
+                message, request_id = self._send(
+                    client, system, prompt, schema, max_tokens, deadline, state
+                )
+            except anthropic.AuthenticationError:
+                # A key rotated in Settings since it was read is picked up here, and this call retried once with it. A 401 is
+                # answered before any message starts, so the retry is unbilled. The same key, or a refusal again, fails.
+                self._forget()
+                if state.get("started"):
+                    raise
+                fresh, client = self._connection()
+                if fresh == key:
+                    raise
+                key = fresh
+                message, request_id = self._send(
+                    client, system, prompt, schema, max_tokens, deadline, state
+                )
             usage = message.usage.model_dump(mode="json")
             try:  # billed, but not at the pinned model or with a usage that can be priced: never price it as another model
                 if (
@@ -303,6 +340,7 @@ class ClaudeAgent:
                     failure["usage"] = _partial_usage(state["stream"])
             if isinstance(exc, anthropic.AuthenticationError):
                 failure["credential_rejected"] = True  # the fix is in Settings, not a resume
+                self._forget()
             if cancelled:
                 failure["cancelled"] = True
             if isinstance(exc, _Unmetered):
@@ -311,7 +349,7 @@ class ClaudeAgent:
 
     def _send(
         self,
-        key: str | None,
+        client: anthropic.Anthropic,
         system: str,
         prompt: str,
         schema: dict,
@@ -321,35 +359,34 @@ class ClaudeAgent:
     ) -> tuple[anthropic.types.Message, str | None]:
         # shortcut: the SDK still reads ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_LOG and ANTHROPIC_WEBHOOK_SIGNING_KEY from the environment; other headers from it go out with every request. Upgrade by passing extra_headers per request if that variable can come from untrusted input.
         # max_retries=0: the SDK would sleep through an uncapped retry-after outside cancel_all, so _send retries itself.
-        with _client(key) as client:
-            for attempt in range(_MAX_ATTEMPTS):
-                state["attempt_sent"] = False
+        for attempt in range(_MAX_ATTEMPTS):
+            state["attempt_sent"] = False
+            if self._cancelled.is_set():
+                raise _Cancelled("operation cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("The Claude call timed out")
+            try:
+                return self._stream(
+                    client.with_options(timeout=remaining),
+                    system,
+                    prompt,
+                    schema,
+                    max_tokens,
+                    deadline,
+                    state,
+                )
+            except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
                 if self._cancelled.is_set():
-                    raise _Cancelled("operation cancelled")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("The Claude call timed out")
-                try:
-                    return self._stream(
-                        client.with_options(timeout=remaining),
-                        system,
-                        prompt,
-                        schema,
-                        max_tokens,
-                        deadline,
-                        state,
+                    raise _Cancelled("operation cancelled") from exc
+                if isinstance(exc, anthropic.APIConnectionError) and not _connect_failed(exc):
+                    state["attempt_sent"] = (
+                        True  # the request may have been written: billed unless proven otherwise
                     )
-                except (anthropic.APIConnectionError, anthropic.APIStatusError) as exc:
-                    if self._cancelled.is_set():
-                        raise _Cancelled("operation cancelled") from exc
-                    if isinstance(exc, anthropic.APIConnectionError) and not _connect_failed(exc):
-                        state["attempt_sent"] = (
-                            True  # the request may have been written: billed unless proven otherwise
-                        )
-                    # Retried only when provably unbilled. Any other failure after the request was sent is the call's outcome.
-                    if state.get("started") or attempt == _MAX_ATTEMPTS - 1 or not _retryable(exc):
-                        raise
-                    self._pause(_retry_delay(attempt, exc), deadline)
+                # Retried only when provably unbilled. Any other failure after the request was sent is the call's outcome.
+                if state.get("started") or attempt == _MAX_ATTEMPTS - 1 or not _retryable(exc):
+                    raise
+                self._pause(_retry_delay(attempt, exc), deadline)
         raise RuntimeError("Claude retry limit reached")
 
     def _stream(

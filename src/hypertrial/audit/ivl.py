@@ -775,11 +775,11 @@ def _image(ctx: Context, runner: Runner) -> str | Hold:
     return ctx.meter.image
 
 
-def _native(ctx: Context, runner: Runner, image: str) -> None:
+def _native(ctx: Context, runner: Runner, image: str, ledger: Ledger) -> None:
     """Run the target's own test command once per audit and store its record. The record is found by its journal event, so
     a resumed or held audit does not run it again; a failed or errored run never holds the audit."""
     command = ctx.audit.native_command
-    if not command or Ledger(ctx).native() is not None:
+    if not command or ledger.native() is not None:
         return
     started = time.monotonic()
     fields = runner.run_native(
@@ -2039,7 +2039,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
-    _native(ctx, runner, image)
+    _native(ctx, runner, image, ledger)
     # A block carries over while its checker is missing: the round that proposed the check does not run again.
     carried: dict[str, CheckKind] = {}
     for digest, obligation in pending:

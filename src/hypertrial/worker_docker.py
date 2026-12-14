@@ -36,6 +36,12 @@ ENTRY = (
 )
 # Prints the interpreter and architecture; a missing python3 is reported rather than failing the probe.
 _PROBE = '(python3 --version 2>&1 || echo "python3 unavailable"); uname -m'
+# Process-wide caches behind one lock: audits run in threads and each one creates its own DockerWorker.
+_cache_lock = threading.Lock()
+# Probe output by (context, image ID, limits), the inputs the probe container depends on.
+_PROBES: dict[tuple, str] = {}
+# The newest (repo, commit ID) archive only, which bounds memory.
+_ARCHIVE: tuple[tuple[str, str], bytes] | None = None
 
 
 def runner_unshared() -> None:
@@ -43,6 +49,19 @@ def runner_unshared() -> None:
     state = colima.status()
     if state["state"] != "running" or state["mounts"] != "unshared":
         raise colima.RunnerError(state["detail"], state["next"])
+
+
+def _archive(repo: Path, rev: str) -> bytes:
+    """The source archive of a verified commit ID. Run() rejects branch names, and a commit ID names fixed content."""
+    global _ARCHIVE
+    key = (str(repo.resolve()), rev)
+    with _cache_lock:
+        if _ARCHIVE is not None and _ARCHIVE[0] == key:
+            return _ARCHIVE[1]
+    archive = source_archive(source_tree(repo, rev))
+    with _cache_lock:
+        _ARCHIVE = (key, archive)
+    return archive
 
 
 def source_archive(files: dict[str, tuple[int, bytes]]) -> bytes:
@@ -72,7 +91,6 @@ class DockerWorker(Cancellable):
         # one container at a time: two full test suites at once exhausted the 6 GiB VM
         self._guest = threading.Lock()
         self._instance = uuid.uuid4().hex
-        self._probes: dict[str, str] = {}
         self._runner_checked = False
         _sweep_orphans()
 
@@ -152,7 +170,7 @@ class DockerWorker(Cancellable):
                 runner_unshared()
                 self._runner_checked = True
             gitio.verify_revision(repo, rev)
-            archive = source_archive(source_tree(repo, rev))
+            archive = _archive(repo, rev)
             with self._guest:
                 with self._lock:
                     if self._cancelled:
@@ -193,14 +211,18 @@ class DockerWorker(Cancellable):
         if image["image_id"] != profile["image_id"]:
             raise ValueError("runner image ID differs from the pinned image")
         engine = engine_info(colima.CONTEXT)
-        if profile["image_id"] not in self._probes:
+        key = (profile["context"], profile["image_id"], tuple(sorted(profile["limits"].items())))
+        with _cache_lock:
+            versions = _PROBES.get(key)
+        if versions is None:
             probe = self._container(
                 profile, ["sh", "-c", _PROBE], source_archive({}), timeout_seconds=60
             )
             if probe["code"] != 0 or probe["abnormal"] or not probe["stdout"].strip():
                 raise ValueError("runner image probe failed")
-            self._probes[profile["image_id"]] = probe["stdout"].strip()
-        versions = self._probes[profile["image_id"]]
+            versions = probe["stdout"].strip()
+            with _cache_lock:
+                _PROBES[key] = versions
         return {
             "runner": "docker",
             "image_id": image["image_id"],
