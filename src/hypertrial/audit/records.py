@@ -168,6 +168,19 @@ class NativeOutcome(StrEnum):
     ERROR = "error"  # the command did not run to completion; the output names the reason
 
 
+class MutationOperator(StrEnum):
+    COMPARISON = (
+        "comparison"  # a comparison operator flipped to its neighbour: < to <=, == to !=, and so on
+    )
+    CONSTANT = "constant"  # an integer constant shifted up by one
+
+
+class Detection(StrEnum):
+    DETECTED = "detected"  # at least one check failed on the mutant
+    UNDETECTED = "undetected"  # no check failed on the mutant
+    INVALID = "invalid"  # the mutant does not compile, or no check ran it to a result
+
+
 class Verdict(StrEnum):
     SUPPORTS = "supports"
     CONTRADICTS = "contradicts"
@@ -775,6 +788,57 @@ class NativeRun(Record):
     returncode: int | None  # None when the command did not complete
     output: str  # the last characters of its combined output, or the reason it could not run; may be empty
     seconds: float = Field(ge=0)  # wall-clock seconds the runner took
+
+
+class CheckOutcome(Record):
+    check: Digest  # the Check record that ran
+    outcome: RunOutcome
+
+
+class MutationControl(Record):
+    """The unmutated copy's run of the selected checks. A mutation is compared with it only when every check passed."""
+
+    revision: ObjectId  # the audit's pinned commit, which the copy was made from
+    image: Text  # the runner image the checks ran in
+    outcomes: list[CheckOutcome] = Field(min_length=1)
+    depends: list[Digest]  # the checks the outcomes name
+
+    @model_validator(mode="after")
+    def _checks(self) -> Self:
+        if self.depends != [item.check for item in self.outcomes]:
+            raise ValueError("depends must list the checks the outcomes name")
+        return self
+
+    @property
+    def healthy(self) -> bool:
+        return all(item.outcome is RunOutcome.PASSED for item in self.outcomes)
+
+
+class MutationRun(Record):
+    """One seeded alteration of the pinned source, and how the selected checks answered it."""
+
+    operator: MutationOperator
+    path: RelPath
+    line: int = Field(ge=1)
+    column: int = Field(ge=1)  # 1-based, in characters
+    original: Text  # the text the mutation replaced
+    mutated: Text  # the text it put in its place
+    control: Digest  # the MutationControl record the mutation was compared with
+    outcomes: list[CheckOutcome]  # the checks run on the mutant; empty when it did not compile
+    detection: Detection
+    reason: str = ""  # why the mutant is invalid
+    depends: list[Digest]  # the control, then the checks run
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.depends != [self.control, *(item.check for item in self.outcomes)]:
+            raise ValueError("depends must list the control, then the checks run")
+        failed = any(item.outcome is RunOutcome.FAILED for item in self.outcomes)
+        if (self.detection is Detection.DETECTED) != failed:
+            raise ValueError("a mutation is detected exactly when a check failed on it")
+        if self.detection is Detection.INVALID and not self.reason:
+            raise ValueError("an invalid mutation names its reason")
+        return self
 
 
 class Critique(Record):
