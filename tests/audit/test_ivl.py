@@ -24,6 +24,7 @@ from hypertrial.audit.ledger import Ledger, passes, ref_of, starting_failure, un
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
+    Budget,
     CasVersion,
     Check,
     CheckKind,
@@ -982,6 +983,7 @@ def test_a_contradiction_that_cites_a_step_its_runs_do_not_show_is_rejected_by_t
 ):
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    fake = FakeRunner(defects={"d": DROPPED})
 
     def wrong_cite(material):
         answer = finding_for(material)
@@ -989,18 +991,26 @@ def test_a_contradiction_that_cites_a_step_its_runs_do_not_show_is_rejected_by_t
             answer["cited"] = [{"step": "zz", "observation": "zz.o"}]
         return answer
 
-    audit = drive(
-        store,
-        Answering(script(**{"findings.propose": wrong_cite})),
-        FakeRunner(defects={"d": DROPPED}),
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": wrong_cite,
+            }
+        )
     )
+    audit = drive(store, backend, fake)
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
 
-    # Every round rejects the finding, so the round budget ends the loop and the obligation keeps its gap.
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
+
+    # Every round rejects the finding, so the obligation keeps its gap once the attempt limit is reached.
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert rows(store)[REJECTS].result is ResultKind.GAP
-    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
-    assert finding.state is FindingState.REJECTED
-    assert finding.critiques[0].agent == "engine"
+    findings = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert findings and all(f.state is FindingState.REJECTED for f in findings)
+    assert all(f.critiques[0].agent == "engine" for f in findings)
     assert not [
         f
         for f in stored(store, Finding)
@@ -1540,27 +1550,41 @@ def _rejecting_citations(material):
     return answer
 
 
-def test_the_round_budget_ends_verification_with_a_gap_for_the_open_obligation_that_names_it(
+def test_the_round_budget_holds_verification_and_names_how_far_the_open_obligation_got(
     repo, tmp_path
 ):
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    fake = FakeRunner(defects={"d": DROPPED})
     backend = Answering(
-        script(**{"checks.propose": [worked_round()], "findings.propose": _rejecting_citations})
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        )
     )
 
-    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+    audit = drive(store, backend, fake)
+
+    # The stop holds the audit: no gap is written and no draft report is built.
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == (
+        f"Verification round limit reached: 1 rounds used; {REJECTS}: ran, not settled"
+    )
+    assert gaps_of(store) == [] and store.head().report is None
+    assert len(backend.tasks("checks.propose")) == 1
+
+    # Raising the budget resumes verification, which ends with the rejected obligation's gap.
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
 
     report = store.get(store.head().report, Report)
     assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
-    assert len(backend.tasks("checks.propose")) == 1
     # The supported obligations settled in the round; the rejected one stays open and says why.
     assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
     assert [gap.ref for gap in gaps_of(store)] == [REJECTS]
     assert rows(store)[REJECTS].result is ResultKind.GAP
-    assert rows(store)[REJECTS].limits == [
-        "Verification round limit reached: 1 rounds used; ran, not settled"
-    ]
     # The rejected finding, and the runs it rests on, stay in the report's linked records.
     assert report.rejected
     linked = export.linked_records(store, report)
@@ -1568,39 +1592,92 @@ def test_the_round_budget_ends_verification_with_a_gap_for_the_open_obligation_t
         assert set(store.get(name, Finding).runs) <= set(linked)
 
 
-def test_a_round_budget_with_no_check_proposed_names_that_stage_for_each_obligation(repo, tmp_path):
+def test_a_round_budget_hold_names_the_stage_of_each_open_obligation(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    backend = Answering(script(**{"checks.propose": [proposal(), proposal()]}))
+    fake = FakeRunner()
 
-    audit = drive(store, Answering(script(**{"checks.propose": [proposal()]})), FakeRunner())
+    audit = drive(store, backend, fake)
+
+    refs = [
+        ref_of(store.get(digest, Obligation))
+        for digest in store.get(store.head().fas, FasVersion).obligations
+    ]
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == "Verification round limit reached: 1 rounds used" + "".join(
+        f"; {ref}: no check was proposed" for ref in refs
+    )
+    assert store.head().report is None
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     report = store.get(store.head().report, Report)
     assert {row.result for row in report.results} == {ResultKind.GAP}
-    for row in report.results:
-        assert row.limits == [
-            "Verification round limit reached: 1 rounds used; no check was proposed"
-        ], row.obligation
 
 
-def test_a_dollar_budget_stop_names_the_budget_and_keeps_the_rejected_finding_it_made(
-    repo, tmp_path
+def test_a_hold_that_cannot_read_its_stages_keeps_the_plain_budget_reason(
+    repo, tmp_path, monkeypatch
 ):
     root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+
+    def unreadable(ctx):
+        raise RuntimeError("the ledger cannot be read")
+
+    monkeypatch.setattr(engine, "open_stages", unreadable)
+    audit = drive(store, Answering(script(**{"checks.propose": [proposal()]})), FakeRunner())
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == "Verification round limit reached: 1 rounds used"
+
+
+def test_a_budget_hold_lists_ten_open_obligations_and_counts_the_rest(repo, tmp_path, monkeypatch):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    stages = [f"o{n}@1: no check was proposed" for n in range(1, 13)]
+    monkeypatch.setattr(engine, "open_stages", lambda ctx: stages)
+
+    audit = drive(store, Answering(script(**{"checks.propose": [proposal()]})), FakeRunner())
+
+    assert audit.hold_reason == (
+        "Verification round limit reached: 1 rounds used"
+        + "".join(f"; {stage}" for stage in stages[:10])
+        + "; and 2 more"
+    )
+
+
+def test_a_dollar_budget_stop_holds_and_keeps_the_rejected_finding_it_made(repo, tmp_path):
+    root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "dollars": 8.0})
+    fake = FakeRunner(defects={"d": DROPPED})
     backend = Answering(
-        script(**{"checks.propose": [worked_round()], "findings.propose": _rejecting_citations}),
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        ),
         cost_per_call=1.0,
     )
 
-    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason.startswith("Dollar budget reached: $8.00 of $8.00 spent; ")
+    assert f"{REJECTS}: ran, not settled" in audit.hold_reason
+    assert store.head().report is None
+    findings = [finding for finding in stored(store, Finding) if finding.obligation == REJECTS]
+    assert findings and all(finding.state is FindingState.REJECTED for finding in findings)
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "dollars": 100.0}))
+    audit = run_engine(store, backend, fake)
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     report = store.get(store.head().report, Report)
     assert report.rejected
-    assert (
-        rows(store)[REJECTS].limits[0].startswith("Dollar budget reached: $8.00 of $8.00 spent; ")
-    )
     linked = export.linked_records(store, report)
     for name in report.rejected:
         assert set(store.get(name, Finding).runs) <= set(linked)
@@ -3533,21 +3610,32 @@ def test_a_call_on_another_class_does_not_tie_the_model(repo, tmp_path):
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
 
 
-def test_a_native_run_is_stored_once_when_the_round_budget_ends_verification(repo, tmp_path):
+def test_a_native_run_is_stored_once_across_a_round_budget_hold_and_its_resume(repo, tmp_path):
     root, revision = repo
     store = new_store(
         tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1}, native_command=NATIVE
     )
-    fake = FakeRunner()
+    fake = FakeRunner(defects={"d": DROPPED})
     backend = Answering(
-        script(**{"checks.propose": [worked_round()], "findings.propose": _rejecting_citations})
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        )
     )
 
     audit = drive(store, backend, fake)
 
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    ((digest, _),) = named(store, NativeRun).items()
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+
+    audit = run_engine(store, backend, fake)
+
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert fake.native_runs == [NATIVE]
-    ((digest, _),) = named(store, NativeRun).items()
+    assert list(named(store, NativeRun)) == [digest]
     assert store.get(store.head().report, Report).native == digest
 
 
@@ -3671,13 +3759,26 @@ def test_a_call_is_split_evenly_across_the_obligations_it_names_and_a_rejected_f
     repo, tmp_path
 ):
     root, revision = repo
-    # One round: the rejected finding leaves REJECTS open, and the round budget ends the loop with its gap.
+    # The rejected finding leaves REJECTS open, so the first round budget holds the audit before the loop can end.
     store = new_store(
         tmp_path, root, revision, budget={**BUDGET, "dollars": 100.0, "ivl_rounds": 1}
     )
-    backend = Answering(script(**{"findings.propose": _rejecting_citations}), cost_per_call=1.0)
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        ),
+        cost_per_call=1.0,
+    )
 
-    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+    audit = drive(store, backend, fake)
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "dollars": 100.0, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
 
@@ -3696,8 +3797,6 @@ def test_a_call_is_split_evenly_across_the_obligations_it_names_and_a_rejected_f
     for ref in digests:
         assert rows_[ref].cost.dollars == pytest.approx(expected[ref][0])
         assert rows_[ref].cost.model_calls == pytest.approx(expected[ref][1])
-    # The propose and qualify calls each name all three obligations; REJECTS also paid for its own rejected proposal.
-    assert rows_[REJECTS].cost.model_calls == pytest.approx(1 / 3 + 1 / 3 + 1)
     assert [gap.ref for gap in gaps_of(store)] == [REJECTS]
 
 

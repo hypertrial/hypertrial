@@ -6,8 +6,8 @@ checks, qualifies them, stores the qualified ones with a Proposal, runs them thr
 from each obligation's runs and corroborates each finding. The engine checks every proposal before a Discriminator counts,
 and decides the outcome from the records: a contradiction is a bug only when a fresh run reproduces the mismatch and two
 separate Discriminators confirm it. An obligation is settled by a Gap or a corroborated finding; when every obligation is
-settled, the draft report is built. A budget stop ends the loop the same way: exhausted gives each open obligation a Gap that
-says how far it got. Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
+settled, the draft report is built. A budget stop holds the audit, and the hold says how far each open obligation got (see
+open_stages). Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
 round replays its answers and stores the same records.
 """
 
@@ -1598,21 +1598,20 @@ def _stage(ledger: Ledger, digest: str, ref: str) -> tuple[GapLabel, str]:
     return GapLabel.UNATTEMPTED, "no check was proposed"
 
 
-def exhausted(ctx: Context, reason_text: str) -> Status:
-    """A budget stop ends verification: each open obligation gets a gap that names the budget and the stage it reached, and
-    the draft report is built. The records stored before the stop stay as they are and the report links them as usual."""
+def open_stages(ctx: Context) -> list[str]:
+    """Each open obligation as "<ref>: <stage>", in FAS order, for a budget hold to say how far it got. Nothing is written."""
     head = ctx.head()
     if head.fas is None:
-        raise ValueError("there is no FAS to verify")
+        return []
     fas = ctx.get(head.fas, FasVersion)
     ledger = Ledger(ctx)
+    stages = []
     for digest in fas.obligations:
-        obligation = ctx.get(digest, Obligation)
-        ref = ref_of(obligation)
+        ref = ref_of(ctx.get(digest, Obligation))
         if not ledger.settled(digest, ref):
-            label, stage = _stage(ledger, digest, ref)
-            _gap(ctx, digest, ref, label, f"{reason_text}; {stage}")
-    return _finished(ctx, fas.obligations)
+            _, stage = _stage(ledger, digest, ref)
+            stages.append(f"{ref}: {stage}")
+    return stages
 
 
 def _settle(
@@ -1681,9 +1680,9 @@ def _settle(
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
     open obligations, the most consequential first (see _order). A round in which a check's run errored repeats that check
-    once and proposes nothing. A round ends in another round, a returned FAS or CAS issue, the draft report, or a budget
-    stop (see exhausted). A check's checker is probed where the check would run: a check whose checker is missing is not
-    run, and the audit holds only when every open obligation is blocked on a missing checker."""
+    once and proposes nothing. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
+    checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
+    when every open obligation is blocked on a missing checker."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")

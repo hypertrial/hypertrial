@@ -61,6 +61,7 @@ from .store import Store
 METER = "meter.json"
 LOCK = ".run.lock"  # in the audits directory: one run at a time per state directory
 NO_PROGRESS_LIMIT = 2  # consecutive steps that record nothing new and use no round
+STAGE_LIMIT = 10  # open obligations a budget hold lists by name; the rest are counted
 START = "start"  # the Start node, which runs before any status step until the inventory is pinned
 CANCELLED = "Cancelled by the user"
 Loop = Literal["scl", "ivl"]
@@ -678,14 +679,8 @@ class Engine:
                                     f"No progress: {NO_PROGRESS_LIMIT} steps in a row recorded "
                                     f"nothing new and used no round, last at {audit.status}"
                                 )
-                if (
-                    reason is not None
-                    and reason.action is HoldAction.RAISE_BUDGET
-                    and audit.status is AuditStatus.VERIFYING
-                ):
-                    audit = self._exhaust(audit, meter, reason)
-                elif reason is not None:
-                    audit = self._hold(audit, meter, reason)
+                if reason is not None:
+                    audit = self._hold(audit, meter, self._budget_hold(audit, meter, reason))
             except Exception as exc:  # the engine's own failure (a checked read, a write) holds the audit with its reason
                 audit = self._hold(
                     audit, meter, Hold(f"Engine failed: {type(exc).__name__}: {str(exc)[:300]}")
@@ -820,10 +815,19 @@ class Engine:
         self._calls.reset()  # a committed status ends the step attempt: its next attempt makes its calls again
         return advanced
 
-    def _exhaust(self, audit: Audit, meter: Meter, hold: Hold) -> Audit:
-        """A budget stop ends verification rather than holding it: each open obligation gets a gap that names the budget
-        and how far it got, and the draft report is built from the records as they stand."""
-        return self._advance(audit, meter, exhausted(self._context(audit, meter), hold.reason))
+    def _budget_hold(self, audit: Audit, meter: Meter, hold: Hold) -> Hold:
+        """A budget stop during verification says how far each open obligation got. If that cannot be read, the hold
+        keeps its own reason: the hold itself must not be lost."""
+        if hold.action is not HoldAction.RAISE_BUDGET or audit.status is not AuditStatus.VERIFYING:
+            return hold
+        try:
+            stages = open_stages(self._context(audit, meter))
+        except Exception:  # a failed read must not lose the hold, so it keeps its plain reason
+            return hold
+        listed = "".join(f"; {stage}" for stage in stages[:STAGE_LIMIT])
+        if len(stages) > STAGE_LIMIT:
+            listed += f"; and {len(stages) - STAGE_LIMIT} more"
+        return Hold(hold.reason + listed, hold.action)
 
     def _hold(self, audit: Audit, meter: Meter, hold: Hold) -> Audit:
         return self._commit(
@@ -942,7 +946,7 @@ def set_budget(store: Store, budget: Budget) -> Audit:
 
 
 # The SCL and IVL steps import this module's Context and Hold, so they are registered only once both are defined.
-from .ivl import exhausted, verify  # noqa: E402
+from .ivl import open_stages, verify  # noqa: E402
 from .scl import derive_fas, draft_cas  # noqa: E402
 
 DEFAULT_STEPS: Mapping[str, Step] = {
