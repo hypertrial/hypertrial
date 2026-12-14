@@ -283,7 +283,7 @@ const replayDifferenceSchema = z.object({
   step: z.string().nullable(), observation: z.string().nullable(), field: z.string().nullable(),
   recorded: replayValueSchema, replayed: replayValueSchema,
 }).strict();
-// A stored replay of a run: its fresh run, or the reason it could not run. The first difference is differences[0].
+// A stored replay of a run: its fresh run, or the reason it could not run. Its first observation or proof difference is the first row with no field.
 const replaySchema = z.object({
   digest: sha256Schema, run: sha256Schema, replayed: runSchema.nullable(), unavailable: z.string().nullable(),
   differences: z.array(replayDifferenceSchema), depends: z.array(sha256Schema),

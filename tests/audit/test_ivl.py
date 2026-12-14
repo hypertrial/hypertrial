@@ -3556,12 +3556,27 @@ def test_the_export_names_no_audit_record_and_no_repository_path(repo, tmp_path)
     assert str(root) not in export.page(store, report, digest)
 
 
+def _publish_draft(store, draft):
+    """The published report that freezes a draft, as publication stores it."""
+    report = store.get(draft, Report)
+    return store.put(
+        Report.model_validate(
+            {
+                **report.model_dump(),
+                "state": "published",
+                "frozen_digest": draft,
+                "depends": [*report.depends, draft],
+            }
+        )
+    )
+
+
 def _exported(repo, tmp_path):
     """The bug audit, exported: its store and the path of its report.json."""
     store = bug_with_clean_run_and_native(repo, tmp_path)
     state = store.path.parent.parent
     audit_id = store.get(store.head().audit, Audit).id
-    digest = store.head().report
+    digest = _publish_draft(store, store.head().report)
     export.write(state, store, audit_id, store.get(digest, Report), digest)
     return store, state / "reports" / audit_id / "report.json"
 
@@ -3586,7 +3601,7 @@ def test_a_real_export_verifies_clean_and_names_the_identity_of_each_run(repo, t
     lines, problems = export.verify(path)
 
     assert problems == 0
-    assert lines[-1].endswith("0 changed, 0 missing, 0 invalid, 0 stale")
+    assert lines[-1].endswith("0 changed, 0 missing, 0 extra, 0 invalid, 0 stale")
     assert any(line.startswith("identity ") and '"image"' in line for line in lines)
 
 
@@ -3603,7 +3618,7 @@ def test_one_altered_byte_in_a_record_fails_verification_naming_it(repo, tmp_pat
     _edit_export(path, flip)
 
     lines, problems = export.verify(path)
-    assert problems == 1 and f"changed {victim}" in lines
+    assert problems == 1 and f"changed {victim!r}" in lines
 
 
 def test_a_deleted_record_fails_verification_naming_it_and_what_names_it(repo, tmp_path):
@@ -3620,7 +3635,7 @@ def test_a_deleted_record_fails_verification_naming_it_and_what_names_it(repo, t
 
     lines, problems = export.verify(path)
     assert problems == 1
-    [line] = [line for line in lines if line.startswith(f"missing {victim} ")]
+    [line] = [line for line in lines if line.startswith(f"missing {victim!r} ")]
     assert named and all(name in line for name in named)
 
 
@@ -3632,15 +3647,15 @@ def test_a_record_that_does_not_validate_is_invalid_and_named(repo, tmp_path):
     _edit_export(path, lambda d: d["records"].update({name: {"kind": "Claim", "record": content}}))
 
     lines, problems = export.verify(path)
-    assert problems == 1
-    assert any(line.startswith(f"invalid {name}: ") for line in lines)
+    assert problems == 2  # the record is invalid, and no report reaches it
+    assert any(line.startswith(f"invalid {name!r}: ") for line in lines)
 
 
 def test_a_stale_record_is_listed_and_does_not_fail_verification(repo, tmp_path):
     store = bug_with_clean_run_and_native(repo, tmp_path)
     state = store.path.parent.parent
     audit_id = store.get(store.head().audit, Audit).id
-    digest = store.head().report
+    digest = _publish_draft(store, store.head().report)
     claim = store.get(store.head().approved_cas, CasVersion).claims[0]
     store.mark_stale(claim)
     export.write(state, store, audit_id, store.get(digest, Report), digest)
@@ -3648,7 +3663,7 @@ def test_a_stale_record_is_listed_and_does_not_fail_verification(repo, tmp_path)
     lines, problems = export.verify(state / "reports" / audit_id / "report.json")
 
     assert problems == 0
-    assert f"stale {store.head().approved_cas}" in lines
+    assert f"stale {store.head().approved_cas!r}" in lines
 
 
 def test_the_export_lists_a_stored_replay_under_its_run_and_leaves_the_report_unchanged(
@@ -3659,7 +3674,7 @@ def test_the_export_lists_a_stored_replay_under_its_run_and_leaves_the_report_un
     store = bug_with_clean_run_and_native(repo, tmp_path)
     state = store.path.parent.parent
     audit_id = store.get(store.head().audit, Audit).id
-    digest = store.head().report
+    digest = _publish_draft(store, store.head().report)
     report = store.get(digest, Report)
     run = store.get(report.findings[0], Finding).runs[0]
     replay = store.put(Replay(run=run, unavailable="The runner VM is not running", depends=[run]))
@@ -3691,12 +3706,153 @@ def test_the_report_verify_command_exits_0_clean_1_altered_and_2_when_refused(re
     )
     _edit_export(path, lambda d: d["records"][victim]["record"].update(text="altered"))
     altered = runner.invoke(app, ["report", "verify", str(path)])
-    assert altered.exit_code == 1 and f"changed {victim}" in altered.output
+    assert altered.exit_code == 1 and f"changed {victim!r}" in altered.output
 
     other = tmp_path / "other.json"
     other.write_text('{"records": {}}')
     refused = runner.invoke(app, ["report", "verify", str(other)])
     assert refused.exit_code == 2 and "is not a report export" in refused.output
+
+
+def test_an_export_must_name_a_published_report_not_a_cas_or_a_draft(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    record = _published_record(path, json.loads(path.read_text())["report"])
+    original = path.read_text()
+    for name in (record["cas"], record["frozen_digest"]):
+        path.write_text(original)
+        _edit_export(path, lambda d, name=name: d.update(report=name))
+        lines, problems = export.verify(path)
+        assert (
+            problems and f"invalid {name!r}: the export does not name a published report" in lines
+        )
+
+
+def _published_record(path, name):
+    return json.loads(path.read_text())["records"][name]["record"]
+
+
+def test_a_record_the_report_does_not_reach_is_extra_and_fails_verification(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    claim = next(
+        e["record"]
+        for e in json.loads(path.read_text())["records"].values()
+        if e["kind"] == "Claim"
+    )
+    unreferenced = {**claim, "text": "unreferenced"}
+    name = canonical.digest(canonical.json_bytes(unreferenced))
+
+    _edit_export(
+        path, lambda d: d["records"].update({name: {"kind": "Claim", "record": unreferenced}})
+    )
+
+    lines, problems = export.verify(path)
+    assert problems == 1 and f"extra {name!r}" in lines
+
+
+def test_a_replay_its_export_names_but_lacks_is_missing(repo, tmp_path):
+    from hypertrial.audit.records import Replay
+
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    state = store.path.parent.parent
+    audit_id = store.get(store.head().audit, Audit).id
+    digest = _publish_draft(store, store.head().report)
+    report = store.get(digest, Report)
+    run = store.get(report.findings[0], Finding).runs[0]
+    replay = store.put(Replay(run=run, unavailable="The runner VM is not running", depends=[run]))
+    store.record_event(REPLAY, replay)
+    export.write(state, store, audit_id, report, digest)
+    path = state / "reports" / audit_id / "report.json"
+    assert json.loads(path.read_text())["replays"] == {run: [replay]}
+
+    _edit_export(path, lambda d: d["records"].pop(replay))
+
+    lines, problems = export.verify(path)
+    assert problems == 1 and f"missing {replay!r} (named by the export)" in lines
+
+
+def test_a_stale_name_that_is_no_record_of_the_export_is_invalid(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+    name = "f" * 64
+
+    _edit_export(path, lambda d: d["stale"].append(name))
+
+    lines, problems = export.verify(path)
+    assert problems == 1 and f"invalid {name!r}: stale, but not a record of this export" in lines
+
+
+def test_a_name_from_the_file_is_printed_as_its_repr(repo, tmp_path):
+    _, path = _exported(repo, tmp_path)
+
+    _edit_export(
+        path, lambda d: d["records"].update({"bad\nname": {"kind": "Claim", "record": {}}})
+    )
+
+    lines, _ = export.verify(path)
+    assert any(line.startswith("invalid 'bad\\nname': ") for line in lines)
+
+
+def _seen(name, observed, digest):
+    return {
+        "step": "s1",
+        "observation": name,
+        "expected": observed,
+        "observed": observed,
+        "sha256": digest,
+        "matched": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "verdict"),
+    [
+        (
+            ({"kind": "raises", "exception": "E"}, None),
+            ({"kind": "returns", "value": 1}, "a" * 64),
+            "not compared",
+        ),
+        (
+            ({"kind": "returns", "value": 1}, None),
+            ({"kind": "returns", "value": 1}, "a" * 64),
+            "not compared",
+        ),
+        (
+            ({"kind": "returns", "value": None}, "b" * 64),
+            ({"kind": "returns", "value": None}, "b" * 64),
+            "not compared",
+        ),
+        (
+            ({"kind": "returns", "value": 1}, "a" * 64),
+            ({"kind": "returns", "value": 1}, "a" * 64),
+            "same",
+        ),
+        (
+            ({"kind": "returns", "value": 1}, "a" * 64),
+            ({"kind": "returns", "value": 2}, "c" * 64),
+            "differs",
+        ),
+    ],
+)
+def test_a_relation_pair_is_not_compared_when_a_side_raised_has_no_digest_or_is_two_nulls(
+    left, right, verdict
+):
+    run = {
+        "observations": [_seen("a", *left), _seen("b", *right)],
+        "pairs": [{"left": "a", "right": "b"}],
+    }
+
+    assert f", {verdict}</li>" in export._pairs(run)
+
+
+def test_the_page_reads_the_replay_journal_once(repo, tmp_path, monkeypatch):
+    store = bug_with_clean_run_and_native(repo, tmp_path)
+    digest = store.head().report
+    reads = []
+    journal = Store.replays
+    monkeypatch.setattr(Store, "replays", lambda self: reads.append(1) or journal(self))
+
+    export.page(store, store.get(digest, Report), digest)
+
+    assert reads == [1]
 
 
 # A proof whose model names a class no trace constructs, so no trace can tie it.

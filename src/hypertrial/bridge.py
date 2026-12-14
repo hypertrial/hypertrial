@@ -466,9 +466,9 @@ def repo_refs(repo):
 
 
 def _differences(recorded, replayed):
-    """The observations whose observed value or match differ, the steps attempted in one run and not the other, and a
-    proof whose status differs (a row with no step). Then each image or tool identity field the runs record differently,
-    as a row with a field and no step."""
+    """A proof whose status differs (a row with no step, first). Then a run whose outcome differs (a row with the field
+    outcome). Then the observations whose observed value or match differ, the steps attempted in one run and not the other,
+    as rows with a step. Then each image or tool identity field the runs record differently, as a row with a field and no step."""
     before = {item.step: item for item in recorded.observations}
     after = {item.step: item for item in replayed.observations}
     rows = []
@@ -483,6 +483,16 @@ def _differences(recorded, replayed):
                     "replayed": replayed.proof.status.value,
                 }
             )
+    if recorded.outcome != replayed.outcome:
+        rows.append(
+            {
+                "step": None,
+                "observation": None,
+                "field": "outcome",
+                "recorded": recorded.outcome.value,
+                "replayed": replayed.outcome.value,
+            }
+        )
     for step in dict.fromkeys([*before, *after]):
         old, new = before.get(step), after.get(step)
         if old is not None and new is not None:

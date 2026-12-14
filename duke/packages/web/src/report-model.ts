@@ -81,7 +81,7 @@ export interface ReportView {
   gaps: GapLine[];
 }
 export interface ReplayStep { step: string; observation: string; obligations: string[]; expected: string; observed: string | null; matched: boolean | null }
-export interface ComparedPair { left: string; right: string; leftValue: string; rightValue: string; same: boolean }
+export interface ComparedPair { left: string; right: string; leftValue: string; rightValue: string; compared: boolean; same: boolean }
 // What a replay shows for one run: its steps, a relation's compared pairs, a proof's status, or a gap when the run or its check cannot be read.
 export type ReplayView =
   | { kind: 'steps'; outcome: RunRecord['outcome']; steps: ReplayStep[] }
@@ -145,17 +145,23 @@ export function relationSides(check: CheckRecord, run: RunRecord): [ReplayStep[]
   return [stepRows(check.body.left ?? [], observed), stepRows(check.body.right ?? [], observed)];
 }
 
-// The pairs a relation compared, with the value each side observed, and whether the two values are the same.
+// The pairs a relation compared, with the value each side observed, and whether the two values are the same. A pair compares no
+// value when a side is not reached, raised, has no digest, or both sides are null; the recorded run's uncompared rule.
 export function comparedPairs(run: RunRecord): ComparedPair[] {
   const observed = new Map(run.observations.map(item => [item.observation, item]));
+  type Observation = RunRecord['observations'][number];
+  const compares = (item: Observation) => item.observed.kind === 'returns' && item.sha256 != null;
+  const isNull = (item: Observation) => item.observed.kind === 'returns' && item.observed.value === null;
   return (run.pairs ?? []).map(pair => {
     const left = observed.get(pair.left);
     const right = observed.get(pair.right);
+    const compared = !!left && !!right && compares(left) && compares(right) && !(isNull(left) && isNull(right));
     return {
       left: pair.left, right: pair.right,
       leftValue: left ? describeOutcome(left.observed) : 'Not reached',
       rightValue: right ? describeOutcome(right.observed) : 'Not reached',
-      same: !!left && !!right && JSON.stringify([left.observed, left.sha256]) === JSON.stringify([right.observed, right.sha256]),
+      compared,
+      same: compared && JSON.stringify([left?.observed, left?.sha256]) === JSON.stringify([right?.observed, right?.sha256]),
     };
   });
 }

@@ -206,6 +206,7 @@ describe('link targets', () => {
 const replayOf = (overrides: Record<string, unknown>) =>
   ({ digest: 'r'.repeat(64), run: 'd'.repeat(64), replayed: null, unavailable: null, differences: [], depends: [], ...overrides }) as StoredReplay;
 const imageRow = { step: null, observation: null, field: 'image', recorded: 'python:3.12', replayed: 'python:3.13' };
+const outcomeRow = { step: null, observation: null, field: 'outcome', recorded: 'error', replayed: 'passed' };
 const stepRow = {
   step: 's2',
   observation: 'e2',
@@ -218,7 +219,9 @@ describe('replaySummary and differenceText', () => {
   it('states the unavailable reason, a match, or the first observation difference, and leaves environment rows apart', () => {
     expect(replaySummary(replayOf({ unavailable: 'The runner VM is not running' }))).toBe('Unavailable · The runner VM is not running');
     expect(replaySummary(replayOf({}))).toBe('Matched the recorded run.');
-    expect(replaySummary(replayOf({ differences: [imageRow] }))).toBe('Matched the recorded run.');
+    expect(replaySummary(replayOf({ differences: [imageRow] }))).toBe('Environment differs; observations match.');
+    expect(replaySummary(replayOf({ differences: [outcomeRow] }))).toBe('Outcome differs; observations match.');
+    expect(replaySummary(replayOf({ differences: [outcomeRow, imageRow] }))).toBe('Outcome differs; observations match.');
     expect(replaySummary(replayOf({ differences: [imageRow, stepRow] }))).toBe('First difference · step s2');
     expect(replaySummary(replayOf({ differences: [{ step: null, observation: null, field: null, recorded: 'validated', replayed: 'refuted' }] }))).toBe(
       'Differs in proof status.'
@@ -228,5 +231,6 @@ describe('replaySummary and differenceText', () => {
     expect(differenceText(imageRow as never)).toBe('image · recorded python:3.12 · replayed python:3.13');
     expect(differenceText(stepRow as never)).toBe('Step s2 · e2 · recorded Returns "b" · replayed Returns "a"');
     expect(differenceText({ ...stepRow, replayed: null } as never)).toBe('Step s2 · e2 · recorded Returns "b" · replayed Not reached');
+    expect(differenceText(outcomeRow as never)).toBe('Run outcome · recorded error · replayed passed');
   });
 });

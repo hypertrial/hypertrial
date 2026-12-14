@@ -972,15 +972,15 @@ class Guidance(Record):
 
 
 class Difference(Record):
-    """One way a replay differs from its recorded run: an observation's value or match, a proof's status, or an environment
-    field both runs record."""
+    """One way a replay differs from its recorded run: the run's outcome, an observation's value or match, a proof's status, or
+    an environment field both runs record."""
 
     step: Ident | None = (
-        None  # an observation's step; None for a proof status or an environment field
+        None  # an observation's step; None for a proof status, the outcome or an environment field
     )
     observation: Ident | None = None
     field: Text | None = (
-        None  # an environment field: image, or tool.<name> for a tool identity field
+        None  # the run's outcome, an environment field: image, or tool.<name> for a tool identity field
     )
     recorded: JsonValue  # the recorded value; None when the recorded run has no such step
     replayed: JsonValue  # the replayed value; None when the replay has no such step
@@ -994,7 +994,8 @@ class Replay(Record):
     run: Digest  # the recorded RunRecord that was replayed
     replayed: RunRecord | None = None  # the fresh run; None when it could not run
     unavailable: Text | None = None  # the plain reason it could not run
-    # the observation rows in step order, then the environment fields that differ; the first row is the first difference
+    # the proof status row, the outcome row, the observation rows in step order, then the environment fields that differ;
+    # the first observation or proof row is the first difference
     differences: list[Difference] = []
     depends: list[Digest]  # the recorded run
 

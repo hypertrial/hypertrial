@@ -70,7 +70,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
     if (deepLink && !loaded && pages.hasNextPage && !pages.isFetchingNextPage && !pages.isFetchNextPageError)
       void pages.fetchNextPage();
   }, [deepLink, loaded, pages.hasNextPage, pages.isFetchingNextPage, pages.isFetchNextPageError, pages.fetchNextPage]);
-  const select = (id: string) => {
+  const open = (id: string) => {
     progress.select(id);
     setParams(
       (current) => {
@@ -137,6 +137,14 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   );
   // Filtering previews a visible item without overwriting the saved selection or deep link.
   const filtering = viewFilter !== 'all' || !!filter.trim();
+  // A link to an item the filters hide clears them, so the item opens rather than the first visible one.
+  const select = (id: string) => {
+    if (!shown.some((entry) => entry.id === id)) {
+      setFilter('');
+      setViewFilter('all');
+    }
+    open(id);
+  };
   const selected = filtering && !shown.some((entry) => entry.id === requested) ? shown[0]?.id : requested;
   const result = selected ? byObligation.get(selected) : undefined;
   const finding = findings.find((item) => item.digest === selected);
@@ -337,7 +345,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                           ? entry.status === filter && entry.group !== 'record' && entry.group !== 'finding'
                           : entry.group === filter && (filter === 'record' || entry.status === 'current'))
                     );
-                    if (match) select(match.id);
+                    if (match) open(match.id);
                   }}
                 >
                   <strong>{count}</strong>
@@ -482,7 +490,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                 </p>
                 <p>{gap.reason}</p>
                 <p>
-                  Obligation · <Reference id={gap.ref} links={links} />
+                  {gap.ref.includes('@') ? 'Obligation' : 'Claim'} · <Reference id={gap.ref} links={links} />
                 </p>
                 <p>
                   Affected Claims · {gap.affected_claims.length}
@@ -498,9 +506,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                 />
               </>
             )}
+            {obligation && obligation.assumptions.length > 0 && <p>Assumptions · {obligation.assumptions.join(', ')}</p>}
             {obligation && !gap && (
               <>
-                {obligation.assumptions.length > 0 && <p>Assumptions · {obligation.assumptions.join(', ')}</p>}
                 {statusOf(refOf(obligation)) === 'current' ? (
                   <Specification
                     auditId={audit.id}
@@ -626,7 +634,8 @@ function ResultFacts({
   const evidence = useQueries({ queries: runs.map((run) => evidenceQuery(auditId, digest, run)) });
   const kinds = evidence.flatMap((query) => (query.data && 'check' in query.data ? [query.data.check.kind] : []));
   const loaded = evidence.every((query) => query.data || query.error);
-  const observed = result.result === 'established' && observedOnly(kinds);
+  const complete = evidence.every((query) => query.data);
+  const observed = complete && result.result === 'established' && observedOnly(kinds);
   return (
     <>
       <dl className="rw-facts">
@@ -641,6 +650,10 @@ function ResultFacts({
         <div>
           <dt>Verdict</dt>
           <dd>{result.result === 'bug' ? 'Supported bug' : result.result.replaceAll('_', ' ')}</dd>
+        </div>
+        <div>
+          <dt>Evidence Standard</dt>
+          <dd>{evidenceStandard[result.evidence]}</dd>
         </div>
         <div>
           <dt>Method</dt>
@@ -702,6 +715,11 @@ function ResultFacts({
     </>
   );
 }
+
+const evidenceStandard: Record<Result['evidence'], string> = {
+  behavioral: 'Behavioral · observed in executions, not proven for every input',
+  proof: 'Proof · holds for every input the checker covers',
+};
 
 // A proposed fix for a supported bug. Nothing applies it: it names the requirement it addresses and the run that shows the mismatch.
 function Proposal({ item, requirement }: { item: Guidance; requirement: string }) {

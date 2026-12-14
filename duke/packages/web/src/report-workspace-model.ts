@@ -101,13 +101,16 @@ export const findingsOfRun = <T extends { runs: string[] }>(run: string, finding
 
 export type StoredReplay = ReportEvidence['replays'][number];
 export type ReplayDifference = StoredReplay['differences'][number];
-// A replay in one line: why it could not run, its first observation or proof difference, or that it matched. Environment
-// differences are not observations, so they are listed apart by differenceText.
-export function replaySummary(replay: StoredReplay): string {
+// A replay in one line: why it could not run, its first observation or proof difference, or that it matched. An outcome or
+// environment difference leaves the observations matching, and is listed apart by differenceText.
+export function replaySummary(replay: Pick<StoredReplay, 'unavailable' | 'differences'>): string {
   if (replay.unavailable) return `Unavailable · ${replay.unavailable}`;
+  if (!replay.differences.length) return 'Matched the recorded run.';
   const first = replay.differences.find((difference) => difference.field === null);
-  if (!first) return 'Matched the recorded run.';
-  return first.step === null ? 'Differs in proof status.' : `First difference · step ${first.step}`;
+  if (first) return first.step === null ? 'Differs in proof status.' : `First difference · step ${first.step}`;
+  return replay.differences.some((difference) => difference.field === 'outcome')
+    ? 'Outcome differs; observations match.'
+    : 'Environment differs; observations match.';
 }
 const valueText = (value: unknown, missing: string) =>
   value === null || value === undefined
@@ -117,9 +120,10 @@ const valueText = (value: unknown, missing: string) =>
       : typeof value === 'object' && 'observed' in value
         ? describeOutcome(value.observed as Outcome)
         : JSON.stringify(value);
-// One difference, recorded beside replayed: an environment field, a proof status, or a step's observation.
+// One difference, recorded beside replayed: the run's outcome, an environment field, a proof status, or a step's observation.
 export function differenceText(difference: ReplayDifference): string {
   const { field, step, observation, recorded, replayed } = difference;
+  if (field === 'outcome') return `Run outcome · recorded ${valueText(recorded, 'None')} · replayed ${valueText(replayed, 'None')}`;
   if (field !== null) return `${field} · recorded ${valueText(recorded, 'None')} · replayed ${valueText(replayed, 'None')}`;
   if (step === null) return `Proof status · recorded ${valueText(recorded, 'None')} · replayed ${valueText(replayed, 'None')}`;
   return `Step ${step} · ${observation} · recorded ${valueText(recorded, 'Not reached')} · replayed ${valueText(replayed, 'Not reached')}`;

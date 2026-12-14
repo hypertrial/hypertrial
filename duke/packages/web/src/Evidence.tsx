@@ -104,7 +104,12 @@ function EvidenceRun({
         </div>
       )}
       <div className="section-actions">
-        <button className="button secondary" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button
+          className="button secondary"
+          aria-expanded={open}
+          aria-label={`${open ? 'Hide' : 'Show'} Evidence for Run ${run.slice(0, 10)}`}
+          onClick={() => setOpen(!open)}
+        >
           {open ? 'Hide Evidence' : 'Show Evidence'}
         </button>
         <code title={run}>Run {run.slice(0, 10)}</code>
@@ -164,7 +169,7 @@ function RelationDetails({ check, run, links }: { check: Extract<ReportEvidence[
         {comparedPairs(run).map((pair) => (
           <li key={`${pair.left}:${pair.right}`} data-same={String(pair.same)}>
             <code>{pair.left}</code> observed {pair.leftValue} · <code>{pair.right}</code> observed {pair.rightValue} ·{' '}
-            {pair.same ? 'Same' : <span className="rw-differs">Differs</span>}
+            {!pair.compared ? 'Not compared' : pair.same ? 'Same' : <span className="rw-differs">Differs</span>}
           </li>
         ))}
       </ul>
@@ -277,7 +282,11 @@ function EvidenceDetails({
           >
             Replay
           </button>
-          <span aria-live="polite">{replay.isPending && 'Replaying…'}</span>
+          <span aria-live="polite">
+            {replay.isPending
+              ? 'Replaying…'
+              : replay.data && replaySummary({ unavailable: replay.data.missing, differences: replay.data.differences })}
+          </span>
         </div>
       )}
       <ErrorNotice error={replay.error} />
@@ -287,12 +296,14 @@ function EvidenceDetails({
           <ol className="rw-replays">
             {replays.map((item) => {
               const first = item.differences.find((difference) => difference.field === null);
+              const outcome = item.differences.find((difference) => difference.field === 'outcome');
               return (
                 <li key={item.digest} data-unavailable={String(item.unavailable !== null)}>
                   <code title={item.digest}>Replay {item.digest.slice(0, 10)}</code> · <strong>{replaySummary(item)}</strong>
                   {first && <p>{differenceText(first)}</p>}
+                  {outcome && <p>{differenceText(outcome)}</p>}
                   {item.differences
-                    .filter((difference) => difference.field !== null)
+                    .filter((difference) => difference.field !== null && difference.field !== 'outcome')
                     .map((difference, i) => (
                       <p key={i}>Environment · {differenceText(difference)}</p>
                     ))}

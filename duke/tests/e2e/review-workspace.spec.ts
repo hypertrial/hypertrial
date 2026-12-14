@@ -429,10 +429,10 @@ test('a run lists its stored replays newest last, with environment differences a
   const check = records.get('c'.repeat(64))!;
   const recorded = records.get('d'.repeat(64))!;
   await page.goto(path);
-  await page.getByRole('button', { name: 'Show Evidence' }).first().click();
+  await page.getByRole('button', { name: 'Show Evidence for Run dddddddddd' }).first().click();
   const list = page.locator('.rw-replays li');
   await expect(list).toHaveCount(2);
-  await expect(list.nth(0)).toContainText('Matched the recorded run.');
+  await expect(list.nth(0)).toContainText('Environment differs; observations match.');
   await expect(list.nth(0)).toContainText('Environment · image · recorded python:3.12 · replayed python:3.13');
   await expect(list.nth(1)).toHaveAttribute('data-unavailable', 'true');
   await expect(list.nth(1)).toContainText('Unavailable · The runner VM is not running');
@@ -445,6 +445,7 @@ test('a run lists its stored replays newest last, with environment differences a
   await replay.click();
   await expect(list).toHaveCount(3);
   await expect(list.nth(2)).toContainText('First difference · step s2');
+  await expect(page.locator('.rw-record span[aria-live="polite"]')).toHaveText('First difference · step s2');
   await expect(list.nth(2)).toContainText('Step s2 · e2 · recorded Returns "b" · replayed Returns "a"');
   await expect(page.locator('.rw-trace li').nth(1).getByText('Differs', { exact: true })).toBeVisible();
   await expect(page.locator('.rw-trace li').nth(0).getByText('Differs', { exact: true })).toHaveCount(0);
@@ -488,6 +489,55 @@ test('a result states its method from its runs, and an established result observ
   await expect(method).toContainText('Trace');
   await expect(method).toContainText('Observed within the executions run, not proven for all inputs.');
   await expect(page.getByText('Established within the recorded checks and their limits.')).toHaveCount(0);
+});
+
+test('a link to an item the filters hide clears the filters and opens that item', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await page.getByLabel('Filter Items').selectOption('bug');
+  await page.getByRole('button', { name: 'Show Evidence for Run dddddddddd' }).first().click();
+  await page.locator('.rw-detail .rw-record').first().getByRole('button', { name: 'f1', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Finding · f1' })).toBeVisible();
+  await expect(page.getByLabel('Filter Items')).toHaveValue('all');
+});
+
+test('the observed-only note waits for every run and is withheld when one run fails', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get(reportDigest)!.results[0].result = 'established';
+  // The reduced run is the second run of the result; the first run's trace loads before it fails.
+  await page.route('**/api/v1/audits/*/evidence**', (route) =>
+    new URL(route.request().url()).searchParams.get('run') === '2'.repeat(64)
+      ? route.fulfill({ status: 500, json: { error: 'Evidence unavailable.' } })
+      : route.fallback()
+  );
+  await page.goto(path);
+  const method = page.locator('.rw-facts > div', { has: page.getByText('Method', { exact: true }) });
+  await expect(method).toContainText('Unavailable');
+  await expect(method).not.toContainText('Observed within the executions run');
+});
+
+test('a result states its evidence standard beside its verdict', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const standard = page.locator('.rw-facts > div', { has: page.getByText('Evidence Standard', { exact: true }) });
+  await expect(standard).toContainText('Behavioral · observed in executions, not proven for every input');
+});
+
+test('a claim gap is labelled as a claim, not as an obligation', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get('p'.repeat(64))!.ref = 'c1';
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Gap Record · c1' }).click();
+  await expect(page.locator('.rw-detail p', { hasText: 'Claim · c1' })).toBeVisible();
+  await expect(page.locator('.rw-detail p', { hasText: 'Obligation · ' })).toHaveCount(0);
+});
+
+test('a gap record shows the assumptions of its obligation', async ({ page }) => {
+  const { records } = await reviewFixture(page, true);
+  records.get('7'.repeat(64))!.assumptions = ['A1'];
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Gap Record · o1@1' }).click();
+  await expect(page.getByText('Assumptions · A1')).toBeVisible();
 });
 
 test('a cornerstone gap is marked and lists its affected claims, apart from a peripheral gap', async ({ page }) => {

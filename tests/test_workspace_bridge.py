@@ -606,7 +606,14 @@ def linked_run(state, root, revision, *, linked=True):
     )
     check = {**EXAMPLES["reportEvidence"]["check"], "depends": [obligation]}
     check_digest = store.put(Check.model_validate(check))
-    run = {**EXAMPLES["reportEvidence"]["run"], "revision": revision, "check": check_digest}
+    # The recorded run passed its one step, as the trusted runner replays it, so an unchanged replay has no difference.
+    run = {
+        **EXAMPLES["reportEvidence"]["run"],
+        "revision": revision,
+        "check": check_digest,
+        "outcome": "passed",
+        "unattempted": [],
+    }
     run_digest = store.put(RunRecord.model_validate({**run, "depends": [check_digest]}))
     row = {**page["results"][0], "replay": [run_digest] if linked else []}
     report = Report(
@@ -652,7 +659,9 @@ def test_replay_shows_the_observation_that_now_differs(repo, state):
         "report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest}
     )
 
-    [difference] = replay["differences"]
+    outcome, difference = replay["differences"]
+    assert outcome["field"] == "outcome" and outcome["recorded"] == "passed"
+    assert outcome["replayed"] == "failed"
     assert difference["step"] == "s1" and difference["observation"] == "empty"
     assert difference["recorded"]["observed"]["value"] is None
     assert difference["replayed"]["observed"]["value"] == "changed"
@@ -669,10 +678,39 @@ def test_replay_shows_a_step_the_replay_did_not_attempt(repo, state):
         "report.replay", {"auditId": audit_id, "digest": digest, "run": run_digest}
     )
 
-    [difference] = replay["differences"]
+    outcome, difference = replay["differences"]
+    assert outcome["field"] == "outcome" and outcome["replayed"] == "stopped"
     assert difference["step"] == "s1" and difference["replayed"] is None
     assert difference["recorded"]["matched"] is True
     assert replay["replayed"]["unattempted"] == ["s1"]
+
+
+def test_a_replay_whose_outcome_differs_is_a_difference_even_when_observations_match(repo, state):
+    from hypertrial.audit.records import RunOutcome, RunRecord
+    from hypertrial.bridge import _differences
+
+    root, revision = repo
+    bridge, audit_id, digest, run_digest = linked_run(state, root, revision)
+    recorded = RunRecord.model_validate(
+        bridge.call("report.evidence", {"auditId": audit_id, "digest": digest, "run": run_digest})[
+            "run"
+        ]
+    )
+
+    rows = _differences(
+        recorded.model_copy(update={"outcome": RunOutcome.ERROR}),
+        recorded.model_copy(update={"outcome": RunOutcome.PASSED}),
+    )
+
+    assert rows == [
+        {
+            "step": None,
+            "observation": None,
+            "field": "outcome",
+            "recorded": "error",
+            "replayed": "passed",
+        }
+    ]
 
 
 def test_replay_refuses_a_run_the_report_does_not_link(repo, state):
@@ -731,7 +769,7 @@ def test_replay_passes_the_replay_limit_and_gaps_a_run_that_does_not_finish(
     assert replay["missing"] == "The replay did not finish in 0.05 seconds"
 
 
-def test_a_changed_proof_status_is_one_difference_row_without_a_step():
+def test_a_changed_proof_status_is_a_row_without_a_step_before_the_outcome_row():
     from hypertrial.audit.records import PROOF_OUTCOMES, ProofResult, ProofStatus, RunRecord
     from hypertrial.bridge import _differences
 
@@ -755,7 +793,14 @@ def test_a_changed_proof_status_is_one_difference_row_without_a_step():
             "field": None,
             "recorded": "validated",
             "replayed": "refuted",
-        }
+        },
+        {
+            "step": None,
+            "observation": None,
+            "field": "outcome",
+            "recorded": "passed",
+            "replayed": "failed",
+        },
     ]
     assert _differences(proof(ProofStatus.VALIDATED), proof(ProofStatus.VALIDATED)) == []
 

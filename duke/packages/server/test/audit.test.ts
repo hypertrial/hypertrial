@@ -472,6 +472,21 @@ describe('audit routes', () => {
     } finally { s.server.close(); }
   });
 
+  it('a replay stores a record, so it emits a change like the other writes', async () => {
+    const s = await signIn();
+    try {
+      const project = await registerProject(s);
+      s.handlers['audit.get'] = () => ({ ...examples.auditGet, repo: project.path });
+      s.handlers['report.replay'] = () => ({ recorded: examples.reportEvidence.run, check: examples.reportEvidence.check, replayed: null, differences: [], missing: 'The replay did not finish in 0.05 seconds' });
+      const revisions: number[] = [];
+      const stop = s.server.service.subscribe(revision => revisions.push(revision));
+      try {
+        await s.send('POST', `/api/v1/audits/${auditId}/replay`, { digest, run: otherDigest });
+        await vi.waitFor(() => expect(revisions.length).toBeGreaterThan(1));
+      } finally { stop(); }
+    } finally { s.server.close(); }
+  });
+
   it('replays a linked run as a same-origin mutation with its CSRF token, validates its body, and passes Hypertrial refusals through', async () => {
     const s = await signIn();
     try {

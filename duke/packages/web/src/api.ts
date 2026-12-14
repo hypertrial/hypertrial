@@ -73,7 +73,7 @@ export async function getReportPage(id: string, digest: string, offset = 0) {
 }
 export const getEvidence = (id: string, digest: string, run: string) =>
   request<ReportEvidence | NativeEvidence>(`/audits/${segment(id)}/evidence?${new URLSearchParams({ digest, run })}`);
-// A replay re-runs a recorded check on the pinned revision. It is a POST because it runs work, and it stores nothing.
+// A replay re-runs a recorded check on the pinned revision. It is a POST because it runs work, and it stores the replay under its run.
 export const replayEvidence = (id: string, digest: string, run: string) => post<ReportReplay>(`/audits/${segment(id)}/replay`, { digest, run });
 export const getSourceExcerpt = (id: string, digest: string, path: string, first: number, last: number) =>
   request<SourceExcerpt>(`/audits/${segment(id)}/source?${new URLSearchParams({ digest, path, first: String(first), last: String(last) })}`);
