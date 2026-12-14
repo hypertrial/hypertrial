@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { buildReportView, readReplay, replayDiffSteps, replaySteps, replaySummary, replayView, type CheckRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
+import { buildReportView, readReplay, replayDiffSteps, replaySteps, replaySummary, replayView, reviewLabel, type CheckRecord, type CritiqueRecord, type FindingRecord, type GapRecord, type ReportRecord, type RunRecord } from './report-model';
 
 const report: ReportRecord = {
-  audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], gaps: [],
+  audit: 'audit-1', revision: 'a'.repeat(40), cas: '1'.repeat(64), fas: '2'.repeat(64), summary: '', state: 'draft', frozen_digest: null, findings: [], rejected: [], gaps: [],
   results: [
     { obligation: 'o1@1', cornerstone: true, result: 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [] },
     { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['model only'], applicability: 'model', fresh: false, replay: [] },
@@ -146,5 +146,16 @@ describe('replaySummary', () => {
   it('says whether the replay matched, and how many places differ', () => {
     expect(replaySummary(0)).toBe('Replay matched the recorded run.');
     expect(replaySummary(2)).toBe('Replay differs from the recorded run in 2 place(s).');
+  });
+});
+
+describe('reviewLabel', () => {
+  const critique = (fields: Partial<CritiqueRecord>): CritiqueRecord => ({ agent: 'findings.corroborate.2', verdict: 'reproduced', notes: '', blind: false, assessed: null, ...fields });
+  it('names a blind review with the verdict the reviewer reached on its own', () => {
+    expect(reviewLabel(critique({ agent: 'findings.assess.1', verdict: 'rejected', blind: true, assessed: 'open' }))).toBe('Blind review, assessed open');
+  });
+  it('names the engine check and the review that saw the proposal', () => {
+    expect(reviewLabel(critique({ agent: 'engine', verdict: 'rejected' }))).toBe('Engine check');
+    expect(reviewLabel(critique({}))).toBe('Review of the proposal');
   });
 });

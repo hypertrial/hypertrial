@@ -11,14 +11,16 @@ from types import SimpleNamespace
 import pytest
 from builders import audit as make_audit
 from builders import check as make_check
+from builders import claim as make_claim
 from builders import fas as make_fas
+from builders import obligation as make_obligation
 from builders import run as make_run
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial.audit import engine, export, human, ivl, trace_harness
 from hypertrial.audit.agents import AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
-from hypertrial.audit.ledger import Ledger, passes, starting_failure, unmatched
+from hypertrial.audit.ledger import Ledger, passes, ref_of, starting_failure, unmatched
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
@@ -257,6 +259,19 @@ BACKLOG_CHECK = _trace(
 )
 TIE_STEPS = [_construct("mk"), _call("e", "mk", "enqueue", NONE, [BOUND], ["A"])]
 TIE = _trace("bound-trace", [BOUND], TIE_STEPS, "one enqueue", [{"e": REJECTED}])
+# A rejection with two setup steps its mismatch does not need: the smallest reproduction keeps mk and d.
+SHORT = _trace(
+    "queue-short",
+    [REJECTS],
+    [
+        _construct("mk"),
+        _construct("spare1"),
+        _construct("spare2"),
+        _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]),
+    ],
+    "one rejected enqueue",
+    [{"d": DROPPED}],
+)
 # The operation the bound's model stands for: a trace ties it only by calling enqueue on the class it names.
 MODEL = {
     "path": QUEUE_PATH,
@@ -363,6 +378,26 @@ def finding_for(material):
     }
 
 
+def assess(material):
+    """The blind first review, read from the runs alone: the verdict the runs show, as an independent reviewer would give it."""
+    answer = finding_for(material)
+    if answer["verdict"] == "contradicts":
+        return {
+            "verdict": "contradicts",
+            "reproduced": True,
+            "notes": "the fresh run shows the same mismatch",
+        }
+    if answer["verdict"] == "supports":
+        confirmed = confirm(material)
+        return {
+            "verdict": "supports",
+            "exercised": confirmed["exercised"],
+            "steps": confirmed["steps"],
+            "notes": "the runs meet the obligation",
+        }
+    return {"verdict": "open", "notes": "the runs do not settle it"}
+
+
 def corroborate(material):
     return {"verdict": "reproduced", "notes": "the fresh run shows the same mismatch"}
 
@@ -386,6 +421,7 @@ def script(**overrides):
         "checks.propose": [worked_round()],
         "checks.qualify": qualify_all(),
         "findings.propose": finding_for,
+        "findings.assess": assess,
         "findings.corroborate": corroborate,
         "findings.confirm": confirm,
     }
@@ -511,10 +547,16 @@ class FakeRunner:
 
     def run_trace(self, repo, revision, image, check, *, timeout):
         defects = {} if check.id in self.clean or (self.flaky and self.trace_runs) else self.defects
-        self.trace_runs.append(check.id)
-        run = trace_run(revision, check, defects, self.stops.get(check.id))
-        first_run_errors = check.id in self.errors_once and self.trace_runs.count(check.id) == 1
-        if check.id in self.errors or first_run_errors:
+        # A smallest reproduction keeps its check's id, so it is recorded apart and not stopped, errored or counted with it.
+        key = (
+            f"{check.id} reduced"
+            if check.qualification.notes.startswith("reduced from")
+            else check.id
+        )
+        self.trace_runs.append(key)
+        run = trace_run(revision, check, defects, self.stops.get(key))
+        first_run_errors = key in self.errors_once and self.trace_runs.count(key) == 1
+        if key in self.errors or first_run_errors:
             run = {
                 **run,
                 "observations": [],
@@ -600,11 +642,11 @@ def new_store(tmp_path, root, revision, budget=None, paths=(), native_command=()
     return Store.create(tmp_path / "state", audit)
 
 
-def run_engine(store, backend, fake):
+def run_engine(store, backend, fake, clock=lambda: 0.0):
     state = store.path.parent.parent
     engine_ = Engine(
         store,
-        clock=lambda: 0.0,
+        clock=clock,
         cancelled=lambda: None,
         approvals=engine.JournalApprovals(state, store.path.name),
         steps={
@@ -615,15 +657,15 @@ def run_engine(store, backend, fake):
     return engine_.run(lambda audit, spent: backend)
 
 
-def drive(store, backend, fake, request_id="approve-1"):
+def drive(store, backend, fake, request_id="approve-1", clock=lambda: 0.0):
     """Run until the audit rests. The CAS is approved at its gate, as a person would, and the run resumes. A state
     directory's decisions share one journal, so a second audit in it approves under its own request ID."""
-    audit = run_engine(store, backend, fake)
+    audit = run_engine(store, backend, fake, clock)
     if audit.status is AuditStatus.AWAITING_CAS_APPROVAL:
         state = store.path.parent.parent
         token, _, _ = human.prepare_decision(state, store, "cas.approval", store.head().cas)
         human.commit_decision(state, token, request_id)
-        audit = run_engine(store, backend, fake)
+        audit = run_engine(store, backend, fake, clock)
     return audit
 
 
@@ -661,7 +703,9 @@ def test_the_worked_example_corroborates_the_rejection_and_establishes_the_rest(
     assert store.get(store.head().report, Report).summary.startswith("1 supported bug")
     # The bug is reproduced by a second run of the same check and judged by two separate Discriminators.
     assert fake.trace_runs.count("queue-trace") == 2
-    assert len(backend.tasks("findings.corroborate")) == 2
+    # Every finding gets a blind first review; only the contradiction is corroborated by a second review that sees it.
+    assert len(backend.tasks("findings.assess")) == 3
+    assert len(backend.tasks("findings.corroborate")) == 1
     (bug,) = [
         f
         for f in stored(store, Finding)
@@ -672,6 +716,13 @@ def test_the_worked_example_corroborates_the_rejection_and_establishes_the_rest(
         and bug.reproduction is not None
         and len(bug.critiques) == 2
     )
+    blind, second = bug.critiques
+    assert (blind.agent, blind.blind, blind.assessed) == (
+        "findings.assess.1",
+        True,
+        Verdict.CONTRADICTS,
+    )
+    assert (second.agent, second.blind, second.assessed) == ("findings.corroborate.2", False, None)
     assert not gaps_of(store)
 
 
@@ -932,6 +983,7 @@ def test_a_contradiction_that_cites_a_step_its_runs_do_not_show_is_rejected_by_t
 ):
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    fake = FakeRunner(defects={"d": DROPPED})
 
     def wrong_cite(material):
         answer = finding_for(material)
@@ -939,16 +991,26 @@ def test_a_contradiction_that_cites_a_step_its_runs_do_not_show_is_rejected_by_t
             answer["cited"] = [{"step": "zz", "observation": "zz.o"}]
         return answer
 
-    audit = drive(
-        store,
-        Answering(script(**{"findings.propose": wrong_cite})),
-        FakeRunner(defects={"d": DROPPED}),
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": wrong_cite,
+            }
+        )
     )
+    audit = drive(store, backend, fake)
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
 
-    assert audit.status is AuditStatus.HELD
-    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
-    assert finding.state is FindingState.REJECTED
-    assert finding.critiques[0].agent == "engine"
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
+
+    # Every round rejects the finding, so the obligation keeps its gap once the attempt limit is reached.
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.GAP
+    findings = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert findings and all(f.state is FindingState.REJECTED for f in findings)
+    assert all(f.critiques[0].agent == "engine" for f in findings)
     assert not [
         f
         for f in stored(store, Finding)
@@ -973,13 +1035,62 @@ def test_one_discriminator_that_rejects_leaves_the_bug_uncorroborated(repo, tmp_
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
     reject = {"verdict": "rejected", "notes": "the witness is the test's own doing"}
-    backend = Answering(script(**{"findings.corroborate": [corroborate, reject]}))
+    backend = Answering(script(**{"findings.corroborate": reject}))
 
     drive(store, backend, FakeRunner(defects={"d": DROPPED}))
 
     (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
     assert finding.state is FindingState.REJECTED
     assert len(finding.critiques) == 2
+
+
+@pytest.mark.parametrize("defects", [{"d": DROPPED}, None], ids=["contradicts", "supports"])
+def test_the_blind_review_is_shown_the_runs_and_never_the_proposal(repo, tmp_path, defects):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    def worded(material):
+        return {**finding_for(material), "statement": "PROPOSED-WORDING"}
+
+    backend = Answering(script(**{"findings.propose": worded}))
+    drive(store, backend, FakeRunner(defects=defects))
+
+    blind = backend.tasks("findings.assess")
+    assert blind and all("PROPOSED-WORDING" not in call.prompt for call in blind)
+    for call in blind:
+        assert set(material(call.prompt)["artifact"]) == {"review", "obligation", "runs"}
+
+
+@pytest.mark.parametrize(
+    "blind",
+    [
+        {"verdict": "open", "notes": "the runs do not settle it"},
+        {"verdict": "supports", "exercised": True, "steps": [], "notes": "the runs meet it"},
+    ],
+    ids=["open", "opposite"],
+)
+def test_a_blind_review_that_disagrees_rejects_the_finding_and_both_reviews_are_kept(
+    repo, tmp_path, blind
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    backend = Answering(script(**{"findings.assess": blind}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert finding.state is FindingState.REJECTED and finding.verdict is Verdict.CONTRADICTS
+    first, second = finding.critiques
+    assert (first.agent, first.blind, first.assessed) == (
+        "findings.assess.1",
+        True,
+        Verdict(blind["verdict"]),
+    )
+    assert first.verdict is CritiqueVerdict.REJECTED
+    assert first.notes == f"assessed {blind['verdict']}: {blind['notes']}"
+    assert (second.agent, second.blind, second.assessed) == ("findings.corroborate.2", False, None)
+    assert second.verdict is CritiqueVerdict.REPRODUCED
+    assert len(backend.tasks("findings.corroborate")) == 1
 
 
 def test_a_missing_z3_image_stops_only_its_check_and_holds_once_only_the_proof_is_left(
@@ -1043,7 +1154,10 @@ def test_a_missing_lean_image_holds_only_after_the_z3_work_of_the_batch_is_done(
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == LEAN_MISSING and audit.hold_action is HoldAction.OPEN_SETTINGS
-    assert set(fake.z3_runs) == {"bound-z3"} and set(fake.trace_runs) == {"queue-reject"}
+    assert set(fake.z3_runs) == {"bound-z3"} and set(fake.trace_runs) == {
+        "queue-reject",
+        "queue-reject reduced",
+    }
     assert fake.lean_runs == []
     assert any(finding.obligation == BOUND for finding in stored(store, Finding))
     assert not [check for check in stored(store, Check) if check.kind is CheckKind.LEAN]
@@ -1428,35 +1542,145 @@ def test_a_mismatch_contradicts_its_own_obligation_and_a_later_mismatch_leaves_a
     assert not passes(run, check, REJECTS)
 
 
-def test_the_round_cap_holds_and_a_raised_budget_lets_the_loop_continue(repo, tmp_path):
+def _rejecting_citations(material):
+    """Every contradiction cites a step its runs do not show, so the engine rejects it and keeps it with its runs."""
+    answer = finding_for(material)
+    if answer["verdict"] == "contradicts":
+        answer["cited"] = [{"step": "zz", "observation": "zz.o"}]
+    return answer
+
+
+def test_the_round_budget_holds_verification_and_names_how_far_the_open_obligation_got(
+    repo, tmp_path
+):
     root, revision = repo
     store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
     fake = FakeRunner(defects={"d": DROPPED})
-    undecided = {
-        "open": True
-    }  # the first round leaves every obligation open, so a second round is needed
-
-    def findings(material):
-        if undecided["open"]:
-            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
-        return finding_for(material)
-
     backend = Answering(
-        script(**{"checks.propose": [worked_round(), worked_round()], "findings.propose": findings})
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        )
     )
 
     audit = drive(store, backend, fake)
 
-    assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason and "round" in audit.hold_reason
-    assert audit.hold_action is HoldAction.RAISE_BUDGET
-    undecided["open"] = False
-    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    # The stop holds the audit: no gap is written and no draft report is built.
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == (
+        f"Verification round limit reached: 1 rounds used; {REJECTS}: ran, not settled"
+    )
+    assert gaps_of(store) == [] and store.head().report is None
+    assert len(backend.tasks("checks.propose")) == 1
 
+    # Raising the budget resumes verification, which ends with the rejected obligation's gap.
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
     audit = run_engine(store, backend, fake)
 
+    report = store.get(store.head().report, Report)
     assert audit.status is AuditStatus.AWAITING_REVIEW and audit.hold_reason is None
-    assert rows(store)[REJECTS].result is ResultKind.BUG
+    # The supported obligations settled in the round; the rejected one stays open and says why.
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert [gap.ref for gap in gaps_of(store)] == [REJECTS]
+    assert rows(store)[REJECTS].result is ResultKind.GAP
+    # The rejected finding, and the runs it rests on, stay in the report's linked records.
+    assert report.rejected
+    linked = export.linked_records(store, report)
+    for name in report.rejected:
+        assert set(store.get(name, Finding).runs) <= set(linked)
+
+
+def test_a_round_budget_hold_names_the_stage_of_each_open_obligation(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    backend = Answering(script(**{"checks.propose": [proposal(), proposal()]}))
+    fake = FakeRunner()
+
+    audit = drive(store, backend, fake)
+
+    refs = [
+        ref_of(store.get(digest, Obligation))
+        for digest in store.get(store.head().fas, FasVersion).obligations
+    ]
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == "Verification round limit reached: 1 rounds used" + "".join(
+        f"; {ref}: no check was proposed" for ref in refs
+    )
+    assert store.head().report is None
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    report = store.get(store.head().report, Report)
+    assert {row.result for row in report.results} == {ResultKind.GAP}
+
+
+def test_a_hold_that_cannot_read_its_stages_keeps_the_plain_budget_reason(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+
+    def unreadable(ctx):
+        raise RuntimeError("the ledger cannot be read")
+
+    monkeypatch.setattr(engine, "open_stages", unreadable)
+    audit = drive(store, Answering(script(**{"checks.propose": [proposal()]})), FakeRunner())
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason == "Verification round limit reached: 1 rounds used"
+
+
+def test_a_budget_hold_lists_ten_open_obligations_and_counts_the_rest(repo, tmp_path, monkeypatch):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    stages = [f"o{n}@1: no check was proposed" for n in range(1, 13)]
+    monkeypatch.setattr(engine, "open_stages", lambda ctx: stages)
+
+    audit = drive(store, Answering(script(**{"checks.propose": [proposal()]})), FakeRunner())
+
+    assert audit.hold_reason == (
+        "Verification round limit reached: 1 rounds used"
+        + "".join(f"; {stage}" for stage in stages[:10])
+        + "; and 2 more"
+    )
+
+
+def test_a_dollar_budget_stop_holds_and_keeps_the_rejected_finding_it_made(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "dollars": 8.0})
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        ),
+        cost_per_call=1.0,
+    )
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert audit.hold_reason.startswith("Dollar budget reached: $8.00 of $8.00 spent; ")
+    assert f"{REJECTS}: ran, not settled" in audit.hold_reason
+    assert store.head().report is None
+    findings = [finding for finding in stored(store, Finding) if finding.obligation == REJECTS]
+    assert findings and all(finding.state is FindingState.REJECTED for finding in findings)
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "dollars": 100.0}))
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    report = store.get(store.head().report, Report)
+    assert report.rejected
+    linked = export.linked_records(store, report)
+    for name in report.rejected:
+        assert set(store.get(name, Finding).runs) <= set(linked)
 
 
 def test_a_fidelity_issue_sends_the_fas_back_to_derivation_with_its_reason(repo, tmp_path):
@@ -1804,6 +2028,7 @@ def test_a_replay_of_a_proof_runs_its_checker_or_gaps_when_the_checker_is_missin
         outcome=PROOF_OUTCOMES[ProofStatus.VALIDATED],
         limits=[],
         proof=ProofResult(status=ProofStatus.VALIDATED, detail="z3 proved the negation"),
+        seconds=0.0,
         depends=["a" * 64],
     )
     audit = SimpleNamespace(repo="/unused", revision="1" * 40)
@@ -2031,8 +2256,8 @@ def test_a_supported_finding_is_confirmed_by_two_separate_discriminators(repo, t
     supported = [f for f in stored(store, Finding) if f.verdict.value == "supports"]
     assert supported
     for finding in supported:
-        assert {c.agent for c in finding.critiques} == {"findings.confirm.1", "findings.confirm.2"}
-    assert len(backend.tasks("findings.confirm")) == 2 * len(supported)
+        assert {c.agent for c in finding.critiques} == {"findings.assess.1", "findings.confirm.2"}
+    assert len(backend.tasks("findings.confirm")) == len(supported)
 
 
 def test_a_gap_verdict_on_one_check_does_not_gap_an_obligation_another_check_tests(repo, tmp_path):
@@ -2086,11 +2311,15 @@ def test_a_reproduction_must_match_the_observed_values_not_only_the_observation_
     )
     revision = "d" * 40
     first = RunRecord(
-        check="c" * 64, depends=["c" * 64], **trace_run(revision, check, {"d": DROPPED}, None)
+        check="c" * 64,
+        depends=["c" * 64],
+        seconds=0.0,
+        **trace_run(revision, check, {"d": DROPPED}, None),
     )
     second = RunRecord(
         check="c" * 64,
         depends=["c" * 64],
+        seconds=0.0,
         **trace_run(revision, check, {"d": _returns("Z")}, None),
     )
 
@@ -2297,13 +2526,13 @@ EXPECTED_CALLS = [
     "checks.propose",
     "checks.qualify",
     "findings.propose",
-    "findings.corroborate",
+    "findings.assess",
     "findings.corroborate",
     "findings.propose",
-    "findings.confirm",
+    "findings.assess",
     "findings.confirm",
     "findings.propose",
-    "findings.confirm",
+    "findings.assess",
     "findings.confirm",
 ]
 
@@ -2317,7 +2546,8 @@ def test_an_audit_with_no_errored_run_makes_the_same_calls_as_before(repo, tmp_p
     drive(store, backend, fake)
 
     assert [call.task for call in backend.calls] == EXPECTED_CALLS
-    assert fake.trace_runs == ["queue-trace", "queue-backlog", "bound-trace", "queue-trace"]
+    proposed = [name for name in fake.trace_runs if not name.endswith(" reduced")]
+    assert proposed == ["queue-trace", "queue-backlog", "bound-trace", "queue-trace"]
 
 
 def test_a_row_names_the_coverage_of_every_check_it_replays_whatever_the_citation_order(
@@ -2434,6 +2664,7 @@ def test_a_confirmation_that_says_the_steps_do_not_exercise_the_obligation_is_re
         for finding in _findings_of(store)
         if finding.verdict is Verdict.SUPPORTS
         for critique in finding.critiques
+        if critique.agent == "findings.confirm.2"
     ]
     assert notes and all("do not exercise" in note for note in notes)
 
@@ -2513,6 +2744,7 @@ def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(rep
         "detail": "z3 proved the negation unsatisfiable",
         "image": IMAGE,
         "tool": TOOL_Z3,
+        "seconds": 0.0,
     }
 
     run = ivl.run_record(ctx.audit, "b" * 64, check, fields)
@@ -2909,7 +3141,11 @@ def test_a_supported_bug_keeps_its_passing_run_and_the_passing_native_run_as_con
     assert not set(row.conflicts) & set(row.replay)
 
 
-def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(repo, tmp_path):
+def test_a_supported_finding_that_hides_a_fresh_mismatch_is_rejected_by_the_blind_review(
+    repo, tmp_path
+):
+    """The proposer cites only the passing runs, but the blind review is shown every fresh run, so the broken one's
+    mismatch for the obligation makes the reviewer contradict the support, and nothing is corroborated for it."""
     root, revision = repo
     store = new_store(tmp_path, root, revision)
 
@@ -2926,12 +3162,314 @@ def test_an_established_result_keeps_an_uncorroborated_mismatch_as_a_conflict(re
         FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
     )
 
-    row = rows(store)[BACKLOG]
-    assert row.result is ResultKind.ESTABLISHED
+    (blind,) = [f for f in stored(store, Finding) if f.statement == f"The runs meet {BACKLOG}."]
+    assert blind.state is FindingState.REJECTED
+    assert blind.critiques[0].blind and blind.critiques[0].assessed is Verdict.CONTRADICTS
+    assert not [
+        f
+        for f in stored(store, Finding)
+        if f.state is FindingState.CORROBORATED and BACKLOG in f.statement
+    ]
+
+
+def test_a_blind_review_of_a_supported_finding_is_shown_a_fresh_run_its_proposal_did_not_cite(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, BACKLOG_CHECK, BROKEN, Z3, TIE)],
+                "findings.propose": supports_from_passing_runs,
+            }
+        )
+    )
+
+    drive(
+        store,
+        backend,
+        FakeRunner(defects={"dr1": _returns("X")}, clean=(WORKED["id"], BACKLOG_CHECK["id"])),
+    )
+
     (broken,) = [d for d, check in named(store, Check).items() if check.id == BROKEN["id"]]
-    broken_runs = [d for d, run in named(store, RunRecord).items() if run.check == broken]
-    assert broken_runs and set(broken_runs) <= set(row.conflicts)
-    assert not set(broken_runs) & set(row.replay)
+    broken_runs = {d for d, run in named(store, RunRecord).items() if run.check == broken}
+    assert broken_runs
+    shown = [
+        material(call.prompt)["artifact"]
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    assert broken_runs <= {item["digest"] for item in shown[0]["runs"]}
+    second = [
+        material(call.prompt)["artifact"]
+        for call in backend.tasks("findings.confirm")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    assert second and not broken_runs & {item["digest"] for item in second[0]["runs"]}
+
+
+def _short_drive(repo, tmp_path, fake, backend=None):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = backend or Answering(
+        script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})
+    )
+    drive(store, backend, fake)
+    return store, backend
+
+
+def _reduced_check(store, finding):
+    run = store.get(finding.reduced, RunRecord)
+    return run, store.get(run.check, Check)
+
+
+def test_a_contradiction_is_reduced_to_the_steps_its_mismatch_needs(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED
+    original = store.get(finding.runs[0], RunRecord)
+    run, reduced = _reduced_check(store, finding)
+    assert finding.reduced in finding.runs and finding.reproduction in finding.runs
+    assert [step.id for step in reduced.body.steps] == ["mk", "d"]
+    assert reduced.obligations == [REJECTS] and reduced.id == SHORT["id"]
+    assert reduced.qualification.notes == f"reduced from {original.check}"
+    assert run.outcome is RunOutcome.FAILED
+    assert [item.step for item in run.observations if not item.matched] == ["d"]
+
+
+class SeededState(FakeRunner):
+    """The enqueue at d observes another value once spare1 is gone, so removing spare1 changes the mismatch."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if "spare1" in [step.id for step in check.body.steps]:
+            return super().run_trace(repo, revision, image, check, timeout=timeout)
+        return trace_run(revision, check, {"d": {"kind": "returns", "value": "Z"}}, None)
+
+
+def test_a_removal_that_changes_the_mismatch_is_not_kept(repo, tmp_path):
+    store, _ = _short_drive(repo, tmp_path, SeededState(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "spare1", "d"]
+
+
+def test_the_reduction_runs_stop_at_the_run_cap(repo, tmp_path):
+    spares = [_construct(f"spare{number}") for number in range(10)]
+    steps = [_construct("mk"), *spares, _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"])]
+    long = _trace("queue-long", [REJECTS], steps, "one rejected enqueue", [{"d": DROPPED}])
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(script(**{"checks.propose": [proposal(long, BACKLOG_CHECK, Z3, TIE)]}))
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "spare0", "spare1", "d"]
+    assert sum(name.endswith(" reduced") for name in fake.trace_runs) == ivl.REDUCE_RUNS
+
+
+class RecordingRunner(FakeRunner):
+    """Records how many model calls had been made when each reduced candidate ran."""
+
+    def __init__(self, backend, **kwargs):
+        super().__init__(**kwargs)
+        self.backend = backend
+        self.reduced_at: list[int] = []
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if check.qualification.notes.startswith("reduced from"):
+            self.reduced_at.append(len(self.backend.calls))
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_reduction_makes_no_model_call(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}))
+    fake = RecordingRunner(backend, defects={"d": DROPPED})
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    last_corroboration = max(
+        i for i, call in enumerate(backend.calls) if call.task == "findings.corroborate"
+    )
+    assert fake.reduced_at and set(fake.reduced_at) == {last_corroboration + 1}
+
+
+def test_a_rejected_or_supported_finding_is_not_reduced(repo, tmp_path):
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)],
+                "findings.corroborate": lambda material: {
+                    "verdict": "rejected",
+                    "notes": "the run does not show it",
+                },
+            }
+        )
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
+
+    findings = stored(store, Finding)
+    assert {f.state for f in findings} >= {FindingState.REJECTED, FindingState.CORROBORATED}
+    assert all(f.reduced is None for f in findings)
+    assert not [name for name in fake.trace_runs if name.endswith(" reduced")]
+
+
+def _digests_shown(prompt):
+    return [item["digest"] for item in material(prompt)["artifact"].get("runs", [])]
+
+
+def test_an_errored_run_superseded_by_its_rerun_is_left_out_of_the_blind_review(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}, errors_once={BACKLOG_CHECK["id"]}))
+
+    (backlog_check,) = [
+        d for d, check in named(store, Check).items() if check.id == BACKLOG_CHECK["id"]
+    ]
+    runs = {d: run for d, run in named(store, RunRecord).items() if run.check == backlog_check}
+    errored = [d for d, run in runs.items() if run.outcome is RunOutcome.ERROR]
+    passed = [d for d, run in runs.items() if run.outcome is RunOutcome.PASSED]
+    assert errored and passed
+    blind = [
+        call
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == BACKLOG
+    ]
+    # The rerun has passed, so the errored run it superseded is left out of the review that follows.
+    shown = _digests_shown(blind[-1].prompt)
+    assert set(passed) <= set(shown) and not set(errored) & set(shown)
+    found = [f for f in stored(store, Finding) if f.statement == f"The runs meet {BACKLOG}."]
+    assert FindingState.CORROBORATED in [f.state for f in found]
+
+
+def test_a_lone_errored_run_stays_in_the_blind_review_and_a_repeated_digest_is_shown_once():
+    check = make_check(id="chk1")
+    errored = make_run(check="c" * 64, outcome="error")
+    passed = make_run(check="c" * 64, outcome="passed", unattempted=[])
+    history = [("1" * 64, errored, check)]
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG)] == ["1" * 64]
+
+    history = [("1" * 64, errored, check), ("2" * 64, passed, check)]
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG)] == ["2" * 64]
+    reproduction = ("3" * 64, passed, check)
+    assert [item["digest"] for item in ivl._blind_runs(history, BACKLOG, reproduction)] == [
+        "2" * 64,
+        "3" * 64,
+    ]
+    assert [
+        item["digest"] for item in ivl._blind_runs(history, BACKLOG, ("2" * 64, passed, check))
+    ] == ["2" * 64]
+
+
+def test_the_contradiction_blind_review_shows_each_run_once_with_its_reproduction(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    blind = [
+        call
+        for call in backend.tasks("findings.assess")
+        if material(call.prompt)["artifact"]["obligation"]["ref"] == REJECTS
+    ]
+    shown = _digests_shown(blind[0].prompt)
+    assert len(shown) == len(set(shown))
+    assert finding.reproduction in shown and set(finding.runs) - {finding.reduced} <= set(shown)
+
+
+class Expiring(Answering):
+    """Answers as Answering; once the corroboration is answered, the wall clock has run out."""
+
+    def __init__(self, script_, clock):
+        super().__init__(script_)
+        self.clock = clock
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        answer = super().send(role, task, system, prompt, schema, timeout_seconds)
+        if task == "findings.corroborate":
+            self.clock.now = 10**6
+        return answer
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_with_no_time_left_the_reduction_runs_nothing_and_the_finding_is_kept(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    clock = Clock()
+    backend = Expiring(
+        script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}), clock
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    drive(store, backend, fake, clock=clock)
+
+    assert not [name for name in fake.trace_runs if name.endswith(" reduced")]
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced is None
+
+
+class Failing(FakeRunner):
+    """A runner that fails on every smallest-reproduction run and runs the rest normally."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        if check.qualification.notes.startswith("reduced from"):
+            raise RuntimeError("the runner is down")
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_runner_failure_during_the_reduction_keeps_the_corroborated_finding(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        Failing(defects={"d": DROPPED}),
+    )
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced is None
+
+
+def test_a_smallest_reproduction_is_not_evidence_for_another_obligation_or_row(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script())
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    # The reduction runs after every review, so no artifact shows it.
+    assert all(finding.reduced not in _digests_shown(call.prompt) for call in backend.calls)
+    obligation = {ref_of(store.get(d, Obligation)): d for d in named(store, Obligation)}
+    ledger = Ledger(context(store))
+    backlog, rejects = obligation[BACKLOG], obligation[REJECTS]
+    # The reduced check tests the backlog as well as the rejection, so only the evidence query keeps its run out.
+    reduced_check = store.get(finding.reduced, RunRecord).check
+    assert reduced_check in [d for d, _ in ledger.checks(backlog)]
+    assert finding.reduced not in [d for d, _, _ in ledger.runs_of(backlog, BACKLOG)]
+    assert finding.reduced not in [d for d, _, _ in ledger.fresh_runs_of(backlog, BACKLOG)]
+    assert finding.reproduction in [d for d, _, _ in ledger.runs_of(rejects, REJECTS)]
+    report = store.get(store.head().report, Report)
+    for row in report.results:
+        if row.obligation != REJECTS:
+            assert finding.reduced not in [*row.replay, *row.conflicts]
 
 
 def test_the_export_keeps_the_native_run_and_the_conflicting_runs(repo, tmp_path):
@@ -3072,36 +3610,32 @@ def test_a_call_on_another_class_does_not_tie_the_model(repo, tmp_path):
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
 
 
-def test_a_native_run_is_not_run_again_after_a_budget_raise(repo, tmp_path):
+def test_a_native_run_is_stored_once_across_a_round_budget_hold_and_its_resume(repo, tmp_path):
     root, revision = repo
     store = new_store(
         tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1}, native_command=NATIVE
     )
-    fake = FakeRunner()
-    undecided = {
-        "open": True
-    }  # the first round leaves every obligation open, so the round cap holds the audit
-
-    def findings(material):
-        if undecided["open"]:
-            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
-        return finding_for(material)
-
+    fake = FakeRunner(defects={"d": DROPPED})
     backend = Answering(
-        script(**{"checks.propose": [worked_round(), worked_round()], "findings.propose": findings})
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        )
     )
 
     audit = drive(store, backend, fake)
 
     assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
-    undecided["open"] = False
+    ((digest, _),) = named(store, NativeRun).items()
     engine.set_budget(store, Budget.model_validate({**BUDGET, "ivl_rounds": 3}))
 
     audit = run_engine(store, backend, fake)
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert fake.native_runs == [NATIVE]
-    ((digest, _),) = named(store, NativeRun).items()
+    assert list(named(store, NativeRun)) == [digest]
     assert store.get(store.head().report, Report).native == digest
 
 
@@ -3128,3 +3662,162 @@ def test_a_blocked_behavioural_obligation_whose_other_check_was_refused_holds_fo
 
     assert len(backend.tasks("checks.propose")) == 1
     assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.OPEN_SETTINGS
+
+
+def _order_obligation(id_, claim_ids, cornerstone):
+    return make_obligation(id=id_, claim_ids=claim_ids, cornerstone=cornerstone, depends=[])
+
+
+def test_a_round_takes_cornerstones_then_the_most_dependent_claims_then_the_fewest_attempts():
+    claims = [
+        make_claim(id="c1"),
+        make_claim(id="c2", depends_on=["c1"]),  # c2 rests on c1, so c1 has a dependent
+        make_claim(id="c3"),
+    ]
+    attempts = {"busy": 3, "fresh": 0, "dependent": 0, "cornerstone": 5}
+    obligations = {
+        "busy": _order_obligation("busy", ["c3"], False),
+        "dependent": _order_obligation("dependent", ["c1"], False),
+        "fresh": _order_obligation("fresh", ["c3"], False),
+        "cornerstone": _order_obligation("cornerstone", ["c3"], True),
+    }
+    ledger = SimpleNamespace(proposals=lambda digest: [None] * attempts[digest])
+    fas_order = ["busy", "dependent", "cornerstone", "fresh"]
+
+    batch = sorted(
+        fas_order,
+        key=lambda digest: ivl._order(ledger, claims, digest, obligations[digest]),
+    )
+
+    assert batch == ["cornerstone", "dependent", "fresh", "busy"]
+
+
+DEPENDED_DRAFT = {
+    **DRAFT,
+    "claims": [
+        *DRAFT["claims"],
+        {
+            "id": "c4",
+            "text": "The queue's capacity bound holds after every entry.",
+            "kind": "observation",
+            "sources": [{"path": QUEUE_PATH, "lines": [6, 8], "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
+            "dependsOn": ["c3"],
+        },
+    ],
+    "coverage": [{"path": QUEUE_PATH, "claimIds": ["c1", "c2", "c3", "c4"]}],
+}
+DEPENDED_FAS = {
+    "obligations": [
+        {
+            **FAS["obligations"][0],
+            "cornerstone": False,
+        },  # rejects-when-full, on c1, not a cornerstone
+        {**FAS["obligations"][1], "cornerstone": True},  # backlog-preserved, a cornerstone
+        {**FAS["obligations"][2], "cornerstone": False},  # bound, on c3, which c4 depends on
+        {
+            "id": "queue.capacity-holds",
+            "statement": "The queue's capacity bound holds after every entry.",
+            "claimIds": ["c4"],
+            "evidence": "behavioral",
+            "cornerstone": False,
+        },
+    ]
+}
+
+
+def test_a_batch_smaller_than_the_open_obligations_takes_the_ranked_first(
+    repo, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 2)
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "cas.draft": DEPENDED_DRAFT,
+                "fas.derive": DEPENDED_FAS,
+                "checks.propose": [proposal()],
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner())
+
+    first = backend.tasks("checks.propose")[0].prompt
+    # The cornerstone comes first, then the obligation whose claim the other claim depends on; the rest wait a round.
+    assert "queue.backlog-preserved@1" in first and "queue.bound@1" in first
+    assert "queue.rejects-when-full@1" not in first and "queue.capacity-holds@1" not in first
+
+
+def journal_calls(store):
+    """The settled model calls the journal holds, as their notes."""
+    return [json.loads(event.note) for event in store.events() if event.kind == "agent.call"]
+
+
+def test_a_call_is_split_evenly_across_the_obligations_it_names_and_a_rejected_finding_still_costs(
+    repo, tmp_path
+):
+    root, revision = repo
+    # The rejected finding leaves REJECTS open, so the first round budget holds the audit before the loop can end.
+    store = new_store(
+        tmp_path, root, revision, budget={**BUDGET, "dollars": 100.0, "ivl_rounds": 1}
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round(), worked_round()],
+                "findings.propose": _rejecting_citations,
+            }
+        ),
+        cost_per_call=1.0,
+    )
+
+    audit = drive(store, backend, fake)
+    assert audit.status is AuditStatus.HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "dollars": 100.0, "ivl_rounds": 3}))
+    audit = run_engine(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+
+    fas = store.get(store.head().fas, FasVersion)
+    digests = {ref_of(store.get(digest, Obligation)): digest for digest in fas.obligations}
+    expected = {
+        ref: [0.0, 0.0] for ref in digests
+    }  # dollars and model calls, split as the report splits them
+    for note in journal_calls(store):
+        named = [digest for digest in note["obligations"] if digest in digests.values()]
+        for ref, digest in digests.items():
+            if digest in named:
+                expected[ref][0] += note["cost"] / len(named)
+                expected[ref][1] += 1 / len(named)
+    rows_ = rows(store)
+    for ref in digests:
+        assert rows_[ref].cost.dollars == pytest.approx(expected[ref][0])
+        assert rows_[ref].cost.model_calls == pytest.approx(expected[ref][1])
+    assert [gap.ref for gap in gaps_of(store)] == [REJECTS]
+
+
+def test_the_attributed_and_unattributed_cost_add_up_to_the_meter(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "dollars": 100.0})
+    fake = FakeRunner(defects={"d": DROPPED}, errors_once={"queue-trace"})
+
+    audit = drive(store, Answering(script(), cost_per_call=1.0), fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    report = store.get(store.head().report, Report)
+    spent = engine.settled_spend(store, engine.read_meter(store))
+    attributed = [row.cost for row in report.results]
+    dollars = sum(cost.dollars for cost in attributed) + report.unattributed.dollars
+    calls = sum(cost.model_calls for cost in attributed) + report.unattributed.model_calls
+    runs = sum(cost.checker_runs for cost in attributed) + report.unattributed.checker_runs
+    assert dollars == pytest.approx(spent, abs=0.01)
+    assert dollars == pytest.approx(len(journal_calls(store)))
+    assert calls == pytest.approx(len(journal_calls(store)))
+    # An errored run and its rerun count too: every stored run is a checker run of some obligation.
+    assert fake.trace_runs.count("queue-trace") == 3
+    assert runs == pytest.approx(len(stored(store, RunRecord)))
+    assert report.unattributed.dollars > 0  # SCL's calls name no obligation

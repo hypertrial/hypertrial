@@ -1046,6 +1046,7 @@ class Bridge:
             [("result", row) for row in report.results]
             + [("finding", name) for name in report.findings]
             + [("gap", name) for name in report.gaps]
+            + [("rejected", name) for name in report.rejected]
         )
         base = {
             "digest": digest,
@@ -1055,6 +1056,7 @@ class Bridge:
             "fas": report.fas,
             "summary": report.summary,
             "native": report.native,
+            "unattributed": report.unattributed.model_dump(mode="json"),
             "state": report.state,
             "total": len(entries),
             "offset": offset,
@@ -1067,6 +1069,7 @@ class Bridge:
                 "results": [],
                 "obligations": [],
                 "findings": [],
+                "rejected": [],
                 "gaps": [],
                 "missing": [],
             }
@@ -1077,8 +1080,9 @@ class Bridge:
                     refs.add(item.obligation)
                 else:
                     try:
-                        record = store.get(item, Finding if kind == "finding" else Gap)
-                        value[kind + "s"].append({**record.model_dump(mode="json"), "digest": item})
+                        record = store.get(item, Gap if kind == "gap" else Finding)
+                        key = {"finding": "findings", "rejected": "rejected", "gap": "gaps"}[kind]
+                        value[key].append({**record.model_dump(mode="json"), "digest": item})
                     except (OSError, ValueError):
                         value["missing"].append(item)
             if refs:
@@ -1139,11 +1143,11 @@ class Bridge:
             count //= 2
 
     def _report_runs(self, params):
-        """The store, the report, and the runs it links for replay: its replay runs and its findings' runs."""
+        """The store, the report, and the runs it links for replay: its replay runs and its findings' runs, rejected ones too."""
         store = _open_audit(self.state, _audit_id(params))
         report = self._workspace_report(store, _string(params, "digest", maximum=64))
         linked = {name for row in report.results for name in row.replay}
-        for name in report.findings:
+        for name in [*report.findings, *report.rejected]:
             try:
                 linked.update(store.get(name, Finding).runs)
             except (OSError, ValueError):

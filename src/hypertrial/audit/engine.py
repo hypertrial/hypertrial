@@ -61,6 +61,7 @@ from .store import Store
 METER = "meter.json"
 LOCK = ".run.lock"  # in the audits directory: one run at a time per state directory
 NO_PROGRESS_LIMIT = 2  # consecutive steps that record nothing new and use no round
+STAGE_LIMIT = 10  # open obligations a budget hold lists by name; the rest are counted
 START = "start"  # the Start node, which runs before any status step until the inventory is pinned
 CANCELLED = "Cancelled by the user"
 Loop = Literal["scl", "ivl"]
@@ -352,10 +353,13 @@ class Context:
         sources: Sequence[Source] = (),
         notes: str | None = None,
         parse: Callable[[dict[str, Any]], T] = dict,
+        obligations: Sequence[str] = (),
     ) -> T:
         """One model call. A replayed answer from this step attempt costs nothing; a stop raises AgentStop.
 
         The task must be registered for the role. A Discriminator takes no notes and only sources that source() returned.
+        obligations are the digests of the obligations the call is made for; the journal keeps them, and the report
+        attributes the call's cost to them.
         """
         known = TASKS.get(task)
         if known is None or known[0] != role:
@@ -380,7 +384,7 @@ class Context:
             self._store.record_event("agent.replay", matches[index], task)
             answer = self._store.get(matches[index], AgentAnswer)
             return parse_answer(task, answer.answer, parse)
-        return self._send(role, task, system, prompt, key, schema, parse)
+        return self._send(role, task, system, prompt, key, schema, parse, obligations)
 
     def _send(
         self,
@@ -391,6 +395,7 @@ class Context:
         key: CallKey,
         schema: dict[str, Any],
         parse: Callable[[dict[str, Any]], Any],
+        obligations: Sequence[str],
     ) -> Any:
         """Make one paid call. Its start and reservation are journaled before the backend is asked, so a process that dies
         mid-call still has the reservation counted. An answer that fails parse is journaled as rejected, never replayed."""
@@ -406,7 +411,13 @@ class Context:
                 HoldAction.RAISE_BUDGET,
             )
         call = secrets.token_hex(8)
-        start = {"call": call, "reserve": reserve, "role": role, "task": task}
+        start = {
+            "call": call,
+            "reserve": reserve,
+            "role": role,
+            "task": task,
+            "obligations": list(obligations),
+        }
         self._store.record_event("agent.start", note=json_bytes(start).decode())
         self.sync()
         timeout = max(1, int(min(TIMEOUT_SECONDS, self.seconds_left())))
@@ -442,6 +453,7 @@ class Context:
             "prompt": key[2],
             "schema": key[3],
             "answer": digest(settled.answer.encode()) if settled.answer else "",
+            "obligations": list(obligations),
         }
         if error is not None:
             note["error"] = error
@@ -668,7 +680,7 @@ class Engine:
                                     f"nothing new and used no round, last at {audit.status}"
                                 )
                 if reason is not None:
-                    audit = self._hold(audit, meter, reason)
+                    audit = self._hold(audit, meter, self._budget_hold(audit, meter, reason))
             except Exception as exc:  # the engine's own failure (a checked read, a write) holds the audit with its reason
                 audit = self._hold(
                     audit, meter, Hold(f"Engine failed: {type(exc).__name__}: {str(exc)[:300]}")
@@ -803,6 +815,20 @@ class Engine:
         self._calls.reset()  # a committed status ends the step attempt: its next attempt makes its calls again
         return advanced
 
+    def _budget_hold(self, audit: Audit, meter: Meter, hold: Hold) -> Hold:
+        """A budget stop during verification says how far each open obligation got. If that cannot be read, the hold
+        keeps its own reason: the hold itself must not be lost."""
+        if hold.action is not HoldAction.RAISE_BUDGET or audit.status is not AuditStatus.VERIFYING:
+            return hold
+        try:
+            stages = open_stages(self._context(audit, meter))
+        except Exception:  # a failed read must not lose the hold, so it keeps its plain reason
+            return hold
+        listed = "".join(f"; {stage}" for stage in stages[:STAGE_LIMIT])
+        if len(stages) > STAGE_LIMIT:
+            listed += f"; and {len(stages) - STAGE_LIMIT} more"
+        return Hold(hold.reason + listed, hold.action)
+
     def _hold(self, audit: Audit, meter: Meter, hold: Hold) -> Audit:
         return self._commit(
             _with(
@@ -920,7 +946,7 @@ def set_budget(store: Store, budget: Budget) -> Audit:
 
 
 # The SCL and IVL steps import this module's Context and Hold, so they are registered only once both are defined.
-from .ivl import verify  # noqa: E402
+from .ivl import open_stages, verify  # noqa: E402
 from .scl import derive_fas, draft_cas  # noqa: E402
 
 DEFAULT_STEPS: Mapping[str, Step] = {

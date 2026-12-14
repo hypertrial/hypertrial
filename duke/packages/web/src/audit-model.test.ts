@@ -1,9 +1,17 @@
 import type { AuditListItem, CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, countsSentence, coverageEdit, nextId, removeAssumptionEdit, setAssumptionEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, costLine, countsSentence, coverageEdit, nextId, removeAssumptionEdit, setAssumptionEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
   id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [], dependsOn: [], assumptions: [],
+});
+
+describe('costLine', () => {
+  it('states dollars, model calls, runs and seconds in one line, with singular nouns for one and whole seconds', () => {
+    expect(costLine({ dollars: 0.12, model_calls: 5, checker_runs: 3, seconds: 41 })).toBe('$0.12 · 5 model calls · 3 runs · 41 s');
+    expect(costLine({ dollars: 0, model_calls: 1, checker_runs: 1, seconds: 0.4 })).toBe('$0.00 · 1 model call · 1 run · 0 s');
+    expect(costLine({ dollars: 0.5, model_calls: 2.5, checker_runs: 0.5, seconds: 9.6 })).toBe('$0.50 · 2.5 model calls · 0.5 runs · 10 s');
+  });
 });
 
 describe('statusSentence', () => {

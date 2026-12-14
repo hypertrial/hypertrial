@@ -24,6 +24,10 @@ export const statusLabels: Record<AuditStatus, string> = {
 };
 
 export const money = (value: number) => `$${value.toFixed(2)}`;
+// A result's cost as one line. A call or run shared by several obligations is split across them, so a count can be a fraction.
+const costCount = (value: number, noun: string) => `${Number(value.toFixed(1))} ${noun}${value === 1 ? '' : 's'}`;
+export const costLine = (cost: { dollars: number; model_calls: number; checker_runs: number; seconds: number }) =>
+  [money(cost.dollars), costCount(cost.model_calls, 'model call'), costCount(cost.checker_runs, 'run'), `${Math.round(cost.seconds)} s`].join(' · ');
 export const formatDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 export const formatTime = (iso: string) => new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 

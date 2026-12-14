@@ -359,7 +359,7 @@ class Store:
                 self._load(record.cas, CasVersion)
                 self._load(record.fas, FasVersion)
             case Report():
-                for finding in record.findings:
+                for finding in [*record.findings, *record.rejected]:
                     self._load(finding, Finding)
                 for gap in record.gaps:
                     self._load(gap, Gap)

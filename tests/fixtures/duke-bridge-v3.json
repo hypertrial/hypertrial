@@ -997,9 +997,21 @@
           "fresh": true,
           "replay": [
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
-          ]
+          ],
+          "cost": {
+            "dollars": 0.12,
+            "model_calls": 5,
+            "checker_runs": 3,
+            "seconds": 41
+          }
         }
       ],
+      "unattributed": {
+        "dollars": 0.03,
+        "model_calls": 1,
+        "checker_runs": 1,
+        "seconds": 12
+      },
       "obligations": [
         {
           "id": "o1",
@@ -1022,6 +1034,7 @@
         }
       ],
       "findings": [],
+      "rejected": [],
       "gaps": [],
       "missing": []
     },
@@ -1061,6 +1074,7 @@
         "outcome": "stopped",
         "limits": [],
         "proof": null,
+        "seconds": 0.5,
         "depends": [
           "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
         ]

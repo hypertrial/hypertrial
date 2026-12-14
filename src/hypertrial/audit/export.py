@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ..canonical import json_bytes
 from ..state import write_record
-from .records import Finding, Gap, Report
+from .records import Check, Finding, Gap, Report, RunRecord, TraceBody
 from .store import Store
 
 REPORTS = "reports"
@@ -45,7 +45,13 @@ def _json(value: object) -> str:
     return html.escape(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = False) -> str:
+def _trace_steps(store: Store, run_name: str) -> int:
+    """The number of steps in a run's trace check; a proof has none."""
+    body = store.get(store.get(run_name, RunRecord).check, Check).body
+    return len(body.steps) if isinstance(body, TraceBody) else 0
+
+
+def _evidence(store: Store, name: str, obligation: str, *, label: str = "Run") -> str:
     """One linked run, with its comparisons and complete stored records."""
     try:
         run = store.read_json(name)
@@ -99,7 +105,6 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
     check_record = (
         f"<pre>{_json(check)}</pre>" if check is not None else "<p>Check record unavailable.</p>"
     )
-    label = "Reproduction run" if reproduction else "Run"
     return (
         f"<details><summary>{label} {_text(name)} · {_text(run.get('outcome', 'unknown'))}</summary>"
         f"<p>Revision: <code>{_text(run.get('revision', 'unknown'))}</code><br>"
@@ -107,6 +112,61 @@ def _evidence(store: Store, name: str, obligation: str, *, reproduction: bool = 
         f"{mismatches}{unreached}"
         f"<h4>Complete run record and tool provenance</h4><pre>{_json(run)}</pre>"
         f"<h4>Complete check and trace or proof</h4>{check_record}</details>"
+    )
+
+
+def _rejected(store: Store, name: str) -> str:
+    """One rejected finding: its obligation, its proposed verdict and statement, each review with its reason, and its runs."""
+    finding = store.get(name, Finding)
+    reviews = "".join(
+        f"<li><strong>{_text(critique.agent)}</strong>"
+        + (f" · blind review, assessed {_text(critique.assessed)}" if critique.blind else "")
+        + f" · {_text(critique.verdict)}: {_text(critique.notes)}</li>"
+        for critique in finding.critiques
+    )
+    evidence = "".join(
+        _evidence(
+            store,
+            run,
+            finding.obligation,
+            label="Reproduction run" if run == finding.reproduction else "Run",
+        )
+        for run in finding.runs
+    )
+    return (
+        f"<article><h3>{_text(finding.obligation)}</h3>"
+        f"<p><strong>Proposed {_text(finding.verdict)}</strong> · {_text(finding.state)} · "
+        f'<span class="digest">Finding {_text(name)}</span></p>'
+        f"<p>{_text(finding.statement)}</p>"
+        f"<h4>Reviews</h4><ul>{reviews}</ul>"
+        f"<h4>Technical evidence</h4>{evidence}</article>"
+    )
+
+
+def _number(value: float) -> str:
+    """A count or a number of seconds in plain words: whole numbers without a trailing zero, shared counts to two places."""
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _cost_table(report: Report) -> str:
+    """Cost by obligation: each result's cost, the unattributed remainder, and the total of both."""
+    lines = [(row.obligation, row.cost.model_dump()) for row in report.results]
+    lines.append(("Not tied to an obligation", report.unattributed.model_dump()))
+    total = {field: sum(values[field] for _, values in lines) for field in lines[0][1]}
+
+    def cells(values: dict) -> str:
+        return (
+            f"<td>${values['dollars']:.2f}</td><td>{_number(values['model_calls'])}</td>"
+            f"<td>{_number(values['checker_runs'])}</td><td>{values['seconds']:.0f}</td>"
+        )
+
+    body = "".join(
+        f'<tr><th scope="row">{_text(name)}</th>{cells(values)}</tr>' for name, values in lines
+    )
+    return (
+        "<table><thead><tr><th>Obligation</th><th>Dollars</th><th>Model calls</th>"
+        f"<th>Checker runs</th><th>Seconds</th></tr></thead><tbody>{body}</tbody>"
+        f'<tfoot><tr><th scope="row">Total</th>{cells(total)}</tr></tfoot></table>'
     )
 
 
@@ -138,14 +198,31 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             descriptions = "".join(
                 f"<li><strong>{_text(item.verdict)} · {_text(item.state)}</strong>: "
-                f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span></li>'
+                f'{_text(item.statement)} <span class="digest">Finding {_text(name)}</span>'
+                + (
+                    f" Smallest reproduction {_text(item.reduced)}: "
+                    f"{_trace_steps(store, item.reduced)} of {_trace_steps(store, item.reproduction)} steps."
+                    if item.reduced and item.reproduction
+                    else ""
+                )
+                + "</li>"
                 for name, item in linked_findings
             )
             finding_html = f"<h4>Findings</h4><ul>{descriptions}</ul>" if descriptions else ""
             limits = "".join(f"<li>{_text(limit)}</li>" for limit in row.limits)
             reproductions = {item.reproduction for _, item in linked_findings if item.reproduction}
+            smallest = {item.reduced for _, item in linked_findings if item.reduced}
             evidence = "".join(
-                _evidence(store, name, row.obligation, reproduction=name in reproductions)
+                _evidence(
+                    store,
+                    name,
+                    row.obligation,
+                    label="Smallest reproduction run"
+                    if name in smallest
+                    else "Reproduction run"
+                    if name in reproductions
+                    else "Run",
+                )
                 for name in runs
             )
             if not evidence:
@@ -172,6 +249,7 @@ def page(store: Store, report: Report, digest: str) -> str:
         )
         or "<li>None recorded.</li>"
     )
+    rejected = "".join(_rejected(store, name) for name in report.rejected) or "<p>None.</p>"
     scope = ", ".join(report.scope.paths) or "the whole revision"
     # The server permits static inline CSS; the document remains readable without it.
     style = """<style>
@@ -188,6 +266,8 @@ header strong { color: var(--accent); } header p { max-width: 72ch; }
 code, pre, .digest { overflow-wrap: anywhere; word-break: break-word; }
 pre { white-space: pre-wrap; padding: .8rem; background: var(--panel); border-radius: .4rem; }
 ul { padding-left: 1.25rem; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid var(--line); }
 .counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; padding: 0; list-style: none; }
 .counts li { padding: .75rem; background: var(--panel); border-radius: .5rem; font-size: .9rem; }
 .counts strong { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
@@ -220,6 +300,8 @@ summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
         f"<h2>Separate gap records</h2><ul>{gap_items}</ul>"
         f"<h2>Historical and stale results</h2><p>These results are retained as context; "
         f"they do not establish the current implementation.</p>{rows(historical)}"
+        f"<h2>Rejected findings</h2>{rejected}"
+        f"<h2>Cost by obligation</h2>{_cost_table(report)}"
         f"<footer><h2>Report provenance</h2><p>Report digest <code>{_text(digest)}</code><br>"
         f"CAS <code>{_text(report.cas)}</code><br>FAS <code>{_text(report.fas)}</code></p></footer>"
         "</main></body></html>\n"

@@ -644,6 +644,7 @@ class RunRecord(Record):
     outcome: RunOutcome
     limits: list[Text] = []  # what the run could not establish, such as a model-only result
     proof: ProofResult | None = None  # a proof run's result, in place of observations
+    seconds: float = Field(ge=0)  # wall-clock seconds the runner took
     depends: list[Digest]
 
     @model_validator(mode="after")
@@ -679,12 +680,24 @@ class NativeRun(Record):
     outcome: NativeOutcome
     returncode: int | None  # None when the command did not complete
     output: str  # the last characters of its combined output, or the reason it could not run; may be empty
+    seconds: float = Field(ge=0)  # wall-clock seconds the runner took
 
 
 class Critique(Record):
     agent: Text  # the Discriminator that qualified or reproduced the finding
     verdict: CritiqueVerdict
     notes: str = ""
+    # The first review is blind: it saw the obligation and its runs, never the proposal, and `assessed` is its own verdict.
+    blind: bool = False
+    assessed: Verdict | None = (
+        None  # None when the review saw the proposal, and for an engine critique
+    )
+
+    @model_validator(mode="after")
+    def _blind(self) -> Self:
+        if self.blind != (self.assessed is not None):
+            raise ValueError("only a blind critique names its own assessed verdict")
+        return self
 
 
 class Cite(Record):
@@ -701,6 +714,8 @@ class Finding(Record):
     proposer: Text  # the agent that proposed the finding
     runs: list[Digest] = Field(min_length=1)  # digests of the RunRecords it rests on
     reproduction: Digest | None = None  # the fresh run that reproduced a contradiction; one of runs
+    # the shortest trace run that shows the same mismatch, of a corroborated contradiction; one of runs
+    reduced: Digest | None = None
     cited: list[Cite] = []
     critiques: list[Critique] = []
     depends: list[Digest]
@@ -713,10 +728,24 @@ class Finding(Record):
             raise ValueError("an open verdict is not a finding: the obligation stays open")
         if self.reproduction is not None and self.reproduction not in self.runs:
             raise ValueError("the reproduction is one of the finding's runs")
+        if self.reduced is not None and (
+            self.reduced not in self.runs
+            or self.verdict is not Verdict.CONTRADICTS
+            or self.state is not FindingState.CORROBORATED
+        ):
+            raise ValueError(
+                "a smallest reproduction is one of the runs of a corroborated contradiction"
+            )
         if any(critique.agent == self.proposer for critique in self.critiques):
             raise ValueError("a finding's proposer cannot critique it")
         if self.state is not FindingState.CORROBORATED:
             return self
+        if not any(
+            critique.blind and critique.assessed is self.verdict for critique in self.critiques
+        ):
+            raise ValueError(
+                "a corroborated finding's blind review must assess the finding's verdict"
+            )
         if self.verdict is Verdict.CONTRADICTS:
             # A bug needs its reproduction and two separate Discriminators, both of which must be positive.
             agents = {critique.agent for critique in self.critiques}
@@ -748,6 +777,16 @@ class Gap(Record):
     depends: list[Digest]
 
 
+class Cost(Record):
+    """What model calls and checker runs cost. A call or run shared by several obligations is split evenly across them, so
+    the counts may be fractions; the unattributed remainder holds what no obligation has."""
+
+    dollars: float = Field(default=0.0, ge=0)
+    model_calls: float = Field(default=0.0, ge=0)
+    checker_runs: float = Field(default=0.0, ge=0)
+    seconds: float = Field(default=0.0, ge=0)
+
+
 class ResultRow(Record):
     obligation: Ref
     cornerstone: bool
@@ -763,6 +802,7 @@ class ResultRow(Record):
     conflicts: list[
         Digest
     ] = []  # run and native-run digests that disagree with the result; shown, not routed
+    cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 
 class Report(Record):
@@ -774,21 +814,33 @@ class Report(Record):
     summary: Text  # a plain statement of the outcome, including when no supported bugs were found
     results: list[ResultRow]
     findings: list[Digest]
+    # the audit's rejected findings on the FAS's obligations, kept with their reasons and evidence
+    rejected: list[Digest]
     gaps: list[Digest]
     native: Digest | None = (
         None  # the target's own test run of this audit, when a command was given
     )
+    # the cost of calls and runs that name no obligation, such as SCL and FAS calls
+    unattributed: Cost
     state: ReportState
     frozen_digest: Digest | None = None  # the draft this published report freezes
     depends: list[Digest]
 
     @property
     def expected_depends(self) -> list[str]:
-        """The digests this report rests on, in order: CAS, FAS, findings, gaps, replay runs, conflicts, the native run,
-        then the draft."""
+        """The digests this report rests on, in order: CAS, FAS, findings, rejected findings, gaps, replay runs, conflicts,
+        the native run, then the draft."""
         replay = [digest for row in self.results for digest in row.replay]
         conflicts = [digest for row in self.results for digest in row.conflicts]
-        expected = [self.cas, self.fas, *self.findings, *self.gaps, *replay, *conflicts]
+        expected = [
+            self.cas,
+            self.fas,
+            *self.findings,
+            *self.rejected,
+            *self.gaps,
+            *replay,
+            *conflicts,
+        ]
         if self.native is not None:
             expected.append(self.native)
         if self.frozen_digest is not None:

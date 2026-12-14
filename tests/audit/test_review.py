@@ -7,8 +7,12 @@ import pytest
 from test_ivl import (
     BACKLOG,
     BACKLOG_CHECK,
+    BUDGET,
     DROPPED,
     REJECTS,
+    SHORT,
+    TIE,
+    Z3,
     Answering,
     FakeRunner,
     draft_now,
@@ -23,18 +27,21 @@ from test_ivl import (
     run_engine,
     script,
     stored,
+    worked_round,
 )
 
-from hypertrial.audit import engine, human
+from hypertrial.audit import engine, export, human
 from hypertrial.audit.engine import AuditBusy
 from hypertrial.audit.human import Refused
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
     Finding,
+    FindingState,
     Report,
     ReportState,
     ResultKind,
+    RunRecord,
 )
 from hypertrial.audit.store import Store
 from hypertrial.bridge import Bridge, BridgeConflict
@@ -88,6 +95,7 @@ def test_completing_the_review_publishes_the_draft_and_exports_it(repo, tmp_path
         assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
     document = json.loads((folder / "report.json").read_text())
     assert document["report"]["state"] == "published" and draft in document["records"]
+    assert "<h2>Rejected findings</h2><p>None.</p>" in (folder / "report.html").read_text()
 
     detail = Bridge(state).call("audit.get", {"auditId": audit_id})
     assert detail["report"] == {
@@ -314,3 +322,141 @@ def test_a_published_audit_is_summarised_with_its_counts_and_its_page_and_is_not
     with pytest.raises(BridgeConflict, match="published audit cannot be deleted"):
         bridge.call("audit.delete", {"auditId": audit_id})
     assert bridge.call("audit.get", {"auditId": audit_id})["id"] == audit_id
+
+
+def rejected_store(tmp_path, root, revision):
+    """An audit whose second reviews reject every finding in both rounds: the contradicted obligation ends as a gap, and the
+    draft keeps the rejected findings with their reasons."""
+    store = new_store(tmp_path, root, revision)
+    reject = {"verdict": "rejected", "notes": "the witness is a test artifact"}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "findings.corroborate": reject,
+                "findings.confirm": reject,
+            }
+        )
+    )
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "deq1"}))
+    assert audit.status is AuditStatus.AWAITING_REVIEW, audit.hold_reason
+    return store
+
+
+def test_a_smallest_reproduction_is_linked_from_the_report_and_replays(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        FakeRunner(defects={"d": DROPPED}),
+    )
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    audit_id = store.get(store.head().audit, Audit).id
+    bridge = Bridge(state_of(store))
+    bridge.runner = FakeRunner(defects={"d": DROPPED})
+
+    replay = bridge.call(
+        "report.replay",
+        {"auditId": audit_id, "digest": store.head().report, "run": finding.reduced},
+    )
+
+    assert replay["recorded"]["check"] == store.get(finding.reduced, RunRecord).check
+    assert [step["id"] for step in replay["check"]["body"]["steps"]] == ["mk", "d"]
+    assert (
+        replay["replayed"] is not None and replay["differences"] == [] and replay["missing"] is None
+    )
+
+
+def test_the_export_names_the_smallest_reproduction_and_its_step_counts(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]})),
+        FakeRunner(defects={"d": DROPPED}),
+    )
+    digest = store.head().report
+    page = export.page(store, store.get(digest, Report), digest)
+
+    (finding,) = [f for f in stored(store, Finding) if f.reduced]
+    assert "Smallest reproduction run" in page and finding.reduced in page
+    assert "2 of 4 steps" in page
+
+
+def test_a_rejected_finding_is_kept_in_the_draft_and_survives_publication(repo, tmp_path):
+    root, revision = repo
+    store = rejected_store(tmp_path, root, revision)
+    state = state_of(store)
+    draft = store.get(store.head().report, Report)
+    rejected = {digest: store.get(digest, Finding) for digest in draft.rejected}
+    assert rejected and set(draft.rejected) <= set(draft.depends)
+    assert all(item.state is FindingState.REJECTED for item in rejected.values())
+    assert REJECTS in {item.obligation for item in rejected.values()}
+
+    token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
+    audit_id = human.commit_decision(state, token, "review-1")
+
+    assert store.get(store.head().report, Report).rejected == draft.rejected
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    for digest, item in rejected.items():
+        assert digest in document["records"]
+        assert (
+            document["records"][digest]["critiques"][-1]["notes"]
+            == "the witness is a test artifact"
+        )
+        assert all(run in document["records"] for run in item.runs)
+    page = (state / "reports" / audit_id / "report.html").read_text()
+    assert "<h2>Rejected findings</h2>" in page and "the witness is a test artifact" in page
+    assert "blind review, assessed contradicts" in page
+    view = Bridge(state).call("report.view", {"auditId": audit_id, "digest": store.head().report})
+    assert [item["digest"] for item in view["rejected"]] == draft.rejected
+    assert all(item["critiques"] for item in view["rejected"])
+
+
+def test_a_stale_rejected_finding_is_left_out_of_the_draft(repo, tmp_path):
+    root, revision = repo
+    store = rejected_store(tmp_path, root, revision)
+    kept = store.get(store.head().report, Report).rejected
+    finding = store.get(kept[0], Finding)
+    store.mark_stale(finding.runs[0])  # the finding rests on a run that changed
+
+    draft = draft_now(store)
+
+    assert kept[0] not in draft.rejected and kept[0] not in draft.depends
+
+
+def test_a_published_report_keeps_the_cost_it_was_built_with_after_more_spending(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "dollars": 100.0})
+    drive(store, Answering(script(), cost_per_call=1.0), FakeRunner())
+    state = state_of(store)
+    draft = store.head().report
+    built = store.get(draft, Report)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", draft)
+    audit_id = human.commit_decision(state, token, "review-1")
+
+    # A call made after publication is journaled, but it is not in the report built before it.
+    store.record_event(
+        "agent.call",
+        note=json.dumps(
+            {
+                "call": "later",
+                "role": "generator",
+                "task": "chat.answer",
+                "cost": 9.0,
+                "status": "succeeded",
+                "obligations": [],
+            }
+        ),
+    )
+
+    published = store.get(store.head().report, Report)
+    assert published.frozen_digest == draft
+    assert [row.cost for row in published.results] == [row.cost for row in built.results]
+    assert published.unattributed == built.unattributed
+    assert published.unattributed.dollars < 9
+    document = json.loads((state / "reports" / audit_id / "report.json").read_text())
+    assert document["report"]["unattributed"] == built.unattributed.model_dump(mode="json")
+    page = (state / "reports" / audit_id / "report.html").read_text()
+    assert "<h2>Cost by obligation</h2>" in page and "Not tied to an obligation" in page

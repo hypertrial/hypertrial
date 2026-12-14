@@ -4,11 +4,13 @@ are scripted as in test_ivl.py, so this checks the verifier's evidence, not a mo
 from pathlib import Path
 
 import pytest
-from helpers import CLAIM_EXAMPLES
+from helpers import CLAIM_EXAMPLES, commit, git
 from test_ivl import (
     BACKLOG,
+    BACKLOG_CHECK,
     BOUND,
     REJECTS,
+    SHORT,
     TIE,
     WORKED,
     Z3,
@@ -17,11 +19,21 @@ from test_ivl import (
     new_store,
     rows,
     script,
+    stored,
 )
 
 from hypertrial import image
 from hypertrial.audit import ivl
-from hypertrial.audit.records import AuditStatus, Report, ResultKind
+from hypertrial.audit.records import (
+    AuditStatus,
+    Check,
+    Finding,
+    FindingState,
+    Report,
+    ResultKind,
+    RunRecord,
+    Verdict,
+)
 
 pytestmark = pytest.mark.docker
 
@@ -61,6 +73,22 @@ DRAFT = {
         },
     ],
     "coverage": [{"path": QUEUE_FILE, "claimIds": ["c1", "c2", "c3"]}],
+}
+# seeded_target deletes enqueue's two guard lines, so the real revision's dequeue (46-53) is 44-51 in the seeded one. The engine
+# refuses a draft citing lines past the end of the file, so the seeded run needs its own draft.
+SEEDED_DRAFT = {
+    **DRAFT,
+    "claims": [
+        DRAFT["claims"][0],
+        {
+            **DRAFT["claims"][1],
+            "sources": [
+                {"path": QUEUE_FILE, "lines": [36, 44], "basis": "observation"},
+                {"path": QUEUE_FILE, "lines": [44, 51], "basis": "observation"},
+            ],
+        },
+        DRAFT["claims"][2],
+    ],
 }
 REAL_Z3 = {
     **Z3,
@@ -141,3 +169,65 @@ def test_the_worked_example_on_the_real_target_establishes_every_obligation(
     assert results[BOUND].applicability == "implementation"
     report = store.get(store.head().report, Report)
     assert report.summary.startswith("No supported bugs")
+
+
+def seeded_target(tmp_path):
+    """A clone of the real target whose enqueue never raises QueueFull: the seeded defect the rejection trace must reproduce."""
+    root = tmp_path / "repo"
+    git(tmp_path, "clone", "-q", str(TARGET), str(root))
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    queue = root / QUEUE_FILE
+    guard = (
+        "        if len(self._items) >= self._capacity:\n"
+        '            raise QueueFull(f"queue is full (capacity {self._capacity})")\n'
+    )
+    text = queue.read_text()
+    assert text.count(guard) == 1
+    queue.write_text(text.replace(guard, ""))
+    return root, commit(root, "seed a defect: enqueue never raises QueueFull")
+
+
+def test_a_contradiction_on_the_real_runner_is_reduced_to_the_steps_its_mismatch_needs(
+    checker_images, tmp_path
+):
+    root, revision = seeded_target(tmp_path)
+    store = new_store(tmp_path, root, revision, paths=[QUEUE_FILE])
+    backend = Answering(
+        script(
+            **{
+                "cas.draft": SEEDED_DRAFT,
+                "checks.propose": [
+                    {
+                        "checks": [
+                            # SHORT's rejection carries two setup steps its mismatch does not need, so the reduction has work to do.
+                            # WORKED's own run would also show BACKLOG broken, after the rejection: that is no backlog finding,
+                            # so the clean BACKLOG_CHECK settles backlog, as in test_ivl's fake reduction test.
+                            named_where_defined(SHORT, {"waiting_queue.QueueFull": QUEUE_FULL}),
+                            BACKLOG_CHECK,
+                            REAL_Z3,
+                            named_where_defined(
+                                TIE,
+                                {
+                                    "waiting_queue.QueueFull": QUEUE_FULL,
+                                    "waiting_queue.WaitingQueue": "waiting_queue.queue.WaitingQueue",
+                                },
+                            ),
+                        ]
+                    }
+                ],
+            }
+        )
+    )
+
+    audit = drive(store, backend, Docker())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert finding.state is FindingState.CORROBORATED and finding.reduced
+    original = store.get(store.get(finding.runs[0], RunRecord).check, Check)
+    reduced = store.get(store.get(finding.reduced, RunRecord).check, Check)
+    ids = [step.id for step in reduced.body.steps]
+    assert "d" in ids and "mk" in ids
+    assert set(ids) < {step.id for step in original.body.steps}

@@ -90,6 +90,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
           next: null,
           obligations,
           findings: [{ ...records.get('e'.repeat(64)), digest: 'e'.repeat(64) }],
+          rejected: [{ ...records.get('0'.repeat(64)), digest: '0'.repeat(64) }],
           gaps: [{ ...records.get('f'.repeat(64)), digest: 'f'.repeat(64) }],
           missing: missing ? ['missing-run'] : [],
         },
@@ -99,7 +100,7 @@ async function reviewFixture(page: Page, report = false, longText = false, missi
       const recorded = records.get(url.searchParams.get('run') ?? 'd'.repeat(64))!;
       // A native run is not a run: it has no check to show or replay.
       if ('command' in recorded) return route.fulfill({ json: { native: recorded } });
-      return route.fulfill({ json: { run: recorded, check: records.get('c'.repeat(64)) } });
+      return route.fulfill({ json: { run: recorded, check: records.get(String((recorded as { check: string }).check)) } });
     }
     return route.fallback();
   });
@@ -141,6 +142,27 @@ test('a result lists what it does not cover as separate items', async ({ page })
   await expect(facts.locator('li')).toHaveText(['Model only.']);
 });
 
+test('a result shows its cost in one line, and the report shows the cost no obligation holds', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  await expect(page.getByText(/Cost Not Tied to an Obligation · \$0\.03 · 1 model call · 1 run · 12 s/)).toBeVisible();
+  await page.getByRole('button', { name: /model result with gap · o2@1/i }).click();
+  const facts = page.locator('.rw-facts > div', { has: page.getByText('Cost', { exact: true }) });
+  await expect(facts.locator('dd')).toHaveText('$0.04 · 2 model calls · 0 runs · 9 s');
+});
+
+test('rejected findings sit in a collapsed section, and opening it shows each review with its reason', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const section = page.locator('details.rw-rejected');
+  await expect(section.locator('summary')).toHaveText('Rejected Findings · 1');
+  await expect(section.getByText('The second entry may come back last.')).toBeHidden();
+  await section.locator('summary').click();
+  await expect(section.getByText('The second entry may come back last.')).toBeVisible();
+  await expect(section.getByText('Blind review, assessed open')).toBeVisible();
+  await expect(section.getByText('assessed open: the runs do not settle it')).toBeVisible();
+});
+
 test('a result shows its conflicting evidence, and each conflict opens without a Replay button', async ({ page }) => {
   await reviewFixture(page, true);
   await page.goto(path);
@@ -159,6 +181,16 @@ test('a result shows its conflicting evidence, and each conflict opens without a
   await expect(native.locator('code', { hasText: 'uv run pytest tests/unit' })).toBeVisible();
   await expect(native.getByText('3 passed in 0.12s')).toHaveCount(1);
   await expect(native.getByRole('button', { name: 'Replay', exact: true })).toHaveCount(0);
+});
+
+test('a bug shows its smallest reproduction as a step count, and that run opens with its trace', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const fact = page.locator('.rw-facts > div', { has: page.getByText('Smallest Reproduction', { exact: true }) });
+  await expect(fact).toContainText('3 → 2 steps');
+  const reduced = page.locator('.rw-evidence', { has: page.locator(`code[title="${'2'.repeat(64)}"]`) });
+  await reduced.getByRole('button', { name: 'Show Evidence' }).click();
+  await expect(reduced.getByRole('heading', { name: 'Recorded Trace' })).toBeVisible();
 });
 
 test('a proof run shows its checked statement beside the obligation, its assumptions and its checker', async ({ page }) => {
@@ -533,6 +565,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
       fresh: true,
       replay: [],
       conflicts: [],
+      cost: { dollars: 0, model_calls: 0, checker_runs: 0, seconds: 0 },
     }));
     const obligations = results.map((_, i) => ({
       id: `o${i + 1}`,
@@ -556,6 +589,7 @@ test('thirteen gap outcomes keep review completion inside the initial viewport',
         results,
         obligations,
         findings: [],
+        rejected: [],
         gaps: [],
         missing: [],
       },
@@ -621,6 +655,7 @@ test('comparison shows scope and trace input differences, limits reports to this
         results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)] }],
         obligations: [obligation],
         findings: [],
+        rejected: [],
         gaps: [],
         missing: [],
       },

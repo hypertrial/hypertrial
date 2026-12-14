@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import type { AuditDetail } from '@hypertrial/contracts';
+import type { AuditDetail, NativeEvidence, ReportEvidence } from '@hypertrial/contracts';
 import { getCas, getReportPage } from './api';
 import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
-import { EvidenceView } from './Evidence';
+import { EvidenceView, evidenceQuery } from './Evidence';
 import { projectHref } from './ProjectPanel';
 import { outcomeCounts, refOf } from './report-workspace-model';
+import { reviewLabel } from './report-model';
 import { ErrorNotice } from './ui';
 import { ExampleList, ReviewLayout, SourcePreview, useReviewProgress, useWorkspace } from './workspace';
-import { basisLabels } from './audit-model';
+import { basisLabels, costLine } from './audit-model';
 import './report-workspace.css';
 
 export function useReportPages(auditId: string, digest: string | undefined) {
@@ -46,6 +47,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
   const results = all.flatMap((page) => page.results);
   const obligations = all.flatMap((page) => page.obligations);
   const findings = all.flatMap((page) => page.findings);
+  const rejected = all.flatMap((page) => page.rejected);
   const gaps = all.flatMap((page) => page.gaps);
   const deepLink = params.get('finding') ?? progress.selected;
   const requested =
@@ -150,6 +152,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
     item.reproduction && item.state === 'corroborated' && item.verdict === 'contradicts' ? [item.reproduction] : []
   );
   const runs = [...new Set([...reproductions, ...(result?.replay ?? []), ...related.flatMap((f) => f.runs)])];
+  const smallest = related.flatMap((item) => (item.reduced && item.reproduction ? [{ original: item.reproduction, reduced: item.reduced }] : []))[0];
   const nav = (
     <div className="rw-nav">
       <div className="review-filters">
@@ -225,6 +228,39 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           )}
         </div>
       )}
+      <details className="rw-rejected">
+        <summary>Rejected Findings · {rejected.length}</summary>
+        {rejected.map((item) => (
+          <div key={item.digest} className="rw-finding">
+            <p>{item.statement}</p>
+            <dl className="rw-facts">
+              <div>
+                <dt>Obligation</dt>
+                <dd>
+                  <code>{item.obligation}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>Proposed Verdict</dt>
+                <dd>{item.verdict}</dd>
+              </div>
+            </dl>
+            <ul>
+              {item.critiques.map((critique, i) => (
+                <li key={i}>
+                  <strong>{reviewLabel(critique)}</strong> · {critique.verdict}: {critique.notes}
+                </li>
+              ))}
+            </ul>
+            <EvidenceView
+              auditId={audit.id}
+              digest={digest}
+              runs={item.runs}
+              statement={byReference.get(item.obligation)?.statement}
+            />
+          </div>
+        ))}
+      </details>
       {pages.hasNextPage && (
         <button className="button secondary" disabled={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>
           Load More
@@ -266,6 +302,9 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
         {first && (
           <>
             <p>{first.summary}</p>
+            <p>
+              <strong>Cost Not Tied to an Obligation</strong> · {costLine(first.unattributed)}
+            </p>
             <p>
               Scope · {first.scope.paths.length ? first.scope.paths.join(', ') : 'Whole repository'}
               {first.scope.note && ' · ' + first.scope.note}
@@ -355,6 +394,14 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   </p>
                 ))}
                 <dl className="rw-facts">
+                  {smallest && (
+                    <div>
+                      <dt>Smallest Reproduction</dt>
+                      <dd>
+                        <SmallestReproduction auditId={audit.id} digest={digest} original={smallest.original} reduced={smallest.reduced} />
+                      </dd>
+                    </div>
+                  )}
                   <div>
                     <dt>Proof Coverage</dt>
                     <dd>{result.formal_coverage || 'Not recorded'}</dd>
@@ -362,6 +409,10 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
                   <div>
                     <dt>Run Coverage</dt>
                     <dd>{result.concrete_coverage || 'Not recorded'}</dd>
+                  </div>
+                  <div>
+                    <dt>Cost</dt>
+                    <dd>{costLine(result.cost)}</dd>
                   </div>
                   <div>
                     <dt>Not Covered</dt>
@@ -529,4 +580,20 @@ function Specification({
       ))}
     </section>
   );
+}
+
+// The steps of the original trace and of its smallest reproduction; the reduced run is opened from the evidence below.
+function SmallestReproduction({ auditId, digest, original, reduced }: { auditId: string; digest: string; original: string; reduced: string }) {
+  const before = useQuery(evidenceQuery(auditId, digest, original));
+  const after = useQuery(evidenceQuery(auditId, digest, reduced));
+  return (
+    <>
+      {stepCount(before.data)} → {stepCount(after.data)} steps · <code title={reduced}>Run {reduced.slice(0, 10)}</code>
+    </>
+  );
+}
+
+function stepCount(evidence?: ReportEvidence | NativeEvidence): string {
+  if (!evidence || !('check' in evidence)) return '…';
+  return evidence.check.kind === 'trace' ? String(evidence.check.body.steps.length) : 'no';
 }

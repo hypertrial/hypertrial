@@ -1,12 +1,13 @@
 """The Implementation Verification Loop: checks the pinned implementation against the FAS obligations, corroborates the
 bug findings, and hands the draft report to review.
 
-verify runs one round per call over a batch of up to MAX_BATCH open obligations, cornerstones first. The round proposes
+verify runs one round per call over a batch of up to MAX_BATCH open obligations, ranked by _order. The round proposes
 checks, qualifies them, stores the qualified ones with a Proposal, runs them through the trusted runner, proposes a finding
 from each obligation's runs and corroborates each finding. The engine checks every proposal before a Discriminator counts,
 and decides the outcome from the records: a contradiction is a bug only when a fresh run reproduces the mismatch and two
 separate Discriminators confirm it. An obligation is settled by a Gap or a corroborated finding; when every obligation is
-settled, the draft report is built. Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
+settled, the draft report is built. A budget stop holds the audit, and the hold says how far each open obligation got (see
+open_stages). Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
 round replays its answers and stores the same records.
 """
 
@@ -21,9 +22,10 @@ from typing import Any, Literal
 
 from .. import proof_checker
 from ..canonical import decode_json, json_bytes
+from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
 from .agents import Source
-from .cas import Wire, reason
+from .cas import Wire, reached, reason
 from .engine import Context, Hold
 from .engine import in_scope as items_in_scope
 from .ledger import (
@@ -91,6 +93,9 @@ PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
 # shortcut: a check slower than this cannot be replayed and a hung Docker blocks the bridge until Docker's own limits;
 # make replay an operation with one deadline when either matters.
 REPLAY_SECONDS = 8
+# shortcut: a trace is reduced by at most this many candidate runs, one pass over its steps, so a longer trace may keep steps
+# that a smaller one would drop; raise it when reproductions are still long after reduction.
+REDUCE_RUNS = 8
 IMAGE_GONE = "The runner image for this revision is no longer built: run the audit again or rebuild it in Settings"
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
@@ -379,6 +384,25 @@ CONFIRM_SCHEMA = _object(
         "notes": STRING,
     }
 )
+# The blind first review: the Discriminator's own verdict, with the fields the engine checks on a positive review.
+ASSESS_SCHEMA = _object(
+    {
+        "verdict": _choice("supports", "contradicts", "open"),
+        "reproduced": {
+            **BOOLEAN,
+            "description": "for contradicts: whether a fresh run shows the same mismatch as the original run",
+        },
+        "exercised": {
+            **BOOLEAN,
+            "description": "for supports: whether the observed steps exercise the obligation's statement",
+        },
+        "steps": {
+            **STRINGS,
+            "description": "for supports: the bare step_id values (e.g. s2) of the matched steps that test this obligation",
+        },
+        "notes": STRING,
+    }
+)
 
 
 class OutcomeOut(Wire):
@@ -491,6 +515,14 @@ class CorroborateOut(Wire):
 
 class ConfirmOut(Wire):
     verdict: Literal["confirmed", "rejected"]
+    exercised: bool = False
+    steps: list[str] = []
+    notes: str = ""
+
+
+class AssessOut(Wire):
+    verdict: Literal["supports", "contradicts", "open"]
+    reproduced: bool = False
     exercised: bool = False
     steps: list[str] = []
     notes: str = ""
@@ -656,6 +688,7 @@ def _native(ctx: Context, runner: Runner, image: str) -> None:
     command = ctx.audit.native_command
     if not command or Ledger(ctx).native() is not None:
         return
+    started = time.monotonic()
     fields = runner.run_native(
         Path(ctx.audit.repo),
         ctx.audit.revision,
@@ -663,7 +696,7 @@ def _native(ctx: Context, runner: Runner, image: str) -> None:
         command,
         timeout=execute.NATIVE_SECONDS,
     )
-    digest = ctx.put(NativeRun(command=command, **fields))
+    digest = ctx.put(NativeRun(command=command, seconds=time.monotonic() - started, **fields))
     ctx.event(NATIVE, digest)
 
 
@@ -954,6 +987,19 @@ def _proposal(
     )
 
 
+def _order(
+    ledger: Ledger, claims: Sequence[Claim], digest: str, obligation: Obligation
+) -> tuple[bool, int, int]:
+    """The rank a round takes an open obligation at, lowest first. Cornerstones come first; then the obligation whose
+    claims the most claims depend on, counting its own claims and every claim that depends on them through depends_on or
+    parent; then the obligation that the fewest proposal rounds have already asked about. Equal ranks keep the FAS order."""
+    return (
+        not obligation.cornerstone,
+        -len(reached(list(claims), obligation.claim_ids)),
+        len(ledger.proposals(digest)),
+    )
+
+
 def _unqualified_gaps(
     ctx: Context,
     ledger: Ledger,
@@ -985,15 +1031,19 @@ def _unqualified_gaps(
 def execute_check(
     runner: Runner, audit: Audit, check: Check, image: str | None, *, timeout: int | None = None
 ) -> dict:
-    """The RunRecord fields of one run of a check: a trace runs in the target's image, a proof in its checker. The
-    timeout defaults to the loop's per-run limit for the check's kind."""
+    """The RunRecord fields of one run of a check, with the seconds the runner took: a trace runs in the target's image, a
+    proof in its checker. The timeout defaults to the loop's per-run limit for the check's kind."""
+    started = time.monotonic()
     if check.kind is CheckKind.TRACE:
-        seconds = TRACE_SECONDS if timeout is None else timeout
-        return runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=seconds)
-    seconds = PROOF_SECONDS if timeout is None else timeout
-    if check.kind is CheckKind.Z3:
-        return runner.run_z3(check, timeout=seconds)
-    return runner.run_lean(check, timeout=seconds)
+        limit = TRACE_SECONDS if timeout is None else timeout
+        fields = runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=limit)
+    else:
+        limit = PROOF_SECONDS if timeout is None else timeout
+        if check.kind is CheckKind.Z3:
+            fields = runner.run_z3(check, timeout=limit)
+        else:
+            fields = runner.run_lean(check, timeout=limit)
+    return {**fields, "seconds": time.monotonic() - started}
 
 
 def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunRecord:
@@ -1016,6 +1066,7 @@ def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunReco
             detail=fields["detail"] or status.value,
             counterexample=fields.get("counterexample"),
         ),
+        seconds=fields["seconds"],
         depends=[digest],
     )
 
@@ -1132,9 +1183,12 @@ def _cited_problems(
     return problems, cited, [] if problems else citations
 
 
-def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> str | None:
-    """The engine's check on a confirmation: the observed steps must exercise the obligation. A validated proof exercises
-    its statement by itself; otherwise each step the confirmation names must be a matched step that tests it."""
+def _exercise_problem(
+    judged: ConfirmOut | AssessOut, known, cited: list[str], ref: str
+) -> str | None:
+    """The engine's check on a positive review of a supports finding: the observed steps must exercise the obligation. A
+    validated proof exercises its statement by itself; otherwise each step the review names must be a matched step that
+    tests it."""
     if not judged.exercised:
         return "the observed steps do not exercise the obligation's statement"
     proven = any(validated(known[digest][0]) for digest in cited)
@@ -1152,6 +1206,175 @@ def _exercise_problem(judged: ConfirmOut, known, cited: list[str], ref: str) -> 
     return None
 
 
+def _assess(
+    ctx: Context,
+    digest: str,
+    obligation: Obligation,
+    material: list[Source],
+    shown: list[dict[str, Any]],
+    proposed: Verdict,
+    known: dict[str, tuple[RunRecord, Check]],
+    ref: str,
+) -> Critique:
+    """The blind first review: a Discriminator assesses the obligation from the runs shown, never the Generator's proposal.
+    Its verdict counts only when it is the proposed one and passes the engine's check on a positive review. Any other answer
+    is a negative critique that says what the reviewer concluded. The steps it names must be matched steps among the runs
+    shown, which for a supports finding are all the fresh runs of the obligation."""
+    out = ctx.ask(
+        "discriminator",
+        "findings.assess",
+        artifact={"review": 1, "obligation": _obligation_wire(obligation), "runs": shown},
+        schema=ASSESS_SCHEMA,
+        sources=material,
+        parse=AssessOut.model_validate,
+        obligations=[digest],
+    )
+    assessed = Verdict(out.verdict)
+    if assessed is not proposed:
+        return Critique(
+            agent="findings.assess.1",
+            verdict=CritiqueVerdict.REJECTED,
+            notes=f"assessed {assessed.value}: {out.notes}",
+            blind=True,
+            assessed=assessed,
+        )
+    if proposed is Verdict.CONTRADICTS:
+        trouble = None if out.reproduced else "the fresh run did not show the same mismatch"
+        positive = CritiqueVerdict.REPRODUCED
+    else:
+        trouble = _exercise_problem(out, known, list(known), ref)
+        positive = CritiqueVerdict.CONFIRMED
+    return Critique(
+        agent="findings.assess.1",
+        verdict=CritiqueVerdict.REJECTED if trouble else positive,
+        notes=trouble or out.notes,
+        blind=True,
+        assessed=assessed,
+    )
+
+
+def _blind_runs(
+    history: list[tuple[str, RunRecord, Check]],
+    ref: str,
+    reproduction: tuple[str, RunRecord, Check] | None = None,
+) -> list[dict[str, Any]]:
+    """The runs the blind review is shown, the same whichever verdict was proposed: the obligation's fresh runs, without an
+    errored run that a non-errored run of its check superseded, then the reproduction, each run once."""
+    answered = {run.check for _, run, _ in history if run.outcome is not RunOutcome.ERROR}
+    unique: dict[str, tuple[RunRecord, Check]] = {}
+    for digest, run, check in [
+        *history,
+        *([reproduction] if reproduction is not None else []),
+    ]:
+        if run.outcome is RunOutcome.ERROR and run.check in answered:
+            continue
+        unique.setdefault(digest, (run, check))
+    return [_run_wire(digest, run, check, ref) for digest, (run, check) in unique.items()]
+
+
+def _same_mismatch(
+    run: RunRecord, check: Check, again: RunRecord, shorter: Check, ref: str
+) -> bool:
+    """Whether a reduced run shows the original's mismatch: the same cut step ID, and the same observation with the same
+    observed outcome. `unmatched` compares the cut observation's ID, its observed value and its sha256, the comparison a
+    reproduction makes, and the cut step ID is compared on its own. An errored run shows nothing."""
+    return (
+        again.outcome is not RunOutcome.ERROR
+        and cut_step(again, shorter) == cut_step(run, check)
+        and unmatched(again, shorter, ref) == unmatched(run, check, ref)
+    )
+
+
+def _without_step(controls: Controls, step_id: str) -> Controls:
+    """The controls with one step's observation removed from every sequence, so they still hold one per remaining step."""
+
+    def drop(rows: list[list[Observation]]) -> list[list[Observation]]:
+        return [[item for item in row if item.step != step_id] for row in rows]
+
+    return Controls(known_good=drop(controls.known_good), known_bad=drop(controls.known_bad))
+
+
+def _reduce(
+    ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
+) -> str | None:
+    """The smallest reproduction's run digest, or None when no step could be removed. The reduction is optional, so a
+    failure of any kind leaves the corroborated finding without one. A failure between the two stores leaves the shorter
+    check without its run: no evidence, but a check of the obligation that the loop has not run."""
+    try:
+        kept = _shrink(ctx, runner, image, run, check, ref)
+        if kept is None:
+            return None
+        shorter, again = kept
+        ctx.put(shorter)
+        return ctx.put(again)
+    except Exception:
+        return None
+
+
+def _shrink(
+    ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
+) -> tuple[Check, RunRecord] | None:
+    """Shorten a corroborated trace contradiction to the steps its mismatch needs. One pass, from the last step to the
+    first: the cut step is kept, and so is a construct step that a kept call names as its receiver (a call's only reference
+    to an earlier step; its arguments are literal values). Each other step is removed with its observations, and the
+    shorter trace must pass the structural checks a proposed check passes. It is run once on the same revision and image,
+    each run within the wall-clock budget left, and the removal is kept when the run shows the same mismatch. No model is
+    called. Returns the shortest check kept and its run, or None."""
+    body = check.body
+    if not isinstance(body, TraceBody):
+        return None
+    cut = cut_step(run, check)
+    if cut is None or not unmatched(run, check, ref):
+        return None
+    packages = _packages(_inventory(ctx))
+    steps: list[Construct | Call] = list(body.steps)
+    controls = check.controls
+    kept: tuple[Check, RunRecord] | None = None
+    runs_left = REDUCE_RUNS
+    for step in reversed(body.steps):
+        seconds = ctx.seconds_left()
+        if runs_left == 0 or seconds < 1:
+            break
+        needed = {item.receiver for item in steps if isinstance(item, Call)}
+        if step.id == cut or (isinstance(step, Construct) and step.id in needed):
+            continue
+        left = [item for item in steps if item.id != step.id]
+        left_controls = _without_step(controls, step.id)
+        try:
+            trace = TraceBody(
+                entry_point=body.entry_point, initial_state=body.initial_state, steps=left
+            )
+            shorter = Check(
+                id=check.id,
+                kind=check.kind,
+                obligations=check.obligations,
+                body=trace,
+                controls=left_controls,
+                coverage=check.coverage,
+                qualification=Qualification(
+                    status=check.qualification.status, notes=f"reduced from {run.check}"
+                ),
+                depends=check.depends,
+            )
+        except ValueError:
+            continue
+        if (
+            _trace_problem(trace, shorter.obligations, packages) is not None
+            or not (execute.controls_ok(trace, left_controls, shorter.obligations)[0])
+        ):
+            continue
+        runs_left -= 1
+        shorter_digest = digest_of(json_bytes(shorter.model_dump(mode="json")))
+        fields = execute_check(
+            runner, ctx.audit, shorter, image, timeout=min(TRACE_SECONDS, int(seconds))
+        )
+        again = run_record(ctx.audit, shorter_digest, shorter, fields)
+        if _same_mismatch(run, check, again, shorter, ref):
+            steps, controls = left, left_controls
+            kept = (shorter, again)
+    return kept
+
+
 def _finding(
     ctx: Context,
     runner: Runner,
@@ -1161,9 +1384,11 @@ def _finding(
     obligation: Obligation,
     fresh: list[tuple[str, RunRecord, Check]],
 ) -> None:
-    """Propose a finding on one obligation from its runs, then corroborate it: a contradiction is reproduced in a fresh
-    run and judged twice, a supports finding is confirmed twice by separate Discriminators. Its verdict and its state are
-    stored as a Finding. The sources are the obligation's own claims."""
+    """Propose a finding on one obligation from its runs, then review it twice. A contradiction is reproduced in a fresh
+    run. The first review is blind: it assesses the runs without the proposal, and the finding is positive only when its
+    verdict matches the proposal. The second review sees the proposal, as a corroboration (a contradiction) or a
+    confirmation (a supports finding). Both are stored as critiques. Its verdict and its state are stored as a Finding.
+    The sources are the obligation's own claims."""
     ref = ref_of(obligation)
     material = _material(ctx, _claims(ctx, [obligation]))
     history = ledger.fresh_runs_of(digest, ref)
@@ -1178,6 +1403,7 @@ def _finding(
         schema=FINDING_SCHEMA,
         sources=material,
         parse=FindingOut.model_validate,
+        obligations=[digest],
     )
     if answer.verdict == "open":
         return
@@ -1187,6 +1413,7 @@ def _finding(
     runs = list(dict.fromkeys(cited or [run_digest for run_digest, _, _ in fresh]))
     critiques: list[Critique] = []
     reproduction: str | None = None
+    reduced: str | None = None
     state = FindingState.REJECTED
     verdict = Verdict(answer.verdict)
     if problems:
@@ -1214,63 +1441,69 @@ def _finding(
                 )
             )
         else:
+            blind = _blind_runs(history, ref, (reproduction, again, check))
+            critiques.append(_assess(ctx, digest, obligation, material, blind, verdict, known, ref))
             shown = [
                 _run_wire(primary, original, check, ref),
                 _run_wire(reproduction, again, check, ref),
             ]
-            for index in (1, 2):  # two separate Discriminator calls, each in a fresh context
-                judged = ctx.ask(
-                    "discriminator",
-                    "findings.corroborate",
-                    artifact={
-                        "review": index,
-                        "obligation": _obligation_wire(obligation),
-                        "finding": {"statement": answer.statement, "verdict": verdict},
-                        "runs": shown,
-                    },
-                    schema=CORROBORATE_SCHEMA,
-                    sources=material,
-                    parse=CorroborateOut.model_validate,
-                )
-                critiques.append(
-                    Critique(
-                        agent=f"findings.corroborate.{index}",
-                        verdict=CritiqueVerdict(judged.verdict),
-                        notes=judged.notes,
-                    )
-                )
-            if all(critique.verdict in CORROBORATING for critique in critiques):
-                state = FindingState.CORROBORATED
-    else:  # supports
-        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
-        for index in (1, 2):  # two separate Discriminator calls, each in a fresh context
             judged = ctx.ask(
                 "discriminator",
-                "findings.confirm",
+                "findings.corroborate",
                 artifact={
-                    "review": index,
+                    "review": 2,
                     "obligation": _obligation_wire(obligation),
                     "finding": {"statement": answer.statement, "verdict": verdict},
                     "runs": shown,
                 },
-                schema=CONFIRM_SCHEMA,
+                schema=CORROBORATE_SCHEMA,
                 sources=material,
-                parse=ConfirmOut.model_validate,
-            )
-            trouble = (
-                _exercise_problem(judged, known, cited, ref)
-                if judged.verdict == "confirmed"
-                else None
+                parse=CorroborateOut.model_validate,
+                obligations=[digest],
             )
             critiques.append(
                 Critique(
-                    agent=f"findings.confirm.{index}",
-                    verdict=CritiqueVerdict.REJECTED
-                    if trouble
-                    else CritiqueVerdict(judged.verdict),
-                    notes=trouble or judged.notes,
+                    agent="findings.corroborate.2",
+                    verdict=CritiqueVerdict(judged.verdict),
+                    notes=judged.notes,
                 )
             )
+            if all(critique.verdict in CORROBORATING for critique in critiques):
+                state = FindingState.CORROBORATED
+                reduced = _reduce(ctx, runner, image, original, check, ref)
+                if reduced is not None:
+                    runs.append(reduced)
+    else:  # supports
+        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
+        critiques.append(
+            _assess(
+                ctx, digest, obligation, material, _blind_runs(history, ref), verdict, known, ref
+            )
+        )
+        judged = ctx.ask(
+            "discriminator",
+            "findings.confirm",
+            artifact={
+                "review": 2,
+                "obligation": _obligation_wire(obligation),
+                "finding": {"statement": answer.statement, "verdict": verdict},
+                "runs": shown,
+            },
+            schema=CONFIRM_SCHEMA,
+            sources=material,
+            parse=ConfirmOut.model_validate,
+            obligations=[digest],
+        )
+        trouble = (
+            _exercise_problem(judged, known, cited, ref) if judged.verdict == "confirmed" else None
+        )
+        critiques.append(
+            Critique(
+                agent="findings.confirm.2",
+                verdict=CritiqueVerdict.REJECTED if trouble else CritiqueVerdict(judged.verdict),
+                notes=trouble or judged.notes,
+            )
+        )
         if all(critique.verdict in CONFIRMING for critique in critiques):
             state = FindingState.CORROBORATED
     ctx.put(
@@ -1284,6 +1517,7 @@ def _finding(
             proposer="findings.propose",
             runs=runs,
             reproduction=reproduction,
+            reduced=reduced,
             cited=citations,
             critiques=critiques,
             depends=runs,
@@ -1351,6 +1585,35 @@ def _finished(ctx: Context, obligations: Sequence[str]) -> Status:
     return Status.AWAITING_REVIEW
 
 
+def _stage(ledger: Ledger, digest: str, ref: str) -> tuple[GapLabel, str]:
+    """How far an open obligation got, from the records: a run that did not settle it, a check that was qualified but has
+    no run, a check blocked on a checker that is not ready, or no check at all."""
+    if ledger.runs_of(digest, ref):
+        return GapLabel.INCONCLUSIVE, "ran, not settled"
+    if ledger.checks(digest):
+        return GapLabel.UNATTEMPTED, "a check was qualified but not run"
+    kind = ledger.blocked_kind(digest, ref)
+    if kind is not None:
+        return GapLabel.UNATTEMPTED, f"its {kind} checker was not ready"
+    return GapLabel.UNATTEMPTED, "no check was proposed"
+
+
+def open_stages(ctx: Context) -> list[str]:
+    """Each open obligation as "<ref>: <stage>", in FAS order, for a budget hold to say how far it got. Nothing is written."""
+    head = ctx.head()
+    if head.fas is None:
+        return []
+    fas = ctx.get(head.fas, FasVersion)
+    ledger = Ledger(ctx)
+    stages = []
+    for digest in fas.obligations:
+        ref = ref_of(ctx.get(digest, Obligation))
+        if not ledger.settled(digest, ref):
+            _, stage = _stage(ledger, digest, ref)
+            stages.append(f"{ref}: {stage}")
+    return stages
+
+
 def _settle(
     ctx: Context,
     runner: Runner,
@@ -1416,10 +1679,10 @@ def _settle(
 
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
-    open obligations. A round in which a check's run errored repeats that check once and proposes nothing. A round
-    ends in another round, a returned FAS or CAS issue, or the draft report. A check's checker is probed where the check
-    would run: a check whose checker is missing is not run, and the audit holds only when every open obligation is
-    blocked on a missing checker."""
+    open obligations, the most consequential first (see _order). A round in which a check's run errored repeats that check
+    once and proposes nothing. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
+    checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
+    when every open obligation is blocked on a missing checker."""
     head = ctx.head()
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")
@@ -1432,7 +1695,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             pending.append((digest, obligation))
     if not pending:
         return _finished(ctx, fas.obligations)
-    batch = sorted(pending, key=lambda item: not item[1].cornerstone)[:MAX_BATCH]
+    claims = [ctx.get(digest, Claim) for digest in ctx.get(head.approved_cas, CasVersion).claims]
+    batch = sorted(pending, key=lambda item: _order(ledger, claims, *item))[:MAX_BATCH]
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
@@ -1472,6 +1736,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
     notes = _notes(ledger, batch)
+    batch_digests = [digest for digest, _ in batch]
     ctx.use_round()
     answer = ctx.ask(
         "generator",
@@ -1484,8 +1749,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         sources=_material(ctx, _claims(ctx, [obligation for _, obligation in batch])),
         notes=notes,
         parse=ProposeOut.model_validate,
+        obligations=batch_digests,
     )
-    batch_digests = [digest for digest, _ in batch]
     open_refs = {ref_of(obligation): digest for digest, obligation in pending}
     checks: list[Check] = []
     problems: list[str] = []
@@ -1522,17 +1787,20 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
 
     touched_refs = {ref for check in checks for ref in check.obligations}
-    asked = [obligation for _, obligation in pending if ref_of(obligation) in touched_refs]
+    asked = [
+        (digest, obligation) for digest, obligation in pending if ref_of(obligation) in touched_refs
+    ]
     qualified = ctx.ask(
         "discriminator",
         "checks.qualify",
         artifact={
-            "obligations": [_obligation_wire(obligation) for obligation in asked],
+            "obligations": [_obligation_wire(obligation) for _, obligation in asked],
             "checks": [_check_wire(check) for check in checks],
         },
         schema=QUALIFY_SCHEMA,
-        sources=_material(ctx, _claims(ctx, asked)),
+        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in asked])),
         parse=QualifyOut.model_validate,
+        obligations=[digest for digest, _ in asked],
     )
     cas_issues = [issue for issue in qualified.issues if issue.kind == "cas_issue"]
     approved = {

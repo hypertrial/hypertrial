@@ -91,6 +91,7 @@ def test_a_passed_document_becomes_observed_records_and_a_valid_run_record():
         image="sha256:" + "b" * 64,
         tool={"package_version": "0.0.0", "package_digest": DIGEST, "harness_sha256": DIGEST},
         entry_point=f"{PACKAGE}.WaitingQueue",
+        seconds=0.0,
         depends=[DIGEST],
         **fields,
     )

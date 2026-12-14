@@ -23,6 +23,7 @@ export interface ReportRecord {
   summary: string;
   results: ResultRecord[];
   findings: string[];
+  rejected: string[];
   gaps: string[];
   state: 'draft' | 'published';
   frozen_digest: string | null;
@@ -37,6 +38,13 @@ export interface FindingRecord {
   state: 'candidate' | 'corroborated' | 'rejected';
   statement: string;
   runs: string[];
+}
+export interface CritiqueRecord {
+  agent: string;
+  verdict: 'reproduced' | 'witness_confirmed' | 'confirmed' | 'rejected';
+  notes: string;
+  blind: boolean;
+  assessed: 'supports' | 'contradicts' | 'open' | null;
 }
 export interface GapRecord { ref: string; label: 'inconclusive' | 'unsupported' | 'unattempted'; reason: string }
 export interface CheckRecord {
@@ -72,6 +80,12 @@ export type ReplayView =
 
 export const gapLabels: Record<GapRecord['label'], string> = { inconclusive: 'Inconclusive', unsupported: 'Unsupported', unattempted: 'Unattempted' };
 export const proofLabels: Record<ProofStatus, string> = { validated: 'Validated', refuted: 'Refuted', unknown: 'Unknown', rejected: 'Rejected', incomplete: 'Incomplete' };
+
+// Who gave a critique, in words: a blind review names the verdict the reviewer reached on its own.
+export function reviewLabel(critique: CritiqueRecord): string {
+  if (critique.blind) return `Blind review, assessed ${critique.assessed}`;
+  return critique.agent === 'engine' ? 'Engine check' : 'Review of the proposal';
+}
 
 export function describeOutcome(outcome: Outcome): string {
   return outcome.kind === 'returns' ? `Returns ${JSON.stringify(outcome.value)}` : `Raises ${outcome.exception}`;

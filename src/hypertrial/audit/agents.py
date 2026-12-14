@@ -246,6 +246,19 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "with tests_obligation true. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
         "in the id fields.",
     ),
+    "findings.assess": (
+        "discriminator",
+        "Assess this obligation on your own, from its runs and the sources. No one else's conclusion is given to you. Each "
+        "observation shows its step_id and observation_id, the outcome its step expected, and what it observed. Observations "
+        "with tests_obligation true test this obligation; the others are context that shows the state the trace had reached. "
+        "An errored run, or a run that did not reach a tested step, is not evidence either way. Answer supports when the runs "
+        "that reached the obligation passed it (a proof validated), the matched steps that test it exercise its statement, and no run contradicts "
+        "it. Then answer exercised yes or no, and name those matched steps by their bare step_id values (e.g. s2). Answer "
+        "contradicts when a run reached the obligation and a tested observation did not match, or a proof was refuted. Then "
+        "answer reproduced yes only when a fresh run, shown after the original, shows the same mismatch. Answer open when the "
+        "runs do not settle the obligation. Set the fields that do not apply to your verdict to false or to an "
+        "empty list. Give your notes in plain words.",
+    ),
     "findings.corroborate": (
         "discriminator",
         "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. "

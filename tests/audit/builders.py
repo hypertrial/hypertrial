@@ -176,6 +176,7 @@ def run(**changes) -> RunRecord:
         ],
         "unattempted": ["s2"],
         "outcome": "stopped",
+        "seconds": 0.0,
         "depends": [FAKE_DIGEST],
     }
     fields.update(changes)
@@ -202,7 +203,12 @@ def finding(**changes) -> Finding:
 
 
 TWO_POSITIVE = [
-    {"agent": "findings.corroborate.1", "verdict": "reproduced"},
+    {
+        "agent": "findings.assess.1",
+        "verdict": "reproduced",
+        "blind": True,
+        "assessed": "contradicts",
+    },
     {"agent": "findings.corroborate.2", "verdict": "witness_confirmed"},
 ]
 
@@ -220,6 +226,7 @@ def proof_run(**changes) -> RunRecord:
         },
         "outcome": "passed",
         "proof": {"status": "validated", "detail": "z3 proved the negation unsatisfiable"},
+        "seconds": 0.0,
         "depends": [FAKE_DIGEST],
     }
     fields.update(changes)
@@ -258,6 +265,7 @@ def result_row(**changes) -> ResultRow:
         "concrete_coverage": "queue",
         "limits": ["one queue"],
         "applicability": "implementation",
+        "cost": {},
     }
     return ResultRow.model_validate({**fields, **changes})
 
@@ -273,7 +281,9 @@ def report(**changes) -> Report:
         "summary": "No supported bugs.",
         "results": [],
         "findings": [],
+        "rejected": [],
         "gaps": [],
+        "unattributed": {},
         "state": "draft",
         "depends": [FAKE_DIGEST, OTHER_DIGEST],
     }
