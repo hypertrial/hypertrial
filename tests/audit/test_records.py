@@ -439,3 +439,45 @@ def test_a_call_step_names_no_other_dunder_or_private_method(method):
 def test_a_construct_step_that_names_an_obligation_is_rejected():
     with pytest.raises(ValidationError):
         Construct(id="mk", target="queue.Queue", expect=_expect())
+
+
+def _relation_run(outcome, *, differ, pairs=({"left": "lo", "right": "ro"},)):
+    """A relation run with one observation on each side. The right value's digest differs when differ is set."""
+    left = {
+        "step": "l1",
+        "observation": "lo",
+        "expected": {"kind": "returns", "value": None},
+        "observed": {"kind": "returns", "value": None},
+        "sha256": FAKE_DIGEST,
+        "matched": True,
+    }
+    right = {
+        **left,
+        "step": "r1",
+        "observation": "ro",
+        "sha256": OTHER_DIGEST if differ else FAKE_DIGEST,
+    }
+    return {
+        "observations": [left, right],
+        "pairs": list(pairs),
+        "unattempted": [],
+        "outcome": outcome,
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"outcome": "failed", "differ": False},  # a failed relation has a pair that differs
+        {"outcome": "passed", "differ": True},  # a passed relation has every pair the same
+        {"outcome": "passed", "differ": False, "pairs": ({"left": "lo", "right": "nope"},)},
+    ],
+)
+def test_a_relation_run_outcome_follows_from_its_pairs(fields):
+    with pytest.raises(ValidationError):
+        run(**_relation_run(**fields))
+
+
+def test_a_relation_run_whose_pairs_agree_or_differ_as_its_outcome_says_is_valid():
+    run(**_relation_run("passed", differ=False))
+    run(**_relation_run("failed", differ=True))

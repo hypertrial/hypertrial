@@ -32,15 +32,18 @@ from .ledger import (
     NATIVE,
     RERUN,
     Ledger,
+    agreeing,
     cut_step,
     expecting_steps,
     passes,
     ref_of,
+    standing,
     starting_failure,
     unmatched,
     validated,
 )
 from .records import (
+    BEHAVIORAL_KINDS,
     CONFIRMING,
     CORROBORATING,
     PROOF_OUTCOMES,
@@ -69,6 +72,7 @@ from .records import (
     NativeRun,
     Obligation,
     Observation,
+    Pair,
     ProofBody,
     ProofResult,
     ProofStatus,
@@ -76,13 +80,16 @@ from .records import (
     Qualification,
     QualStatus,
     Raises,
+    RelationBody,
     Returns,
     RunOutcome,
     RunRecord,
     TraceBody,
     Verdict,
+    same_outcome,
 )
 from .records import AuditStatus as Status
+from .records import Source as Place
 
 MAX_BATCH = 4  # obligations one round proposes checks for
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
@@ -100,6 +107,7 @@ IMAGE_GONE = "The runner image for this revision is no longer built: run the aud
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
 NO_MODEL_LIMIT = "the proof has no model-to-code evidence, so it is a model result"
+RELATION_LIMIT = "a relation establishes only that its two executions agree on its pairs, under the premise its claim states"
 
 
 @dataclass(frozen=True)
@@ -205,6 +213,21 @@ STEP = _object(
     }
 )
 OBSERVATION = _object({"step": STRING, "observation": STRING, "outcome": OUTCOME})
+SOURCE = _object(
+    {
+        "path": STRING,
+        "lines": {
+            **_array({"type": "integer"}),
+            "description": "[first, last], 1-based and inclusive; [] cites the whole file",
+        },
+    }
+)
+PAIR = _object(
+    {
+        "left": {**STRING, "description": "the observation ID of a call on the left execution"},
+        "right": {**STRING, "description": "the observation ID of a call on the right execution"},
+    }
+)
 MODEL_OF = _array(
     _object(
         {
@@ -232,13 +255,33 @@ BODY = _object(
     {
         "entry_point": {
             **STRING,
-            "description": 'trace only: the dotted path of the class or function the trace starts from; "" otherwise',
+            "description": 'trace or relation only: the dotted path of the class or function the trace or each relation execution starts from; "" otherwise',
         },
         "initial_state": {
             **JSON_TEXT,
             "description": 'trace only: a JSON object, as text: "{}" when there is none',
         },
         "steps": {**_array(STEP), "description": "trace only: the ordered steps; [] otherwise"},
+        "premise": {
+            **STRING,
+            "description": 'relation only: why the two executions must agree, in plain words; "" otherwise',
+        },
+        "premise_sources": {
+            **_array(SOURCE),
+            "description": "relation only: the claim sources that state the premise, each a source of the obligation's claims; [] otherwise",
+        },
+        "left": {
+            **_array(STEP),
+            "description": "relation only: the steps of the left execution, as a trace's steps are; [] otherwise",
+        },
+        "right": {
+            **_array(STEP),
+            "description": "relation only: the steps of the right execution, with IDs distinct from the left's; [] otherwise",
+        },
+        "equal": {
+            **_array(PAIR),
+            "description": "relation only: the pairs of call observations, one on each execution, whose observed values must be equal; [] otherwise",
+        },
         "source": {
             **STRING,
             "description": 'z3 or lean only: z3: the SMT-LIB2 script that asserts the negated property; lean: the submitted solution; "" for a trace',
@@ -273,18 +316,18 @@ CONTROLS = _object(
     {
         "known_good": {
             **_array(_array(OBSERVATION)),
-            "description": "trace only: observation sequences the trace must accept; [] for z3 and lean",
+            "description": "trace only: observation sequences the trace must accept; [] for relation, z3 and lean",
         },
         "known_bad": {
             **_array(_array(OBSERVATION)),
-            "description": "trace only: observation sequences the trace must reject; [] for z3 and lean",
+            "description": "trace only: observation sequences the trace must reject; [] for relation, z3 and lean",
         },
     }
 )
 CHECK = _object(
     {
         "id": STRING,
-        "kind": _choice("trace", "z3", "lean"),
+        "kind": _choice("trace", "relation", "z3", "lean"),
         "obligations": {
             **STRINGS,
             "description": "the obligation refs this check tests, as id@version",
@@ -295,7 +338,7 @@ CHECK = _object(
         },
         "body": {
             **BODY,
-            "description": "a trace check fills the trace fields; a z3 or lean check fills the proof fields",
+            "description": "a trace fills the trace fields, a relation the relation fields, and a z3 or lean check the proof fields",
         },
         "controls": CONTROLS,
     }
@@ -324,6 +367,10 @@ QUALIFY_SCHEMA = _object(
                     "assumptionsAcceptable": {
                         **BOOLEAN,
                         "description": "a proof check, qualified: true when its premises are ones the approved claims allow",
+                    },
+                    "premiseFollows": {
+                        **BOOLEAN,
+                        "description": "a relation check, qualified: true when its premise follows from the claim it cites",
                     },
                 }
             )
@@ -427,6 +474,16 @@ class StepOut(Wire):
     expect: ExpectOut
 
 
+class SourceOut(Wire):
+    path: str
+    lines: list[int] = []  # [first, last], 1-based and inclusive; [] for the whole file
+
+
+class PairOut(Wire):
+    left: str
+    right: str
+
+
 class ModelOfOut(Wire):
     path: str
     lines: list[int] = []  # [first, last], 1-based and inclusive; [] for the whole file
@@ -439,6 +496,11 @@ class BodyOut(Wire):
     entry_point: str = ""
     initial_state: str = "{}"  # JSON text of an object
     steps: list[StepOut] = []
+    premise: str = ""  # relation only
+    premise_sources: list[SourceOut] = []  # relation only
+    left: list[StepOut] = []  # relation only
+    right: list[StepOut] = []  # relation only
+    equal: list[PairOut] = []  # relation only
     source: str = ""
     stated_property: str = ""
     theorem: str = ""  # lean only
@@ -461,7 +523,7 @@ class ControlsOut(Wire):
 
 class CheckOut(Wire):
     id: str
-    kind: Literal["trace", "z3", "lean"]
+    kind: Literal["trace", "relation", "z3", "lean"]
     obligations: list[str] = []
     coverage: str = ""
     body: dict[str, Any]  # a BodyOut, read by _check for the kind
@@ -482,6 +544,9 @@ class VerdictOut(Wire):
     states_obligation: bool = False
     not_weaker: bool = False
     assumptions_acceptable: bool = False
+    premise_follows: bool = (
+        False  # a relation check's answer: the premise follows from the claim it cites
+    )
 
 
 class IssueOut(Wire):
@@ -572,7 +637,9 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
     context = [i for i, item in enumerate(shown) if item.step not in steps]
     dropped = set(context[: max(0, len(context) - CONTEXT_ROWS)])
     by_id = (
-        {step.id: step for step in check.body.steps} if isinstance(check.body, TraceBody) else {}
+        {step.id: step for step in check.body.steps}
+        if isinstance(check.body, (TraceBody, RelationBody))
+        else {}
     )
     return {
         "digest": digest,
@@ -766,6 +833,34 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     return None
 
 
+def _relation_problem(
+    body: RelationBody,
+    refs: list[str],
+    packages: set[str],
+    claimed: set[tuple[str, tuple[int, int] | None]],
+) -> str | None:
+    """The engine's structural rules for a relation, before a reviewer sees it: its premise cites a source of its
+    obligations' claims, each execution is a valid trace of the entry point's package, and each pair's two observations
+    test every obligation the check names."""
+    for source in body.premise_sources:
+        if (source.path, source.lines) not in claimed:
+            return (
+                f"the premise cites {source.path}, which is not a source of the obligations' claims"
+            )
+    for steps in (body.left, body.right):
+        problem = _trace_problem(
+            TraceBody(entry_point=body.entry_point, steps=steps), refs, packages
+        )
+        if problem is not None:
+            return problem
+    by_observation = {step.expect.observation: step for step in body.steps}
+    for pair in body.equal:
+        for name in (pair.left, pair.right):
+            if not set(refs) <= set(by_observation[name].expect.obligations):
+                return f"pair {pair.left}/{pair.right} does not test every obligation the check names: {', '.join(refs)}"
+    return None
+
+
 def _json(text: str) -> Any:
     """A JSON value the model wrote as text. ValueError unless the text is JSON, which the caller reports as a refusal."""
     return decode_json(text)
@@ -836,12 +931,34 @@ PROOF_FIELDS = (
 )
 
 
-def _body(row: CheckOut) -> TraceBody | ProofBody:
-    """The record body a proposed check's one body shape becomes: a trace fills only the trace fields, a z3 or lean check
-    only the proof fields. ValueError on a field of the other kind, or on a missing field of its own."""
+RELATION_FIELDS = ("entry_point", "premise", "premise_sources", "left", "right", "equal")
+
+
+def _relation_body(out: BodyOut) -> RelationBody:
+    return RelationBody(
+        entry_point=out.entry_point,
+        premise=out.premise,
+        premise_sources=[
+            Place.model_validate({**item.model_dump(), "lines": item.lines or None})
+            for item in out.premise_sources
+        ],
+        left=[_step_record(step) for step in out.left],
+        right=[_step_record(step) for step in out.right],
+        equal=[Pair(left=pair.left, right=pair.right) for pair in out.equal],
+    )
+
+
+def _body(row: CheckOut) -> TraceBody | RelationBody | ProofBody:
+    """The record body a proposed check's one body shape becomes: a trace fills only the trace fields, a relation only the
+    relation fields, and a z3 or lean check only the proof fields. ValueError on a field of another kind, or on a missing
+    field of its own."""
     out = BodyOut.model_validate(row.body)
-    other = PROOF_FIELDS if row.kind == "trace" else TRACE_FIELDS
-    stray = [name for name in other if getattr(out, name) not in ("", [])]
+    own = {"trace": TRACE_FIELDS, "relation": RELATION_FIELDS}.get(row.kind, PROOF_FIELDS)
+    stray = [
+        name
+        for name in dict.fromkeys((*TRACE_FIELDS, *RELATION_FIELDS, *PROOF_FIELDS))
+        if name not in own and getattr(out, name) not in ("", [])
+    ]
     if (
         row.kind != "trace"
     ):  # the empty object is what a proof body sends when it has no initial state
@@ -851,7 +968,11 @@ def _body(row: CheckOut) -> TraceBody | ProofBody:
             stray.append("controls")
     if stray:
         raise ValueError(f"a {row.kind} check does not take {', '.join(stray)}")
-    return _trace_body(out) if row.kind == "trace" else _proof_body(out)
+    if row.kind == "trace":
+        return _trace_body(out)
+    if row.kind == "relation":
+        return _relation_body(out)
+    return _proof_body(out)
 
 
 def _controls(out: ControlsOut) -> Controls:
@@ -887,6 +1008,16 @@ def _check(
             ok, reasons = execute.controls_ok(body, controls, refs)
             if not ok:
                 return f"check {row.id}: {'; '.join(reasons)}"
+        elif isinstance(body, RelationBody):
+            obligations = [ctx.get(digests[ref], Obligation) for ref in refs]
+            claimed = {
+                (source.path, source.lines)
+                for claim in _claims(ctx, obligations)
+                for source in claim.sources
+            }
+            problem = _relation_problem(body, refs, packages, claimed)
+            if problem is not None:
+                return f"check {row.id}: {problem}"
         else:
             if row.kind == "z3":
                 execute.check_script(body.source)
@@ -915,6 +1046,8 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
     """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A call that tests
     only obligations dropped here is refused, since its mismatch would be a contradiction of a kept obligation it does not
     test; a setup step that tests none stays. Raises ValueError when the narrowed check is not valid."""
+    if isinstance(check.body, RelationBody):
+        raise ValueError("a relation tests all its obligations or none, so it cannot be narrowed")
     depends = [
         digest for ref, digest in zip(check.obligations, check.depends, strict=True) if ref in sound
     ]
@@ -941,15 +1074,20 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
 
 
 def _unconfirmed(check: Check, row: VerdictOut) -> list[str]:
-    """The answers a qualified proof check's Discriminator did not confirm. A proof is qualified only when all three hold;
-    a trace and a check not qualified have none."""
-    if row.verdict != "qualified" or not isinstance(check.body, ProofBody):
+    """The answers a qualified proof or relation check's Discriminator did not confirm. A proof is qualified only when all
+    three hold, and a relation only when its premise follows; a trace and a check not qualified have none."""
+    if row.verdict != "qualified":
         return []
-    answers = {
-        "states_obligation": row.states_obligation,
-        "not_weaker": row.not_weaker,
-        "assumptions_acceptable": row.assumptions_acceptable,
-    }
+    if isinstance(check.body, RelationBody):
+        answers = {"premise_follows": row.premise_follows}
+    elif isinstance(check.body, ProofBody):
+        answers = {
+            "states_obligation": row.states_obligation,
+            "not_weaker": row.not_weaker,
+            "assumptions_acceptable": row.assumptions_acceptable,
+        }
+    else:
+        return []
     return [name for name, answer in answers.items() if not answer]
 
 
@@ -1037,6 +1175,10 @@ def execute_check(
     if check.kind is CheckKind.TRACE:
         limit = TRACE_SECONDS if timeout is None else timeout
         fields = runner.run_trace(Path(audit.repo), audit.revision, image, check, timeout=limit)
+    elif check.kind is CheckKind.RELATION:
+        # shortcut: each execution may take the whole trace limit, so a relation can take twice it; split the limit when a relation's runs are too slow.
+        limit = TRACE_SECONDS if timeout is None else timeout
+        fields = _relation_run(runner, audit, image, check, limit)
     else:
         limit = PROOF_SECONDS if timeout is None else timeout
         if check.kind is CheckKind.Z3:
@@ -1046,8 +1188,63 @@ def execute_check(
     return {**fields, "seconds": time.monotonic() - started}
 
 
+def _relation_run(
+    runner: Runner, audit: Audit, image: str | None, check: Check, timeout: int
+) -> dict:
+    """The RunRecord fields of a relation run. Each execution runs once as a trace of the entry point, in fresh state. The run
+    passes when both ran every step and every pair holds the same value, fails when a pair differs, and errors when an
+    execution could not run to its end. A step's own expectation does not decide a relation."""
+    body = check.body
+    if not isinstance(body, RelationBody):
+        raise ValueError("a relation run needs a relation check")
+    sides = []
+    for steps in (body.left, body.right):
+        execution = Check(
+            id=check.id,
+            kind=CheckKind.TRACE,
+            obligations=check.obligations,
+            body=TraceBody(entry_point=body.entry_point, steps=steps),
+            depends=check.depends,
+        )
+        sides.append(
+            runner.run_trace(Path(audit.repo), audit.revision, image, execution, timeout=timeout)
+        )
+    left, right = sides
+    observations = [*left["observations"], *right["observations"]]
+    seen = {item.observation: item for item in observations}
+    paired = {name for pair in body.equal for name in (pair.left, pair.right)}
+    # A paired value that JSON cannot carry is not comparable, so the relation cannot be judged.
+    incomplete = any(
+        side["outcome"] is RunOutcome.ERROR or side["unattempted"] for side in sides
+    ) or any(
+        item.observation in paired and isinstance(item.observed, Returns) and item.sha256 is None
+        for item in observations
+    )
+    differs = any(
+        pair.left in seen
+        and pair.right in seen
+        and not same_outcome(seen[pair.left], seen[pair.right])
+        for pair in body.equal
+    )
+    if incomplete:
+        outcome = RunOutcome.ERROR
+    else:
+        outcome = RunOutcome.FAILED if differs else RunOutcome.PASSED
+    return {
+        "revision": audit.revision,
+        "image": image,
+        "tool": left["tool"],
+        "entry_point": body.entry_point,
+        "observations": observations,
+        "unattempted": [*left["unattempted"], *right["unattempted"]],
+        "pairs": list(body.equal),
+        "outcome": outcome,
+        "limits": list(dict.fromkeys([*left["limits"], *right["limits"], RELATION_LIMIT])),
+    }
+
+
 def run_record(audit: Audit, digest: str, check: Check, fields: dict) -> RunRecord:
-    if check.kind is CheckKind.TRACE:
+    if check.kind in BEHAVIORAL_KINDS:
         return RunRecord(check=digest, depends=[digest], **fields)
     body = check.body
     if not isinstance(body, ProofBody):
@@ -1078,7 +1275,7 @@ def replay(
     reason it cannot run. It only looks up the recorded image, never builds one, and stores nothing."""
     try:
         image = record.image
-        if check.kind is CheckKind.TRACE:
+        if check.kind in BEHAVIORAL_KINDS:
             if image is None or not runner.trace_image_built(image):
                 return None, IMAGE_GONE
         else:
@@ -1087,7 +1284,7 @@ def replay(
                 return None, missing
         started = time.monotonic()
         # A z3 check may solve three times, so a proof gets half the limit.
-        seconds = REPLAY_SECONDS if check.kind is CheckKind.TRACE else REPLAY_SECONDS // 2
+        seconds = REPLAY_SECONDS if check.kind in BEHAVIORAL_KINDS else REPLAY_SECONDS // 2
         fields = execute_check(runner, audit, check, image, timeout=seconds)
         if time.monotonic() - started >= REPLAY_SECONDS:
             return None, f"The replay did not finish in {REPLAY_SECONDS} seconds"
@@ -1152,31 +1349,38 @@ def _cited_problems(
         observed.extend(found)
         citations.append(citation)
     if out.verdict == "contradicts":
-        # Only a run's cut can contradict: a step after an earlier mismatch or unattempted step ran from a state the trace did
-        # not reach. A refuted proof stands on its own.
+        # Only a run's standing mismatch can contradict: a trace's cut, after which a step ran from a state the trace did not
+        # reach, or a relation's pair that differs. A refuted proof stands on its own.
         refuted = any(
             runs[digest][0].proof is not None and _mismatched(runs[digest][0], runs[digest][1], ref)
             for digest in cited
         )
-        standing = [
+        standing_cites = [
             (digest, item)
             for digest, item in observed
-            if not item.matched and item.step == cut_step(runs[digest][0], runs[digest][1])
+            if item.observation in standing(*runs[digest])
         ]
         for digest, item in observed:
-            if not item.matched and (digest, item) not in standing:
+            if (digest, item) in standing_cites:
+                continue
+            if isinstance(runs[digest][1].body, RelationBody):
+                problems.append(
+                    f"it cites {item.step}/{item.observation}, which is not in a pair that differs, so it is no contradiction"
+                )
+            elif not item.matched:
                 problems.append(
                     f"it cites {item.step}/{item.observation}, which follows an earlier step that did not match or was not "
                     "attempted, so it is no contradiction"
                 )
-        if not refuted and not standing:
+        if not refuted and not standing_cites:
             problems.append(
-                "a contradiction needs the cited cut mismatch of a trace run, or a refuted proof"
+                "a contradiction needs the cited cut mismatch of a trace run, a pair that differs in a relation run, "
+                "or a refuted proof"
             )
     elif out.verdict == "supports":
         if any(not passes(runs[digest][0], runs[digest][1], ref) for digest in cited):
             problems.append("a supports finding cites a run that did not pass the obligation")
-        if any(not item.matched for _, item in observed):
+        if any(item.observation not in agreeing(*runs[digest]) for digest, item in observed):
             problems.append("a supports finding cites a step that did not match")
         if proof_required and not any(validated(runs[digest][0]) for digest in cited):
             problems.append("this obligation needs a validated proof, and the finding cites none")
@@ -1192,12 +1396,13 @@ def _exercise_problem(
     if not judged.exercised:
         return "the observed steps do not exercise the obligation's statement"
     proven = any(validated(known[digest][0]) for digest in cited)
-    # Tagged and matched in the same run: a step that only another run tags, or only another run matched, does not count.
+    # Tagged and agreeing in the same run: a step that only another run tags, or only another run agrees with, does not count.
     good = {
         item.step
         for digest in cited
         for item in known[digest][0].observations
-        if item.matched and item.step in expecting_steps(known[digest][1], ref)
+        if item.observation in agreeing(*known[digest])
+        and item.step in expecting_steps(known[digest][1], ref)
     }
     named_bad = [step for step in judged.steps if step not in good]
     if named_bad or (not judged.steps and not proven):
@@ -1321,6 +1526,8 @@ def _shrink(
     each run within the wall-clock budget left, and the removal is kept when the run shows the same mismatch. No model is
     called. Returns the shortest check kept and its run, or None."""
     body = check.body
+    # shortcut: a relation's reproduction keeps both executions whole, since no one step is cut; shorten each execution when a
+    # relation's reproduction is too long to read.
     if not isinstance(body, TraceBody):
         return None
     cut = cut_step(run, check)
@@ -1422,9 +1629,9 @@ def _finding(
         )
     elif verdict is Verdict.CONTRADICTS:
         mismatched = [d for d in cited if _mismatched(known[d][0], known[d][1], ref)]
-        # A trace mismatch is the bug; a refuted proof alone is a model result, so the trace is reproduced first.
+        # A trace or relation mismatch is the bug; a refuted proof alone is a model result, so the behavioural run is reproduced first.
         primary = next(
-            (d for d in mismatched if known[d][1].kind is CheckKind.TRACE), mismatched[0]
+            (d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS), mismatched[0]
         )
         original, check = known[primary]
         again = run_record(
@@ -1841,7 +2048,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 f"check {check.id}: {row.notes or 'revise it'}"
                 if row.verdict == "revise"
                 else f"check {check.id} tests {', '.join(check.obligations)}: the reviewer did not confirm that the "
-                f"proof states the obligation; not true: {', '.join(unconfirmed)}"
+                f"{'premise follows from the cited claim' if isinstance(check.body, RelationBody) else 'proof states the obligation'}; "
+                f"not true: {', '.join(unconfirmed)}"
             )
         else:
             sound = [

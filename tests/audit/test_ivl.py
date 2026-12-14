@@ -305,7 +305,12 @@ def worked_round(tie=True):
     return proposal(WORKED, BACKLOG_CHECK, Z3, *([TIE] if tie else []))
 
 
-CONFIRMED = {"statesObligation": True, "notWeaker": True, "assumptionsAcceptable": True}
+CONFIRMED = {
+    "statesObligation": True,
+    "notWeaker": True,
+    "assumptionsAcceptable": True,
+    "premiseFollows": True,
+}
 
 
 def qualify_all(verdict="qualified", notes="", **answers):
@@ -477,6 +482,7 @@ def trace_run(revision, check, defects, stop):
                 observation=step.expect.observation,
                 expected=step.expect.outcome,
                 observed=observed,
+                sha256=trace_harness.digest(seen["value"]) if seen["kind"] == "returns" else None,
                 matched=trace_harness.matches(expected, comparable),
             )
         )
@@ -3821,3 +3827,150 @@ def test_the_attributed_and_unattributed_cost_add_up_to_the_meter(repo, tmp_path
     assert fake.trace_runs.count("queue-trace") == 3
     assert runs == pytest.approx(len(stored(store, RunRecord)))
     assert report.unattributed.dollars > 0  # SCL's calls name no obligation
+
+
+def _execution(prefix, rejected):
+    """One execution of the queue: fill A, B and C, reject D when rejected, then dequeue. The prefix keeps the two executions'
+    step IDs apart."""
+    steps = [_construct(f"{prefix}mk")]
+    steps += [_call(f"{prefix}{x}", f"{prefix}mk", "enqueue", NONE, [], [x.upper()]) for x in "abc"]
+    if rejected:
+        steps.append(_call(f"{prefix}d", f"{prefix}mk", "enqueue", REJECTED, [], ["D"]))
+    steps.append(_call(f"{prefix}deq1", f"{prefix}mk", "dequeue", _returns("A"), [BACKLOG]))
+    return steps
+
+
+def _relation(check_id="queue-relation", **body_changes):
+    """A relation: a rejected entry leaves the queue's order as it was, so the first entry out is the same with or without it."""
+    body = {
+        "entry_point": "waiting_queue.WaitingQueue",
+        "premise": "a rejected entry leaves the queued entries in order",
+        "premise_sources": [{"path": QUEUE_PATH, "lines": [15, 16]}],
+        "left": _execution("", rejected=False),
+        "right": _execution("r", rejected=True),
+        "equal": [{"left": "deq1.o", "right": "rdeq1.o"}],
+        **body_changes,
+    }
+    return {
+        "id": check_id,
+        "kind": "relation",
+        "obligations": [BACKLOG],
+        "coverage": "a rejected entry, then the first dequeue",
+        "body": body,
+    }
+
+
+def test_a_relation_whose_pair_differs_is_a_corroborated_contradiction_with_both_executions_stored(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+    fake = FakeRunner(defects={"rdeq1": _returns("X")})
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[BACKLOG].result is ResultKind.BUG
+    (bug,) = [
+        f
+        for f in stored(store, Finding)
+        if f.state is FindingState.CORROBORATED and f.obligation == BACKLOG
+    ]
+    assert bug.verdict is Verdict.CONTRADICTS and bug.reproduction is not None
+    (check,) = [c for c in stored(store, Check) if c.kind is CheckKind.RELATION]
+    assert len(check.body.left) == 5 and len(check.body.right) == 6
+    # The run and its reproduction are two records, since each run's seconds differ.
+    relation_runs = [r for r in stored(store, RunRecord) if r.pairs]
+    assert relation_runs and all(r.outcome is RunOutcome.FAILED for r in relation_runs)
+    run = relation_runs[0]
+    assert {item.observation for item in run.observations} >= {"deq1.o", "rdeq1.o"}
+    assert [(pair.left, pair.right) for pair in run.pairs] == [("deq1.o", "rdeq1.o")]
+    # The stored run replays with the existing replay path and shows the same difference.
+    replayed, reason = ivl.replay(fake.as_runner(), audit, run, check)
+    assert reason is None and replayed is not None and replayed.outcome is RunOutcome.FAILED
+
+
+def test_a_relation_whose_pair_agrees_settles_its_obligation_like_a_trace(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert "a rejected entry, then the first dequeue" in rows(store)[BACKLOG].concrete_coverage
+    assert not gaps_of(store)
+    assert backend.tasks("findings.corroborate") == []
+
+
+def test_a_relation_whose_premise_a_reviewer_does_not_confirm_is_neither_stored_nor_run(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(WORKED, _relation(), Z3, TIE)],
+                "checks.qualify": qualify_all(premiseFollows=False),
+            }
+        )
+    )
+    fake = FakeRunner()
+
+    drive(store, backend, fake)
+
+    assert not [check for check in stored(store, Check) if check.kind is CheckKind.RELATION]
+    assert "queue-relation" not in fake.trace_runs
+    assert any("not true: premise_follows" in entry.notes for entry in stored(store, Proposal))
+
+
+def test_a_relation_that_meets_the_structural_rules_passes_them():
+    body = ivl._body(ivl.CheckOut.model_validate(_relation()))
+    assert (
+        ivl._relation_problem(body, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))}) is None
+    )
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"right": _execution("", rejected=False)}, "compares two different executions"),
+        ({"equal": [{"left": "deq1.o", "right": "nope.o"}]}, "does not name a call observation"),
+        ({"equal": [{"left": "mk.o", "right": "rdeq1.o"}]}, "does not name a call observation"),
+        ({"premise": "  "}, "premise is blank"),
+        ({"premise_sources": []}, "at least 1 item"),
+    ],
+)
+def test_a_relation_with_a_structural_fault_is_refused_before_any_run(changes, reason):
+    with pytest.raises(ValueError, match=reason):
+        ivl._body(ivl.CheckOut.model_validate(_relation(**changes)))
+
+
+def test_a_relation_premise_must_cite_a_source_of_its_obligations_claims():
+    row = ivl.CheckOut.model_validate(
+        _relation(premise_sources=[{"path": QUEUE_PATH, "lines": [1, 2]}])
+    )
+    problem = ivl._relation_problem(
+        ivl._body(row), [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))}
+    )
+    assert problem is not None and "is not a source of the obligations' claims" in problem
+
+
+def test_a_relation_whose_execution_errors_is_an_error_run_and_no_finding_rests_on_it(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
+
+    drive(store, backend, FakeRunner(errors=("queue-relation",)))
+
+    relation_runs = [run for run in stored(store, RunRecord) if run.pairs]
+    assert relation_runs and all(run.outcome is RunOutcome.ERROR for run in relation_runs)
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED  # the trace that passes it stands
+    for finding in stored(store, Finding):
+        if finding.obligation == BACKLOG and finding.state is FindingState.CORROBORATED:
+            assert not any(store.get(digest, RunRecord).pairs for digest in finding.runs)

@@ -47,17 +47,26 @@ export interface CritiqueRecord {
   assessed: 'supports' | 'contradicts' | 'open' | null;
 }
 export interface GapRecord { ref: string; label: 'inconclusive' | 'unsupported' | 'unattempted'; reason: string }
+type CheckStep = { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } };
 export interface CheckRecord {
   id: string;
-  kind: 'trace' | 'z3' | 'lean';
-  body: { steps?: { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } }[] };
+  kind: 'trace' | 'relation' | 'z3' | 'lean';
+  body: {
+    steps?: CheckStep[];
+    // A relation's two executions, its premise, and the pairs of call observations that must hold the same value.
+    left?: CheckStep[];
+    right?: CheckStep[];
+    premise?: string;
+    equal?: { left: string; right: string }[];
+  };
 }
 export type ProofStatus = 'validated' | 'refuted' | 'unknown' | 'rejected' | 'incomplete';
 export interface RunRecord {
   check: string;
   outcome: 'passed' | 'failed' | 'error' | 'stopped';
-  observations: { step: string; observation: string; observed: Outcome; matched: boolean }[];
+  observations: { step: string; observation: string; observed: Outcome; matched: boolean; sha256?: string | null }[];
   unattempted: string[];
+  pairs?: { left: string; right: string }[];
   proof: { status: ProofStatus; detail: string } | null;
 }
 
@@ -108,14 +117,42 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
   };
 }
 
-// Each step of the check, paired with what the run observed for it. A step the run never reached has no observation.
-export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
-  const observed = new Map(run.observations.map(item => [item.step, item]));
-  return (check.body.steps ?? []).map(step => {
+function observedBy(run: RunRecord) {
+  return new Map(run.observations.map(item => [item.step, item]));
+}
+
+function stepRows(steps: CheckStep[], observed: ReturnType<typeof observedBy>): ReplayStep[] {
+  return steps.map(step => {
     const seen = observed.get(step.id);
     return {
       step: step.id, observation: step.expect.observation, obligations: step.expect.obligations,
       expected: describeOutcome(step.expect.outcome), observed: seen ? describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null,
+    };
+  });
+}
+
+// Each step of the check, paired with what the run observed for it. A step the run never reached has no observation.
+export function replaySteps(check: CheckRecord, run: RunRecord): ReplayStep[] {
+  return stepRows(check.body.steps ?? [], observedBy(run));
+}
+
+// A relation's two executions, each step paired with what the run observed for it.
+export function relationSides(check: CheckRecord, run: RunRecord): [ReplayStep[], ReplayStep[]] {
+  const observed = observedBy(run);
+  return [stepRows(check.body.left ?? [], observed), stepRows(check.body.right ?? [], observed)];
+}
+
+// The pairs a relation compared, with the value each side observed, and whether the two values are the same.
+export function comparedPairs(run: RunRecord): { left: string; right: string; leftValue: string; rightValue: string; same: boolean }[] {
+  const observed = new Map(run.observations.map(item => [item.observation, item]));
+  return (run.pairs ?? []).map(pair => {
+    const left = observed.get(pair.left);
+    const right = observed.get(pair.right);
+    return {
+      left: pair.left, right: pair.right,
+      leftValue: left ? describeOutcome(left.observed) : 'Not reached',
+      rightValue: right ? describeOutcome(right.observed) : 'Not reached',
+      same: !!left && !!right && JSON.stringify([left.observed, left.sha256]) === JSON.stringify([right.observed, right.sha256]),
     };
   });
 }

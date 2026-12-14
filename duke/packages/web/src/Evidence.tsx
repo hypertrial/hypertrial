@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import type { NativeEvidence, ReportEvidence } from '@hypertrial/contracts';
 import { getEvidence, replayEvidence } from './api';
-import { proofLabels, replayDiffSteps, replaySteps, replaySummary, type ReplayStep } from './report-model';
+import { comparedPairs, proofLabels, relationSides, replayDiffSteps, replaySteps, replaySummary, type ReplayStep } from './report-model';
 import { checkerText, evidenceFields, nativeOutcomeLabel, operationLabel } from './report-workspace-model';
 import { ErrorNotice } from './ui';
 
@@ -98,6 +98,57 @@ function EvidenceRun({
         />
       )}
     </div>
+  );
+}
+
+// A relation's premise, its two executions as trace steps, and each pair it compared with the values the two sides observed.
+function RelationDetails({ check, run }: { check: Extract<ReportEvidence['check'], { kind: 'relation' }>; run: ReportEvidence['run'] }) {
+  const [left, right] = relationSides(check, run);
+  return (
+    <>
+      <h4>Relation</h4>
+      <strong>Premise</strong>
+      <p>{check.body.premise}</p>
+      <ul>
+        {check.body.premise_sources.map((source, i) => (
+          <li key={i}>
+            <code>{`${source.path}${source.lines ? `:${source.lines.join('–')}` : ''}`}</code>
+          </li>
+        ))}
+      </ul>
+      <p>
+        Entry point <code>{check.body.entry_point}</code>
+      </p>
+      <strong>Left Execution</strong>
+      <Execution steps={left} />
+      <strong>Right Execution</strong>
+      <Execution steps={right} />
+      <strong>Compared Pairs</strong>
+      <ul>
+        {comparedPairs(run).map((pair) => (
+          <li key={`${pair.left}:${pair.right}`} data-same={String(pair.same)}>
+            <code>{pair.left}</code> observed {pair.leftValue} · <code>{pair.right}</code> observed {pair.rightValue} ·{' '}
+            {pair.same ? 'Same' : <span className="rw-differs">Differs</span>}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function Execution({ steps }: { steps: ReplayStep[] }) {
+  return (
+    <ol className="rw-trace">
+      {steps.map((step) => (
+        <li key={step.step}>
+          <code>{step.step}</code>
+          <Outcomes step={step} />
+          <small>
+            {step.observation} · {step.obligations.join(', ')}
+          </small>
+        </li>
+      ))}
+    </ol>
   );
 }
 
@@ -220,6 +271,8 @@ function EvidenceDetails({
             })}
           </ol>
         </>
+      ) : check.kind === 'relation' ? (
+        <RelationDetails check={check} run={run} />
       ) : (
         <>
           <h4>{check.kind === 'lean' ? 'Lean Proof' : 'Z3 Proof'}</h4>
