@@ -1162,14 +1162,28 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
     )
 
 
-def _returned(issues: Sequence[IssueOut], open_refs: Collection[str]) -> dict[str, str]:
-    """The obligations a round sends back to be refined, with the reason. An issue that names no open obligation may mean
-    any of them, so it returns them all."""
+def _returned(
+    issues: Sequence[IssueOut], open_refs: Collection[str], counts: dict[str, int]
+) -> tuple[dict[str, str], dict[str, str], dict[str, int]]:
+    """The obligations a round sends back to be refined, with the reason; those sent back MAX_REFINEMENTS times already,
+    which are gapped instead; and the counts after this round, by obligation ID as in the FAS loop, so a rewrite does not
+    restart them. An issue that names no open obligation may mean any of them, so it returns them all and counts under "";
+    once that is spent it is ignored, because it cannot say which obligation to gap."""
     returned: dict[str, str] = {}
+    spent: dict[str, str] = {}
+    keys: set[str] = set()
     for issue in issues:
-        for ref in _open_named(issue.obligations, open_refs) or open_refs:
-            returned.setdefault(ref, issue.reason or "see the sources")
-    return returned
+        named = _open_named(issue.obligations, open_refs)
+        for ref in named or open_refs:
+            key = ref.rsplit("@", 1)[0] if named else ""
+            why = issue.reason or "see the sources"
+            if counts.get(key, 0) < scl.MAX_REFINEMENTS:
+                returned.setdefault(ref, why)
+                keys.add(key)
+            elif named:
+                spent.setdefault(ref, why)
+    returned = {ref: why for ref, why in returned.items() if ref not in spent}
+    return returned, spent, {**counts, **{key: counts.get(key, 0) + 1 for key in keys}}
 
 
 def _unconfirmed(check: Check, row: VerdictOut) -> list[str]:
@@ -1914,7 +1928,7 @@ def _finding(
     )
 
 
-def _refer_fas(ctx: Context, fas: FasVersion, note: str) -> Status:
+def _refer_fas(ctx: Context, fas: FasVersion, disputes: dict[str, int], note: str) -> Status:
     """A FAS issue returns to SCL: a new FAS version, unqualified, carries the engine's note to the FAS refinement."""
     digest = ctx.put(
         FasVersion(
@@ -1923,8 +1937,8 @@ def _refer_fas(ctx: Context, fas: FasVersion, note: str) -> Status:
             obligations=fas.obligations,
             versions=fas.versions,
             merges=fas.merges,
-            # The same CAS, so its disputes and the judge's memory carry on to the next handoff.
-            disputes=fas.disputes,
+            # The same CAS, so its disputes, with this return, and the judge's memory carry on to the next handoff.
+            disputes=disputes,
             disputed=fas.disputed,
             objections=fas.objections,
             judged=fas.judged,
@@ -2156,7 +2170,7 @@ def _settle(
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
     open obligations, the most consequential first (see _order). A round in which a check's run errored repeats that check
-    once and proposes nothing. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
+    once and proposes nothing, and so does one that finds a stored check its round stopped before running. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
     checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
     when every open obligation is blocked on a missing checker."""
     head = ctx.head()
@@ -2206,10 +2220,12 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     }
     if ready:
         ctx.use_round()
-        _settle(ctx, runner, image, pending, list(ready.items()), set(ready), blocked, {})
+        # A check that never ran gets its first run here, so it may still be repeated once if that run errors.
+        repeats = {check_digest for check_digest in ready if ledger.runs(check_digest)}
+        _settle(ctx, runner, image, pending, list(ready.items()), repeats, blocked, {})
         status = _finished(ctx, fas.obligations)
         # Journaled last: a stop before this leaves the checks due, so the round is repeated.
-        for check_digest in ready:
+        for check_digest in repeats:
             ctx.event(RERUN, check_digest)
         runnable = {ref for check in ready.values() for ref in check.obligations}
         return _held(ctx, fas, blocked, unready, runnable, status)
@@ -2368,30 +2384,37 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
     fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
-    returned = _returned(fas_issues, open_refs)
-    # A check that tests only returned obligations is not stored, so it neither runs nor counts as a try.
+    returned, spent, disputes = _returned(fas_issues, open_refs, fas.disputes)
+    for ref, why in spent.items():
+        if not Ledger(ctx).settled(open_refs[ref], ref):
+            text = f"It was returned to be refined {scl.MAX_REFINEMENTS} times and is still disputed: {why}"
+            _gap(ctx, open_refs[ref], ref, GapLabel.UNATTEMPTED, text)
+    disputed = {**returned, **spent}
+    # A check that tests only disputed obligations is not stored, so it neither runs nor counts as a try.
     stored: list[tuple[str, Check]] = []
     for check in kept:
-        if set(check.obligations) <= set(returned):
+        if set(check.obligations) <= set(disputed):
             notes_out += [
-                f"check {check.id} is dropped: {ref} is returned to be refined: {returned[ref]}"
+                f"check {check.id} is dropped: {ref} is {'returned to be refined' if ref in returned else 'still disputed'}: {disputed[ref]}"
                 for ref in check.obligations
             ]
         else:
             stored.append((ctx.put(check), check))
     _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
     _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, returned)
-    if fas_issues:
+    if returned:
         note = "; ".join(
             f"{', '.join(issue.obligations) or 'an obligation'} is not atomic or accurate: "
             f"{issue.reason or 'see the sources'}"
             for issue in fas_issues
         )
         # Stored before the other checks run, so a round that stops among them still returns the FAS when it resumes.
-        status = _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
-        _settle(ctx, runner, image, pending, stored, set(), blocked, returned)
+        status = _refer_fas(
+            ctx, fas, disputes, f"Verification found an obligation to refine. {note}"
+        )
+        _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
         return status
-    _settle(ctx, runner, image, pending, stored, set(), blocked, returned)
+    _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
 
     runnable = {ref for _, check in stored for ref in check.obligations}
     return _held(

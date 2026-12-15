@@ -214,13 +214,14 @@ class Ledger:
         return False
 
     def due_reruns(self, obligation: str) -> list[tuple[str, Check]]:
-        """The fresh checks that test the obligation, have an errored run, and have no completed rerun. The loop runs each
-        of them again before it proposes new checks. The rerun's record can differ from the errored run, so the test is
+        """The fresh checks that test the obligation and either never ran, because their round stopped first, or have an
+        errored run and no completed rerun. The loop runs each of them before it proposes new checks. The rerun's record can differ from the errored run, so the test is
         the errored run and the missing event, not a run count: a rerun that a stop interrupted is due again."""
         due = []
         for check_digest, check in self.checks(obligation):
-            errored = any(run.outcome is RunOutcome.ERROR for _, run in self.runs(check_digest))
-            if errored and check_digest not in self._stale and check_digest not in self._reruns:
+            runs = self.runs(check_digest)
+            owed = not runs or any(run.outcome is RunOutcome.ERROR for _, run in runs)
+            if owed and check_digest not in self._stale and check_digest not in self._reruns:
                 due.append((check_digest, check))
         return due
 

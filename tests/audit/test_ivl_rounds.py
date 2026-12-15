@@ -42,6 +42,7 @@ from hypertrial.audit.records import (
     GapLabel,
     Proposal,
     ResultKind,
+    RunRecord,
 )
 from hypertrial.canonical import decode_json
 
@@ -328,8 +329,8 @@ def test_a_crash_between_the_gap_and_the_proposal_gaps_once_and_the_resumed_roun
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert len(gapped(store, REJECTS)) == 1
-    resumed = material(backend.tasks("checks.propose")[1].prompt)["artifact"]["obligations"]
-    assert REJECTS not in {item["ref"] for item in resumed}
+    # The resumed round runs the checks already qualified, so nothing is proposed again.
+    assert len(backend.tasks("checks.propose")) == 1
 
 
 def test_a_refined_obligation_with_a_new_digest_is_not_settled_by_the_old_gap(repo, tmp_path):
@@ -610,7 +611,9 @@ def test_a_check_that_also_tests_a_returned_obligation_runs_but_does_not_judge_i
     assert rows(store)[REJECTS].result is ResultKind.BUG
     assert not [item for item in stored(store, Finding) if item.obligation == BACKLOG]
     (gap,) = gapped(store, BACKLOG)
-    assert "returned to be refined: the obligation covers two claims" in gap.reason
+    assert (
+        "returned to be refined 2 times and is still disputed: the obligation covers" in gap.reason
+    )
 
 
 def test_a_stop_among_the_other_checks_still_returns_the_obligation_when_it_resumes(
@@ -633,8 +636,8 @@ def test_a_stop_among_the_other_checks_still_returns_the_obligation_when_it_resu
     stopped = []
 
     def stop_once(*args, **kwargs):
-        if not stopped:
-            stopped.append(True)
+        stopped.append(True)
+        if len(stopped) == 2:
             raise Interrupted
         return real(*args, **kwargs)
 
@@ -650,4 +653,66 @@ def test_a_stop_among_the_other_checks_still_returns_the_obligation_when_it_resu
     refined = tasks.index("fas.refine")
     assert tasks[:refined].count("checks.propose") == 1  # returned before anything is asked again
     assert "findings.propose" not in tasks[:refined]
+    ran = {run.check for run in stored(store, RunRecord)}
+    assert all(digest in ran for item in stored(store, Proposal) for digest in item.checks)
     assert all(row.result is ResultKind.ESTABLISHED for row in rows(store).values())
+
+
+def _rewrites():
+    """A FAS refinement that gives the backlog obligation a new statement every time."""
+    count = iter(range(100))
+
+    def refine(_):
+        text = f"Entries already queued stay in order when an entry is rejected, wording {next(count)}."
+        return {
+            "obligations": [
+                {**item, "statement": text} if item["id"] == "queue.backlog-preserved" else item
+                for item in FAS["obligations"]
+            ]
+        }
+
+    return refine
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "names-none"])
+def test_an_obligation_disputed_after_every_rewrite_is_returned_at_most_twice(
+    repo, tmp_path, named
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+
+    def propose(material):
+        refs = [item["ref"] for item in material["artifact"]["obligations"]]
+        backlog = next((ref for ref in refs if "backlog" in ref), BACKLOG)
+        checks = [SHORT, Z3, TIE, json.loads(json.dumps(BACKLOG_CHECK).replace(BACKLOG, backlog))]
+        return proposal(*(check for check in checks if set(check["obligations"]) & set(refs)))
+
+    def dispute(material):
+        ref = next(
+            (o["ref"] for o in material["artifact"]["obligations"] if "backlog" in o["ref"]), None
+        )
+        groups = [[ref]] if named and ref else [] if named else [[]]
+        return qualify_with_issues(groups)(material)
+
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": propose,
+                "checks.qualify": dispute,
+                "fas.refine": _rewrites(),
+                "fas.qualify": lambda _: QUALIFIED,
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("fas.refine")) == 2
+    assert len(backend.tasks("checks.propose")) == 3
+    (row,) = [row for ref, row in rows(store).items() if "backlog" in ref]
+    if named:
+        assert row.result is ResultKind.GAP
+        assert "still disputed: the obligation covers two claims" in row.limits[0]
+    else:
+        assert row.result is ResultKind.ESTABLISHED  # the issue says nothing about which is wrong
