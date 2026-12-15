@@ -754,7 +754,7 @@ test('comparison shows scope and trace input differences, limits reports to this
         total: 1,
         offset: 0,
         next: null,
-        results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)] }],
+        results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)], prior_note: isPrior ? null : 'The prior audit reported this obligation as established.' }],
         guidance: [],
         obligations: [obligation],
         findings: [],
@@ -773,6 +773,7 @@ test('comparison shows scope and trace input differences, limits reports to this
   await page.goto(`/projects/${project.id}/compare?to=${auditId}`);
   await expect(page.getByText(/Scope changed/)).toBeVisible();
   await expect(page.getByText(/Different inputs · initial state/)).toBeVisible();
+  await expect(page.getByText('Prior Result · The prior audit reported this obligation as established.')).toHaveCount(1);
   await expect(page.getByText('src/old.py')).toBeVisible();
   await expect(page.getByText('Scope: src/queue.py', { exact: true })).toBeVisible();
   await expect(page.getByRole('combobox', { name: 'From' }).locator('option')).toHaveCount(3);

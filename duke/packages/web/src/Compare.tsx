@@ -375,6 +375,7 @@ function Pair({
                 <p>Run Coverage · {result.concrete_coverage || 'Not recorded'}</p>
                 <p>Limits · {result.limits.join('; ') || 'Not recorded'}</p>
                 <p>Applies to · {result.applicability}</p>
+                {result.prior_note && <p>Prior Result · {result.prior_note}</p>}
                 <EvidenceView auditId={report.audit.id} digest={report.pages[0].digest} runs={runs} />
               </>
             ) : (
