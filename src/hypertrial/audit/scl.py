@@ -12,7 +12,7 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from .. import identity
-from .agents import Source
+from .agents import OUTSIDE_PREMISE, Source
 from .cas import (
     BEHAVIOURAL,
     AssumptionIn,
@@ -31,6 +31,7 @@ from .cas import (
     coverage_wire,
     digest_of,
     ids_of,
+    is_lock,
     line_count,
     load,
     reason,
@@ -459,10 +460,12 @@ def _pinned(ctx: Context) -> _Pinned:
 
 
 def _material(pinned: _Pinned) -> list[Source] | Hold:
-    """The text of every in-scope file that is UTF-8 text, so the Generator can cite or map each one. A file that is not
-    text is read by no agent. Too much text holds the audit: the scope must narrow."""
+    """The text of every in-scope file that is UTF-8 text, except a lock file, so the Generator can cite or map each one. A
+    file that is not text is read by no agent. Too much text holds the audit: the scope must narrow."""
     sources: list[Source] = []
     for item in pinned.in_scope:
+        if is_lock(item.path):
+            continue
         try:
             sources.append(pinned.ctx.source(item.path))
         except ValueError:
@@ -479,6 +482,20 @@ def _material(pinned: _Pinned) -> list[Source] | Hold:
 
 def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
     return [{"path": item.path, "kind": item.kind} for item in pinned.in_scope]
+
+
+LEFT_OUT_NOTE = (
+    "The contents of these in-scope lock files are not shown, so they need no claim. A claim may cite specific lines of one, "
+    "and the calls after that draft are shown those lines. A pinned version a claim relies on that the shown text cannot establish is an outside "
+    "premise. " + OUTSIDE_PREMISE
+)
+
+
+def _left_out(pinned: _Pinned) -> dict[str, dict[str, Any]]:
+    """The in-scope lock files the material leaves out, so every call that reads the material says they exist and why
+    their contents are missing. No key when there are none."""
+    paths = [item.path for item in pinned.in_scope if is_lock(item.path)]
+    return {"leftOut": {"paths": paths, "note": LEFT_OUT_NOTE}} if paths else {}
 
 
 def _coverage(
@@ -509,12 +526,13 @@ def _coverage(
         if item.path not in in_scope_paths:
             coverage[item.path] = Coverage(status=CoverageStatus.OUT_OF_SCOPE)
             continue
-        if item.path not in listed:
+        lock = is_lock(item.path)
+        if item.path not in listed and not lock:
             problems.append(f"coverage for {item.path} is missing; it is set unresolved")
         mapped = list(dict.fromkeys(cid for cid in listed.get(item.path, []) if cid in ids))
         if mapped:
             coverage[item.path] = Coverage(status=CoverageStatus.MAPPED, claim_ids=mapped)
-        else:
+        elif not lock:  # an unmapped lock file has no entry: it is neither covered nor a gap
             coverage[item.path] = Coverage(status=CoverageStatus.UNRESOLVED)
     return coverage, problems
 
@@ -649,10 +667,11 @@ def draft_cas(ctx: Context) -> Status | Hold:
         repairs += 1
         current = ctx.get(digest, CasVersion)
 
-    sources = _dedupe([*material, *_cited(ctx, content.claims)])
+    sources = _with_cited(ctx, pinned, material, content.claims)
     artifact: dict[str, Any] = {
         **_cas_artifact(content, version),
         "openQuestions": [item.question for item in content.held],
+        **_left_out(pinned),
     }
     if content.judged is not None:
         # The judge's memory: its own earlier objections, and the claims that differ from the CAS it last read.
@@ -693,7 +712,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
             "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
-    hits = _challenge(ctx, content, sources) if not refines else []
+    hits = _challenge(ctx, pinned, content, sources) if not refines else []
     held = list(content.held)
     open_questions = {item.question for item in held}
     pending = [
@@ -749,7 +768,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
         inferred = ctx.ask(
             "generator",
             "intent.infer",
-            artifact={"question": question, "claims": claims},
+            artifact={"question": question, "claims": claims, **_left_out(pinned)},
             schema=INFER_SCHEMA,
             sources=sources,
             parse=InferOut.model_validate,
@@ -762,6 +781,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
                 "intent": inferred.intent,
                 "assumptions": inferred.assumptions,
                 "claims": claims,
+                **_left_out(pinned),
             },
             schema=JUDGE_SCHEMA,
             sources=sources,
@@ -981,7 +1001,7 @@ def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
     return places
 
 
-def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hit]:
+def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[Source]) -> list[Hit]:
     """The Discriminator's challenges of the behavioural claims that no held weakness or overconstraint already names."""
     named = {
         cid
@@ -1001,6 +1021,7 @@ def _challenge(ctx: Context, content: Content, sources: list[Source]) -> list[Hi
         artifact={
             "claims": [claim_wire(claim, ids) for claim in claims],
             "assumptions": assumptions_wire(content),
+            **_left_out(pinned),
         },
         schema=CHALLENGE_SCHEMA,
         sources=sources,
@@ -1018,7 +1039,7 @@ def _generate(
     """The Generator's draft or refinement as content, with the problems the engine found in it."""
     if current is None:
         prior = _prior_cas(ctx)
-        artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned)}
+        artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned), **_left_out(pinned)}
         if prior is not None:
             artifact["prior"] = prior
         answer = ctx.ask(
@@ -1034,15 +1055,17 @@ def _generate(
         objections: list[Objection] = []
         judged: str | None = None
     else:
+        previous = load(ctx, current)
         answer = ctx.ask(
             "generator",
             "cas.refine",
             artifact={
                 "scopeItems": _scope_items(pinned),
-                "previous": _cas_artifact(load(ctx, current), current.version),
+                **_left_out(pinned),
+                "previous": _cas_artifact(previous, current.version),
             },
             schema=DRAFT_SCHEMA,
-            sources=material,
+            sources=_with_cited(ctx, pinned, material, previous.claims),
             notes=current.qualification.notes,
             parse=DraftOut.model_validate,
         )
@@ -1098,6 +1121,22 @@ def _cited(ctx: Context, claims: list[Claim]) -> list[Source]:
     return _dedupe(
         [ctx.source(source.path, source.lines) for claim in claims for source in claim.sources]
     )
+
+
+def _with_cited(
+    ctx: Context, pinned: _Pinned, material: list[Source], claims: list[Claim]
+) -> list[Source]:
+    """The material, then the cited text it leaves out. A cited range of a file the material sends whole is already in that
+    text, and a citation the checks refuse is not read: a refused version is refined with its notes."""
+    whole = {source.path for source in material}
+    citable = pinned.citable()
+    cited = [
+        ctx.source(source.path, source.lines)
+        for claim in claims
+        for source in claim.sources
+        if source.path not in whole and source_problem(source, citable) is None
+    ]
+    return _dedupe([*material, *cited])
 
 
 def _obligation_wire(obligation: Obligation) -> dict[str, Any]:

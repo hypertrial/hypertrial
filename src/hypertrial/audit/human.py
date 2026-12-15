@@ -218,6 +218,9 @@ def prepare_decision(
             summary = _summary(store, digest) | {
                 "revision": audit.revision,
                 "scope": audit.scope.model_dump(mode="json"),
+                "leftOut": sorted(
+                    path for path in citable(store, audit).in_scope if cas.is_lock(path)
+                ),
             }
         else:
             audit = _check_review(store, digest)

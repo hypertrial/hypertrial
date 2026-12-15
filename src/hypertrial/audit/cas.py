@@ -9,6 +9,7 @@ back into records, setting each assumption's version and digest.
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -515,19 +516,45 @@ def bind(
     return built, records, problems
 
 
+# Lock files pin dependencies, not behaviour: the material leaves them out, so a claim cites only their specific lines.
+LOCK_FILES = frozenset(
+    {
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "Cargo.lock",
+        "Gemfile.lock",
+        "go.sum",
+        "composer.lock",
+    }
+)
+
+
+def is_lock(path: str) -> bool:
+    """Whether a path is a lock file: its basename is exactly one of LOCK_FILES, in any directory."""
+    return PurePosixPath(path).name in LOCK_FILES
+
+
 def source_problem(source: Source, citable: Citable) -> str | None:
     """Why a source cannot be cited, as the rest of its sentence, or None when it can: its path is pinned and in scope, it
-    is readable text, and its lines exist."""
+    is readable text, and its lines exist. A lock file is cited by a line range short of the whole file."""
     if source.path not in citable.known:
         return f"cites {source.path}, which is not in the pinned inventory"
     if source.path not in citable.in_scope:
         return f"cites {source.path}, which is out of scope"
+    if is_lock(source.path) and not source.lines:
+        return f"cites {source.path}, a lock file, without lines: cite the lines the claim rests on"
     try:
         count = citable.lines(source.path)
     except ValueError:
         return f"cites {source.path}, which is not readable text"
     if source.lines and source.lines[1] > count:
         return f"cites lines {source.lines[0]}-{source.lines[1]} of {source.path}, which has {count} lines"
+    if is_lock(source.path) and source.lines == (1, count):
+        return f"cites all of {source.path}, a lock file: cite only the lines the claim rests on"
     return None
 
 
@@ -616,7 +643,8 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
                 )
                 for claim in claims
             ]
-            coverage = {path: _without(cover, edit.id) for path, cover in coverage.items()}
+            kept = {path: _without(path, cover, edit.id) for path, cover in coverage.items()}
+            coverage = {path: cover for path, cover in kept.items() if cover is not None}
             held = [
                 item.model_copy(
                     update={
@@ -695,10 +723,11 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
     )
 
 
-def _without(cover: Coverage, claim_id: str) -> Coverage:
+def _without(path: str, cover: Coverage, claim_id: str) -> Coverage | None:
+    """The coverage of a path after a claim is removed. A lock file no claim maps has no entry, so it is not a gap."""
     if claim_id not in cover.claim_ids:
         return cover
     remaining = [cid for cid in cover.claim_ids if cid != claim_id]
     if cover.status is CoverageStatus.MAPPED and not remaining:
-        return Coverage(status=CoverageStatus.UNRESOLVED)
+        return None if is_lock(path) else Coverage(status=CoverageStatus.UNRESOLVED)
     return cover.model_copy(update={"claim_ids": remaining})

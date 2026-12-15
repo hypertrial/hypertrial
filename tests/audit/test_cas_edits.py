@@ -6,6 +6,7 @@ from builders import claim
 from helpers import CLAIM_EXAMPLES
 
 from hypertrial.audit.cas import EDITS, Citable, Content, apply_edits
+from hypertrial.audit.records import Coverage, CoverageStatus
 
 CITABLE = Citable(
     known=frozenset({"src/queue.py", "README.md"}),
@@ -135,3 +136,22 @@ def test_coverage_cannot_map_a_claim_id_that_does_not_exist():
             ),
             CITABLE,
         )
+
+
+def test_removing_the_only_claim_that_maps_a_lock_file_drops_its_entry_and_another_path_becomes_unresolved():
+    paths = frozenset({"src/queue.py", "uv.lock", "docs/notes.md"})
+    citable = Citable(known=paths, in_scope=paths, lines=lambda path: 20)
+    start = Content(
+        claims=[claim(id="c1"), claim(id="c2")],
+        coverage={
+            "uv.lock": Coverage(status=CoverageStatus.MAPPED, claim_ids=["c2"]),
+            "docs/notes.md": Coverage(status=CoverageStatus.MAPPED, claim_ids=["c2"]),
+        },
+        held=[],
+        merges={},
+    )
+
+    out = apply_edits(start, edits([{"op": "remove_claim", "id": "c2"}]), citable)
+
+    assert "uv.lock" not in out.coverage
+    assert out.coverage["docs/notes.md"] == Coverage(status=CoverageStatus.UNRESOLVED)
