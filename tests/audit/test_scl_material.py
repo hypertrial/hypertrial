@@ -100,6 +100,52 @@ def test_a_claim_may_cite_lock_lines_and_only_those_lines_are_sent(tmp_path):
     assert 'version = "1.0"' not in qualify.prompt
 
 
+def test_the_refinement_is_shown_the_lock_lines_a_claim_cites_but_never_a_refused_citation(
+    tmp_path,
+):
+    root, revision = make_repo(tmp_path, {"src/queue.py": QUEUE, "uv.lock": LOCK})
+    store = new_audit(tmp_path, root, revision)
+
+    def cites(*lines):
+        pinned = {
+            "id": "c2",
+            "text": "The lock pins the marker package.",
+            "kind": "observation",
+            "sources": [{"path": "uv.lock", "lines": list(lines), "basis": "observation"}],
+            "examples": CLAIM_EXAMPLES,
+        }
+        return {
+            "claims": DRAFT["claims"] + [pinned],
+            "coverage": [
+                {"path": "src/queue.py", "claimIds": ["c1"]},
+                {"path": "uv.lock", "claimIds": ["c2"]},
+            ],
+        }
+
+    defect = {"ids": ["c2"], "defect": "cite the version", "confirmed": True}
+    backend = FakeBackend(
+        {
+            "cas.draft": cites(1, 3),  # the whole file, as a range
+            "cas.refine": [cites(2, 2), cites(2, 3)],
+            "cas.challenge": NO_HITS,
+            "cas.qualify": [
+                {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    repair, refine = (call.prompt for call in backend.calls if call.task == "cas.refine")
+    assert "cites all of uv.lock, a lock file" in repair
+    assert [s["path"] for s in material(repair)["sources"]] == ["src/queue.py"]
+    assert [s for s in material(refine)["sources"] if s["path"] == "uv.lock"] == [
+        {"path": "uv.lock", "text": '2: name = "pinned-marker"', "lines": [2, 2]}
+    ]
+
+
 def test_a_lock_file_cited_without_lines_is_refused_and_the_generator_is_told(tmp_path):
     root, revision = make_repo(tmp_path, {"src/queue.py": QUEUE, "uv.lock": LOCK})
     store = new_audit(tmp_path, root, revision)

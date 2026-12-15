@@ -667,10 +667,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
         repairs += 1
         current = ctx.get(digest, CasVersion)
 
-    # A cited range of a file the material sends whole is already in that text, so it is not sent again.
-    whole = {source.path for source in material}
-    cited = [source for source in _cited(ctx, content.claims) if source.path not in whole]
-    sources = _dedupe([*material, *cited])
+    sources = _with_cited(ctx, pinned, material, content.claims)
     artifact: dict[str, Any] = {
         **_cas_artifact(content, version),
         "openQuestions": [item.question for item in content.held],
@@ -1058,16 +1055,17 @@ def _generate(
         objections: list[Objection] = []
         judged: str | None = None
     else:
+        previous = load(ctx, current)
         answer = ctx.ask(
             "generator",
             "cas.refine",
             artifact={
                 "scopeItems": _scope_items(pinned),
                 **_left_out(pinned),
-                "previous": _cas_artifact(load(ctx, current), current.version),
+                "previous": _cas_artifact(previous, current.version),
             },
             schema=DRAFT_SCHEMA,
-            sources=material,
+            sources=_with_cited(ctx, pinned, material, previous.claims),
             notes=current.qualification.notes,
             parse=DraftOut.model_validate,
         )
@@ -1123,6 +1121,22 @@ def _cited(ctx: Context, claims: list[Claim]) -> list[Source]:
     return _dedupe(
         [ctx.source(source.path, source.lines) for claim in claims for source in claim.sources]
     )
+
+
+def _with_cited(
+    ctx: Context, pinned: _Pinned, material: list[Source], claims: list[Claim]
+) -> list[Source]:
+    """The material, then the cited text it leaves out. A cited range of a file the material sends whole is already in that
+    text, and a citation the checks refuse is not read: a refused version is refined with its notes."""
+    whole = {source.path for source in material}
+    citable = pinned.citable()
+    cited = [
+        ctx.source(source.path, source.lines)
+        for claim in claims
+        for source in claim.sources
+        if source.path not in whole and source_problem(source, citable) is None
+    ]
+    return _dedupe([*material, *cited])
 
 
 def _obligation_wire(obligation: Obligation) -> dict[str, Any]:

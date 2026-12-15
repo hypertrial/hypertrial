@@ -540,7 +540,7 @@ def is_lock(path: str) -> bool:
 
 def source_problem(source: Source, citable: Citable) -> str | None:
     """Why a source cannot be cited, as the rest of its sentence, or None when it can: its path is pinned and in scope, it
-    is readable text, and its lines exist. A lock file is cited by line range only."""
+    is readable text, and its lines exist. A lock file is cited by a line range short of the whole file."""
     if source.path not in citable.known:
         return f"cites {source.path}, which is not in the pinned inventory"
     if source.path not in citable.in_scope:
@@ -553,6 +553,8 @@ def source_problem(source: Source, citable: Citable) -> str | None:
         return f"cites {source.path}, which is not readable text"
     if source.lines and source.lines[1] > count:
         return f"cites lines {source.lines[0]}-{source.lines[1]} of {source.path}, which has {count} lines"
+    if is_lock(source.path) and source.lines == (1, count):
+        return f"cites all of {source.path}, a lock file: cite only the lines the claim rests on"
     return None
 
 
