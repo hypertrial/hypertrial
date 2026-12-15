@@ -377,7 +377,11 @@ class UsageBackend(FakeBackend):
 
     def send(self, *args, **kwargs):
         return replace(
-            super().send(*args, **kwargs), input_tokens=7, output_tokens=5, first_delta_seconds=0.25
+            super().send(*args, **kwargs),
+            effort="low",
+            input_tokens=7,
+            output_tokens=5,
+            first_delta_seconds=0.25,
         )
 
 
@@ -398,11 +402,12 @@ def test_an_agent_call_journals_the_usage_its_backend_reports(store):
         5,
         0.25,
     )
+    assert note["effort"] == "low"
 
 
 def test_an_agent_call_from_a_fake_backend_journals_no_usage(store):
     note = journal_one_call(store, FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=0.5))
-    assert not {"input_tokens", "output_tokens", "first_delta_seconds"} & note.keys()
+    assert not {"effort", "input_tokens", "output_tokens", "first_delta_seconds"} & note.keys()
 
 
 def test_a_journal_without_usage_keys_still_sums_spend(store):
