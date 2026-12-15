@@ -1082,6 +1082,11 @@ class ResultRow(Record):
     ] = []  # run and native-run digests that disagree with the result; shown, not routed
     # Guidance records for this row's supported bugs; shown, not applied
     guidance: list[Digest] = []
+    # what the prior audit reported for this obligation and which inputs differ; None when it did not report it
+    prior_note: Text | None = None
+    changed: list[
+        Digest
+    ] = []  # this row's obligation, checks and runs that the prior result did not rest on
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 

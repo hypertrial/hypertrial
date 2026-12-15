@@ -998,6 +998,8 @@
           "concrete_coverage": "Queue construction",
           "conflicts": [],
           "guidance": [],
+          "prior_note": null,
+          "changed": [],
           "limits": ["Empty queue"],
           "applicability": "implementation",
           "fresh": true,

@@ -7,6 +7,7 @@ review and export are not here.
 """
 
 from collections import Counter
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
@@ -86,9 +87,19 @@ def _replaced(
     return found
 
 
-def _prior_notes(ctx: "Context") -> dict[tuple[str, str], str]:
-    """A note for each obligation the prior audit's published report settled, keyed by ID and statement: the prior result
-    does not carry over to this revision, so a GAP row for the same obligation says so."""
+@dataclass(frozen=True)
+class _Prior:
+    """What the prior audit's published report said about one obligation."""
+
+    sentence: str
+    settled: bool
+    obligation: str  # digest
+    checks: frozenset[str]
+    runs: frozenset[str]
+
+
+def _prior_rows(ctx: "Context") -> dict[tuple[str, str], _Prior]:
+    """The rows of the prior audit's published report, keyed by obligation ID and statement."""
     prior = ctx.prior_store()
     if prior is None:
         return {}
@@ -100,36 +111,65 @@ def _prior_notes(ctx: "Context") -> dict[tuple[str, str], str]:
         return {}
     fas = prior.get(report.fas, FasVersion)
     obligations = {
-        ref_of(item): item for item in (prior.get(d, Obligation) for d in fas.obligations)
+        ref_of(item): (name, item)
+        for name, item in ((d, prior.get(d, Obligation)) for d in fas.obligations)
     }
-    notes: dict[tuple[str, str], str] = {}
+    found: dict[tuple[str, str], _Prior] = {}
     for row in report.results:
-        if row.result is not ResultKind.GAP:
-            item = obligations[row.obligation]
-            notes[(item.id, item.statement)] = (
+        if row.obligation not in obligations:
+            continue  # a row for an obligation an amendment replaced
+        name, item = obligations[row.obligation]
+        found[(item.id, item.statement)] = _Prior(
+            sentence=(
                 f"The prior audit {ctx.audit.prior} at revision {report.revision} reported this obligation as "
-                f"{row.result}; that result is stale for this revision."
-            )
-    return notes
+                f"{row.result}; that result does not carry over to this audit."
+            ),
+            settled=row.result is not ResultKind.GAP,
+            obligation=name,
+            checks=frozenset(prior.get(run, RunRecord).check for run in row.replay),
+            runs=frozenset(row.replay),
+        )
+    return found
 
 
-def _noted(
+def _compared(
     ctx: "Context",
-    notes: dict[tuple[str, str], str],
+    priors: dict[tuple[str, str], _Prior],
     gaps: list[str],
     digest: str,
     obligation: Obligation,
     row: ResultRow,
 ) -> ResultRow:
-    """A GAP row whose obligation the prior audit settled is not fresh, its limits name the prior result, and a gap
-    record carries the same sentence so the review shows it."""
-    note = notes.get((obligation.id, obligation.statement))
-    if note is None or row.result is not ResultKind.GAP:
+    """The row with what the prior audit reported for its obligation and the inputs that differ. The prior result never
+    makes the row fresh: a GAP row whose obligation the prior audit settled is not fresh, its limits name the prior
+    result, and a gap record carries the same sentence so the review shows it."""
+    prior = priors.get((obligation.id, obligation.statement))
+    if prior is None:
         return row
-    gaps.append(
-        ctx.put(Gap(ref=row.obligation, label=GapLabel.INCONCLUSIVE, reason=note, depends=[digest]))
+    checks = list(dict.fromkeys(ctx.get(run, RunRecord).check for run in row.replay))
+    new = [name for name in checks if name not in prior.checks]
+    dropped = len(prior.checks - set(checks))
+    differs = "differs from" if digest != prior.obligation else "is the same as"
+    note = (
+        f"{prior.sentence} The obligation record {differs} the prior one. This result rests on {len(checks)} check(s), "
+        f"{len(new)} of them new, and {dropped} of the prior result's check(s) are not used."
     )
-    return row.model_copy(update={"fresh": False, "limits": [*row.limits, note]})
+    inputs = [digest, *checks, *row.replay]
+    known = {prior.obligation, *prior.checks, *prior.runs}
+    update: dict[str, object] = {
+        "prior_note": note,
+        "changed": [name for name in inputs if name not in known],
+    }
+    if prior.settled and row.result is ResultKind.GAP:
+        gap = Gap(
+            ref=row.obligation,
+            label=GapLabel.INCONCLUSIVE,
+            reason=prior.sentence,
+            depends=[digest],
+        )
+        gaps.append(ctx.put(gap))
+        update |= {"fresh": False, "limits": [*row.limits, prior.sentence]}
+    return row.model_copy(update=update)
 
 
 def _guidance(ledger: Ledger, ref: str, bugs: list[tuple[str, Finding]]) -> list[str]:
@@ -271,7 +311,8 @@ def build_draft(ctx: "Context") -> Report:
     current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
     claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
     gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
-    notes = _prior_notes(ctx)
+    priors = _prior_rows(ctx)
+    prior_sentences = {item.sentence for item in priors.values()}
     replaced = _replaced(ctx, current, stale)
     costs, unattributed = _costs(ctx, {*current, *replaced})
     for digest in fas.obligations:
@@ -284,7 +325,7 @@ def build_draft(ctx: "Context") -> Report:
         )
         # A prior-result note this builder wrote earlier is not a reason of its own, so a rebuilt draft is the same.
         obligation_gaps = [
-            name for name, gap in ledger.gaps(digest, ref) if gap.reason not in notes.values()
+            name for name, gap in ledger.gaps(digest, ref) if gap.reason not in prior_sentences
         ]
         every = [
             (name, finding)
@@ -321,9 +362,9 @@ def build_draft(ctx: "Context") -> Report:
                 f"{ref} needs a validated proof, and its runs show none"
             ]
             rows.append(
-                _noted(
+                _compared(
                     ctx,
-                    notes,
+                    priors,
                     gaps,
                     digest,
                     obligation,
@@ -392,9 +433,9 @@ def build_draft(ctx: "Context") -> Report:
             )
             gaps.append(ctx.put(conflict_gap))
         rows.append(
-            _noted(
+            _compared(
                 ctx,
-                notes,
+                priors,
                 gaps,
                 digest,
                 obligation,
@@ -423,17 +464,24 @@ def build_draft(ctx: "Context") -> Report:
             ctx.put(Gap(ref=ref, label=GapLabel.INCONCLUSIVE, reason=REPLACED, depends=[digest]))
         )
         rows.append(
-            ResultRow(
-                obligation=ref,
-                cornerstone=obligation.cornerstone,
-                result=ResultKind.GAP,
-                evidence=obligation.evidence,
-                formal_coverage="none",
-                concrete_coverage="none",
-                limits=[REPLACED],
-                applicability="none",
-                fresh=False,
-                cost=costs[ref],
+            _compared(
+                ctx,
+                priors,
+                gaps,
+                digest,
+                obligation,
+                ResultRow(
+                    obligation=ref,
+                    cornerstone=obligation.cornerstone,
+                    result=ResultKind.GAP,
+                    evidence=obligation.evidence,
+                    formal_coverage="none",
+                    concrete_coverage="none",
+                    limits=[REPLACED],
+                    applicability="none",
+                    fresh=False,
+                    cost=costs[ref],
+                ),
             )
         )
     findings = list(dict.fromkeys(findings))

@@ -38,6 +38,8 @@ from test_ivl import (
     _sequence,
     drive,
     gaps_of,
+    git,
+    make_audit,
     make_repo,
     material,
     move_audit,
@@ -72,6 +74,7 @@ from hypertrial.audit.records import (
     TraceBody,
     Verdict,
 )
+from hypertrial.audit.store import Store
 from hypertrial.bridge import Bridge
 
 # The rounds a check that never qualifies gets before its obligation gaps (ledger UNQUALIFIED_LIMIT).
@@ -710,3 +713,49 @@ def test_v11_020_a_result_with_conflicting_evidence_has_a_gap_that_names_the_evi
     )
     assert {gap["ref"] for gap in view["gaps"] if gap["reason"] == CONFLICT} == set(refs)
     assert view["missing"] == []
+
+
+# V11-027: audit comparison.
+
+
+def test_v11_027_a_re_audit_explains_what_changed_and_never_keeps_a_prior_result_fresh(
+    repo, tmp_path
+):
+    """V11-027 (Audit comparison): each row of a re-audit carries the prior result and the inputs that changed. Every
+    obligation keeps its wording, yet one with no new evidence is a gap that is not fresh."""
+    root, prior_revision = repo
+    prior = new_store(tmp_path, root, prior_revision)
+    drive(prior, Answering(script()), FakeRunner())
+    state = prior.path.parent.parent
+    token, _, _ = human.prepare_decision(state, prior, "review.complete", prior.head().report)
+    human.commit_decision(state, token, "review-1")
+    git(root, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Second revision")
+    audit = make_audit(
+        id="aud-2",
+        repo=str(root),
+        revision=git(root, "rev-parse", "HEAD"),
+        scope={"paths": []},
+        budget=BUDGET,
+        prior="aud-1",
+    )
+    store = Store.create(state, audit)
+    before = rows(prior)
+
+    drive(
+        store,
+        Answering(script(**{"checks.propose": [worked_round(), proposal(BACKLOG_CHECK)]})),
+        FakeRunner(defects={"d": DROPPED}, stops={"queue-trace": "e", "queue-backlog": "dr1"}),
+        request_id="approve-2",
+    )
+
+    after = rows(store)
+    assert after.keys() == before.keys()
+    for ref, row in after.items():
+        assert f"aud-1 at revision {prior_revision} reported this obligation as" in row.prior_note
+        assert f"as {before[ref].result};" in row.prior_note
+        assert set(row.replay) <= set(row.changed)  # this revision's runs are its own
+        assert all(store.has(name) for name in row.changed)
+    assert before[BACKLOG].result is ResultKind.ESTABLISHED
+    assert after[BACKLOG].result is ResultKind.GAP and not after[BACKLOG].fresh
+    assert after[REJECTS].result is ResultKind.BUG and after[REJECTS].fresh
+    assert all(row.prior_note is None and row.changed == [] for row in before.values())
