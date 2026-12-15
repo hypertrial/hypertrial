@@ -47,7 +47,7 @@ REQUIREMENTS = (
     "Requirements come from the documents and tests, not from the code. A claim that cites a document or test for a "
     "requirement states it as that source does, and covers every case the documents and tests do not exclude: 'save "
     "writes the record' covers a record with no name. A case is "
-    "excluded only when a document or test gives a different result for it or says it is outside what is supported. The claim is never narrowed, by a condition or an "
+    "excluded only when a document or test gives a different result for it or says it is outside what is supported; a test that contradicts the result a document states for that very case excludes nothing, and is a disagreement too. The claim is never narrowed, by a condition or an "
     "exception, because the code treats a case differently. Code that treats such a case differently is a difference "
     "between the code and the documents, not an open question of intent, even when no document names the case. "
 )
@@ -156,7 +156,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "what behaviour the audit accepts or forbids (material), and a concrete example when one helps. List a "
         "disagreement only when two places in the documentation, tests, code or earlier decisions contradict each other "
         "about the behaviour: as its statement, the sources that each state one side (at least two, each with its path "
-        "and line range), the claim IDs it affects and its consequence. Code that differs from a requirement is always such a "
+        "and line range), the claim IDs it affects (at least one) and its consequence. Code that differs from a requirement is always such a "
         "disagreement, on the requirement's claim, and never an unclear intent. A disagreement is never a blocking defect "
         "by itself, so it never makes the verdict refine, and you do not settle it; a claim that hides it is the defect.",
     ),
