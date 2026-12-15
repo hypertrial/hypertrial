@@ -5,8 +5,10 @@ from typing import cast
 
 import pytest
 
+from hypertrial.audit import agents
 from hypertrial.audit.agents import (
     DATA_RULE,
+    EFFORT,
     PREAMBLES,
     TASKS,
     AgentStop,
@@ -30,9 +32,11 @@ class FakeCap:
         self.cost = cost
         self.spent_dollars = 0.0
         self.runs: list[tuple[str, str]] = []
+        self.efforts: list[str] = []
 
-    def run(self, system, prompt, schema, *, timeout_seconds, max_tokens):
+    def run(self, system, prompt, schema, *, timeout_seconds, max_tokens, effort):
         self.runs.append((system, prompt))
+        self.efforts.append(effort)
         self.spent_dollars += self.cost
         return self.result
 
@@ -81,14 +85,14 @@ def test_parse_answer_turns_every_bad_answer_into_an_agent_stop_with_the_task_na
 def test_a_claude_call_settles_with_its_answer_and_its_cost_even_when_it_failed():
     cap = FakeCap({"status": "succeeded", "answer": '{"ok": true}', "events": []})
     backend = ClaudeBackend(MODEL, cast(CostCap, cap))
-    settled = backend.send("generator", "draft", "system", "prompt", SCHEMA, 60)
+    settled = backend.send("generator", "cas.draft", "system", "prompt", SCHEMA, 60)
     assert (settled.status, settled.cost, settled.model) == ("succeeded", 0.25, MODEL)
     assert json.loads(settled.answer) == {"ok": True}
     assert cap.runs == [("system", "prompt")]
 
     refused = FakeCap({"status": "failed", "error": "Claude refused the request (cyber)"})
     settled = ClaudeBackend(MODEL, cast(CostCap, refused)).send(
-        "generator", "draft", "s", "p", SCHEMA, 60
+        "generator", "cas.draft", "s", "p", SCHEMA, 60
     )
     assert (settled.status, settled.error, settled.answer) == (
         "failed",
@@ -98,12 +102,27 @@ def test_a_claude_call_settles_with_its_answer_and_its_cost_even_when_it_failed(
     assert settled.cost == 0.25  # a refused call is still journaled with the dollars it cost
 
 
+def test_every_task_runs_at_high_effort_by_default():
+    assert dict(EFFORT) == dict.fromkeys(TASKS, "high")
+
+
+def test_a_task_runs_and_is_reported_at_its_own_effort(monkeypatch):
+    monkeypatch.setattr(agents, "EFFORT", {**EFFORT, "cas.qualify": "low"})
+    cap = FakeCap({"status": "failed", "error": "x", "events": []})
+    backend = ClaudeBackend(MODEL, cast(CostCap, cap))
+    settled = [
+        backend.send("generator", task, "s", "p", SCHEMA, 60)
+        for task in ("cas.draft", "cas.qualify")
+    ]
+    assert cap.efforts == [call.effort for call in settled] == ["high", "low"]
+
+
 def test_a_claude_call_reports_its_final_usage_but_not_partial_usage():
     usage = {"input_tokens": 11, "output_tokens": 22}
 
     def settle(result):
         backend = ClaudeBackend(MODEL, cast(CostCap, FakeCap(result)))
-        return backend.send("generator", "draft", "s", "p", SCHEMA, 60)
+        return backend.send("generator", "cas.draft", "s", "p", SCHEMA, 60)
 
     done = settle({"status": "succeeded", "events": [{"usage": usage, "first_delta_seconds": 0.5}]})
     assert (done.input_tokens, done.output_tokens, done.first_delta_seconds) == (11, 22, 0.5)

@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from ..agent_claude import NO_KEY
+from ..agent_claude import NO_KEY, Effort
 from ..canonical import decode_json, json_bytes
 from ..cost import CostCap
 from .records import HoldAction
@@ -345,6 +345,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
 }
 
+# The effort each task's calls run at. An effort sweep changes one task's entry here, so its arm is a distinct engine version.
+EFFORT: Mapping[str, Effort] = dict.fromkeys(TASKS, "high")
+
 
 class AgentStop(Exception):
     """A call that cannot be made or failed: the engine holds the audit with this plain reason."""
@@ -374,6 +377,7 @@ class Settled:
     answer: str = ""  # the answer's JSON text, as returned
     error: str | None = None  # plain words, for a failed call
     action: HoldAction = HoldAction.RESUME  # what fixes a failed call, when it is not a retry
+    effort: Effort | None = None  # what the call asked for; None from a backend without one
     # Measured by the backend, else None. Cached input is refused by pricing, so input_tokens is the whole prompt.
     input_tokens: int | None = None
     # Includes thinking tokens.
@@ -485,7 +489,12 @@ class ClaudeBackend:
     ) -> Settled:
         before = self._cost.spent_dollars
         result = self._cost.run(
-            system, prompt, schema, timeout_seconds=timeout_seconds, max_tokens=MAX_TOKENS
+            system,
+            prompt,
+            schema,
+            timeout_seconds=timeout_seconds,
+            max_tokens=MAX_TOKENS,
+            effort=EFFORT[task],
         )
         event = (result.get("events") or [{}])[0]
         # The final message's usage: a succeeded call's, or a billed failure's. usage_unknown drops it all: partial usage
@@ -502,6 +511,7 @@ class ClaudeBackend:
             action=HoldAction.OPEN_SETTINGS
             if result.get("error") == NO_KEY or result.get("credential_rejected")
             else HoldAction.RESUME,
+            effort=EFFORT[task],
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),
             # A billed failure that streamed keeps its timing, as it keeps its usage.

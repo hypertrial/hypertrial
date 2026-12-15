@@ -26,11 +26,7 @@ MODELS = {
     "claude-opus-5-5": "Opus 5.5",
 }  # model ID -> label; the caller always names the model it wants
 _BASE_URL = "https://api.anthropic.com"  # tests monkeypatch this
-Effort = Literal["high", "xhigh"]
-EFFORTS: tuple[Effort, ...] = (
-    "high",
-    "xhigh",
-)  # Owner 2026-12-10: audits and checks run at high, everything else at xhigh
+Effort = Literal["low", "medium", "high", "xhigh", "max"]  # what output_config.effort accepts
 _MAX_ATTEMPTS = 4  # only 429, 5xx and connection errors retry; billing and other 4xx do not
 _RETRY_AFTER_LIMIT = 60.0
 _ERROR_LIMIT = 500
@@ -190,13 +186,10 @@ class _Unmetered(ValueError):
 
 
 class ClaudeAgent:
-    def __init__(self, model: str, effort: Effort = "xhigh") -> None:
+    def __init__(self, model: str) -> None:
         if model not in MODELS:
             raise ValueError(f"unsupported Claude model: {model}")
-        if effort not in EFFORTS:
-            raise ValueError(f"unsupported Claude effort: {effort}")
         self.model = model
-        self.effort: Effort = effort
         self._lock = threading.Lock()
         self._streams: set[MessageStream] = set()
         # shortcut: the flag is never cleared, so a reused agent stays cancelled; clear it per run if agents are reused.
@@ -238,7 +231,14 @@ class ClaudeAgent:
                     sock.shutdown(socket.SHUT_RDWR)
 
     def run(
-        self, system: str, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int
+        self,
+        system: str,
+        prompt: str,
+        schema: dict,
+        *,
+        timeout_seconds: int,
+        max_tokens: int,
+        effort: Effort,
     ) -> dict:
         # max_tokens bounds the output, thinking included: 64000 ran out during thinking in a live audit.
         deadline = (
@@ -253,7 +253,7 @@ class ClaudeAgent:
             key, client = self._connection()
             try:
                 message, request_id = self._send(
-                    client, system, prompt, schema, max_tokens, deadline, state
+                    client, system, prompt, schema, max_tokens, effort, deadline, state
                 )
             except anthropic.AuthenticationError:
                 # A key rotated in Settings since it was read is picked up here, and this call retried once with it. A 401 is
@@ -266,7 +266,7 @@ class ClaudeAgent:
                     raise
                 key = fresh
                 message, request_id = self._send(
-                    client, system, prompt, schema, max_tokens, deadline, state
+                    client, system, prompt, schema, max_tokens, effort, deadline, state
                 )
             usage = message.usage.model_dump(mode="json")
             try:  # billed, but not at the pinned model or with a usage that can be priced: never price it as another model
@@ -291,7 +291,7 @@ class ClaudeAgent:
                 "type": "message.completed",
                 "message_id": session_id,
                 "model": message.model,
-                "effort": self.effort,
+                "effort": effort,
                 "stop_reason": message.stop_reason,
                 "usage": usage,
                 "request_id": request_id,
@@ -357,6 +357,7 @@ class ClaudeAgent:
         prompt: str,
         schema: dict,
         max_tokens: int,
+        effort: Effort,
         deadline: float,
         state: dict[str, Any],
     ) -> tuple[anthropic.types.Message, str | None]:
@@ -376,6 +377,7 @@ class ClaudeAgent:
                     prompt,
                     schema,
                     max_tokens,
+                    effort,
                     deadline,
                     state,
                 )
@@ -399,6 +401,7 @@ class ClaudeAgent:
         prompt: str,
         schema: dict,
         max_tokens: int,
+        effort: Effort,
         deadline: float,
         state: dict[str, Any],
     ) -> tuple[anthropic.types.Message, str | None]:
@@ -410,7 +413,7 @@ class ClaudeAgent:
             messages=[{"role": "user", "content": prompt}],
             thinking={"type": "adaptive"},
             output_config={
-                "effort": self.effort,
+                "effort": effort,
                 "format": {"type": "json_schema", "schema": _supported_schema(schema)},
             },
         ) as stream:

@@ -249,20 +249,25 @@ def fake_messages(monkeypatch):
     server.server_close()
 
 
-def run(agent=None, timeout=30, max_tokens=MAX_TOKENS):
+def run(agent=None, timeout=30, max_tokens=MAX_TOKENS, effort="high"):
     return (agent or ClaudeAgent(MODEL)).run(
-        "system", "review the source", SCHEMA, timeout_seconds=timeout, max_tokens=max_tokens
+        "system",
+        "review the source",
+        SCHEMA,
+        timeout_seconds=timeout,
+        max_tokens=max_tokens,
+        effort=effort,
     )
 
 
-def test_audits_run_at_high_effort_and_other_efforts_are_refused(fake_messages):
-    fake_messages.reply(message_stream())
-    result = run(agent=ClaudeAgent(MODEL, "high"))
-    assert result["status"] == "succeeded", result
-    assert fake_messages.requests[0]["body"]["output_config"]["effort"] == "high"
-    assert result["events"][0]["effort"] == "high"
-    with pytest.raises(ValueError, match="unsupported Claude effort"):
-        ClaudeAgent(MODEL, "low")
+def test_one_agent_sends_each_call_at_the_effort_that_call_names(fake_messages):
+    agent = ClaudeAgent(MODEL)
+    for effort in ("low", "high"):
+        fake_messages.reply(message_stream())
+        result = run(agent=agent, effort=effort)
+        assert result["status"] == "succeeded", result
+        assert fake_messages.requests[-1]["body"]["output_config"]["effort"] == effort
+        assert result["events"][0]["effort"] == effort
 
 
 def test_the_model_is_named_by_the_caller_and_others_are_refused():
@@ -312,7 +317,7 @@ def test_success_sends_pinned_request_and_returns_the_answer(fake_messages):
         "system": "system",
         "thinking": {"type": "adaptive"},
         "output_config": {
-            "effort": "xhigh",
+            "effort": "high",
             "format": {"type": "json_schema", "schema": agent_claude._supported_schema(SCHEMA)},
         },
     }
@@ -325,7 +330,7 @@ def test_success_sends_pinned_request_and_returns_the_answer(fake_messages):
     assert "anthropic-beta" not in request["headers"]
     event = result["events"][0]
     assert event["type"] == "message.completed" and event["message_id"] == "msg_1"
-    assert event["model"] == MODEL and event["effort"] == "xhigh" and event["request_id"] == "req_1"
+    assert event["model"] == MODEL and event["effort"] == "high" and event["request_id"] == "req_1"
 
 
 def test_usage_and_first_delta_time_come_back_from_run(fake_messages):
@@ -835,6 +840,7 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(
     assert engine.settled_spend(store, engine.read_meter(store)) == pytest.approx(cost)
     note = json.loads(call.note)
     assert (note["input_tokens"], note["output_tokens"]) == (3, 4)  # BASE_USAGE
+    assert note["effort"] == "high"
     if streamed:
         assert isinstance(note["first_delta_seconds"], float)
     else:

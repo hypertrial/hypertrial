@@ -245,10 +245,10 @@ def z3_status() -> dict:
 
 
 def claude_audit_backend(audit: Audit, spent: float) -> Backend:
-    """The real agents: Claude at high effort, with every call charged to the audit's dollar budget."""
+    """The real agents: Claude, with every call charged to the audit's dollar budget."""
     stopped = threading.Event()
     cost = CostCap(
-        ClaudeAgent(audit.model, effort="high"),
+        ClaudeAgent(audit.model),
         audit.budget.dollars,
         stopped.set,
         stopped.is_set,
