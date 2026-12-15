@@ -1829,6 +1829,63 @@ def test_a_held_intent_on_a_claim_reaches_the_report_as_a_gap_named_by_the_claim
     assert [store.get(digest, Gap).ref for digest in draft.gaps] == ["c1"]
 
 
+def test_code_that_differs_from_a_requirement_is_held_and_still_reported_as_a_bug(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    statement = (
+        "The rule says a full queue rejects an entry, while enqueue drops it without an error."
+    )
+    case = {
+        "kind": "forbidden",
+        "start": "a queue of capacity 3 holds A, B and C",
+        "action": "enqueue D",
+        "result": "returns None and D is not stored",
+    }
+    required = DRAFT["claims"][0]
+    draft = {
+        **DRAFT,
+        "claims": [
+            {**required, "examples": [*CLAIM_EXAMPLES, case]},
+            *DRAFT["claims"][1:],
+        ],
+    }
+    disagreement = {
+        "statement": statement,
+        "sources": [
+            {"path": QUEUE_PATH, "lines": [6, 8]},
+            {"path": QUEUE_PATH, "lines": [10, 13]},
+        ],
+        "claimIds": ["c1"],
+        "consequence": "Either the code or the rule is wrong.",
+    }
+    backend = Answering(
+        script(
+            **{
+                "cas.draft": draft,
+                "cas.qualify": {**CAS_QUALIFIED, "disagreements": [disagreement]},
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    # The case reaches the agent that writes the checks and the one that judges them.
+    expected = {"claimId": "c1", **{key: case[key] for key in ("start", "action", "result")}}
+    for task in ("checks.propose", "checks.qualify"):
+        for call in backend.tasks(task):
+            artifact = material(call.prompt)["artifact"]
+            cited = {cid for row in artifact["obligations"] for cid in row["claimIds"]}
+            assert {row["claimId"] for row in artifact["forbidden"]} == cited
+            assert ("c1" in cited) == (expected in artifact["forbidden"])
+        assert backend.tasks(task)
+    # The held disagreement settles nothing: its claim's obligation is checked, and both are in the report.
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    draft_report = store.get(store.head().report, Report)
+    gaps = [store.get(digest, Gap) for digest in draft_report.gaps]
+    assert [(gap.ref, gap.reason) for gap in gaps] == [("c1", statement)]
+
+
 def context(store):
     """A loop context over the store's current records, as the engine gives a step."""
     state = store.path.parent.parent
@@ -4718,7 +4775,7 @@ def test_a_guidance_answer_that_is_blank_invalid_or_failed_stores_nothing_and_th
 class Unaffordable(Answering):
     """A guidance call whose reservation the dollar budget cannot cover: the budget stop the call makes."""
 
-    def reservation(self, system, prompt, schema):
+    def reservation(self, task, system, prompt, schema):
         return 1000.0 if "witness" in schema["properties"] else 0.0
 
 

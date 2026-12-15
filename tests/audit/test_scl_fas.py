@@ -254,6 +254,47 @@ def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchang
     assert "deriving_fas -> verifying" in [e.note for e in store.events() if e.kind == "step"]
 
 
+def test_a_claim_left_without_an_obligation_is_shown_to_the_judge_whose_objection_names_it(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+    left_out = {
+        "obligations": [OBLIGATION_1],
+        "unattached": [{"claimId": "c2", "reason": "nothing covers it"}],
+    }
+    defect = "a call to put can test c2: add an obligation"
+    backend = FakeBackend(
+        {
+            "fas.derive": left_out,
+            "fas.refine": FAS,
+            "fas.qualify": [
+                {
+                    "verdict": "refine",
+                    "blockingDefects": [{"ids": ["c2"], "defect": defect, "confirmed": True}],
+                },
+                QUALIFIED,
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.resume_from is AuditStatus.VERIFYING
+    first, second = [
+        material(call.prompt)["artifact"] for call in backend.calls if call.task == "fas.qualify"
+    ]
+    [shown] = first["unattached"]
+    assert (shown["claimId"], shown["reason"]) == ("c2", "nothing covers it")
+    assert shown["text"] == DRAFT["claims"][1]["text"]
+    assert [row["kind"] for row in shown["examples"]] == [row["kind"] for row in CLAIM_EXAMPLES]
+    assert second["unattached"] == []
+    refine = next(call for call in backend.calls if call.task == "fas.refine")
+    assert material(refine.prompt)["notes"] == f"c2: {defect}"
+    assert set(obligations_of(store, store.head().fas)) == {"o1", "o2"}
+
+
 def test_a_cas_deficiency_amends_the_approved_cas_and_the_approval_does_not_carry_over(
     repo_with_doc, tmp_path
 ):

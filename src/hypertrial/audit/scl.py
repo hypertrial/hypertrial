@@ -1602,6 +1602,16 @@ def derive_fas(ctx: Context) -> Status | Hold:
         "obligations": [_obligation_wire(obligation) for obligation in records],
         "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
         "assumptions": _assumption_texts(content),
+        "unattached": [
+            {
+                "claimId": claim.id,
+                "text": claim.text,
+                "examples": [example.model_dump() for example in claim.examples],
+                "reason": reasons[claim.id],
+            }
+            for claim in content.claims
+            if claim.id in reasons
+        ],
         "locked": locked,
     }
     if judged is not None:
@@ -1641,6 +1651,9 @@ def derive_fas(ctx: Context) -> Status | Hold:
         return _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
 
     known_ids = {obligation.id for obligation in records}
+    named_ids = known_ids | set(
+        digests
+    )  # an objection may also name a claim left with no obligation
     locked_ids = {_id_of(ref) for ref in locked}
     confirmed = [
         item for item in qualified.blocking_defects if item.confirmed and _names_defect(item)
@@ -1686,7 +1699,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         memory, disputes=disputes, disputed=disputed_now, objections=entries, judged=snapshot
     )
     if refines:
-        lines = [_defect_line(item, known_ids) for item, _ in blocking]
+        lines = [_defect_line(item, named_ids) for item, _ in blocking]
         notes = "\n".join([*overruled, *lines])
         digest = _store_fas(
             ctx,
@@ -1705,14 +1718,14 @@ def derive_fas(ctx: Context) -> Status | Hold:
     notes = [
         *overruled,
         qualified.notes,
-        *(f"Disputed: {_defect_line(item, known_ids)}" for item, _ in disputed),
+        *(f"Disputed: {_defect_line(item, named_ids)}" for item, _ in disputed),
         *(
-            f"Not confirmed: {_defect_line(item, known_ids)}"
+            f"Not confirmed: {_defect_line(item, named_ids)}"
             for item in qualified.blocking_defects
             if not item.confirmed and item.defect.strip()
         ),
         *(
-            f"Settled obligation, not in scope: {_defect_line(item, known_ids)}"
+            f"Settled obligation, not in scope: {_defect_line(item, named_ids)}"
             for item, _ in settled_out
         ),
     ]

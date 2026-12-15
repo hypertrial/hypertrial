@@ -60,6 +60,7 @@ from .records import (
     Critique,
     CritiqueVerdict,
     Evidence,
+    ExampleKind,
     Expected,
     FasVersion,
     Finding,
@@ -619,6 +620,16 @@ def _obligation_wire(obligation: Obligation) -> dict[str, Any]:
         "evidence": obligation.evidence,
         "cornerstone": obligation.cornerstone,
     }
+
+
+def _forbidden_wire(claims: Sequence[Claim]) -> list[dict[str, Any]]:
+    """The results the claims rule out, each once: the cases a check must be able to tell from what is required."""
+    return [
+        {"claimId": claim.id, **example.model_dump(include={"start", "action", "result"})}
+        for claim in {claim.id: claim for claim in claims}.values()
+        for example in claim.examples
+        if example.kind is ExampleKind.FORBIDDEN
+    ]
 
 
 def _check_wire(check: Check) -> dict[str, Any]:
@@ -2341,15 +2352,17 @@ def _proposing(
     ctx: Context, ledger: Ledger, packages: set[str], asked: Sequence[tuple[str, Obligation]]
 ) -> Request:
     obligations = [obligation for _, obligation in asked]
+    claims = _claims(ctx, obligations)
     return Request(
         "generator",
         "checks.propose",
         artifact={
             "packages": sorted(packages),
             "obligations": [_obligation_wire(obligation) for obligation in obligations],
+            "forbidden": _forbidden_wire(claims),
         },
         schema=PROPOSE_SCHEMA,
-        sources=_material(ctx, _claims(ctx, obligations)),
+        sources=_material(ctx, claims),
         notes=_notes(ledger, asked),
         parse=ProposeOut.model_validate,
         obligations=[digest for digest, _ in asked],
@@ -2382,15 +2395,17 @@ def _qualifying(
     """The request to qualify one batch's checks, with every open obligation they test."""
     refs = {ref for check in checks for ref in check.obligations}
     tested = [(digest, obligation) for digest, obligation in pending if ref_of(obligation) in refs]
+    claims = _claims(ctx, [obligation for _, obligation in tested])
     return Request(
         "discriminator",
         "checks.qualify",
         artifact={
             "obligations": [_obligation_wire(obligation) for _, obligation in tested],
+            "forbidden": _forbidden_wire(claims),
             "checks": [_check_wire(check) for check in checks],
         },
         schema=QUALIFY_SCHEMA,
-        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in tested])),
+        sources=_material(ctx, claims),
         parse=QualifyOut.model_validate,
         obligations=[digest for digest, _ in tested],
     )

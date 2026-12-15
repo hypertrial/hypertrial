@@ -517,7 +517,9 @@ class Context:
         held = 0.0
         group: list[tuple[_Call, float]] = []
         for call in waiting[: self.backend.overlap]:
-            reserve = self.backend.reservation(call.system, call.prompt, call.request.schema)
+            reserve = self.backend.reservation(
+                call.request.task, call.system, call.prompt, call.request.schema
+            )
             if held + reserve > left:
                 if not group:
                     raise AgentStop(

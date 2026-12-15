@@ -761,7 +761,7 @@ class Overlapping(FakeBackend):
         self.lock = threading.Lock()
         self.sent = []
 
-    def reservation(self, system, prompt, schema):
+    def reservation(self, task, system, prompt, schema):
         return self.reserve
 
     def send(self, role, task, system, prompt, schema, timeout_seconds):
