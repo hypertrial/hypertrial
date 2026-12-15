@@ -145,6 +145,7 @@ function EvidenceRun({
 // A relation's premise, its two executions as trace steps, and each pair it compared with the values the two sides observed.
 function RelationDetails({ check, run, links }: { check: Extract<ReportEvidence['check'], { kind: 'relation' }>; run: ReportEvidence['run']; links?: ReportLinks }) {
   const [left, right] = relationSides(check, run);
+  const paired = new Set((run.pairs ?? []).flatMap((pair) => [pair.left, pair.right]));
   return (
     <>
       <h4>Relation</h4>
@@ -161,9 +162,9 @@ function RelationDetails({ check, run, links }: { check: Extract<ReportEvidence[
         Entry point <code>{check.body.entry_point}</code>
       </p>
       <strong>Left Execution</strong>
-      <Execution steps={left} links={links} />
+      <Execution steps={left} paired={paired} links={links} />
       <strong>Right Execution</strong>
-      <Execution steps={right} links={links} />
+      <Execution steps={right} paired={paired} links={links} />
       <strong>Compared Pairs</strong>
       <ul>
         {comparedPairs(run).map((pair) => (
@@ -177,13 +178,13 @@ function RelationDetails({ check, run, links }: { check: Extract<ReportEvidence[
   );
 }
 
-function Execution({ steps, links }: { steps: ReplayStep[]; links?: ReportLinks }) {
+function Execution({ steps, paired, links }: { steps: ReplayStep[]; paired: Set<string>; links?: ReportLinks }) {
   return (
     <ol className="rw-trace">
       {steps.map((step) => (
         <li key={step.step}>
           <code>{step.step}</code>
-          <Outcomes step={step} expected={false} />
+          <Outcomes step={step} expected={!paired.has(step.observation)} />
           <small>
             {step.observation} · <References refs={step.obligations} links={links} />
           </small>
@@ -193,8 +194,8 @@ function Execution({ steps, links }: { steps: ReplayStep[]; links?: ReportLinks 
   );
 }
 
-// Replayed is set only beside a replay; null is a step the replay did not reach. A relation's executions show no expected outcome,
-// since a relation's expectations are guesses that do not decide it.
+// Replayed is set only beside a replay; null is a step the replay did not reach. A relation's paired calls show no expected outcome,
+// since those are guesses that do not decide it; every other step sets the starting condition and must match.
 function Outcomes({ step, replayed, expected = true }: { step: ReplayStep; replayed?: string | null; expected?: boolean }) {
   return (
     <div className="rw-outcomes">

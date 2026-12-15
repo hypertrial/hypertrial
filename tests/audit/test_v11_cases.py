@@ -655,3 +655,21 @@ def test_v11_010_an_unmet_starting_condition_supports_no_contradiction(
     assert all(finding.state is FindingState.REJECTED for finding in contradicted)
     (gap,) = _gaps_for(store, ref)
     assert f"starting condition not reached: step {setup} did not match" in gap.reason
+
+
+def test_v11_010_a_relation_whose_setup_was_not_attempted_names_the_step(repo, tmp_path):
+    """V11-010 (Executable preconditions), the unchecked half: an execution that stops before a setup step cannot support
+    the contradiction its other execution would show."""
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    relation = _relation()
+    backend = Answering(script(**{"checks.propose": lambda _: proposal(relation)}))
+
+    drive(store, backend, FakeRunner(stops={relation["id"]: "rb"}))
+
+    (gap,) = _gaps_for(store, BACKLOG)
+    assert "starting condition not reached: step rb was not attempted" in gap.reason
+    assert not any(
+        finding.verdict is Verdict.CONTRADICTS and finding.state is FindingState.CORROBORATED
+        for finding in stored(store, Finding)
+    )

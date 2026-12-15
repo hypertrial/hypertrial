@@ -646,10 +646,10 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
     the outcome the step expected, and what it observed. tests_obligation marks the steps that expect the obligation; the
     rest are the context that shows how the trace reached them, such as the construct and the fill before a rejection.
     The list ends at the last step that expects the obligation and keeps at most CONTEXT_ROWS context rows, the nearest
-    ones, so a long trace cannot fill the prompt. A relation's expectations are guesses, so it sends no expected or matched
-    value; it sends each pair with whether the two sides hold the same value."""
+    ones, so a long trace cannot fill the prompt. A relation's paired expectations are guesses, so a paired observation sends no expected or
+    matched value; the relation sends each pair with whether the two sides hold the same value."""
     steps = set(expecting_steps(check, ref))
-    relation = isinstance(check.body, RelationBody)
+    paired = {name for pair in run.pairs for name in (pair.left, pair.right)}
     seen = {item.observation: item for item in run.observations}
     last = max((i for i, item in enumerate(run.observations) if item.step in steps), default=-1)
     shown = run.observations[: last + 1] if last >= 0 else run.observations
@@ -672,7 +672,7 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
                 **_step_wire(by_id[item.step]),
                 **(
                     {}
-                    if relation
+                    if item.observation in paired
                     else {
                         "expected": item.expected.model_dump(mode="json"),
                         "matched": item.matched,
@@ -1427,11 +1427,17 @@ def _relation_run(
         side["outcome"] is RunOutcome.ERROR or side["unattempted"] for side in sides
     ) or any(uncompared(first, second) for first, second in pairs)
     paired = {name for pair in body.equal for name in (pair.left, pair.right)}
-    unmet = [
-        f"starting condition not reached: step {item.step} did not match"
-        for item in observations
-        if not item.matched and item.observation not in paired
-    ][:1]
+    setup = {step.id for step in [*body.left, *body.right] if step.expect.observation not in paired}
+    unmet: list[str] = []
+    for side in sides:
+        # The first step of the execution that missed its starting condition: later ones may only follow from it.
+        wrong = [item.step for item in side["observations"] if not item.matched]
+        first = next((step for step in wrong if step in setup), None)
+        if first is not None:
+            unmet.append(f"starting condition not reached: step {first} did not match")
+        elif side["unattempted"] and side["unattempted"][0] in setup:
+            step = side["unattempted"][0]
+            unmet.append(f"starting condition not reached: step {step} was not attempted")
     differs = any(not same_outcome(first, second) for first, second in pairs)
     if incomplete or unmet:
         outcome = RunOutcome.ERROR
