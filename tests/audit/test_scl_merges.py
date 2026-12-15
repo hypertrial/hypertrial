@@ -108,8 +108,16 @@ def test_an_obligation_that_returns_after_removal_continues_its_versions(repo_wi
             "fas.derive": FAS,
             "fas.refine": [removed, FAS],
             "fas.qualify": [
-                {"verdict": "refine", "notes": "one"},
-                {"verdict": "refine", "notes": "two"},
+                {
+                    "verdict": "refine",
+                    "notes": "one",
+                    "blockingDefects": [{"ids": ["o1"], "defect": "one", "confirmed": True}],
+                },
+                {
+                    "verdict": "refine",
+                    "notes": "two",
+                    "blockingDefects": [{"ids": ["o1"], "defect": "two", "confirmed": True}],
+                },
                 QUALIFIED,
             ],
         }

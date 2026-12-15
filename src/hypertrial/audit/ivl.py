@@ -1793,6 +1793,11 @@ def _refer_fas(ctx: Context, fas: FasVersion, note: str) -> Status:
             obligations=fas.obligations,
             versions=fas.versions,
             merges=fas.merges,
+            # The same CAS, so its disputes and the judge's memory carry on to the next handoff.
+            disputes=fas.disputes,
+            disputed=fas.disputed,
+            objections=fas.objections,
+            judged=fas.judged,
             qualification=Qualification(notes=note),
             depends=[fas.cas, *fas.obligations],
         )

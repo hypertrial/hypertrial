@@ -506,6 +506,16 @@ class FasVersion(Record):
     qualification: Qualification = Field(default_factory=Qualification)
     # The Discriminator's last objection, kept through an engine refusal so the next refinement sees it with the refusal.
     objection: str = ""
+    disputes: dict[
+        str, int
+    ] = {}  # obligation ID to the refinements a confirmed objection sent it back for; "" for one naming none
+    disputed: list[
+        Objection
+    ] = []  # the disputed objections still on an obligation of this version; each flags its claims at handoff
+    objections: list[
+        Objection
+    ] = []  # the judge's confirmed objections on earlier passes of this CAS, in order
+    judged: Digest | None = None  # the FasVersion the judge last read
     depends: list[Digest]
 
     @model_validator(mode="after")

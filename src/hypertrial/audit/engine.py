@@ -279,6 +279,7 @@ class Context:
     calls: CallIndex
     recorded: bool = False
     rounded: bool = False
+    charge: Loop | None = None  # the specification round to count when the step completes
     _asked: Counter[CallKey] = field(default_factory=Counter)
     _issued: dict[int, Source] = field(
         default_factory=dict
@@ -327,15 +328,20 @@ class Context:
         self._store.record_event(kind, record_digest, note)
 
     def use_round(self) -> bool:
-        """Charge a round of the status's loop. True when it is the last round the cap allows."""
+        """Use a round of the status's loop. True when it is the last round the cap allows. A verification round counts at
+        once, since its findings and proposals carry its number. A specification round counts when its step completes, so a
+        step that stops and resumes is the same round, and the last one, or not, as it was before."""
         loop = loop_of(self.audit.status, self.meter)
         if loop is None:
             raise ValueError(f"{self.audit.status} is not a loop that counts rounds")
         cap = _round_cap(self.audit.budget, loop)
         if self.meter.rounds[loop] >= cap:
             raise AgentStop(_cap_reason(loop, cap), HoldAction.RAISE_BUDGET)
-        self.meter.rounds[loop] += 1
         self.rounded = True
+        if loop != "ivl":
+            self.charge = loop
+            return self.meter.rounds[loop] + 1 == cap
+        self.meter.rounds[loop] += 1
         self.sync()
         return self.meter.rounds[loop] == cap
 
@@ -695,6 +701,8 @@ class Engine:
                             reason = self._refusal(key, audit, result)
                         if reason is None and isinstance(result, AuditStatus):
                             stalls = 0 if ctx.recorded or ctx.rounded else stalls + 1
+                            if ctx.charge is not None:
+                                meter.rounds[ctx.charge] += 1
                             audit = self._advance(audit, meter, result)
                             if stalls >= NO_PROGRESS_LIMIT and audit.status not in REST:
                                 reason = Hold(

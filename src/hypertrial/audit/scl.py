@@ -6,7 +6,7 @@ the artifact's qualification, so the next round refines from them and no state l
 Each round's checks are made by the engine and never by an agent; a failed check becomes a note for the next refinement.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from pydantic import Field, ValidationError
@@ -219,7 +219,10 @@ DISAGREEMENT_SCHEMA = _object(
 )
 BLOCKING_DEFECT = _object(
     {
-        "ids": {**STRINGS, "description": "the claim or assumption IDs the defect concerns"},
+        "ids": {
+            **STRINGS,
+            "description": "the IDs the defect concerns: claim or assumption IDs in a CAS review, obligation IDs in a FAS review",
+        },
         "defect": {**STRING, "description": "the defect and its fix, in one sentence"},
         "confirmed": {
             "type": "boolean",
@@ -299,9 +302,9 @@ FAS_QUALIFY_SCHEMA = _object(
     {
         "verdict": _choice("qualified", "refine", "cas_deficiency"),
         "notes": STRING,
-        "obligationIds": {
-            **STRINGS,
-            "description": "for refine: the IDs of the obligations the blocking defects concern",
+        "blockingDefects": {
+            **_array(BLOCKING_DEFECT),
+            "description": "each objection, confirmed or not; empty when there is none",
         },
         "deficiencies": {
             **_array(_object({"claimIds": STRINGS, "reason": STRING})),
@@ -407,7 +410,7 @@ class DeficiencyOut(Wire):
 class FasQualifyOut(Wire):
     verdict: Literal["qualified", "refine", "cas_deficiency"]
     notes: str = ""
-    obligation_ids: list[str] = []
+    blocking_defects: list[BlockingDefect] = []
     deficiencies: list[DeficiencyOut] = []
 
 
@@ -661,17 +664,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
         for item in qualified.blocking_defects
         if item.confirmed and _names_defect(item)
     ]
-    disputes = dict(content.disputes)
-    blocking: list[tuple[BlockingDefect, list[str]]] = []
-    disputed: list[tuple[BlockingDefect, list[str]]] = []
-    for item, keys in objections:
-        if last or all(disputes.get(key, 0) >= MAX_REFINEMENTS for key in keys):
-            disputed.append((item, keys))
-        else:
-            blocking.append((item, keys))
+    blocking, disputed, disputes = _split(objections, content.disputes, last)
     refines = bool(blocking)
-    for key in {key for _, keys in blocking for key in keys}:
-        disputes[key] = disputes.get(key, 0) + 1
     overruled: list[str] = []  # records a verdict the named defects overrule
     if qualified.verdict == "refine" and not refines and not objections:
         overruled.append("The Discriminator answered refine but named no blocking defect.")
@@ -926,6 +920,27 @@ def _keys(item: BlockingDefect, known_ids: set[str]) -> list[str]:
     """The known IDs an objection names, which its disputes count under, or the one key "" when it names none."""
     named = [cid for cid in dict.fromkeys(part.strip() for part in item.ids) if cid in known_ids]
     return named or [""]
+
+
+def _split(
+    objections: list[tuple[BlockingDefect, list[str]]], disputes: dict[str, int], last: bool
+) -> tuple[
+    list[tuple[BlockingDefect, list[str]]], list[tuple[BlockingDefect, list[str]]], dict[str, int]
+]:
+    """The objections that block, the ones disputed, and the counts after the blocking ones. An objection is disputed on the
+    last round, or once every ID it names has been sent back MAX_REFINEMENTS times. Each ID a blocking one names counts a
+    refinement."""
+    blocking: list[tuple[BlockingDefect, list[str]]] = []
+    disputed: list[tuple[BlockingDefect, list[str]]] = []
+    for item, keys in objections:
+        if last or all(disputes.get(key, 0) >= MAX_REFINEMENTS for key in keys):
+            disputed.append((item, keys))
+        else:
+            blocking.append((item, keys))
+    counts = dict(disputes)
+    for key in {key for _, keys in blocking for key in keys}:
+        counts[key] = counts.get(key, 0) + 1
+    return blocking, disputed, counts
 
 
 def _disputed_claims(content: Content, keys: list[str]) -> list[str]:
@@ -1206,6 +1221,60 @@ def _obligations(
     )
 
 
+@dataclass(frozen=True)
+class _Memory:
+    """What a FAS version carries from the version before it: the refusal's objection, and on the same CAS the disputes, the
+    disputed objections, the judge's earlier objections and the FAS version the judge last read."""
+
+    objection: str = ""
+    disputes: dict[str, int] = field(default_factory=dict)
+    disputed: list[Objection] = field(default_factory=list)
+    objections: list[Objection] = field(default_factory=list)
+    judged: str | None = None
+
+
+def _memory(fas: FasVersion | None, cas: str) -> _Memory:
+    """The memory a new version carries from the version before it. A version for another CAS starts with none of it. The
+    disputed objections are carried against the records of an accepted version only, so a refusal never drops one."""
+    if fas is None:
+        return _Memory()
+    if fas.cas != cas:
+        return _Memory(objection=fas.objection)
+    return _Memory(
+        objection=fas.objection,
+        disputes=dict(fas.disputes),
+        disputed=list(fas.disputed),
+        objections=list(fas.objections),
+        judged=fas.judged,
+    )
+
+
+def _carried(
+    disputed: list[Objection], records: list[Obligation], merges: dict[Ref, list[Ref]]
+) -> list[Objection]:
+    """The disputed objections that still name an obligation of these records. One whose obligation became another, by the
+    merges map, names that one; one whose obligation is gone is dropped."""
+    live = {obligation.id for obligation in records}
+    carried: list[Objection] = []
+    for row in disputed:
+        named: list[str] = []
+        for oid in row.ids:
+            if oid in live:
+                named.append(oid)
+            else:
+                named.extend(
+                    _id_of(target)
+                    for key, targets in merges.items()
+                    if _id_of(key) == oid
+                    for target in targets
+                )
+        ids = [oid for oid in dict.fromkeys(named) if oid in live]
+        entry = Objection(ids=ids, defect=row.defect)
+        if ids and entry not in carried:
+            carried.append(entry)
+    return carried
+
+
 def _store_fas(
     ctx: Context,
     cas: str,
@@ -1215,7 +1284,7 @@ def _store_fas(
     version: int,
     versions: dict[str, int],
     qualification: Qualification,
-    objection: str = "",
+    memory: _Memory,
 ) -> str:
     digests = [ctx.put(obligation) for obligation in obligations]
     return ctx.put(
@@ -1226,7 +1295,11 @@ def _store_fas(
             merges=merges,
             versions=versions,
             qualification=qualification,
-            objection=objection,
+            objection=memory.objection,
+            disputes=memory.disputes,
+            disputed=memory.disputed,
+            objections=memory.objections,
+            judged=memory.judged,
             depends=[cas, *digests],
         )
     )
@@ -1240,25 +1313,18 @@ def _versions(fas: FasVersion | None, obligations: list[Obligation]) -> dict[str
     return versions
 
 
-def derive_fas(ctx: Context) -> Status | Hold:
-    """One round of the FAS loop: derive or refine the obligations from the approved CAS, then qualify them. A qualified
-    FAS is handed to verification; a CAS deficiency goes to an amendment of the approved CAS."""
-    head = ctx.head()
-    if head.approved_cas is None:
-        return Hold("The specification is not approved, so obligations cannot be derived")
-    fas = ctx.get(head.fas, FasVersion) if head.fas is not None else None
-    if (
-        fas is not None
-        and fas.cas == head.approved_cas
-        and fas.qualification.status is QualStatus.QUALIFIED
-    ):
-        return Status.VERIFYING
-    pinned = _pinned(ctx)
-    approved = ctx.get(head.approved_cas, CasVersion)
-    content = load(ctx, approved)
-    digests = dict(zip((claim.id for claim in content.claims), approved.claims, strict=True))
-    ctx.use_round()
-    cited = _cited(ctx, content.claims)
+def _derive(
+    ctx: Context,
+    cas: str,
+    content: Content,
+    digests: dict[str, str],
+    cited: list[Source],
+    fas: FasVersion | None,
+) -> tuple[list[Obligation], dict[Ref, list[Ref]], dict[str, str], list[str], list[Ref]]:
+    """One derivation of the obligations of the approved CAS: the Generator's answer, checked by the engine. A refinement of
+    the same CAS keeps each settled obligation unchanged, and is given the refs it locks. Returns the obligations, their
+    merges, the reasons for claims with none, the problems found, and the locked refs."""
+    same_cas = fas is not None and fas.cas == cas
     previous = [ctx.get(d, Obligation) for d in fas.obligations] if fas is not None else []
     ledger = Ledger(ctx)
     settled = (
@@ -1270,8 +1336,6 @@ def derive_fas(ctx: Context) -> Status | Hold:
         if fas is not None
         else frozenset()
     )
-    same_cas = fas is not None and fas.cas == head.approved_cas
-    # A refinement of the same CAS carries its settled obligations unchanged, so they are locked for this round.
     locked = (
         [ref_of(obligation) for obligation in previous if obligation.id in settled]
         if same_cas
@@ -1283,11 +1347,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         "previous": [_obligation_wire(obligation) for obligation in previous],
         "locked": locked,
     }
-    refining = (
-        fas is not None
-        and fas.cas == head.approved_cas
-        and fas.qualification.status is QualStatus.UNQUALIFIED
-    )
+    refining = fas is not None and same_cas and fas.qualification.status is QualStatus.UNQUALIFIED
     answer = ctx.ask(
         "generator",
         "fas.refine" if refining else "fas.derive",
@@ -1313,11 +1373,41 @@ def derive_fas(ctx: Context) -> Status | Hold:
         for digest, obligation in zip(fas.obligations, previous, strict=True):
             if obligation.id in settled and not any(record is obligation for record in records):
                 ctx.mark_stale(digest)
-    version = 1 if fas is None else fas.version + 1
-    versions = _versions(fas, records)
-    # The Discriminator's last objection rides with each refusal, so the next refinement sees both.
-    objection = fas.objection if fas is not None else ""
-    if problems:
+    return records, merges, reasons, problems, locked
+
+
+def derive_fas(ctx: Context) -> Status | Hold:
+    """One round of the FAS loop: derive or refine the obligations from the approved CAS, check them, and qualify them. A
+    version the engine's checks refuse is repaired within the same round, up to MAX_REPAIRS times. A qualified FAS is handed
+    to verification, with each disputed obligation flagged on its claims; a CAS deficiency goes to an amendment of the
+    approved CAS."""
+    head = ctx.head()
+    if head.approved_cas is None:
+        return Hold("The specification is not approved, so obligations cannot be derived")
+    fas = ctx.get(head.fas, FasVersion) if head.fas is not None else None
+    if (
+        fas is not None
+        and fas.cas == head.approved_cas
+        and fas.qualification.status is QualStatus.QUALIFIED
+    ):
+        return Status.VERIFYING
+    pinned = _pinned(ctx)
+    approved = ctx.get(head.approved_cas, CasVersion)
+    content = load(ctx, approved)
+    digests = dict(zip((claim.id for claim in content.claims), approved.claims, strict=True))
+    last = ctx.use_round()
+    cited = _cited(ctx, content.claims)
+    repairs = 0
+    while True:
+        records, merges, reasons, problems, locked = _derive(
+            ctx, head.approved_cas, content, digests, cited, fas
+        )
+        version = 1 if fas is None else fas.version + 1
+        versions = _versions(fas, records)
+        memory = _memory(fas, head.approved_cas)
+        if not problems:
+            break
+        # The Discriminator's last objection rides with each refusal, so the next refinement sees both.
         digest = _store_fas(
             ctx,
             head.approved_cas,
@@ -1325,23 +1415,50 @@ def derive_fas(ctx: Context) -> Status | Hold:
             merges,
             version=version,
             versions=versions,
-            qualification=Qualification(notes="\n".join([*problems, objection]).strip()),
-            objection=objection,
+            qualification=Qualification(notes="\n".join([*problems, memory.objection]).strip()),
+            memory=memory,
         )
         ctx.set_fas(digest)
-        return Status.DERIVING_FAS
+        if repairs == MAX_REPAIRS:
+            return Status.DERIVING_FAS
+        repairs += 1
+        fas = ctx.get(digest, FasVersion)
 
+    memory = replace(memory, disputed=_carried(memory.disputed, records, merges))
+    judged = memory.judged
+    read = set(ctx.get(judged, FasVersion).obligations) if judged is not None else set()
     cited_ids = {cid for obligation in records for cid in obligation.claim_ids}
     cited_claims = [claim for claim in content.claims if claim.id in cited_ids]
+    artifact: dict[str, Any] = {
+        "obligations": [_obligation_wire(obligation) for obligation in records],
+        "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
+        "assumptions": _assumption_texts(content),
+        "locked": locked,
+    }
+    if judged is not None:
+        # The judge's memory: its own earlier objections, and the obligations new or changed since the FAS it last read.
+        artifact["earlierObjections"] = [
+            {"ids": row.ids, "defect": row.defect} for row in memory.objections
+        ]
+        artifact["changedObligations"] = [
+            obligation.id for obligation in records if digest_of(obligation) not in read
+        ]
+    # The FAS the judge reads is stored before the ask, but it is not made the head: a run that dies after the answer
+    # re-runs this round from the same state, so its calls replay.
+    snapshot = _store_fas(
+        ctx,
+        head.approved_cas,
+        records,
+        merges,
+        version=version,
+        versions=versions,
+        qualification=Qualification(),
+        memory=memory,
+    )
     qualified = ctx.ask(
         "discriminator",
         "fas.qualify",
-        artifact={
-            "obligations": [_obligation_wire(obligation) for obligation in records],
-            "claims": [claim_wire(claim, ids_of(content.assumptions)) for claim in cited_claims],
-            "assumptions": _assumption_texts(content),
-            "locked": locked,
-        },
+        artifact=artifact,
         schema=FAS_QUALIFY_SCHEMA,
         sources=_cited(ctx, cited_claims),
         parse=FasQualifyOut.model_validate,
@@ -1353,14 +1470,56 @@ def derive_fas(ctx: Context) -> Status | Hold:
     )
     if qualified.verdict == "cas_deficiency" and deficient:
         return _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
-    # Objections that name only locked obligations are out of scope this round: the FAS qualifies, and they stay as notes.
-    blocking = {_id_of(oid) for oid in qualified.obligation_ids}
-    if qualified.verdict != "qualified" and not (
-        qualified.verdict == "refine" and blocking and blocking <= {_id_of(ref) for ref in locked}
-    ):
-        notes = qualified.notes.strip() or FAS_FALLBACK
-        if qualified.verdict == "cas_deficiency":
-            notes += " A cas_deficiency must name the approved claims it concerns, so it was treated as a refinement."
+
+    known_ids = {obligation.id for obligation in records}
+    locked_ids = {_id_of(ref) for ref in locked}
+    confirmed = [
+        item for item in qualified.blocking_defects if item.confirmed and _names_defect(item)
+    ]
+    # An objection that names only locked obligations is out of scope: it neither blocks nor counts, and stays a note.
+    objections: list[tuple[BlockingDefect, list[str]]] = []
+    settled_out: list[BlockingDefect] = []
+    for item in confirmed:
+        keys = [key for key in _keys(item, known_ids) if key not in locked_ids]
+        if keys:
+            objections.append((item, keys))
+        else:
+            settled_out.append(item)
+    synthetic: BlockingDefect | None = None
+    if qualified.verdict == "cas_deficiency":
+        # Not deficient, so it is one confirmed objection that names no ID.
+        synthetic = BlockingDefect(
+            ids=[], defect=qualified.notes.strip() or FAS_FALLBACK, confirmed=True
+        )
+        objections.append((synthetic, [""]))
+    blocking, disputed, disputes = _split(objections, memory.disputes, last)
+    refines = bool(blocking)
+    overruled: list[str] = []  # records a verdict the named defects overrule
+    if qualified.verdict == "refine" and not objections:
+        overruled.append("The Discriminator answered refine but named no blocking defect.")
+    if qualified.verdict == "qualified" and refines:
+        overruled.append("The Discriminator answered qualified but named a blocking defect.")
+    if synthetic is not None and any(item is synthetic for item, _ in blocking):
+        overruled.append(
+            "A cas_deficiency must name the approved claims it concerns, so it was treated as a refinement."
+        )
+    entries = list(memory.objections)
+    for item in confirmed:
+        entry = Objection(ids=list(item.ids), defect=item.defect)
+        if entry not in entries:
+            entries.append(entry)
+    disputed_now = list(memory.disputed)
+    for item, keys in disputed:
+        entry = Objection(ids=keys, defect=item.defect)
+        if keys != [""] and entry not in disputed_now:
+            disputed_now.append(entry)
+    shaped = replace(
+        memory, disputes=disputes, disputed=disputed_now, objections=entries, judged=snapshot
+    )
+    if refines:
+        lines = [_defect_line(item, known_ids) for item, _ in blocking]
+        own = [qualified.notes.strip()] if qualified.verdict == "refine" else []
+        notes = "\n".join(part for part in [*overruled, *lines, *own] if part) or FAS_FALLBACK
         digest = _store_fas(
             ctx,
             head.approved_cas,
@@ -1369,11 +1528,26 @@ def derive_fas(ctx: Context) -> Status | Hold:
             version=version,
             versions=versions,
             qualification=Qualification(notes=notes),
-            objection=notes,
+            memory=replace(shaped, objection=notes),
         )
         ctx.set_fas(digest)
         return Status.DERIVING_FAS
 
+    # The approver reads the disputed objections and the unconfirmed ones that have text, each on its own line.
+    notes = [
+        *overruled,
+        qualified.notes,
+        *(f"Disputed: {_defect_line(item, known_ids)}" for item, _ in disputed),
+        *(
+            f"Not confirmed: {_defect_line(item, known_ids)}"
+            for item in qualified.blocking_defects
+            if not item.confirmed and item.defect.strip()
+        ),
+        *(
+            f"Settled obligation, not in scope: {_defect_line(item, known_ids)}"
+            for item in settled_out
+        ),
+    ]
     digest = _store_fas(
         ctx,
         head.approved_cas,
@@ -1381,7 +1555,8 @@ def derive_fas(ctx: Context) -> Status | Hold:
         merges,
         version=version,
         versions=versions,
-        qualification=Qualification(status=QualStatus.QUALIFIED, notes=qualified.notes),
+        qualification=Qualification(status=QualStatus.QUALIFIED, notes="\n".join(notes).strip()),
+        memory=replace(shaped, objection=""),
     )
     gaps = [
         ctx.put(
@@ -1408,6 +1583,23 @@ def derive_fas(ctx: Context) -> Status | Hold:
         for item in content.held
         if item.resolution is None
         for cid in item.affected_claim_ids
+    ]
+    # A disputed obligation stays in force and is verified as normal. Its claims are flagged, not the obligation: a gap on
+    # the obligation would settle it, and verification would never run it.
+    by_id = {obligation.id: obligation for obligation in records}
+    gaps += [
+        ctx.put(
+            Gap(
+                ref=cid,
+                label=GapLabel.INCONCLUSIVE,
+                reason=f"Disputed obligation {_ref(by_id[oid])}: "
+                f"{row.defect.strip() or 'no description given'}",
+                depends=[digests[cid]],
+            )
+        )
+        for row in disputed_now
+        for oid in row.ids
+        for cid in by_id[oid].claim_ids
     ]
     tool = identity()
     handoff = Handoff(

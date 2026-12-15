@@ -12,7 +12,7 @@ from test_scl_intent import material, tasks
 from hypertrial.audit import engine, human
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Meter, read_meter
-from hypertrial.audit.records import AuditStatus, Budget, CasVersion
+from hypertrial.audit.records import AuditStatus, Budget, CasVersion, HeldKind
 
 BAD = {
     **DRAFT,
@@ -415,12 +415,36 @@ def test_a_run_that_dies_after_the_judge_answered_resumes_with_the_same_later_pr
         run(died_store, died)
     assert tasks(died) == ["cas.draft", "cas.qualify"]
 
-    resumed = FakeBackend(script)
+    resumed = FakeBackend({**script, "cas.qualify": QUALIFIED})  # the first answer is replayed
     audit = run(died_store, resumed)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     assert tasks(resumed) == ["cas.refine", "cas.qualify", "cas.challenge"]
     assert qualify_prompts(resumed) == qualify_prompts(whole)[1:]
+
+
+@pytest.mark.parametrize("cap", [1, 3])
+def test_a_round_that_dies_resumes_as_the_same_round(repo, tmp_path, cap):
+    """A stopped attempt is not charged: a middle round does not become the last one, and the last one still ends at approval."""
+    root, revision = repo
+    script = {
+        "cas.draft": DRAFT,
+        "cas.qualify": [qualify(objection("tighten c1", confirmed=cap == 1))],
+        "cas.challenge": NO_HITS,
+    }
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": cap})
+    for _ in range(2):
+        with pytest.raises(Crashed):
+            run(store, DyingOnce(script, "cas.challenge"))
+        assert read_meter(store).rounds["cas"] == 0
+
+    resumed = FakeBackend(script)
+    audit = run(store, resumed)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(resumed) == ["cas.challenge"]
+    assert read_meter(store).rounds["cas"] == 1
+    assert (HeldKind.DISPUTE in {item.kind for item in held(store)}) == (cap == 1)
 
 
 def test_a_person_edit_keeps_the_dispute_counts(repo, tmp_path):
@@ -437,6 +461,7 @@ def test_a_person_edit_keeps_the_dispute_counts(repo, tmp_path):
     run(store, backend)
     assert store.get(head_cas(store), CasVersion).disputes == {"c1": 2}
 
+    before = store.get(head_cas(store), CasVersion)
     digest = human.edit_cas(
         store,
         head_cas(store),
@@ -445,6 +470,8 @@ def test_a_person_edit_keeps_the_dispute_counts(repo, tmp_path):
 
     edited = store.get(digest, CasVersion)
     assert edited.disputes == {"c1": 2}
+    assert before.judged is not None
+    assert (edited.objections, edited.judged) == (before.objections, before.judged)
     assert edited.held[0].resolution == "Arrival order is the intent."
 
 

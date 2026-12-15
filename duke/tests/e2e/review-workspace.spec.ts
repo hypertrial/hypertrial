@@ -858,6 +858,19 @@ test('verification round exhaustion focuses the limiting field and never silentl
   expect(fake.requests.find((r) => r.method === 'PUT')?.body).toMatchObject({ sclRounds: 6, ivlRounds: 7 });
 });
 
+test('a dollar hold while deriving obligations does not ask for more rounds when only the claims used theirs', async ({ page }) => {
+  const { fake, mutations } = await reviewFixture(page);
+  const audit = detail({ status: 'held', holdAction: 'raise_budget', holdReason: 'Dollar budget reached' });
+  audit.meter.resumeFrom = 'deriving_fas';
+  audit.meter.rounds = { cas: audit.budget.sclRounds, fas: 0, reentry: 0, ivl: 0 };
+  fake.seed(audit);
+  await page.goto(path);
+  await page.getByRole('button', { name: 'Raise Budget' }).click();
+  await expect(page.getByText('Specification rounds exhausted')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save and Resume' }).click();
+  await expect.poll(() => mutations).toEqual([`PUT /api/v1/audits/${auditId}/budget`, `POST /api/v1/audits/${auditId}/run`]);
+});
+
 test('phone drawer exposes the project links and restores keyboard focus on Escape', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
   await reviewFixture(page);

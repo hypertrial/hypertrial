@@ -163,7 +163,11 @@ def deficient_run(store, judge, amend=AMEND):
             "fas.derive": FAS,
             "fas.refine": FAS,
             "fas.qualify": [
-                {"verdict": "refine", "notes": "tighten o1"},
+                {
+                    "verdict": "refine",
+                    "notes": "tighten o1",
+                    "blockingDefects": [{"ids": ["o1"], "defect": "tighten o1", "confirmed": True}],
+                },
                 {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
             ],
             "cas.amend": amend,
@@ -207,7 +211,17 @@ def test_a_refined_fas_qualifies_into_a_handoff_and_keeps_the_version_of_unchang
             "fas.derive": FAS,
             "fas.refine": FAS_REFINED,
             "fas.qualify": [
-                {"verdict": "refine", "notes": "o2 must say the item comes back unchanged"},
+                {
+                    "verdict": "refine",
+                    "notes": "o2 must say the item comes back unchanged",
+                    "blockingDefects": [
+                        {
+                            "ids": ["o2"],
+                            "defect": "o2 must say the item comes back unchanged",
+                            "confirmed": True,
+                        }
+                    ],
+                },
                 QUALIFIED,
             ],
         }
@@ -386,15 +400,23 @@ def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_conti
     root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 2})
     approved(store)  # the draft used one claims round; the obligations loop has its own count
-    refine = {"verdict": "refine", "notes": "tighten o2"}
+    refine = {
+        "verdict": "refine",
+        "notes": "tighten o2",
+        "blockingDefects": [{"ids": ["o2"], "defect": "tighten o2", "confirmed": True}],
+    }
+    # The second round is the last: its confirmed objection is held as a dispute, so only a refusal holds the loop.
+    misnamed = {"obligations": [{**OBLIGATION_2, "claimIds": ["c9"]}, OBLIGATION_1]}
 
-    held_backend = FakeBackend({"fas.derive": FAS, "fas.qualify": refine, "fas.refine": FAS})
+    held_backend = FakeBackend(
+        {"fas.derive": FAS, "fas.qualify": refine, "fas.refine": [misnamed, misnamed]}
+    )
     audit = run(store, held_backend)
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == "Obligations round limit reached: 2 rounds used"
-    # Two obligations rounds ran; the cap stopped the third.
-    assert tasks(held_backend) == ["fas.derive", "fas.qualify", "fas.refine", "fas.qualify"]
+    # Two obligations rounds ran; the refusal and its one repair stayed in the second.
+    assert tasks(held_backend) == ["fas.derive", "fas.qualify", "fas.refine", "fas.refine"]
     assert read_meter(store).rounds["fas"] == 2 and read_meter(store).rounds["cas"] == 1
 
     engine.set_budget(store, Budget.model_validate({**BUDGET, "scl_rounds": 3}))
@@ -498,7 +520,11 @@ def test_the_amendment_judge_is_shown_the_text_the_amendment_cites(tmp_path):
             "fas.derive": FAS,
             "fas.refine": FAS,
             "fas.qualify": [
-                {"verdict": "refine", "notes": "tighten o1"},
+                {
+                    "verdict": "refine",
+                    "notes": "tighten o1",
+                    "blockingDefects": [{"ids": ["o1"], "defect": "tighten o1", "confirmed": True}],
+                },
                 {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
             ],
             "cas.amend": amend_citing_extra,
@@ -573,8 +599,16 @@ def test_a_settled_obligation_is_kept_by_every_refinement_round_of_the_same_cas(
     backend = FakeBackend(
         {
             "fas.derive": FAS,
-            "fas.qualify": [{"verdict": "refine", "notes": "o1 must say more"}] * 3,
-            "fas.refine": [changed, changed, changed],
+            "fas.qualify": [
+                {
+                    "verdict": "refine",
+                    "notes": "o1 must say more",
+                    "blockingDefects": [
+                        {"ids": ["o1"], "defect": "o1 must say more", "confirmed": True}
+                    ],
+                }
+            ],
+            "fas.refine": changed,  # every refinement changes the settled o1, so each is refused and repaired
         }
     )
 
@@ -609,9 +643,21 @@ def test_a_blocking_objection_that_names_only_a_locked_obligation_qualifies_the_
             {
                 "verdict": "refine",
                 "notes": "o2 must say the item comes back unchanged",
-                "obligationIds": ["o2"],
+                "blockingDefects": [
+                    {
+                        "ids": ["o2"],
+                        "defect": "o2 must say the item comes back unchanged",
+                        "confirmed": True,
+                    }
+                ],
             },
-            {"verdict": "refine", "notes": "o1 must say more", "obligationIds": ["o1"]},
+            {
+                "verdict": "refine",
+                "notes": "o1 must say more",
+                "blockingDefects": [
+                    {"ids": ["o1"], "defect": "o1 must say more", "confirmed": True}
+                ],
+            },
         ],
     )
 
@@ -621,8 +667,9 @@ def test_a_blocking_objection_that_names_only_a_locked_obligation_qualifies_the_
     assert head.fas is not None
     fas = store.get(head.fas, FasVersion)
     assert fas.cas == approved_cas and fas.qualification.status is QualStatus.QUALIFIED
-    # kept on the record as a note, not a block
-    assert fas.qualification.notes == "o1 must say more"
+    # The locked o1 neither blocks nor counts: its objection stays on the record as a note.
+    assert "Settled obligation, not in scope: o1: o1 must say more" in fas.qualification.notes
+    assert fas.disputes == {"o2": 1}
     versions = {id_: item.version for id_, item in obligations_of(store, head.fas).items()}
     assert versions == {"o1": 1, "o2": 2}  # the locked o1 is unchanged
     assert "handoff" in kinds(store)
@@ -642,9 +689,21 @@ def test_a_blocking_objection_that_names_an_unlocked_obligation_still_blocks(
             {
                 "verdict": "refine",
                 "notes": "o2 must say the item comes back unchanged",
-                "obligationIds": ["o2"],
+                "blockingDefects": [
+                    {
+                        "ids": ["o2"],
+                        "defect": "o2 must say the item comes back unchanged",
+                        "confirmed": True,
+                    }
+                ],
             },
-            {"verdict": "refine", "notes": "o1 and o2 must change", "obligationIds": ["o1", "o2"]},
+            {
+                "verdict": "refine",
+                "notes": "o1 and o2 must change",
+                "blockingDefects": [
+                    {"ids": ["o1", "o2"], "defect": "o1 and o2 must change", "confirmed": True}
+                ],
+            },
             QUALIFIED,
         ],
         refine=[FAS_REFINED, FAS_REFINED],
@@ -659,6 +718,8 @@ def test_a_blocking_objection_that_names_an_unlocked_obligation_still_blocks(
         "fas.qualify",
     ]  # the mixed objection blocked, so a further round ran
     assert audit.resume_from is AuditStatus.VERIFYING
+    # Each blocking objection counts the unlocked ID it names, and the locked o1 counts for nothing.
+    assert store.get(store.head().fas, FasVersion).disputes == {"o2": 2}
 
 
 def test_the_derive_and_qualify_requests_list_the_locked_refs(repo_with_doc, tmp_path, monkeypatch):
@@ -670,7 +731,13 @@ def test_the_derive_and_qualify_requests_list_the_locked_refs(repo_with_doc, tmp
         store,
         monkeypatch,
         [
-            {"verdict": "refine", "notes": "o2 must say more", "obligationIds": ["o2"]},
+            {
+                "verdict": "refine",
+                "notes": "o2 must say more",
+                "blockingDefects": [
+                    {"ids": ["o2"], "defect": "o2 must say more", "confirmed": True}
+                ],
+            },
             QUALIFIED,
         ],
     )
@@ -706,7 +773,13 @@ def test_a_refusal_carries_the_discriminators_last_objection_into_the_next_refin
             {
                 "verdict": "refine",
                 "notes": "o2 must say the item comes back unchanged",
-                "obligationIds": ["o2"],
+                "blockingDefects": [
+                    {
+                        "ids": ["o2"],
+                        "defect": "o2 must say the item comes back unchanged",
+                        "confirmed": True,
+                    }
+                ],
             },
             QUALIFIED,
         ],
