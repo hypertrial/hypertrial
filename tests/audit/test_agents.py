@@ -116,8 +116,8 @@ def test_a_claude_call_says_when_it_ran_out_of_tokens():
     assert settle(out_of_tokens=True).out_of_tokens and not settle().out_of_tokens
 
 
-def test_every_task_runs_at_high_effort_by_default():
-    assert dict(EFFORT) == dict.fromkeys(TASKS, "high")
+def test_every_task_runs_at_medium_effort_by_default():
+    assert dict(EFFORT) == dict.fromkeys(TASKS, "medium")
 
 
 def test_a_task_runs_and_is_reported_at_its_own_effort(monkeypatch):
@@ -128,7 +128,7 @@ def test_a_task_runs_and_is_reported_at_its_own_effort(monkeypatch):
         backend.send("generator", task, "s", "p", SCHEMA, 60)
         for task in ("cas.draft", "cas.qualify")
     ]
-    assert cap.efforts == [call.effort for call in settled] == ["high", "low"]
+    assert cap.efforts == [call.effort for call in settled] == ["medium", "low"]
 
 
 def test_a_claude_call_reports_its_final_usage_but_not_partial_usage():

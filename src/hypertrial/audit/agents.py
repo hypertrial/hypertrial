@@ -401,7 +401,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
 }
 
 # The effort each task's calls run at. An effort sweep changes one task's entry here, so its arm is a distinct engine version.
-EFFORT: Mapping[str, Effort] = dict.fromkeys(TASKS, "high")
+EFFORT: Mapping[str, Effort] = dict.fromkeys(TASKS, "medium")
 
 
 class AgentStop(Exception):
