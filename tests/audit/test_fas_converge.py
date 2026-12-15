@@ -53,6 +53,8 @@ from hypertrial.audit.engine import read_meter
 from hypertrial.audit.ledger import Ledger
 from hypertrial.audit.records import (
     AuditStatus,
+    CasVersion,
+    Claim,
     Evidence,
     FasVersion,
     Finding,
@@ -226,6 +228,48 @@ def test_a_disputed_objection_follows_its_obligation_through_a_merge(repo_with_d
     ]
 
 
+def test_a_dispute_follows_a_merge_in_a_refused_version_and_another_in_its_repair(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+    refused = {
+        **MERGED,
+        "unattached": [{"claimId": "c9", "reason": "not a claim"}],
+    }  # o1 became o3, and the unknown claim refuses the version
+    repaired = {
+        "obligations": [OBLIGATION_2, {**OBLIGATION_1, "id": "o4"}],
+        "merges": [{"prior": "o3", "into": ["o4"]}],
+    }
+
+    audit = run(store, dispute_o1_then(refused, repaired))
+
+    assert audit.resume_from is AuditStatus.VERIFYING
+    assert handoff_flags(store) == [
+        ("c1", GapLabel.INCONCLUSIVE, "Disputed obligation o4@1: tighten o1")
+    ]
+
+
+def test_a_dispute_that_names_no_obligation_is_flagged_on_the_top_level_claims(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    approved(store)
+
+    run(
+        store,
+        FakeBackend({"fas.derive": FAS, "fas.qualify": judge(objection("too coarse", ids=()))}),
+    )
+
+    cas = store.get(head_fas(store).cas, CasVersion)
+    top = [c.id for c in (store.get(d, Claim) for d in cas.claims) if c.parent is None]
+    assert top and handoff_flags(store) == [
+        (cid, GapLabel.INCONCLUSIVE, "Disputed obligations: too coarse") for cid in top
+    ]
+
+
 def test_the_last_allowed_round_holds_a_first_objection_as_a_dispute_and_qualifies(
     repo_with_doc, tmp_path
 ):
@@ -278,6 +322,7 @@ def test_the_carry_follows_a_merge_and_drops_an_objection_whose_obligation_is_go
         )
     ]
     assert scl._carried(disputed, records, {}) == []
+    assert scl._carried(disputed, records, {}, refused=True) == disputed
     assert scl._carried(disputed, records, {"o1@1": ["o2@1"]}) == [
         Objection(ids=["o2"], defect="tighten o1")
     ]
@@ -372,7 +417,10 @@ def test_a_settled_obligation_is_out_of_scope_and_an_unlocked_id_in_a_mixed_obje
     assert all(artifact["locked"] == ["o1@1"] for artifact in qualify_artifacts(backend)[1:])
     # The mixed objection blocks on o2 alone, so o2 counts; the locked o1 counts for nothing.
     assert head_fas(store).disputes == {"o2": 2}
-    # The last objection names only the locked o1: it qualifies the FAS and stays on the record as a note.
+    # The last objection names only the locked o1: it qualifies the FAS, and it is flagged on the claim for the reviewer.
+    assert ("c1", GapLabel.INCONCLUSIVE, "Disputed obligation o1@1: o1 must say more") in (
+        handoff_flags(store)
+    )
     assert "Settled obligation, not in scope: o1: o1 must say more" in (
         head_fas(store).qualification.notes
     )

@@ -1234,12 +1234,9 @@ class _Memory:
 
 
 def _memory(fas: FasVersion | None, cas: str) -> _Memory:
-    """The memory a new version carries from the version before it. A version for another CAS starts with none of it. The
-    disputed objections are carried against the records of an accepted version only, so a refusal never drops one."""
-    if fas is None:
+    """The memory a new version carries from the version before it. A version for another CAS starts with none of it."""
+    if fas is None or fas.cas != cas:
         return _Memory()
-    if fas.cas != cas:
-        return _Memory(objection=fas.objection)
     return _Memory(
         objection=fas.objection,
         disputes=dict(fas.disputes),
@@ -1250,10 +1247,14 @@ def _memory(fas: FasVersion | None, cas: str) -> _Memory:
 
 
 def _carried(
-    disputed: list[Objection], records: list[Obligation], merges: dict[Ref, list[Ref]]
+    disputed: list[Objection],
+    records: list[Obligation],
+    merges: dict[Ref, list[Ref]],
+    *,
+    refused: bool = False,
 ) -> list[Objection]:
-    """The disputed objections that still name an obligation of these records. One whose obligation became another, by the
-    merges map, names that one; one whose obligation is gone is dropped."""
+    """The disputed objections, following each obligation to the ones it became by the merges map. One whose obligations are
+    all gone is dropped, except from a refused version, whose repair may bring them back. One that named none is kept."""
     live = {obligation.id for obligation in records}
     carried: list[Objection] = []
     for row in disputed:
@@ -1261,16 +1262,16 @@ def _carried(
         for oid in row.ids:
             if oid in live:
                 named.append(oid)
-            else:
-                named.extend(
-                    _id_of(target)
-                    for key, targets in merges.items()
-                    if _id_of(key) == oid
-                    for target in targets
-                )
-        ids = [oid for oid in dict.fromkeys(named) if oid in live]
-        entry = Objection(ids=ids, defect=row.defect)
-        if ids and entry not in carried:
+                continue
+            became = [
+                _id_of(target)
+                for key, targets in merges.items()
+                if _id_of(key) == oid
+                for target in targets
+            ]
+            named.extend(became or ([oid] if refused else []))
+        entry = Objection(ids=list(dict.fromkeys(named)), defect=row.defect)
+        if (named or not row.ids) and entry not in carried:
             carried.append(entry)
     return carried
 
@@ -1416,7 +1417,9 @@ def derive_fas(ctx: Context) -> Status | Hold:
             version=version,
             versions=versions,
             qualification=Qualification(notes="\n".join([*problems, memory.objection]).strip()),
-            memory=memory,
+            memory=replace(
+                memory, disputed=_carried(memory.disputed, records, merges, refused=True)
+            ),
         )
         ctx.set_fas(digest)
         if repairs == MAX_REPAIRS:
@@ -1476,15 +1479,15 @@ def derive_fas(ctx: Context) -> Status | Hold:
     confirmed = [
         item for item in qualified.blocking_defects if item.confirmed and _names_defect(item)
     ]
-    # An objection that names only locked obligations is out of scope: it neither blocks nor counts, and stays a note.
+    # An objection that names only locked obligations is out of scope: it neither blocks nor counts, and is flagged as disputed.
     objections: list[tuple[BlockingDefect, list[str]]] = []
-    settled_out: list[BlockingDefect] = []
+    settled_out: list[tuple[BlockingDefect, list[str]]] = []
     for item in confirmed:
         keys = [key for key in _keys(item, known_ids) if key not in locked_ids]
         if keys:
             objections.append((item, keys))
         else:
-            settled_out.append(item)
+            settled_out.append((item, _keys(item, known_ids)))
     synthetic: BlockingDefect | None = None
     if qualified.verdict == "cas_deficiency":
         # Not deficient, so it is one confirmed objection that names no ID.
@@ -1509,9 +1512,9 @@ def derive_fas(ctx: Context) -> Status | Hold:
         if entry not in entries:
             entries.append(entry)
     disputed_now = list(memory.disputed)
-    for item, keys in disputed:
-        entry = Objection(ids=keys, defect=item.defect)
-        if keys != [""] and entry not in disputed_now:
+    for item, keys in [*disputed, *settled_out]:
+        entry = Objection(ids=[key for key in keys if key], defect=item.defect)
+        if entry not in disputed_now:
             disputed_now.append(entry)
     shaped = replace(
         memory, disputes=disputes, disputed=disputed_now, objections=entries, judged=snapshot
@@ -1545,7 +1548,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
         ),
         *(
             f"Settled obligation, not in scope: {_defect_line(item, known_ids)}"
-            for item in settled_out
+            for item, _ in settled_out
         ),
     ]
     digest = _store_fas(
@@ -1587,19 +1590,24 @@ def derive_fas(ctx: Context) -> Status | Hold:
     # A disputed obligation stays in force and is verified as normal. Its claims are flagged, not the obligation: a gap on
     # the obligation would settle it, and verification would never run it.
     by_id = {obligation.id: obligation for obligation in records}
+    # One that names no obligation is about the set, so it is flagged on the top-level claims.
+    top = [claim.id for claim in content.claims if claim.parent is None]
+    flags = [
+        (cid, f"Disputed obligation {_ref(by_id[oid])}", row)
+        for row in disputed_now
+        for oid in row.ids
+        for cid in by_id[oid].claim_ids
+    ] + [(cid, "Disputed obligations", row) for row in disputed_now if not row.ids for cid in top]
     gaps += [
         ctx.put(
             Gap(
                 ref=cid,
                 label=GapLabel.INCONCLUSIVE,
-                reason=f"Disputed obligation {_ref(by_id[oid])}: "
-                f"{row.defect.strip() or 'no description given'}",
+                reason=f"{what}: {row.defect.strip() or 'no description given'}",
                 depends=[digests[cid]],
             )
         )
-        for row in disputed_now
-        for oid in row.ids
-        for cid in by_id[oid].claim_ids
+        for cid, what, row in flags
     ]
     tool = identity()
     handoff = Handoff(
