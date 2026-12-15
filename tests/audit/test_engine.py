@@ -960,6 +960,24 @@ def test_calls_each_worth_keeping_go_on_after_one_fails(store):
     assert audit.status is HELD and audit.hold_reason == "it broke"
 
 
+def test_a_prompt_too_large_to_send_does_not_stop_the_calls_worth_keeping(store, monkeypatch):
+    real = engine.Context._prepare
+
+    def prepare(self, index, request):
+        if request.artifact["name"] == "a":
+            raise AgentStop("too large", HoldAction.NEW_AUDIT)
+        return real(self, index, request)
+
+    monkeypatch.setattr(engine.Context, "_prepare", prepare)
+    outcomes = []
+    backend = Overlapping()
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_each(outcomes))
+
+    assert sorted(backend.sent) == ["b", "c"] and outcomes[1:] == [{"name": "b"}, {"name": "c"}]
+    assert audit.status is HELD and audit.hold_action is HoldAction.NEW_AUDIT
+
+
 def test_a_limit_stops_every_call_after_it_and_keeps_the_answers_before_it(state, repo):
     store = make_store(state, *repo, budget={**BUDGET, "dollars": 1.0})
     outcomes = []

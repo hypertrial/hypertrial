@@ -1921,7 +1921,14 @@ def _findings(
                 )
             )
         elif case.verdict is Verdict.CONTRADICTS:
-            _reproduce(ctx, runner, image, case)
+            try:
+                stop = ctx.gate()
+                if stop is not None:
+                    raise AgentStop(stop.reason, stop.action)
+                _reproduce(ctx, runner, image, case)
+            except Exception as exc:  # costs only this finding, as a failed call does
+                failures.append(exc)
+                cases.remove(case)
     reviewed = [case for case in cases if not case.critiques]
     reviews = ctx.ask_each([request for case in reviewed for request in _reviewing(case)])
     failures += [review for review in reviews if isinstance(review, Exception)]
@@ -2026,8 +2033,6 @@ def _second_critique(case: _Case, judged: CorroborateOut | ConfirmOut) -> Critiq
 
 def _store_finding(ctx: Context, runner: Runner, image: str, case: _Case) -> None:
     """Store a finding with its critiques. A corroborated contradiction is first reduced to its smallest reproduction."""
-    if case.again is not None:
-        ctx.put(case.again)
     positive = CORROBORATING if case.verdict is Verdict.CONTRADICTS else CONFIRMING
     # all() is true of no critiques, and an unreviewed finding is never corroborated.
     corroborated = bool(case.critiques) and all(
@@ -2039,6 +2044,8 @@ def _store_finding(ctx: Context, runner: Runner, image: str, case: _Case) -> Non
         reduced = _reduce(ctx, runner, image, original, check, case.ref)
         if reduced is not None:
             runs = [*runs, reduced]
+    if case.again is not None:
+        ctx.put(case.again)
     ctx.put(
         Finding(
             id=f"finding-{ctx.meter.rounds['ivl']}-"
@@ -2478,10 +2485,11 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         if ledger.unjudged_runs_of(digest, ref_of(obligation))
     }
     if ready or owed:
-        if ready:
-            ctx.use_round()
         # A check that never ran gets its first run here, so it may still be repeated once if that run errors.
         repeats = {check_digest for check_digest in ready if ledger.runs(check_digest)}
+        # Only a repeat is a new round: the rest finishes a round that was counted when it began.
+        if repeats:
+            ctx.use_round()
         _settle(ctx, runner, image, pending, list(ready.items()), repeats, blocked, {})
         status = _finished(ctx, fas.obligations)
         # Journaled last: a stop before this leaves the checks due, so the round is repeated.

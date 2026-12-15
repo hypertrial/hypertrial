@@ -389,6 +389,7 @@ def test_runs_a_stop_cut_off_are_judged_with_the_rest_when_the_round_resumes(sto
     assert fake.trace_runs == ["queue-short", "queue-backlog", "bound-trace"]
     assert not resumed.tasks("checks.propose")
     assert len(resumed.tasks("findings.propose")) == 3
+    assert engine.read_meter(store).rounds["ivl"] == 1
 
 
 def test_an_open_answer_is_not_asked_for_again_in_the_next_round(store):
@@ -427,3 +428,46 @@ def test_a_finding_with_no_review_is_never_corroborated(store, monkeypatch):
     )
 
     assert {finding.state for finding in stored(store, Finding)} == {FindingState.REJECTED}
+
+
+def test_a_stopped_round_is_finished_at_the_round_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    root, revision = make_repo(tmp_path)
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+    fake = FakeRunner(defects={"d": DROPPED})
+    held = drive(store, Overlapping(answers, fails=("findings.assess", BACKLOG)), fake)
+    assert held.hold_reason == "the connection dropped"
+
+    audit = run_engine(store, Overlapping(answers), fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+
+
+def test_a_cancel_while_findings_are_proposed_starts_no_reproduction(store):
+    flag = {"reason": None}
+
+    def finding(shown):
+        flag["reason"] = engine.CANCELLED
+        return finding_for(shown)
+
+    fake = FakeRunner(defects={"d": DROPPED})
+    answers = script(**{"checks.propose": proposing(CHECKS), "findings.propose": finding})
+
+    held = drive(store, Overlapping(answers), fake, cancelled=lambda: flag["reason"])
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == engine.CANCELLED
+    assert fake.trace_runs == ["queue-short", "queue-backlog", "bound-trace"]
+
+
+def test_a_reproduction_that_breaks_costs_only_its_own_finding(store, monkeypatch):
+    def broken(ctx, runner, image, case):
+        raise OSError("the runner went away")
+
+    monkeypatch.setattr(ivl, "_reproduce", broken)
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+
+    held = drive(store, Overlapping(answers), FakeRunner(defects={"d": DROPPED}))
+
+    assert held.status is AuditStatus.HELD and "the runner went away" in held.hold_reason
+    assert {finding.obligation for finding in stored(store, Finding)} == {BACKLOG, BOUND}

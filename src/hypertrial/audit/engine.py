@@ -439,7 +439,13 @@ class Context:
         outcomes: dict[int, Any] = {}
         waiting: list[_Call] = []
         for index, request in enumerate(requests):
-            call = self._prepare(index, request)
+            try:
+                call = self._prepare(index, request)
+            except AgentStop as exc:  # the prompt is too large
+                if on_failure == "stop":
+                    raise
+                outcomes[index] = exc
+                continue
             asked = self._asked[call.key]
             self._asked[call.key] += 1
             matches = self.calls.matches(call.key)
@@ -918,6 +924,8 @@ class Engine:
 
     def _round_reason(self, audit: Audit, meter: Meter, key: str) -> Hold | None:
         loop = loop_of(key, meter)
+        if loop == "ivl":
+            return None  # use_round refuses a new round: a stopped one may be finished at the cap
         if loop is not None and meter.rounds[loop] >= _round_cap(audit.budget, loop):
             return Hold(_cap_reason(loop, _round_cap(audit.budget, loop)), HoldAction.RAISE_BUDGET)
         return None
