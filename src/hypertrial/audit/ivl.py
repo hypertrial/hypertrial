@@ -928,13 +928,17 @@ def _listed(controls: Any, refs: list[str]) -> Any:
             continue
         if all(
             row.keys() == {"obligation", "sequence"}
-            and _resolve(str(row["obligation"]), refs) in refs
+            and isinstance(row["obligation"], str)
+            and _resolve(row["obligation"], refs) in refs
             for row in rows
         ):
             read[name] = [row["sequence"] for row in rows]
-        elif all(row.keys() == {"step", "observation", "outcome"} for row in rows):
+        elif all(
+            row.keys() == {"step", "observation", "outcome"} and isinstance(row["step"], str)
+            for row in rows
+        ):
             # A sequence observes each step once, so rows that name distinct steps can only be one sequence.
-            if len({str(row["step"]) for row in rows}) == len(rows):
+            if len({row["step"] for row in rows}) == len(rows):
                 read[name] = [rows]
     return read
 

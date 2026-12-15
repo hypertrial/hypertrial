@@ -445,6 +445,20 @@ def test_one_control_sequence_without_its_list_is_read_as_that_sequence():
     sent = json.loads(WORKED["controls"])
     assert len(sent["known_good"]) == 1 and len(sent["known_good"][0]) > 1
     assert _read({**sent, "known_good": sent["known_good"][0]}) == sent
+    one_bad = {**sent, "known_bad": sent["known_bad"][:1]}
+    assert _read({**one_bad, "known_bad": sent["known_bad"][0]}) == one_bad
+
+
+def test_a_reshaped_sequence_the_comparator_rejects_still_refuses_the_check(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    sent = json.loads(WORKED["controls"])
+    wrong = {**WORKED, "controls": json.dumps({**sent, "known_good": sent["known_bad"][0]})}
+    backend = Answering(script(**{"checks.propose": proposal(wrong, BACKLOG_CHECK, Z3, TIE)}))
+
+    drive(store, backend, FakeRunner())
+
+    assert "queue-trace" not in {check.id for check in stored(store, Check)}
 
 
 def test_near_misses_of_the_two_readable_control_shapes_are_left_to_be_refused():
@@ -452,6 +466,7 @@ def test_near_misses_of_the_two_readable_control_shapes_are_left_to_be_refused()
     [good] = sent["known_good"]
     for near in (
         _relabelled("o99@1"),  # an obligation the check does not test
+        _relabelled(["o1@1"]),  # a name that is not text
         _relabelled(WORKED["obligations"][0], why="x"),  # a key the recorded shape does not have
         {**sent, "known_good": [*good, good[0]]},  # a step twice: one sequence, or more?
         {**sent, "known_good": [good, *good]},  # a list and loose rows together
