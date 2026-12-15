@@ -437,8 +437,6 @@ class HeldIntent(Record):
 class Qualification(Record):
     status: QualStatus = QualStatus.UNQUALIFIED
     notes: str = ""  # the Discriminator's notes
-    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
-    repairs: int | None = None
 
 
 class Objection(BaseModel):
@@ -466,6 +464,8 @@ class CasVersion(Record):
         Objection
     ] = []  # the confirmed objections the judge raised on earlier passes, in order
     judged: Digest | None = None  # the CasVersion the judge last read
+    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
+    repairs: int | None = None
     qualification: Qualification = Field(default_factory=Qualification)
     depends: list[Digest]
 
@@ -518,6 +518,8 @@ class FasVersion(Record):
         Objection
     ] = []  # the judge's confirmed objections on earlier passes of this CAS, in order
     judged: Digest | None = None  # the FasVersion the judge last read
+    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
+    repairs: int | None = None
     depends: list[Digest]
 
     @model_validator(mode="after")

@@ -557,7 +557,7 @@ def _carried_merges(
 def _repairs(current: CasVersion | FasVersion | None) -> int:
     """The repairs a round has used when it starts from this version. A round ends on a refusal only after its last repair,
     so a refused version with repairs left is the middle of a round that stopped, and what comes next is its next repair."""
-    used = current.qualification.repairs if current is not None else None
+    used = current.repairs if current is not None else None
     return used + 1 if used is not None and used < MAX_REPAIRS else 0
 
 
@@ -594,8 +594,15 @@ def _prior_cas(ctx: Context) -> dict[str, Any] | None:
     return _cas_artifact(load(prior, version), version.version)
 
 
-def _set_cas(ctx: Context, content: Content, *, version: int, qualification: Qualification) -> str:
-    digest = save(ctx.put, content, version=version, qualification=qualification)
+def _set_cas(
+    ctx: Context,
+    content: Content,
+    *,
+    version: int,
+    qualification: Qualification,
+    repairs: int | None = None,
+) -> str:
+    digest = save(ctx.put, content, version=version, qualification=qualification, repairs=repairs)
     ctx.set_cas(digest)
     return digest
 
@@ -632,9 +639,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
             ctx,
             content,
             version=version,
-            qualification=Qualification(
-                notes="\n".join(problems), repairs=repairs if problems else None
-            ),
+            qualification=Qualification(notes="\n".join(problems)),
+            repairs=repairs if problems else None,
         )
         if not problems:
             break
@@ -1294,6 +1300,7 @@ def _store_fas(
     versions: dict[str, int],
     qualification: Qualification,
     memory: _Memory,
+    repairs: int | None = None,
 ) -> str:
     digests = [ctx.put(obligation) for obligation in obligations]
     return ctx.put(
@@ -1309,6 +1316,7 @@ def _store_fas(
             disputed=memory.disputed,
             objections=memory.objections,
             judged=memory.judged,
+            repairs=repairs,
             depends=[cas, *digests],
         )
     )
@@ -1424,9 +1432,8 @@ def derive_fas(ctx: Context) -> Status | Hold:
             merges,
             version=version,
             versions=versions,
-            qualification=Qualification(
-                notes="\n".join([*problems, memory.objection]).strip(), repairs=repairs
-            ),
+            qualification=Qualification(notes="\n".join([*problems, memory.objection]).strip()),
+            repairs=repairs,
             memory=replace(
                 memory,
                 disputed=_carried(memory.disputed, records, merges, keep=True),

@@ -185,6 +185,7 @@ def save(
     *,
     version: int,
     qualification: Qualification,
+    repairs: int | None = None,
 ) -> str:
     """Store the assumptions in dependency order, the claims that cite them, then the version that names both. Return the
     version's digest."""
@@ -202,6 +203,7 @@ def save(
             objections=content.objections,
             judged=content.judged,
             qualification=qualification,
+            repairs=repairs,
             depends=[*digests, *assumptions],
         )
     )
