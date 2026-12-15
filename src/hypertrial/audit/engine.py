@@ -64,10 +64,10 @@ NO_PROGRESS_LIMIT = 2  # consecutive steps that record nothing new and use no ro
 STAGE_LIMIT = 10  # open obligations a budget hold lists by name; the rest are counted
 START = "start"  # the Start node, which runs before any status step until the inventory is pinned
 CANCELLED = "Cancelled by the user"
-Loop = Literal["scl", "ivl"]
+Loop = Literal["cas", "fas", "reentry", "ivl"]
 LOOPS: Mapping[str, Loop] = {
-    AuditStatus.DRAFTING_CAS: "scl",
-    AuditStatus.DERIVING_FAS: "scl",
+    AuditStatus.DRAFTING_CAS: "cas",
+    AuditStatus.DERIVING_FAS: "fas",
     AuditStatus.VERIFYING: "ivl",
 }
 # No step runs here: a person's turn, a finished audit, or a hold, which runs again only when the audit is resumed.
@@ -124,7 +124,9 @@ class Meter(BaseModel):
     model_config = ConfigDict(extra="forbid")
     spent: float = Field(default=0.0, ge=0)  # dollars, across every run of the audit
     elapsed: float = Field(default=0.0, ge=0)  # wall-clock seconds, across every run
-    rounds: dict[Loop, int] = Field(default_factory=lambda: {"scl": 0, "ivl": 0})
+    rounds: dict[Loop, int] = Field(
+        default_factory=lambda: {"cas": 0, "fas": 0, "reentry": 0, "ivl": 0}
+    )
     running: Running | None = (
         None  # set while a run is in progress; left set only when a run never returned
     )
@@ -172,11 +174,22 @@ class JournalApprovals:
         )
 
 
+def loop_of(status: str, meter: Meter) -> Loop | None:
+    """The loop a status's round counts toward. Once verification has used a round, a CAS or FAS round is a re-entry."""
+    loop = LOOPS.get(status)
+    return "reentry" if loop in ("cas", "fas") and meter.rounds["ivl"] > 0 else loop
+
+
 def _round_cap(budget: Budget, loop: Loop) -> int:
-    return budget.scl_rounds if loop == "scl" else budget.ivl_rounds
+    return budget.ivl_rounds if loop == "ivl" else budget.scl_rounds
 
 
-LOOP_NAMES: dict[Loop, str] = {"scl": "Specification", "ivl": "Verification"}
+LOOP_NAMES: dict[Loop, str] = {
+    "cas": "Claims",
+    "fas": "Obligations",
+    "reentry": "Specification re-entry",
+    "ivl": "Verification",
+}
 
 
 def _cap_reason(loop: Loop, cap: int) -> str:
@@ -266,6 +279,7 @@ class Context:
     calls: CallIndex
     recorded: bool = False
     rounded: bool = False
+    charge: Loop | None = None  # the specification round to count when the step completes
     _asked: Counter[CallKey] = field(default_factory=Counter)
     _issued: dict[int, Source] = field(
         default_factory=dict
@@ -313,16 +327,23 @@ class Context:
     def event(self, kind: str, record_digest: str = "", note: str = "") -> None:
         self._store.record_event(kind, record_digest, note)
 
-    def use_round(self) -> None:
-        loop = LOOPS.get(self.audit.status)
+    def use_round(self) -> bool:
+        """Use a round of the status's loop. True when it is the last round the cap allows. A verification round counts at
+        once, since its findings and proposals carry its number. A specification round counts when its step completes, so a
+        step that stops and resumes is the same round, and the last one, or not, as it was before."""
+        loop = loop_of(self.audit.status, self.meter)
         if loop is None:
             raise ValueError(f"{self.audit.status} is not a loop that counts rounds")
         cap = _round_cap(self.audit.budget, loop)
         if self.meter.rounds[loop] >= cap:
             raise AgentStop(_cap_reason(loop, cap), HoldAction.RAISE_BUDGET)
-        self.meter.rounds[loop] += 1
         self.rounded = True
+        if loop != "ivl":
+            self.charge = loop
+            return self.meter.rounds[loop] + 1 == cap
+        self.meter.rounds[loop] += 1
         self.sync()
+        return self.meter.rounds[loop] == cap
 
     def source(self, path: str, lines: tuple[int, int] | None = None) -> Source:
         """Text of a file at the pinned revision. Only paths in the pinned inventory can be read, and a line range must lie
@@ -680,6 +701,8 @@ class Engine:
                             reason = self._refusal(key, audit, result)
                         if reason is None and isinstance(result, AuditStatus):
                             stalls = 0 if ctx.recorded or ctx.rounded else stalls + 1
+                            if ctx.charge is not None:
+                                meter.rounds[ctx.charge] += 1
                             audit = self._advance(audit, meter, result)
                             if stalls >= NO_PROGRESS_LIMIT and audit.status not in REST:
                                 reason = Hold(
@@ -783,7 +806,7 @@ class Engine:
         return None
 
     def _round_reason(self, audit: Audit, meter: Meter, key: str) -> Hold | None:
-        loop = LOOPS.get(key)
+        loop = loop_of(key, meter)
         if loop is not None and meter.rounds[loop] >= _round_cap(audit.budget, loop):
             return Hold(_cap_reason(loop, _round_cap(audit.budget, loop)), HoldAction.RAISE_BUDGET)
         return None
@@ -934,10 +957,12 @@ def set_budget(store: Store, budget: Budget) -> Audit:
         meter = read_meter(store)
         spent = settled_spend(store, meter)
         current = audit.budget
+        # The specification cap applies to each of the claims, obligations and re-entry loops, so the floor is the largest.
+        spec_rounds = max(meter.rounds["cas"], meter.rounds["fas"], meter.rounds["reentry"])
         for name, new, old, used in (
             ("dollar", budget.dollars, current.dollars, spent),
             ("wall-clock", budget.wall_clock_seconds, current.wall_clock_seconds, meter.elapsed),
-            ("specification round", budget.scl_rounds, current.scl_rounds, meter.rounds["scl"]),
+            ("specification round", budget.scl_rounds, current.scl_rounds, spec_rounds),
             ("verification round", budget.ivl_rounds, current.ivl_rounds, meter.rounds["ivl"]),
         ):
             floor = max(old, used)

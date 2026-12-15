@@ -399,12 +399,14 @@ class Coverage(Record):
 
 class HeldKind(StrEnum):
     """What a held item raises: a question about intent, a weakness (a forbidden outcome a claim allows), an overconstraint
-    (a valid alternative a claim excludes), or a disagreement between sources."""
+    (a valid alternative a claim excludes), a disagreement between sources, or a dispute (a confirmed objection that the
+    refinements of its claims have already tried twice)."""
 
     QUESTION = "question"
     WEAKNESS = "weakness"
     OVERCONSTRAINT = "overconstraint"
     DISAGREEMENT = "disagreement"
+    DISPUTE = "dispute"
 
 
 class HeldIntent(Record):
@@ -437,6 +439,15 @@ class Qualification(Record):
     notes: str = ""  # the Discriminator's notes
 
 
+class Objection(BaseModel):
+    """A confirmed objection the Discriminator raised: the IDs it names and its defect. The judge reads its own earlier
+    objections back on later passes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    ids: list[str]
+    defect: str
+
+
 class CasVersion(Record):
     version: int = Field(ge=1)
     claims: list[Digest]  # digests of the Claim records in this version
@@ -446,6 +457,15 @@ class CasVersion(Record):
     coverage: dict[RelPath, Coverage]  # keyed by inventory path
     held: list[HeldIntent] = []
     merges: dict[Ident, list[Ident]] = {}  # prior claim ID to the claim IDs it became
+    disputes: dict[
+        str, int
+    ] = {}  # claim or assumption ID to the refinements a confirmed objection sent it back for
+    objections: list[
+        Objection
+    ] = []  # the confirmed objections the judge raised on earlier passes, in order
+    judged: Digest | None = None  # the CasVersion the judge last read
+    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
+    repairs: int | None = None
     qualification: Qualification = Field(default_factory=Qualification)
     depends: list[Digest]
 
@@ -488,6 +508,18 @@ class FasVersion(Record):
     qualification: Qualification = Field(default_factory=Qualification)
     # The Discriminator's last objection, kept through an engine refusal so the next refinement sees it with the refusal.
     objection: str = ""
+    disputes: dict[
+        str, int
+    ] = {}  # obligation ID to the refinements a confirmed objection sent it back for; "" for one naming none
+    disputed: list[
+        Objection
+    ] = []  # the disputed objections still on an obligation of this version; each flags its claims at handoff
+    objections: list[
+        Objection
+    ] = []  # the judge's confirmed objections on earlier passes of this CAS, in order
+    judged: Digest | None = None  # the FasVersion the judge last read
+    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
+    repairs: int | None = None
     depends: list[Digest]
 
     @model_validator(mode="after")

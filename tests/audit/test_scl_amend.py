@@ -116,7 +116,11 @@ def test_an_amendment_that_rests_only_on_code_is_refused_before_judgment(repo_wi
             "fas.derive": FAS,
             "fas.refine": FAS,
             "fas.qualify": [
-                {"verdict": "refine", "notes": "tighten o1"},
+                {
+                    "verdict": "refine",
+                    "notes": "tighten o1",
+                    "blockingDefects": [{"ids": ["o1"], "defect": "tighten o1", "confirmed": True}],
+                },
                 {"verdict": "cas_deficiency", "deficiencies": [DEFICIENCY]},
             ],
             "cas.amend": code_only,

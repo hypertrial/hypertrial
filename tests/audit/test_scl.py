@@ -105,7 +105,7 @@ def test_a_draft_that_qualifies_rests_at_the_approval_gate(repo, tmp_path):
     assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
 
 
-def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_never_sees_them(
+def test_a_refine_verdict_drafts_again_with_its_objections_and_its_free_notes_reach_no_one(
     repo, tmp_path
 ):
     root, revision = repo
@@ -118,8 +118,10 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
             "cas.qualify": [
                 {
                     "verdict": "refine",
-                    "notes": "tighten c1 wording",
-                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1 wording"}],
+                    "notes": "cite it precisely",
+                    "blockingDefects": [
+                        {"ids": ["c1"], "defect": "tighten c1 wording", "confirmed": True}
+                    ],
                 },
                 QUALIFIED,
             ],
@@ -130,8 +132,9 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     refine = next(call for call in backend.calls if call.task == "cas.refine")
-    assert "tighten c1 wording" in refine.prompt
-    assert all("tighten c1 wording" not in prompt for prompt in discriminator_prompts(backend))
+    assert "tighten c1 wording" in refine.prompt and "cite it precisely" not in refine.prompt
+    # The judge's own objection goes back to it as an earlier objection; its notes never do.
+    assert all("cite it precisely" not in prompt for prompt in discriminator_prompts(backend))
     assert all('"notes"' not in prompt for prompt in discriminator_prompts(backend))
 
 
@@ -162,7 +165,11 @@ def test_a_refine_that_names_no_blocking_defect_qualifies_and_records_it(repo, t
 def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    defect = {"ids": ["c1"], "defect": "c1 cites no line range for its order claim"}
+    defect = {
+        "ids": ["c1"],
+        "defect": "c1 cites no line range for its order claim",
+        "confirmed": True,
+    }
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
@@ -192,7 +199,11 @@ def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo,
 def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    defect = {"ids": ["c1"], "defect": "c1 cites no line range for its order claim"}
+    defect = {
+        "ids": ["c1"],
+        "defect": "c1 cites no line range for its order claim",
+        "confirmed": True,
+    }
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
@@ -220,7 +231,7 @@ def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path
 def test_a_defect_with_ids_and_no_text_still_refines_and_is_named_by_its_ids(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    defect = {"ids": ["c1"], "defect": " "}
+    defect = {"ids": ["c1"], "defect": " ", "confirmed": True}
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
@@ -243,7 +254,7 @@ def test_a_defect_with_ids_and_no_text_still_refines_and_is_named_by_its_ids(rep
 def test_a_defect_that_names_only_an_unknown_id_refines_and_labels_the_id_unknown(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
-    defect = {"ids": ["c9"], "defect": "cites no line range"}
+    defect = {"ids": ["c9"], "defect": "cites no line range", "confirmed": True}
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
@@ -392,7 +403,9 @@ def test_in_scope_coverage_that_is_missing_is_fed_back_and_set_unresolved(tmp_pa
     assert "coverage for README.md is missing" in refine.prompt
 
 
-def test_the_round_cap_holds_a_draft_that_still_needs_refining(repo, tmp_path):
+def test_the_last_claims_round_holds_an_objection_as_a_dispute_and_the_draft_awaits_approval(
+    repo, tmp_path
+):
     root, revision = repo
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
     backend = FakeBackend(
@@ -402,16 +415,37 @@ def test_the_round_cap_holds_a_draft_that_still_needs_refining(repo, tmp_path):
             "cas.qualify": {
                 "verdict": "refine",
                 "notes": "more",
-                "blockingDefects": [{"ids": ["c1"], "defect": "more"}],
+                "blockingDefects": [{"ids": ["c1"], "defect": "more", "confirmed": True}],
             },
         }
     )
 
     audit = run(store, backend)
 
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
+    assert read_meter(store).rounds["cas"] == 1
+    [item] = cas.view(store, store.head().cas)["held"]
+    assert item["kind"] == "dispute" and item["question"] == "c1: more"
+    assert item["affectedClaimIds"] == ["c1"] and item["resolution"] is None
+
+
+def test_the_round_cap_holds_a_draft_whose_repairs_run_out_in_its_last_round(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    bad_lines = {"path": "src/queue.py", "lines": [1, 99], "basis": "observation"}
+    bad = {**DRAFT, "claims": [{**DRAFT["claims"][0], "sources": [bad_lines]}]}
+    backend = FakeBackend(
+        {"cas.draft": bad, "cas.refine": bad, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+    )
+
+    audit = run(store, backend)
+
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "Specification round limit reached: 1 rounds used"
-    assert read_meter(store).rounds["scl"] == 1
+    assert audit.hold_reason == "Claims round limit reached: 1 rounds used"
+    # The draft and one repair share the one round; the refusal after the repair ends it.
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.refine"]
+    assert read_meter(store).rounds["cas"] == 1
 
 
 def test_material_over_400_kb_holds_the_audit_before_any_call(repo, tmp_path):

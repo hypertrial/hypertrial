@@ -25,6 +25,7 @@ from .records import (
     CoverageStatus,
     ExampleKind,
     HeldIntent,
+    Objection,
     Qualification,
     Record,
     Source,
@@ -146,6 +147,13 @@ class Content:
     held: list[HeldIntent]
     merges: dict[str, list[str]]
     assumptions: list[Assumption] = field(default_factory=list)  # in dependency order
+    disputes: dict[str, int] = field(
+        default_factory=dict
+    )  # refinements each ID was sent back for, by a confirmed objection
+    objections: list[Objection] = field(
+        default_factory=list
+    )  # the judge's earlier confirmed objections
+    judged: str | None = None  # the digest of the CasVersion the judge last read
 
 
 def digest_of(record: Record) -> str:
@@ -165,6 +173,9 @@ def load(store: Reader, version: CasVersion) -> Content:
         held=list(version.held),
         merges={prior: list(targets) for prior, targets in version.merges.items()},
         assumptions=[store.get(digest_, Assumption) for digest_ in version.assumptions],
+        disputes=dict(version.disputes),
+        objections=list(version.objections),
+        judged=version.judged,
     )
 
 
@@ -174,6 +185,7 @@ def save(
     *,
     version: int,
     qualification: Qualification,
+    repairs: int | None = None,
 ) -> str:
     """Store the assumptions in dependency order, the claims that cite them, then the version that names both. Return the
     version's digest."""
@@ -187,7 +199,11 @@ def save(
             coverage=content.coverage,
             held=content.held,
             merges=content.merges,
+            disputes=content.disputes,
+            objections=content.objections,
+            judged=content.judged,
             qualification=qualification,
+            repairs=repairs,
             depends=[*digests, *assumptions],
         )
     )
@@ -673,6 +689,9 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
         held=held,
         merges=merges,
         assumptions=bound_assumptions,
+        disputes=content.disputes,
+        objections=content.objections,
+        judged=content.judged,
     )
 
 

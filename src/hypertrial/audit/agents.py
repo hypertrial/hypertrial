@@ -97,8 +97,13 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         + " An outside premise stated that way is not a blocking defect, and the observation, assumption and example "
         "items above do not apply to it. A claim or example that rests on an outside premise with no such assumption is a "
         "blocking defect, and so is an assumption that contradicts the sources. Answer "
-        "refine only when there is one, and list each blocking defect in blockingDefects, with the claim or assumption IDs it "
-        "concerns and the defect and its fix in one sentence. Do not raise wording, style or depth points. List an unclear "
+        "refine only when there is a confirmed blocking defect. List each objection in blockingDefects, with the claim or "
+        "assumption IDs it concerns, the defect and its fix in one sentence, and confirmed: true only when, having checked the "
+        "entry again, you still find a defect that needs a fix. An entry you no longer stand behind, or that needs no change, "
+        "is confirmed false and does not block. Objections go in blockingDefects, never in notes. An objection already in openQuestions is before the approver, so do not list "
+        "it again. When the artifact gives earlierObjections, your own confirmed objections on earlier passes, a new objection is "
+        "allowed only on a claim in changedClaims or on an assumption such a claim cites, and an earlier objection may be "
+        "restated, with the same IDs, only if it is still open. Do not raise wording, style or depth points. List an unclear "
         "intent only when the sources leave open what the behaviour is meant to be and a claim's label or assumptions "
         "depend on it: as a question with the claim IDs it affects, at most two, and never one already in openQuestions. "
         "For each, say what would change in the audit depending on the answer (consequence), whether that answer changes "
@@ -157,16 +162,21 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "fas.qualify": (
         "discriminator",
-        "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only for blocking defects: an "
-        "obligation whose statement is false for its cited claims or sources, is broader than them, bundles claims that one "
-        "check cannot qualify, or cannot be assessed. A claim left unattached because no check can reach it (a check only calls the package's public classes and functions, runs z3 or checks lean) is not a defect. List each blocking defect on its own line, starting with the obligation "
-        "ID, and name the fix. Scope limits already stated in an obligation's assumptions are not defects, and wording or "
+        "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only when there is a confirmed "
+        "blocking defect: an obligation whose statement is false for its cited claims or sources, is broader than them, "
+        "bundles claims that one check cannot qualify, or cannot be assessed. A claim left unattached because no check can "
+        "reach it (a check only calls the package's public classes and functions, runs z3 or checks lean) is not a defect. "
+        "List each objection in blockingDefects, with the obligation IDs it concerns, the defect and its fix in one sentence, "
+        "and confirmed: true only when, having checked the entry again, you still find a defect that needs a fix. An entry "
+        "you no longer stand behind, or that needs no change, is confirmed false and does not block. Objections go in blockingDefects, never in notes. When the artifact gives "
+        "earlierObjections, your own confirmed objections on earlier passes, a new objection is allowed only on an obligation "
+        "in changedObligations, and an earlier objection may be restated, with the same IDs, only if it is still open. Scope "
+        "limits already stated in an obligation's assumptions are not defects, and wording or "
         "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
         "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
         "badly built check is a refine, never a cas_deficiency. Claims name their assumptions by ID, and the artifact's "
-        "assumptions give each one's text, scope and invalidatedWhen, so read a claim's premises from them. In obligationIds, "
-        "list the ID of each obligation a blocking defect concerns, and no other. Otherwise answer qualified."
-        + LOCKED_RULE,
+        "assumptions give each one's text, scope and invalidatedWhen, so read a claim's premises from them. Otherwise answer "
+        "qualified." + LOCKED_RULE,
     ),
     "cas.amend": (
         "generator",

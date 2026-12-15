@@ -168,7 +168,8 @@ export function exhaustedLimits(audit: AuditDetail, budget = audit.budget) {
   ];
   // Match Core's phase-specific round gate. Finishing the previous loop at its cap is allowed.
   if (resumeFrom === 'verifying') fields.unshift(['ivlRounds', rounds.ivl, 'Verification rounds']);
-  if (resumeFrom === 'drafting_cas' || resumeFrom === 'deriving_fas') fields.unshift(['sclRounds', rounds.scl, 'Specification rounds']);
+  // Once verification has used a round, a specification phase counts as a re-entry.
+  if (resumeFrom === 'drafting_cas' || resumeFrom === 'deriving_fas') fields.unshift(['sclRounds', rounds.ivl > 0 ? rounds.reentry : resumeFrom === 'drafting_cas' ? rounds.cas : rounds.fas, 'Specification rounds']);
   return fields.filter(([key, used]) => used >= budget[key]);
 }
 

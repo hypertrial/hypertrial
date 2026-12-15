@@ -56,7 +56,7 @@ test('a project is renamed from its Details', async ({ page }) => {
 
 test('a held audit is deleted from the project page after confirmation', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5, meter: { spentDollars: 5, elapsedSeconds: 12, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5, meter: { spentDollars: 5, elapsedSeconds: 12, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
   await fake.install();
   await page.goto('/projects/p1');
   const row = page.getByRole('listitem').filter({ hasText: 'Audit 1 · bbbbbbb' });
@@ -73,7 +73,7 @@ test('a held audit is deleted from the project page after confirmation', async (
 
 test('a delete Hypertrial refuses shows its message in the dialog, and the audit stays listed', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
   await fake.install();
   await page.route(`**/api/v1/audits/${auditId}`, route => (route.request().method() === 'DELETE'
     ? route.fulfill({ status: 409, json: { error: 'Audit 1 is the basis of Audit 2, so it cannot be deleted.' } })
@@ -100,7 +100,7 @@ test('the project lists audits newest first by number, whatever order Duke serve
 
 test('a keyboard reaches the row actions, and Enter on the row link opens the audit', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
   await fake.install();
   await page.goto('/projects/p1');
   const link = page.getByRole('link', { name: /^Audit 1 · bbbbbbb/ });
@@ -117,7 +117,7 @@ test('a keyboard reaches the row actions, and Enter on the row link opens the au
 
 test('the whole audit row opens the audit, and a stopped audit resumes from its row', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
   await fake.install();
   await page.goto('/projects/p1');
   const row = page.getByRole('listitem').filter({ hasText: 'Audit 1 · bbbbbbb' });

@@ -95,7 +95,7 @@ const auditSummarySchema = auditRowSchema.extend({
 const meterWireSchema = z.object({
   spentDollars: z.number().nonnegative(),
   elapsedSeconds: z.number().nonnegative(),
-  rounds: z.object({ scl: z.number().int().nonnegative(), ivl: z.number().int().nonnegative() }).strict(),
+  rounds: z.object({ cas: z.number().int().nonnegative(), fas: z.number().int().nonnegative(), reentry: z.number().int().nonnegative(), ivl: z.number().int().nonnegative() }).strict(),
   resumeFrom: auditStatusSchema.nullable(),
   running: z.object({ pid: z.number().int().positive(), since: z.string().min(1) }).strict().nullable(),
   inventory: sha256Schema.nullable(),
@@ -139,7 +139,7 @@ const casAssumptionSchema = z.object({
 // A held item in the order a person reads them; index is its stored position, which resolve_held names.
 const casHeldSchema = z.object({
   index: z.number().int().nonnegative(),
-  kind: z.enum(['question', 'weakness', 'overconstraint', 'disagreement']),
+  kind: z.enum(['question', 'weakness', 'overconstraint', 'disagreement', 'dispute']),
   question: z.string().min(1),
   consequence: z.string().min(1),
   material: z.boolean(),

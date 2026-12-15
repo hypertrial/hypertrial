@@ -284,7 +284,7 @@ function ResolveDialog({ question, index, pending, error, close, save }: { quest
   const [resolution, setResolution] = useState('');
   const submit = (event: FormEvent) => { event.preventDefault(); save(resolveHeldEdit(index, resolution.trim())); };
   return <Dialog title="Resolve Held Item" close={close} locked={pending}>
-    <p className="dialog-copy">{question}</p>
+    <p className="dialog-copy held-question">{question}</p>
     <form onSubmit={submit}>
       <label>Resolution<textarea data-autofocus required rows={3} value={resolution} onChange={event => setResolution(event.target.value)}/></label>
       <ErrorNotice error={error}/>

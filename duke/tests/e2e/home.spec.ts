@@ -5,7 +5,7 @@ import { detail, FakeAudits } from '../fixtures/audit';
 test('Running Now sorts by creation, and Recently Finished shows counts and the total spend', async ({ page }) => {
   const fake = new FakeAudits(page);
   // Seeded oldest first: the server lists them in that order, and Home must not rely on it.
-  fake.seed(detail({ id: 'audit-run-old', revision: 'c'.repeat(40), created: '2026-12-08T12:00:00+00:00', status: 'verifying', spentDollars: 1, meter: { spentDollars: 1, elapsedSeconds: 60, rounds: { scl: 1, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-08T12:00:01+00:00' }, inventory: null } }));
+  fake.seed(detail({ id: 'audit-run-old', revision: 'c'.repeat(40), created: '2026-12-08T12:00:00+00:00', status: 'verifying', spentDollars: 1, meter: { spentDollars: 1, elapsedSeconds: 60, rounds: { cas: 1, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-08T12:00:01+00:00' }, inventory: null } }));
   fake.seed(detail({ id: 'audit-run-new', revision: 'd'.repeat(40), created: '2026-12-11T12:00:00+00:00', status: 'drafting_cas', spentDollars: 0.5 }));
   fake.seed(detail({
     id: 'audit-done', revision: 'a'.repeat(40), created: '2026-12-09T12:00:00+00:00', status: 'published', spentDollars: 12.5,

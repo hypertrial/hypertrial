@@ -25,7 +25,7 @@ export default function AuditRunning({ audit }: { audit: AuditDetail }) {
       <Meter label="Spend" value={meter.spentDollars} max={budget.dollars} text={`${money(meter.spentDollars)} of ${money(budget.dollars)}`}/>
       <Meter label="Time" value={meter.elapsedSeconds} max={budget.wallClockSeconds} text={review ? `${duration(meter.elapsedSeconds)} of ${duration(budget.wallClockSeconds)}` : `${minutes(meter.elapsedSeconds)} of ${minutes(budget.wallClockSeconds)} minutes`}/>
     </div>
-    <small className="rounds">Specification rounds {meter.rounds.scl} of {budget.sclRounds} · Verification rounds {meter.rounds.ivl} of {budget.ivlRounds}</small>
+    <small className="rounds">Claim rounds {meter.rounds.cas} of {budget.sclRounds} · Obligation rounds {meter.rounds.fas} of {budget.sclRounds} · Verification rounds {meter.rounds.ivl} of {budget.ivlRounds}{meter.rounds.reentry > 0 && <> · Re-entry rounds {meter.rounds.reentry} of {budget.sclRounds}</>}</small>
     {stoppable && <div className="section-actions"><button className="button secondary" disabled={cancel.isPending} onClick={() => cancel.mutate()}>Stop Audit</button></div>}
     <ErrorNotice error={cancel.error}/>
     <details className="activity" open={review ? true : undefined}>
