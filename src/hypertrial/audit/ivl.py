@@ -1963,8 +1963,16 @@ def _witness(case: _Case) -> str:
     behavioural run still goes first."""
     known = case.known
     mismatched = [d for d in case.cited if _mismatched(*known[d], case.ref)]
-    cites = {cite.observation for cite in case.citations}
-    shown = [d for d in mismatched if cites & standing(*known[d])]
+    # Observation IDs are unique only within a check, so the step is compared too.
+    cites = {(cite.step, cite.observation) for cite in case.citations}
+    shown = [
+        d
+        for d in mismatched
+        if any(
+            (item.step, item.observation) in cites and item.observation in standing(*known[d])
+            for item in known[d][0].observations
+        )
+    ]
     behavioural = [d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS]
     return (shown or behavioural or mismatched)[0]
 

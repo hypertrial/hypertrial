@@ -1494,31 +1494,44 @@ def test_a_finding_citing_the_first_mismatch_keeps_it_and_drops_the_later_ones()
     assert citations == []
 
 
+def _witness_of(runs, *cited):
+    """The run the engine reproduces for a contradiction that lists runs and cites these (step, observation) pairs."""
+    finding = ivl.FindingOut.model_validate(
+        {
+            "verdict": "contradicts",
+            "runs": list(runs),
+            "cited": [{"step": step, "observation": observation} for step, observation in cited],
+            "statement": "the full queue drops D",
+        }
+    )
+    problems, names, citations = ivl._cited_problems(finding, runs, REJECTS, False)
+    assert problems == []
+    history = [(digest, run, check) for digest, (run, check) in runs.items()]
+    return ivl._witness(
+        ivl._Case("o", make_obligation(), REJECTS, [], history, finding, names, names, citations)
+    )
+
+
 def test_the_run_reproduced_is_the_one_whose_mismatch_the_finding_cites():
-    """Both runs mismatch on the obligation, at different steps. The finding lists the other run first but cites only s4,
-    which is the first mismatch of the second run and a later one in the first."""
+    """Both runs mismatch on the obligation, at different steps. s4 is the first mismatch of r2 and a later one in r1."""
     check = _tagged_trace({"s3": [REJECTS], "s4": [REJECTS]}, [REJECTS])
     runs = {"r1": (_order_run({"s3", "s4"}), check), "r2": (_order_run({"s4"}), check)}
+    assert _witness_of(runs, ("s4", "s4.o")) == "r2"
+    assert _witness_of(runs, ("s3", "s3.o")) == "r1"
 
-    def witness(*steps):
-        finding = ivl.FindingOut.model_validate(
-            {
-                "verdict": "contradicts",
-                "runs": ["r1", "r2"],
-                "cited": [{"step": step, "observation": f"{step}.o"} for step in steps],
-                "statement": "the full queue drops D",
-            }
-        )
-        problems, cited, citations = ivl._cited_problems(finding, runs, REJECTS, False)
-        assert problems == []
-        history = [(digest, run, check) for digest, (run, check) in runs.items()]
-        case = ivl._Case(
-            "o", make_obligation(), REJECTS, [], history, finding, cited, cited, citations
-        )
-        return ivl._witness(case)
 
-    assert witness("s4") == "r2"
-    assert witness("s3") == "r1"
+def test_a_cited_mismatch_is_not_taken_from_another_check_that_reuses_its_observation_id():
+    check = _tagged_trace({"s3": [REJECTS], "s4": [REJECTS]}, [REJECTS])
+
+    def named_o(record, observation):
+        text = record.model_dump_json().replace(f'"{observation}"', '"o"')
+        return type(record).model_validate_json(text)
+
+    runs = {
+        f"r{step}": (named_o(_order_run({step}), f"{step}.o"), named_o(check, f"{step}.o"))
+        for step in ("s3", "s4")
+    }
+    assert _witness_of(runs, ("s4", "o")) == "rs4"
 
 
 def test_a_finding_that_also_cites_a_later_mismatch_is_reviewed_and_corroborated(repo, tmp_path):
