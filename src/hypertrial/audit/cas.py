@@ -721,13 +721,16 @@ def apply_edits(
                     f"assumption {edit.id} is depended on by {', '.join(depending)}, so it cannot be removed"
                 )
             assumptions = [row for row in assumptions if row.id != edit.id]
-    while drop_unused:
-        used = {aid for claim in claims for aid in claim.assumptions}
-        used |= {aid for row in assumptions for aid in row.depends_on}
-        kept_rows = [row for row in assumptions if row.id in used]
-        if len(kept_rows) == len(assumptions):
-            break
-        assumptions = kept_rows  # dropping one may leave another it depended on unused
+    if drop_unused:
+        rests_on = {row.id: row.depends_on for row in assumptions}
+        used: set[str] = set()
+        reach = [aid for claim in claims for aid in claim.assumptions]
+        while reach:
+            aid = reach.pop()
+            if aid not in used:
+                used.add(aid)
+                reach += rests_on.get(aid, [])
+        assumptions = [row for row in assumptions if row.id in used]
     ids = {claim.id for claim in claims}
     bound_claims, bound_assumptions, problems = bind(
         claims, assumptions, content.assumptions, citable

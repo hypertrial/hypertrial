@@ -79,7 +79,7 @@ from .records import Source as Place
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
 MAX_NEW_QUESTIONS = 2
-# Refinements an objection may send a claim or assumption back for; a further confirmed objection to it is disputed and held.
+# Refinements confirmed objections and supported hits may send a claim or assumption back for; what comes after is held.
 MAX_REFINEMENTS = 2
 # Refusals by the engine's own checks that one round repairs by refining again before it ends.
 MAX_REPAIRS = 1
@@ -771,10 +771,18 @@ def draft_cas(ctx: Context) -> Status | Hold:
     asked = 0
     for item in pending:
         question = item.question.strip()
-        if not question or question in open_questions:
+        affected = _affected(claim_ids, item.claim_ids)
+        # A claim is challenged once, so a hit is a repeat only when an item with its question already names its claim.
+        repeated = question in open_questions and (
+            item.kind is HeldKind.QUESTION
+            or any(
+                row.question == question and set(affected) <= set(row.affected_claim_ids)
+                for row in held
+            )
+        )
+        if not question or repeated:
             continue
         open_questions.add(question)
-        affected = _affected(claim_ids, item.claim_ids)
         # Past the round's question cap, an item is held unjudged, as an insufficiently supported one is.
         if not item.judge or asked == MAX_NEW_QUESTIONS:
             held.append(

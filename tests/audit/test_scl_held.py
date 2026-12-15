@@ -205,6 +205,25 @@ def test_a_challenger_that_always_hits_an_unchanged_claim_reads_each_claim_once(
     assert len(version.challenged) == 5 and version.disputes == {"c5": 1}
 
 
+def test_hits_on_two_claims_with_the_same_question_are_both_held(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    backend = FakeBackend(
+        {
+            "cas.draft": TWO_CLAIMS,
+            "cas.challenge": {"hits": [HIT, HIT, {**HIT, "claimId": "c2"}]},
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "insufficient", "notes": ""},
+        }
+    )
+
+    run(store, backend)
+
+    # Each claim is challenged once, so a hit dropped here would never be found again. An exact repeat is dropped.
+    assert [item["affectedClaimIds"] for item in held(store)] == [["c1"], ["c2"]]
+
+
 def test_a_hit_on_a_claim_already_refined_twice_is_held_unjudged(repo, tmp_path):
     root, revision = repo
     store = long_audit(tmp_path, root, revision)

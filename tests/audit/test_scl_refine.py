@@ -47,6 +47,7 @@ REFINE_C2 = {
     "notes": "c2 is vague",
     "blockingDefects": [{"ids": ["c2"], "defect": "c2 is vague", "confirmed": True}],
 }
+INTENT_SCRIPT = {"intent.infer": INTENT, "intent.judge": {"verdict": "supported", "notes": ""}}
 UNKNOWN_ID = {"edits": [json.dumps({"op": "remove_claim", "id": "c9", "mergedInto": []})]}
 
 
@@ -171,6 +172,33 @@ def test_an_unknown_id_is_one_whole_refinement_in_the_same_round(repo, tmp_path)
     assert stored(store)["claims"][1]["text"] == "Dequeue returns the oldest entry."
 
 
+def test_a_whole_draft_fallback_keeps_the_memory_of_the_challenged_claims(repo, tmp_path):
+    root, revision = repo
+    hit = {
+        "claimId": "c1",
+        "kind": "weakness",
+        "outcome": "A full queue drops its oldest entry",
+        "question": "May a full queue drop an entry?",
+        "consequence": "An entry would be lost.",
+    }
+    answers = {
+        **INTENT_SCRIPT,
+        "cas.challenge": [{"hits": [hit]}, NO_HITS],
+    }
+
+    _, audit, backend = refined(
+        tmp_path, root, revision, UNKNOWN_ID, whole=CHANGED, qualify=QUALIFIED, intent=answers
+    )
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    sent = [
+        [row["id"] for row in material(call.prompt)["artifact"]["claims"]]
+        for call in backend.calls
+        if call.task == "cas.challenge"
+    ]
+    assert sent == [["c1", "c2", "c3"], ["c2"]]  # only c2 changed in the whole draft
+
+
 def test_assumptions_no_claim_uses_after_the_edits_are_dropped_without_a_fallback(repo, tmp_path):
     root, revision = repo
     a2 = {
@@ -188,7 +216,14 @@ def test_assumptions_no_claim_uses_after_the_edits_are_dropped_without_a_fallbac
         "claims": [THREE["claims"][0], citing, THREE["claims"][2]],
         "assumptions": [a2, a1],
     }
-    edits = {"edits": [json.dumps({"op": "update_claim", "claim": CHANGED["claims"][1]})]}
+    # The edits also add two assumptions that rest only on each other.
+    loop = [{**a2, "id": "a3", "dependsOn": ["a4"]}, {**a2, "id": "a4", "dependsOn": ["a3"]}]
+    edits = {
+        "edits": [
+            json.dumps({"op": "update_claim", "claim": CHANGED["claims"][1]}),
+            *(json.dumps({"op": "set_assumption", "assumption": row}) for row in loop),
+        ]
+    }
 
     store, audit, backend = refined(tmp_path, root, revision, edits, draft=draft)
 
