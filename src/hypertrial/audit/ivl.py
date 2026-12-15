@@ -1957,12 +1957,21 @@ def _findings(
         raise failures[0]
 
 
+def _witness(case: _Case) -> str:
+    """The run of a contradiction to reproduce: the first one whose own mismatch the finding cites. Without one the finding
+    rests on a refuted proof. A trace or relation mismatch is the bug, and a refuted proof alone is a model result, so a
+    behavioural run still goes first."""
+    known = case.known
+    mismatched = [d for d in case.cited if _mismatched(*known[d], case.ref)]
+    cites = {cite.observation for cite in case.citations}
+    shown = [d for d in mismatched if cites & standing(*known[d])]
+    behavioural = [d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS]
+    return (shown or behavioural or mismatched)[0]
+
+
 def _reproduce(ctx: Context, runner: Runner, image: str, case: _Case) -> None:
     """Run a contradiction's check again. A run that does not show the same mismatch rejects the finding."""
-    known = case.known
-    mismatched = [d for d in case.cited if _mismatched(known[d][0], known[d][1], case.ref)]
-    # A trace or relation mismatch is the bug; a refuted proof alone is a model result, so the behavioural run is reproduced first.
-    primary = next((d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS), mismatched[0])
+    known, primary = case.known, _witness(case)
     original, check = known[primary]
     again = run_record(
         ctx.audit, original.check, check, execute_check(runner, ctx.audit, check, image)

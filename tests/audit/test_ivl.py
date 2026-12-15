@@ -292,6 +292,18 @@ SHORT = _trace(
     "one rejected enqueue",
     [{"d": DROPPED}],
 )
+# Two rejections in one trace: when the first drops its entry, the second one's mismatch comes after the cut.
+TWICE = _trace(
+    "queue-twice",
+    [REJECTS],
+    [
+        _construct("mk"),
+        _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]),
+        _call("e", "mk", "enqueue", REJECTED, [REJECTS], ["E"]),
+    ],
+    "two rejected enqueues",
+    [{"d": DROPPED}],
+)
 # The operation the bound's model stands for: a trace ties it only by calling enqueue on the class it names.
 MODEL = {
     "path": QUEUE_PATH,
@@ -1480,6 +1492,59 @@ def test_a_finding_citing_the_first_mismatch_keeps_it_and_drops_the_later_ones()
     problems, citations = problems_of("s4", runs={"r1": (run, check)})
     assert any("follows an earlier step" in problem for problem in problems)
     assert citations == []
+
+
+def test_the_run_reproduced_is_the_one_whose_mismatch_the_finding_cites():
+    """Both runs mismatch on the obligation, at different steps. The finding lists the other run first but cites only s4,
+    which is the first mismatch of the second run and a later one in the first."""
+    check = _tagged_trace({"s3": [REJECTS], "s4": [REJECTS]}, [REJECTS])
+    runs = {"r1": (_order_run({"s3", "s4"}), check), "r2": (_order_run({"s4"}), check)}
+
+    def witness(*steps):
+        finding = ivl.FindingOut.model_validate(
+            {
+                "verdict": "contradicts",
+                "runs": ["r1", "r2"],
+                "cited": [{"step": step, "observation": f"{step}.o"} for step in steps],
+                "statement": "the full queue drops D",
+            }
+        )
+        problems, cited, citations = ivl._cited_problems(finding, runs, REJECTS, False)
+        assert problems == []
+        history = [(digest, run, check) for digest, (run, check) in runs.items()]
+        case = ivl._Case(
+            "o", make_obligation(), REJECTS, [], history, finding, cited, cited, citations
+        )
+        return ivl._witness(case)
+
+    assert witness("s4") == "r2"
+    assert witness("s3") == "r1"
+
+
+def test_a_finding_that_also_cites_a_later_mismatch_is_reviewed_and_corroborated(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    cites = []
+
+    def propose(material):
+        answer = finding_for(material)
+        if answer["verdict"] == "contradicts":
+            (run,) = material["artifact"]["runs"]
+            answer["cited"] = [
+                {"step": item["step_id"], "observation": item["observation_id"]}
+                for item in run["observations"]
+                if item["tests_obligation"] and not item["matched"]
+            ]
+            cites.append([item["step"] for item in answer["cited"]])
+        return answer
+
+    answers = script(**{"checks.propose": proposal(TWICE), "findings.propose": propose})
+    drive(store, Answering(answers), FakeRunner(defects={"d": DROPPED, "e": DROPPED}))
+
+    assert cites == [["d", "e"]]
+    (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
+    assert finding.state is FindingState.CORROBORATED
+    assert [cite.step for cite in finding.cited] == ["d"]
 
 
 def _tagged_trace(tags, obligations):
