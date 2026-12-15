@@ -413,6 +413,69 @@ def test_controls_with_one_extra_bracket_before_the_final_brace_are_accepted(rep
     assert rows(store)[REJECTS].result is ResultKind.BUG
 
 
+def _relabelled(name, **changes):
+    """WORKED's controls with every sequence wrapped with an obligation's name, as a recorded answer sent them."""
+    controls = json.loads(WORKED["controls"])
+    wrap = [{"obligation": name, "sequence": row, **changes} for row in controls["known_bad"]]
+    return {**controls, "known_bad": wrap}
+
+
+def _read(controls):
+    return ivl._listed(controls, WORKED["obligations"])
+
+
+@pytest.mark.parametrize("bare", [False, True], ids=["full-ref", "bare-id"])
+def test_control_sequences_wrapped_with_the_checks_own_obligation_are_accepted(
+    repo, tmp_path, bare
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    name = WORKED["obligations"][0]
+    controls = _relabelled(name.partition("@")[0] if bare else name)
+    wrapped = {**WORKED, "controls": json.dumps(controls)}
+    backend = Answering(script(**{"checks.propose": proposal(wrapped, BACKLOG_CHECK, Z3, TIE)}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    read = ivl._controls(ivl.ControlsOut.model_validate_json(WORKED["controls"]))
+    assert read in [check.controls for check in stored(store, Check) if check.id == "queue-trace"]
+
+
+def test_one_control_sequence_without_its_list_is_read_as_that_sequence():
+    sent = json.loads(WORKED["controls"])
+    assert len(sent["known_good"]) == 1 and len(sent["known_good"][0]) > 1
+    assert _read({**sent, "known_good": sent["known_good"][0]}) == sent
+    one_bad = {**sent, "known_bad": sent["known_bad"][:1]}
+    assert _read({**one_bad, "known_bad": sent["known_bad"][0]}) == one_bad
+
+
+def test_a_reshaped_sequence_the_comparator_rejects_still_refuses_the_check(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    sent = json.loads(WORKED["controls"])
+    wrong = {**WORKED, "controls": json.dumps({**sent, "known_good": sent["known_bad"][0]})}
+    backend = Answering(script(**{"checks.propose": proposal(wrong, BACKLOG_CHECK, Z3, TIE)}))
+
+    drive(store, backend, FakeRunner())
+
+    assert "queue-trace" not in {check.id for check in stored(store, Check)}
+
+
+def test_near_misses_of_the_two_readable_control_shapes_are_left_to_be_refused():
+    sent = json.loads(WORKED["controls"])
+    [good] = sent["known_good"]
+    for near in (
+        _relabelled("o99@1"),  # an obligation the check does not test
+        _relabelled(["o1@1"]),  # a name that is not text
+        _relabelled(WORKED["obligations"][0], why="x"),  # a key the recorded shape does not have
+        {**sent, "known_good": [*good, good[0]]},  # a step twice: one sequence, or more?
+        {**sent, "known_good": [good, *good]},  # a list and loose rows together
+    ):
+        assert _read(near) == near
+        with pytest.raises(ValueError):
+            ivl.ControlsOut.model_validate(_read(near))
+
+
 def test_controls_that_still_do_not_decode_without_the_bracket_are_refused_with_the_original_error():
     text = '{"known_good": [[]]], "known_bad": ]]]}'
     with pytest.raises(ValueError) as sent:

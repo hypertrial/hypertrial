@@ -915,6 +915,34 @@ def _controls_json(text: str) -> Any:
             raise exc from None
 
 
+def _listed(controls: Any, refs: list[str]) -> Any:
+    """The decoded controls with each field as a list of sequences. Two recorded shapes have one reading and are read so: a
+    sequence wrapped with the name of an obligation the check tests, and one sequence given where a list of them belongs.
+    Any other shape is left as it is, for the schema to refuse."""
+    if not isinstance(controls, dict):
+        return controls
+    read = dict(controls)
+    for name in ("known_good", "known_bad"):
+        rows = controls.get(name)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            continue
+        if all(
+            row.keys() == {"obligation", "sequence"}
+            and isinstance(row["obligation"], str)
+            and _resolve(row["obligation"], refs) in refs
+            for row in rows
+        ):
+            read[name] = [row["sequence"] for row in rows]
+        elif all(
+            row.keys() == {"step", "observation", "outcome"} and isinstance(row["step"], str)
+            for row in rows
+        ):
+            # A sequence observes each step once, so rows that name distinct steps can only be one sequence.
+            if len({row["step"] for row in rows}) == len(rows):
+                read[name] = [rows]
+    return read
+
+
 def _each[T: Wire](rows: Sequence[Any], model: type[T], what: str) -> tuple[list[T], list[str]]:
     """Each row validated on its own. A row that does not fit becomes a note naming its id, when it has one, and the others go on."""
     fitted: list[T] = []
@@ -1066,7 +1094,8 @@ def _check(
         if not refs or unknown:
             return f"check {row.id} names no open obligation of this FAS: {', '.join(unknown) or 'none'}"
         row = row.model_copy(update={"body": _full_steps(row.body, refs)})
-        controls = _controls(ControlsOut.model_validate(_controls_json(row.controls)))
+        read = _listed(_controls_json(row.controls), refs)
+        controls = _controls(ControlsOut.model_validate(read))
         body = _body(row)
         if isinstance(body, TraceBody):
             problem = _trace_problem(body, refs, packages)
