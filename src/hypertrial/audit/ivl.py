@@ -2174,6 +2174,10 @@ def _settle(
     judged: a check that also tests others runs, and gives it no finding."""
     round_runs: list[tuple[str, RunRecord, Check]] = []
     for check_digest, check in stored:
+        # A round can hold many runs, and a stop here leaves the rest due: the resumed round runs them first.
+        stop = ctx.gate()
+        if stop is not None:
+            raise AgentStop(stop.reason, stop.action)
         fields = execute_check(runner, ctx.audit, check, image)
         run = run_record(ctx.audit, check_digest, check, fields)
         round_runs.append((ctx.put(run), run, check))
@@ -2463,12 +2467,10 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 blocked.pop(ref, None)
     # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
     stored_refs = {ref for check in kept for ref in check.obligations}
-    gapped: set[str] = set()
     for check, reason_text in [entry for batch in batches for entry in batch.gapped]:
         for ref in check.obligations:
-            if ref not in stored_refs | gapped and not ledger.checks(open_refs[ref]):
+            if ref not in stored_refs and not ledger.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
-                gapped.add(ref)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
     fas_issues = [
         (issue, sorted({ref for check in batch.checks for ref in check.obligations}))
@@ -2482,7 +2484,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             text = f"It was returned to be refined {scl.MAX_REFINEMENTS} times and is still disputed: {why}"
             _gap(ctx, open_refs[ref], ref, GapLabel.UNATTEMPTED, text)
     disputed = {**returned, **spent}
-    stored: list[tuple[str, Check]] = []
+    stored: dict[str, Check] = {}  # by digest: two batches may propose the same check
     for batch in batches:
         # A check that tests only disputed obligations is not stored, so it neither runs nor counts as a try.
         for check in batch.kept:
@@ -2492,13 +2494,13 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                     for ref in check.obligations
                 ]
             else:
-                stored.append((ctx.put(check), check))
+                stored[ctx.put(check)] = check
     for batch in batches:
         # A check of another batch that tests one of these obligations is a try of it too.
         refs = {ref_of(obligation) for _, obligation in batch.asked}
         tests = [
             digest
-            for digest, check in stored
+            for digest, check in stored.items()
             if check in batch.kept or refs & set(check.obligations)
         ]
         asked = [digest for digest, _ in batch.asked]
@@ -2511,11 +2513,11 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         status = _refer_fas(
             ctx, fas, disputes, f"Verification found an obligation to refine. {note}"
         )
-        _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
+        _settle(ctx, runner, image, pending, list(stored.items()), set(), blocked, disputed)
         return status
-    _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
+    _settle(ctx, runner, image, pending, list(stored.items()), set(), blocked, disputed)
 
-    runnable = {ref for _, check in stored for ref in check.obligations}
+    runnable = {ref for check in stored.values() for ref in check.obligations}
     return _held(
         ctx,
         fas,

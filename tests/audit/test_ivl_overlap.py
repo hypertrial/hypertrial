@@ -1,7 +1,6 @@
 """Verification rounds whose batches overlap: one obligation a batch, so the worked example's three make three batches.
 Scripted through test_ivl's agents and fake runner, with no Docker and no network."""
 
-import json
 import threading
 
 import pytest
@@ -35,9 +34,17 @@ from test_ivl import (
 )
 from test_ivl_rounds import gapped, notes_of, returns_of
 
-from hypertrial.audit import ivl
+from hypertrial.audit import engine, ivl
 from hypertrial.audit.agents import Settled
-from hypertrial.audit.records import AuditStatus, Check, Finding, Proposal, ResultKind
+from hypertrial.audit.records import (
+    AuditStatus,
+    Budget,
+    Check,
+    Finding,
+    HoldAction,
+    Proposal,
+    ResultKind,
+)
 
 CHECKS = {REJECTS: [SHORT], BACKLOG: [BACKLOG_CHECK], BOUND: [Z3, TIE]}
 
@@ -192,16 +199,17 @@ def test_a_failed_call_holds_the_round_and_a_resume_sends_only_that_call_again(s
     assert len(stored(store, Finding)) == 3
 
 
-def test_a_specification_issue_is_taken_up_once_every_batch_has_been_judged(store, monkeypatch):
+@pytest.mark.parametrize("batch", [REJECTS, BOUND], ids=["first", "last"])
+def test_a_specification_issue_of_any_batch_replaces_the_round(store, monkeypatch, batch):
     returned = returns_of(monkeypatch)
 
     def judge(asked):
         answer = qualify_all()(asked)
-        if refs_of(asked) == [REJECTS]:
-            claim = asked["artifact"]["obligations"][0]["claimIds"][0]
-            issue = {"kind": "cas_issue", "obligations": [], "claimIds": [claim], "reason": "wrong"}
-            return {**answer, "issues": [issue]}
-        return answer
+        claim = asked["artifact"]["obligations"][0]["claimIds"][0]
+        issue = {"kind": "cas_issue", "obligations": [], "claimIds": [claim], "reason": "wrong"}
+        if refs_of(asked) == [BACKLOG]:  # names no approved claim: only a note of its own batch
+            issue = {**issue, "claimIds": ["c99"], "reason": "ignored"}
+        return {**answer, "issues": [issue] if refs_of(asked) in ([batch], [BACKLOG]) else []}
 
     amended = []
     monkeypatch.setattr(
@@ -216,8 +224,6 @@ def test_a_specification_issue_is_taken_up_once_every_batch_has_been_judged(stor
 
     assert returned[0] is AuditStatus.DRAFTING_CAS
     assert [[row.reason for row in rows_] for rows_ in amended][0] == ["wrong"]
-    settled = [json.loads(e.note)["task"] for e in store.events() if e.kind == "agent.call"]
-    assert settled.count("checks.qualify") == 3
     assert stored(store, Proposal) == []  # the amendment replaces the round
 
 
@@ -260,3 +266,48 @@ def test_an_issue_that_names_no_obligation_returns_only_what_its_reviewer_was_sh
     # The other two batches' findings came from the first round: no later round asks about them again.
     asked = [refs_of(material(call.prompt)) for call in backend.tasks("checks.propose")]
     assert asked.count([BACKLOG]) == asked.count([BOUND]) == 1 and asked.count([REJECTS]) == 2
+
+
+def test_a_verdict_touches_only_its_own_batchs_check_of_that_id(store):
+    same = {
+        **CHECKS,
+        REJECTS: [{**SHORT, "id": "trace"}],
+        BACKLOG: [{**BACKLOG_CHECK, "id": "trace"}],
+    }
+
+    def judge(asked):
+        return qualify_all("revise" if refs_of(asked) == [REJECTS] else "qualified")(asked)
+
+    backend = Overlapping(script(**{"checks.propose": proposing(same), "checks.qualify": judge}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert rows(store)[BACKLOG].result is ResultKind.ESTABLISHED
+    assert {c.obligations[0] for c in stored(store, Check) if c.id == "trace"} == {BACKLOG}
+    assert [gap.ref for gap in gaps_of(store)] == [REJECTS]
+
+
+def test_a_check_two_batches_propose_alike_is_run_once(store):
+    both = {**CHECKS, REJECTS: [WORKED], BACKLOG: [WORKED, BACKLOG_CHECK]}
+    fake = FakeRunner()
+
+    drive(store, Overlapping(script(**{"checks.propose": proposing(both)})), fake)
+
+    assert fake.trace_runs.count("queue-trace") == 1
+
+
+def test_the_time_limit_stops_a_round_between_its_runs_and_a_resume_runs_the_rest(store):
+    fake = FakeRunner()
+    clock = lambda: 2000.0 * len(fake.trace_runs)  # noqa: E731
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+
+    held = drive(store, Overlapping(answers), fake, clock=clock)
+
+    assert held.status is AuditStatus.HELD and held.hold_action is HoldAction.RAISE_BUDGET
+    assert fake.trace_runs == ["queue-short", "queue-backlog"] and stored(store, Finding) == []
+
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "wall_clock_seconds": 90000}))
+    audit = run_engine(store, Overlapping(answers), fake, clock=clock)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+    assert fake.trace_runs[2] == "bound-trace"
