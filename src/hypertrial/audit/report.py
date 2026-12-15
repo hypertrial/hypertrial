@@ -270,12 +270,7 @@ def build_draft(ctx: "Context") -> Report:
     rejected: list[str] = []
     current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
     claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
-    # A conflict gap an earlier draft wrote is left out, and written again below when its conflict still stands.
-    gaps = [
-        name
-        for name in _gap_digests(ctx)
-        if (gap := ctx.get(name, Gap)).ref in current | claims and gap.reason != CONFLICT
-    ]
+    gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
     notes = _prior_notes(ctx)
     replaced = _replaced(ctx, current, stale)
     costs, unattributed = _costs(ctx, {*current, *replaced})
