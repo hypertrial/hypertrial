@@ -262,6 +262,14 @@ def test_a_person_edit_versions_the_assumption_it_replaces(tmp_path):
     assert edited.assumptions[0].version == 2
     assert edited.claims[0].depends == [cas.digest_of(edited.assumptions[0])]
 
+    # A person's edit that leaves an assumption unused is refused; only a refinement's edits drop it.
+    uncited = cas.EDITS.validate_python(
+        [{"op": "update_claim", "claim": {**C1, "assumptions": []}}]
+    )
+    with pytest.raises(ValueError, match="assumption a1 is not used by any claim"):
+        cas.apply_edits(content, uncited, CITABLE)
+    assert cas.apply_edits(content, uncited, CITABLE, drop_unused=True).assumptions == []
+
 
 @pytest.mark.parametrize(
     ("claims", "assumptions", "problem"),

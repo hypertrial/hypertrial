@@ -327,6 +327,9 @@ def test_the_amendment_judge_receives_no_run_data_and_no_generator_justification
 
     backend, _ = deficient_run(store, AMEND_JUDGE_READY)
 
+    # The approved CAS was challenged, so only the claim the amendment changed is challenged now.
+    [challenge] = [call for call in backend.calls if call.task == "cas.challenge"]
+    assert [row["id"] for row in material(challenge.prompt)["artifact"]["claims"]] == ["c1"]
     judge = next(call for call in backend.calls if call.task == "cas.amendment.judge")
     sent = material(judge.prompt)
     assert set(sent) == {"artifact", "sources"}  # no notes, runs or findings reach the judge

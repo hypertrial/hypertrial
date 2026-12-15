@@ -79,7 +79,7 @@ from .records import Source as Place
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
 MAX_NEW_QUESTIONS = 2
-# Refinements an objection may send a claim or assumption back for; a further confirmed objection to it is disputed and held.
+# Refinements confirmed objections and supported hits may send a claim or assumption back for; what comes after is held.
 MAX_REFINEMENTS = 2
 # Refusals by the engine's own checks that one round repairs by refining again before it ends.
 MAX_REPAIRS = 1
@@ -733,7 +733,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
             "The specification has no claims, so it cannot be qualified",
             HoldAction.EDIT_SPECIFICATION,
         )
-    hits = _challenge(ctx, pinned, content, sources) if not refines else []
+    unread = _unchallenged(content) if not refines else []
+    hits = _challenge(ctx, pinned, content, unread, sources) if unread else []
     held = list(content.held)
     open_questions = {item.question for item in held}
     pending = [
@@ -744,8 +745,11 @@ def draft_cas(ctx: Context) -> Status | Hold:
             material=True,
             claim_ids=[hit.claim_id],
             example=hit.outcome,
-            # A hit that names no claim of this draft is held as it stands: there is no claim to infer intent about.
-            judge=not last and hit.claim_id in claim_ids,
+            # A hit that names no claim of this draft is held as it stands: there is no claim to infer intent about. So is
+            # one on a claim already sent back MAX_REFINEMENTS times, which is refined no further.
+            judge=not last
+            and hit.claim_id in claim_ids
+            and disputes.get(hit.claim_id, 0) < MAX_REFINEMENTS,
         )
         for hit in hits
     ] + [
@@ -762,14 +766,23 @@ def draft_cas(ctx: Context) -> Status | Hold:
     ]
     citable = pinned.citable()
     supported: list[str] = []
+    hit_ids: set[str] = set()  # the claims a supported hit sends back
     dropped: list[str] = []
     asked = 0
     for item in pending:
         question = item.question.strip()
-        if not question or question in open_questions:
+        affected = _affected(claim_ids, item.claim_ids)
+        # A claim is challenged once, so a hit is a repeat only of a held hit of its kind on the same claim.
+        repeated = question in open_questions and (
+            item.kind is HeldKind.QUESTION
+            or any(
+                (row.kind, row.question, row.affected_claim_ids) == (item.kind, question, affected)
+                for row in held
+            )
+        )
+        if not question or repeated:
             continue
         open_questions.add(question)
-        affected = _affected(claim_ids, item.claim_ids)
         # Past the round's question cap, an item is held unjudged, as an insufficiently supported one is.
         if not item.judge or asked == MAX_NEW_QUESTIONS:
             held.append(
@@ -813,6 +826,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
         # A blank intent cannot be a resolution, so it is held unresolved whatever the verdict.
         resolved = judged.verdict == "supported" and bool(intent)
         if resolved:
+            if item.kind is not HeldKind.QUESTION:
+                hit_ids.update(affected)
             supported.append(
                 f"Supported intent for {', '.join(affected) or 'the CAS'}: {question} "
                 f"Intent: {intent}. Assumptions: {'; '.join(premises) or 'none'}."
@@ -903,9 +918,11 @@ def draft_cas(ctx: Context) -> Status | Hold:
         held=held,
         merges=content.merges,
         assumptions=content.assumptions,
-        disputes=disputes,
+        # A supported hit sends its claim back, so it counts as a confirmed objection does.
+        disputes=disputes | {cid: disputes.get(cid, 0) + 1 for cid in hit_ids},
         objections=memory,
         judged=digest,  # the CAS the judge read, stored just before the ask
+        challenged=[*content.challenged, *(digest_of(claim) for claim in unread)],
     )
     if refines or supported:
         lines = [_defect_line(item, known_ids) for item, _ in blocking]
@@ -1022,19 +1039,27 @@ def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
     return places
 
 
-def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[Source]) -> list[Hit]:
-    """The Discriminator's challenges of the behavioural claims that no held weakness or overconstraint already names."""
+def _unchallenged(content: Content) -> list[Claim]:
+    """The behavioural claims to challenge: no earlier challenge read the claim as it now stands, and no held weakness or
+    overconstraint names it."""
     named = {
         cid
         for item in content.held
         if item.kind in (HeldKind.WEAKNESS, HeldKind.OVERCONSTRAINT)
         for cid in item.affected_claim_ids
     }
-    claims = [
-        claim for claim in content.claims if claim.kind in BEHAVIOURAL and claim.id not in named
+    read = set(content.challenged)
+    return [
+        claim
+        for claim in content.claims
+        if claim.kind in BEHAVIOURAL and claim.id not in named and digest_of(claim) not in read
     ]
-    if not claims:
-        return []
+
+
+def _challenge(
+    ctx: Context, pinned: _Pinned, content: Content, claims: list[Claim], sources: list[Source]
+) -> list[Hit]:
+    """The Discriminator's challenges of these claims."""
     ids = ids_of(content.assumptions)
     answer = ctx.ask(
         "discriminator",
@@ -1050,7 +1075,7 @@ def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[So
     )
     challenged = {claim.id for claim in claims}
     known = {claim.id for claim in content.claims}
-    # A hit on a claim the draft does not have is kept, to be held as it stands; one on a claim already named is dropped.
+    # A hit on a claim the draft does not have is kept, to be held as it stands; one on a claim it was not given is dropped.
     return [hit for hit in answer.hits if hit.claim_id in challenged or hit.claim_id not in known]
 
 
@@ -1120,7 +1145,7 @@ def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]
     changed, an edited claim points to a removed one, or nothing changed at all."""
     content = load(ctx, current)
     edits = REFINE_EDITS.validate_python([decode_json(text) for text in texts])
-    edited = apply_edits(content, edits, pinned.citable())
+    edited = apply_edits(content, edits, pinned.citable(), drop_unused=True)
     if edited == content:
         raise ValueError("the edits change nothing")
     _, lost = _carried_merges(ctx, current, {claim.id for claim in edited.claims}, edited.merges)
@@ -1177,6 +1202,7 @@ def _bound(
         disputes={} if current is None else dict(current.disputes),
         objections=[] if current is None else list(current.objections),
         judged=None if current is None else current.judged,
+        challenged=[] if current is None else list(current.challenged),
     ), (problems + more + extra + lost)
 
 
@@ -1842,6 +1868,7 @@ def _amend(
         held=content.held,
         merges=content.merges,
         assumptions=assumptions,
+        challenged=content.challenged,
     )
     kinds = {item.path: item.kind for item in pinned.inventory.items}
     # Code shows what the software does, not what it is meant to do: an amended claim needs a document or test source
