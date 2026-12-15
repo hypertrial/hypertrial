@@ -444,7 +444,8 @@ def test_close_kills_a_runner_child_before_the_operation_is_marked(
     bridge_ = Bridge(state)
     bridge_.call("runner.start", {"operationId": "start-1"})
     deadline = time.monotonic() + 10
-    while not pid_file.exists() and time.monotonic() < deadline:
+    # The child creates the file before it writes the pid, so wait for the content.
+    while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < deadline:
         time.sleep(0.05)
     pid = int(pid_file.read_text())
     bridge_.close()
