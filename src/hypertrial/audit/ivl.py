@@ -1396,8 +1396,9 @@ def _relation_run(
 ) -> dict:
     """The RunRecord fields of a relation run. Each execution runs once as a trace of the entry point, in fresh state. The run
     passes when both ran every step and every pair holds the same value, fails when a pair differs, and errors when an
-    execution could not run to its end or a pair compares no value (a raise, or two nulls). A step's own expectation does
-    not decide a relation."""
+    execution could not run to its end, a pair compares no value (a raise, or two nulls), or a step outside the pairs did
+    not match, since the pairs were then compared from another starting condition. A paired call's expectation is a guess and
+    decides nothing."""
     body = check.body
     if not isinstance(body, RelationBody):
         raise ValueError("a relation run needs a relation check")
@@ -1425,8 +1426,14 @@ def _relation_run(
     incomplete = any(
         side["outcome"] is RunOutcome.ERROR or side["unattempted"] for side in sides
     ) or any(uncompared(first, second) for first, second in pairs)
+    paired = {name for pair in body.equal for name in (pair.left, pair.right)}
+    unmet = [
+        f"starting condition not reached: step {item.step} did not match"
+        for item in observations
+        if not item.matched and item.observation not in paired
+    ][:1]
     differs = any(not same_outcome(first, second) for first, second in pairs)
-    if incomplete:
+    if incomplete or unmet:
         outcome = RunOutcome.ERROR
     else:
         outcome = RunOutcome.FAILED if differs else RunOutcome.PASSED
@@ -1439,7 +1446,7 @@ def _relation_run(
         "unattempted": [*left["unattempted"], *right["unattempted"]],
         "pairs": list(body.equal),
         "outcome": outcome,
-        "limits": list(dict.fromkeys([*left["limits"], *right["limits"], RELATION_LIMIT])),
+        "limits": list(dict.fromkeys([*unmet, *left["limits"], *right["limits"], RELATION_LIMIT])),
     }
 
 

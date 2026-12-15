@@ -32,6 +32,8 @@ from test_ivl import (
     Answering,
     FakeRunner,
     _reject_only,
+    _relation,
+    _returns,
     _sequence,
     drive,
     gaps_of,
@@ -609,3 +611,47 @@ def test_case_10_a_missing_lean_image_continues_the_z3_batch_and_holds_only_the_
     assert fake.lean_runs == []
     assert not _gaps_for(store, BACKLOG)
     assert not [c for c in stored(store, Check) if c.kind is CheckKind.LEAN]
+
+
+# V11-010: executable preconditions.
+
+
+@pytest.mark.parametrize("reached", [True, False], ids=["condition-met", "condition-not-met"])
+@pytest.mark.parametrize(
+    ("check", "setup", "tested", "wrong", "ref"),
+    [
+        pytest.param(WORKED, "mk", "d", DROPPED, REJECTS, id="trace"),
+        pytest.param(
+            _relation(),
+            "rb",
+            "rdeq1",
+            _returns("X"),
+            BACKLOG,
+            id="relation",
+        ),
+    ],
+)
+def test_v11_010_an_unmet_starting_condition_supports_no_contradiction(
+    repo, tmp_path, check, setup, tested, wrong, ref, reached
+):
+    """V11-010 (Executable preconditions): an unmet precondition cannot support a downstream contradiction. The control, the
+    same wrong observation from a reached starting condition, is a bug."""
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": lambda _: proposal(check)}))
+    defects = {tested: wrong} if reached else {tested: wrong, setup: REJECTED}
+
+    drive(store, backend, FakeRunner(defects=defects))
+
+    contradicted = [
+        finding
+        for finding in stored(store, Finding)
+        if finding.obligation == ref and finding.verdict is Verdict.CONTRADICTS
+    ]
+    if reached:
+        assert any(finding.state is FindingState.CORROBORATED for finding in contradicted)
+        return
+    # The scripted Generator claims the contradiction all the same; the engine refuses every one.
+    assert all(finding.state is FindingState.REJECTED for finding in contradicted)
+    (gap,) = _gaps_for(store, ref)
+    assert f"starting condition not reached: step {setup} did not match" in gap.reason
