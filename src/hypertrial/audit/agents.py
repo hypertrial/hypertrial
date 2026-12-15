@@ -18,6 +18,11 @@ from .records import HoldAction
 Role = Literal["generator", "discriminator"]
 TIMEOUT_SECONDS = 900
 MAX_TOKENS = 64_000  # output, thinking included: a call that runs out of tokens is an AgentStop, not a partial answer
+# A whole specification is one answer that cannot be split, so it may use the model's own limit.
+WHOLE_DRAFT_TOKENS = 128_000
+OUTPUT_TOKENS: Mapping[str, int] = dict.fromkeys(
+    ("cas.draft", "cas.refine.whole"), WHOLE_DRAFT_TOKENS
+)
 
 PREAMBLES: dict[Role, str] = {
     "generator": "You are a Generator in an audit of existing software. Produce the artifact the task asks for from the material alone.",
@@ -36,12 +41,33 @@ OUTSIDE_PREMISE = (
     "limits, network, or an external service or tool, which the in-scope sources cannot establish. It is stated as an "
     "assumption whose justification says it is unverified, and it never covers how the in-scope code behaves."
 )
+# The documents and tests say what is required; code that does otherwise is what an audit is there to show. Shared by every
+# task that writes or judges a claim about a requirement.
+REQUIREMENTS = (
+    "Requirements come from the documents and tests, not from the code. A claim that cites a document or test for a "
+    "requirement states it as that source does, and covers every case the documents and tests do not exclude: 'save "
+    "writes the record' covers a record with no name. A case is "
+    "excluded only when a document or test gives a different result for it or says it is outside what is supported. The claim is never narrowed, by a condition or an "
+    "exception, because the code treats a case differently. Code that treats such a case differently is a difference "
+    "between the code and the documents, not an open question of intent, even when no document names the case. "
+)
+# The same principle for the tasks after approval, which judge obligations, checks and runs.
+CODE_DIFFERS = (
+    " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "
+    "is there to show, whether or not the code does it on purpose."
+)
 RULES = (
     "CAS rules: use the smallest defensible set of distinct claims for the scope, grouped under a few top-level claims "
     "(parent). Give each behaviour one canonical claim with a stable id, and link shared requirements and dependencies "
-    "(dependsOn). Size the set to the scope: one claim per behaviour of the in-scope code and one per requirement the "
-    "documents state, not one per file or per config line; a single small module with its tests needs about 15 to 25 "
-    "claims. Claims state what the in-scope code and tests do and what the documents require. A file that only "
+    "(dependsOn). Size the set to the scope: one claim per requirement the documents and tests state and one per "
+    "behaviour of the in-scope code that no requirement covers, not one per file or per config line; a single small module with its tests needs about 15 to 25 "
+    "claims. Claims state what the documents and tests require, and what the in-scope code does in the cases no requirement covers. "
+    + REQUIREMENTS
+    + "Code behaviour that differs from a requirement is never a claim of its own, and neither is the difference or the "
+    "question of whether it is intended: give the requirement's claim a forbidden example with the differing case, its "
+    "result being the one the code gives, and an accepted example with the same start and action and the required result. "
+    "Such a claim cites the document or test that states the requirement; it may also cite the code concerned, which then "
+    "shows where the behaviour lives, not that the code complies. A file that only "
     "configures, locks or describes the build, its dependencies or the repository is mapped in coverage to the claim "
     "that depends on it; it needs a claim of its own only when it states a requirement. Every claim cites sources (path "
     "and line range) and labels its claim kind observation, inference or unknown. Each source also has a basis: "
@@ -105,8 +131,14 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Qualify this CAS against the sources. It is qualified when it has no blocking defect. A blocking defect is an "
         "in-scope item that no claim concerns, a cited line range that does not support its claim, an observation the "
         "sources do not show, an unknown label on a claim that the cited sources settle, a claim that states unsupported "
-        "behaviour as intended, an assumption its justification does not support, or an example that does not agree with "
+        "behaviour as intended, a claim narrowed against the document or test it cites to leave out a case the code treats "
+        "differently, a claim of code behaviour that contradicts what a document or test requires (its fix is to remove it, "
+        "merged into the requirement's claim), a requirement the code does not meet in some case whose claim has no forbidden example giving "
+        "that case and the code's result, an assumption its justification does not support, or an example that does not agree with "
         "its claim: check each example against the claim, and its starting condition and result against the sources. "
+        + REQUIREMENTS
+        + "So a requirement's claim and its accepted examples are checked against the documents and tests, and are not "
+        "wrong because the code does otherwise. "
         + OUTSIDE_PREMISE
         + " An outside premise stated that way is not a blocking defect, and the observation, assumption and example "
         "items above do not apply to it. A claim or example that rests on an outside premise with no such assumption is a "
@@ -124,8 +156,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "what behaviour the audit accepts or forbids (material), and a concrete example when one helps. List a "
         "disagreement only when two places in the documentation, tests, code or earlier decisions contradict each other "
         "about the behaviour: as its statement, the sources that each state one side (at least two, each with its path "
-        "and line range), the claim IDs it affects and its consequence. A disagreement is never a blocking defect, so it "
-        "never makes the verdict refine, and you do not settle it.",
+        "and line range), the claim IDs it affects and its consequence. Code that differs from a requirement is always such a "
+        "disagreement, on the requirement's claim, and never an unclear intent. A disagreement is never a blocking defect "
+        "by itself, so it never makes the verdict refine, and you do not settle it; a claim that hides it is the defect.",
     ),
     "cas.challenge": (
         "discriminator",
@@ -133,19 +166,22 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "forbid, which its own text and examples nevertheless allow. An overconstraint is a valid alternative behaviour "
         "that the claim's own text and examples exclude. Make at most one challenge of each kind per claim, and report a "
         "hit only when the claim's own text and examples really allow or exclude that outcome: judge the claim as written, "
-        "not the outcome you would prefer. Each hit gives the claim ID, its kind, the outcome as an explicit starting "
+        "not the outcome you would prefer. "
+        + REQUIREMENTS
+        + "So a claim that states a requirement is not an overconstraint because "
+        "the code does otherwise, and one narrowed to fit the code is a weakness. Each hit gives the claim ID, its kind, the outcome as an explicit starting "
         "condition, action and result, the question a person must answer, and what would change in the audit depending on "
         "the answer. No hit is the normal answer: return an empty list when no claim fails this way.",
     ),
     "intent.infer": (
         "generator",
         "Infer the intended behaviour behind the question. Gather the evidence from the sources, propose the intent, and "
-        "state the assumptions it rests on.",
+        "state the assumptions it rests on. " + REQUIREMENTS.rstrip(),
     ),
     "intent.judge": (
         "discriminator",
         "Judge whether the sources support the proposed intent and the assumptions it rests on. Answer supported, or "
-        "insufficient when the evidence does not settle the question.",
+        "insufficient when the evidence does not settle the question. " + REQUIREMENTS.rstrip(),
     ),
     "fas.derive": (
         "generator",
@@ -161,36 +197,42 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "cannot read a source, configuration or documentation file. A claim that only those could settle (what a make "
         "target or a tool configuration does, what a test suite checks, what a source file contains or imports) gets no "
         "obligation, and neither does a grouping, documentation, process, licence or packaging claim: record each as an "
-        "unattached entry whose reason says what a check cannot reach. A claim over every sequence "
+        "unattached entry whose reason says what a check cannot reach. A claim whose forbidden example a call to the "
+        "public classes and functions can test always gets an obligation, and its obligations together cover every case the "
+        "claim does: never narrow a statement to leave out a case a forbidden example gives. A claim over every sequence "
         "of operations is split into its base case and its inductive step, each an obligation. Claims name their "
         "assumptions by ID, and the artifact's assumptions give each one's text, scope and invalidatedWhen, so read a "
-        "claim's premises from them." + LOCKED_RULE,
+        "claim's premises from them." + CODE_DIFFERS + LOCKED_RULE,
     ),
     "fas.refine": (
         "generator",
-        "Refine the previous FAS. Fix each blocking defect in the notes by changing only the obligations it names, and keep every other obligation "
+        "Refine the previous FAS. Fix each blocking defect in the notes by changing only the obligations it names, or by adding one for an unattached claim it names, and keep every other obligation "
         "exactly as it was, with the same id and statement. A split keeps the named obligation's id on one part and gives the "
         "other parts new ids. An obligation of the previous FAS that is no longer present needs a merge: its prior is its id "
         "in the previous FAS, and into lists the ids that now state its claims. Name no prior that the previous FAS does not "
-        "have. Derive only from the approved CAS claims." + LOCKED_RULE,
+        "have. Derive only from the approved CAS claims, never narrow a statement to leave out a case its claim's forbidden "
+        "example gives, and give each claim that still has no obligation an unattached entry whose reason says what a check "
+        "cannot reach." + CODE_DIFFERS + LOCKED_RULE,
     ),
     "fas.qualify": (
         "discriminator",
         "Qualify the obligations for fidelity to the CAS claims they cite. Answer refine only when there is a confirmed "
         "blocking defect: an obligation whose statement is false for its cited claims or sources, is broader than them, "
-        "bundles claims that one check cannot qualify, or cannot be assessed. A claim left unattached because no check can "
-        "reach it (a check only calls the package's public classes and functions, runs z3 or checks lean) is not a defect. "
+        "bundles claims that one check cannot qualify, or cannot be assessed, or a case a claim's forbidden example gives that "
+        "none of its obligations covers. unattached lists the claims with no obligation, each with its examples and the reason given. A claim left unattached because no check can "
+        "reach it (a check only calls the package's public classes and functions, runs z3 or checks lean) is not a defect; "
+        "one that calls to the public classes and functions can test is a blocking defect, named by its claim ID. "
         "List each objection in blockingDefects, with the obligation IDs it concerns, the defect and its fix in one sentence, "
         "and confirmed: true only when, having checked the entry again, you still find a defect that needs a fix. An entry "
         "you no longer stand behind, or that needs no change, is confirmed false and does not block. Objections go in blockingDefects, never in notes. When the artifact gives "
         "earlierObjections, your own confirmed objections on earlier passes, a new objection is allowed only on an obligation "
-        "in changedObligations, and an earlier objection may be restated, with the same IDs, only if it is still open. Scope "
-        "limits already stated in an obligation's assumptions are not defects, and wording or "
-        "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its sources, "
+        "in changedObligations or on an unattached claim, and an earlier objection may be restated, with the same IDs, only if it is still open. Scope "
+        "limits already stated in an obligation's assumptions are not defects unless they leave out a case its claim's forbidden example gives, and wording or "
+        "depth points are not defects. Answer cas_deficiency only when the approved specification contradicts its document or test sources, "
         "naming the approved claim IDs. An implementation defect alone cannot justify a CAS amendment: a wrong obligation or a "
         "badly built check is a refine, never a cas_deficiency. Claims name their assumptions by ID, and the artifact's "
         "assumptions give each one's text, scope and invalidatedWhen, so read a claim's premises from them. Otherwise answer "
-        "qualified." + LOCKED_RULE,
+        "qualified." + CODE_DIFFERS + LOCKED_RULE,
     ),
     "cas.amend": (
         "generator",
@@ -204,14 +246,23 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "discriminator",
         "Judge whether the amendment is justified by the deficiency and the sources, and whether its claims qualify under "
         "the CAS rules. An implementation defect alone cannot justify a CAS amendment: answer ready only when the approved "
-        "specification contradicts its sources. Answer ready or unqualified.",
+        "specification contradicts its document or test sources. "
+        + REQUIREMENTS
+        + "Answer ready or unqualified."
+        + CODE_DIFFERS,
     ),
     "checks.propose": (
         "generator",
         "Propose checks for these FAS obligations. Answer for every obligation given: each ref is tested by at least one check, "
         "or has one `uncheckable` entry {obligation, reason} whose reason says what no trace, relation, z3 or lean check can "
-        "reach. Never leave one out. Keep each check small, and one stateful trace may serve several obligations. Use "
-        "uncheckable only when no such check can exist, never because a check is hard to write. Use each obligation's ref "
+        "reach. Never leave one out. forbidden lists, for each claim, the results it rules out, each with its starting condition and "
+        "action; each obligation names its claims in claimIds. When an obligation governs a forbidden example's case, at least "
+        "one check must set up that starting condition with those same values, or values that differ in the same way, take the "
+        "action in a step tagged with the obligation, and expect the result the obligation requires. Values that cannot tell the "
+        "required result from the forbidden one do not test it. A relation check compares the code only with itself, so it tests a forbidden result only when that result is a difference between the two executions. "
+        "A case that another obligation of the same claim governs is not this one's to test. An expected outcome is always what the obligation requires, "
+        "never what the code is seen to do. Keep each check small, and one stateful trace may serve several obligations. Use "
+        "uncheckable only when no such check can exist, never because a check is hard to write or because the code gives the forbidden result. Use each obligation's ref "
         "exactly as given. A trace check is data that a fixed harness interprets. Its body fills entry_point (the dotted path "
         'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
         "steps, in order. Starting conditions must be trace steps, never free text: setup calls and observations such as reading "
@@ -267,7 +318,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the class, as a construct step names it, and it must be exactly the dotted path that the trace's construct step uses, "
         "since a re-exported path will not tie; operation is the method that the model's transition stands for; transitions "
         "lists the state changes the model captures, in words. model_of is [] when no code is stood for. Never write code "
-        "to be executed.",
+        "to be executed." + CODE_DIFFERS,
     ),
     "checks.qualify": (
         "discriminator",
@@ -277,7 +328,11 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
         "step is setup and names no obligation, and so is a call step that only prepares the starting conditions: such a step "
         "names no refs, and a call step that names none is not a reason to reject it. Reject a call step tagged to an obligation "
-        'it does not exercise. A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean '
+        "it does not exercise. forbidden lists, for each claim, the results it rules out. When an obligation governs the case "
+        "of a forbidden example that calls to the public API can reach, and no check given takes that action from that starting "
+        "condition, or one that tells the two results apart in the same way, the checks do not test the obligation: leave its ref out of "
+        "obligations, or answer revise when the check has no other, and name the missing case in notes. Such a case is never a gap, a relation check reaches it only when the forbidden result is a difference between its two executions, and a case that another obligation of the same claim governs is not missing. "
+        'A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean '
         "statement or the z3 assertion) says what the obligation says. notWeaker is true only when it is not a weaker or "
         "unrelated property: a proof of n >= 0 implies n + 1 >= 1 does not establish that a queue never exceeds its capacity. "
         "assumptionsAcceptable is true only when its premises are ones the approved claims allow. A proof is qualified only "
@@ -289,8 +344,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "gap when the obligation cannot be checked this way. Report fas_issue only for a blocking defect in an obligation: its "
         "statement is false for its claims, or it bundles claims that one check cannot qualify. Wording and scope points are "
         "not blocking, and a check that is badly built is a revise, never a fas_issue. Report cas_issue with the approved claim IDs only when the approved specification contradicts "
-        "its sources. A check that is badly built or an obligation that is loose is a revise, never a cas_issue, and an "
-        "implementation defect is neither.",
+        "its document or test sources. A check that is badly built or an obligation that is loose is a revise, never a cas_issue, and an "
+        "implementation defect is neither." + CODE_DIFFERS,
     ),
     "findings.propose": (
         "generator",
@@ -326,7 +381,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
-        "claims, or rejected when it is not.",
+        "claims, or rejected when it is not." + CODE_DIFFERS,
     ),
     "findings.confirm": (
         "discriminator",
@@ -414,7 +469,7 @@ class Backend(Protocol):
 
     def cancel_all(self) -> None: ...
 
-    def reservation(self, system: str, prompt: str, schema: dict[str, Any]) -> float:
+    def reservation(self, task: str, system: str, prompt: str, schema: dict[str, Any]) -> float:
         """The most one call can cost, in dollars, before it is sent."""
         ...
 
@@ -491,8 +546,10 @@ class ClaudeBackend:
     def cancel_all(self) -> None:
         self._cost.cancel_all()
 
-    def reservation(self, system: str, prompt: str, schema: dict[str, Any]) -> float:
-        return self._cost.worst_case_dollars(self.model, system, prompt, schema, MAX_TOKENS)
+    def reservation(self, task: str, system: str, prompt: str, schema: dict[str, Any]) -> float:
+        return self._cost.worst_case_dollars(
+            self.model, system, prompt, schema, OUTPUT_TOKENS.get(task, MAX_TOKENS)
+        )
 
     def send(
         self,
@@ -508,7 +565,7 @@ class ClaudeBackend:
             prompt,
             schema,
             timeout_seconds=timeout_seconds,
-            max_tokens=MAX_TOKENS,
+            max_tokens=OUTPUT_TOKENS.get(task, MAX_TOKENS),
             effort=EFFORT[task],
         )
         event = (result.get("events") or [{}])[0]
@@ -573,7 +630,7 @@ class FakeBackend:
     def cancel_all(self) -> None:
         self.cancelled = True
 
-    def reservation(self, system: str, prompt: str, schema: dict[str, Any]) -> float:
+    def reservation(self, task: str, system: str, prompt: str, schema: dict[str, Any]) -> float:
         return self._cost_per_call
 
     def send(

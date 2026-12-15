@@ -33,12 +33,17 @@ class FakeCap:
         self.spent_dollars = 0.0
         self.runs: list[tuple[str, str]] = []
         self.efforts: list[str] = []
+        self.limits: list[int] = []
 
     def run(self, system, prompt, schema, *, timeout_seconds, max_tokens, effort):
         self.runs.append((system, prompt))
         self.efforts.append(effort)
+        self.limits.append(max_tokens)
         self.spent_dollars += self.cost
         return {**self.result, "cost_dollars": self.cost}
+
+    def worst_case_dollars(self, model, system, prompt, schema, max_tokens):
+        return float(max_tokens)
 
     def cancel_all(self):
         self.cancelled = True
@@ -210,3 +215,13 @@ def test_each_source_line_is_numbered_by_its_place_in_the_file_so_a_cited_range_
         "sources"
     ]
     assert [s["text"] for s in sources] == ["1: - a\n2: - b", "2: - b\n3: - c"]
+
+
+def test_a_whole_draft_may_write_up_to_the_models_limit_and_its_reservation_covers_it():
+    cap = FakeCap({"status": "succeeded", "answer": "{}"})
+    backend = ClaudeBackend(MODEL, cast(CostCap, cap))
+    limits = {"cas.draft": 128_000, "cas.refine.whole": 128_000, "cas.refine": 64_000}
+    for task, limit in limits.items():
+        backend.send("generator", task, "system", "prompt", {}, 900)
+        assert backend.reservation(task, "system", "prompt", {}) == limit
+    assert cap.limits == list(limits.values())
