@@ -4,9 +4,9 @@ index. Nothing is kept outside the records: a round and a resumed round read the
 An obligation's checks, runs, findings, gaps and proposals are the records that depend on it, directly or through the
 checks and runs below it. A run covers an obligation when it settles the obligation, not merely when it ran.
 
-The one thing kept outside the records is a completed rerun, an event of kind RERUN: a repeat run that matches the first is
-the same record with the same digest, so no record can say the check was run again. The event is journaled after the
-rerun's round has done its work.
+Two things are kept outside the records, as events journaled after a round has done its work. RERUN is a completed rerun: a
+repeat run that matches the first is the same record with the same digest, so no record can say the check was run again.
+JUDGED is a run whose round has made its findings: a run that supports nothing leaves no finding to say so.
 """
 
 from typing import TYPE_CHECKING, TypeVar
@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound=Record)
 RERUN = "rerun"  # the event kind for a check the loop ran again after its only run errored
+JUDGED = "judged"  # the event kind for a run whose round made its findings
 CONFLICT = "conflicting evidence is not resolved"  # the reason of a conflict gap
 NATIVE = "native"  # the event kind for the target's own test run, which no record depends on
 
@@ -164,6 +165,7 @@ class Ledger:
         self._stale = ctx.stale()
         events = ctx.events()
         self._reruns = {event.record for event in events if event.kind == RERUN}
+        self._judged = {event.record for event in events if event.kind == JUDGED}
         self._natives = [event.record for event in events if event.kind == NATIVE]
 
     def _all(self, digest: str, kind: type[T]) -> list[tuple[str, T]]:
@@ -195,6 +197,15 @@ class Ledger:
     def fresh_runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
         """The runs of the obligation's checks that are not stale: the only evidence a new finding may cite."""
         return [item for item in self.runs_of(obligation, ref) if item[0] not in self._stale]
+
+    def unjudged_runs_of(self, obligation: str, ref: str) -> list[tuple[str, RunRecord, Check]]:
+        """The fresh runs no finding on the obligation rests on and no completed round judged: their round stopped first."""
+        found = {run for _, finding in self.findings(obligation, ref) for run in finding.runs}
+        return [
+            item
+            for item in self.fresh_runs_of(obligation, ref)
+            if item[0] not in self._judged and item[0] not in found
+        ]
 
     def smallest_reproduction(self, run_digest: str) -> bool:
         """Whether a finding's smallest reproduction is this run."""

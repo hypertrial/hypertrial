@@ -420,7 +420,23 @@ class Context:
         order. A replayed answer costs nothing, and the rest go out in groups: as many as the backend takes at once and
         the dollars left can reserve. When a call fails, the others of its group still finish and are journaled, no further
         group is sent, and the first failure in request order is raised, so a resume sends only what has no answer."""
-        answers: dict[int, Any] = {}
+        outcomes = self._exchange(requests, on_failure="stop")
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                raise outcome
+        return outcomes
+
+    def ask_each(self, requests: Sequence[Request]) -> list[Any]:
+        """ask_all for calls whose answers are each worth keeping without the others. A call that failed has its exception
+        in its answer's place, and the calls after it are still sent, until a limit or a cancel stops them all. The caller
+        raises what it was given once it has stored the rest."""
+        return self._exchange(requests, on_failure="go on")
+
+    def _exchange(
+        self, requests: Sequence[Request], on_failure: Literal["stop", "go on"]
+    ) -> list[Any]:
+        """The answer to each request, or the exception that kept it from one."""
+        outcomes: dict[int, Any] = {}
         waiting: list[_Call] = []
         for index, request in enumerate(requests):
             call = self._prepare(index, request)
@@ -430,23 +446,29 @@ class Context:
             if asked < len(matches):
                 self._store.record_event("agent.replay", matches[asked], request.task)
                 answer = self._store.get(matches[asked], AgentAnswer)
-                answers[index] = parse_answer(request.task, answer.answer, request.parse)
+                outcomes[index] = parse_answer(request.task, answer.answer, request.parse)
             else:
                 waiting.append(call)
-        while waiting:
-            group = self._admit(waiting)
+        stop: Exception | None = None
+        while waiting and stop is None:
+            try:
+                group = self._admit(waiting)
+            except AgentStop as exc:
+                stop = exc
+                break
             waiting = waiting[len(group) :]
-            failures: dict[int, Exception] = {}
             for call, outcome in self._deliver(group):
                 try:
                     if isinstance(outcome, BaseException):
                         raise outcome
-                    answers[call.index] = self._record(call, outcome)
-                except Exception as exc:  # raised once the rest of the group is journaled
-                    failures[call.index] = exc
-            if failures:
-                raise failures[min(failures)]
-        return [answers[index] for index in range(len(requests))]
+                    outcomes[call.index] = self._record(call, outcome)
+                except Exception as exc:  # kept, so the rest of the group is journaled
+                    outcomes[call.index] = exc
+                    if on_failure == "stop":
+                        stop = exc
+        for call in waiting:
+            outcomes[call.index] = stop
+        return [outcomes[index] for index in range(len(requests))]
 
     def _prepare(self, index: int, request: Request) -> _Call:
         """Check a request and build its prompt."""

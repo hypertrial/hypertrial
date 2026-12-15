@@ -2587,20 +2587,21 @@ EXPECTED_CALLS = [
     "fas.qualify",
     "checks.propose",
     "checks.qualify",
+    # By stage: every proposal of the round, then both reviews of each finding.
+    "findings.propose",
+    "findings.propose",
     "findings.propose",
     "findings.assess",
     "findings.corroborate",
-    "findings.propose",
     "findings.assess",
     "findings.confirm",
-    "findings.propose",
     "findings.assess",
     "findings.confirm",
     "guidance.propose",
 ]
 
 
-def test_an_audit_with_no_errored_run_makes_the_same_calls_as_before(repo, tmp_path):
+def test_an_audit_with_no_errored_run_makes_each_call_once_in_stage_order(repo, tmp_path):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
     backend = Answering(script())
@@ -3438,10 +3439,9 @@ def test_a_reduction_makes_no_model_call(repo, tmp_path):
 
     store, _ = _short_drive(repo, tmp_path, fake, backend=backend)
 
-    last_corroboration = max(
-        i for i, call in enumerate(backend.calls) if call.task == "findings.corroborate"
-    )
-    assert fake.reduced_at and set(fake.reduced_at) == {last_corroboration + 1}
+    # Reductions come after the round's last review, with no call between them.
+    last_review = max(i for i, call in enumerate(backend.calls) if call.task == "findings.confirm")
+    assert fake.reduced_at and set(fake.reduced_at) == {last_review + 1}
 
 
 def test_a_rejected_or_supported_finding_is_not_reduced(repo, tmp_path):
