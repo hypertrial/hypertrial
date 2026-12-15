@@ -440,10 +440,6 @@ CONFIRM_SCHEMA = _object(
 ASSESS_SCHEMA = _object(
     {
         "verdict": _choice("supports", "contradicts", "open"),
-        "reproduced": {
-            **BOOLEAN,
-            "description": "for contradicts: whether a fresh run shows the same mismatch as the original run",
-        },
         "exercised": {
             **BOOLEAN,
             "description": "for supports: whether the observed steps exercise the obligation's statement",
@@ -599,7 +595,6 @@ class ConfirmOut(Wire):
 
 class AssessOut(Wire):
     verdict: Literal["supports", "contradicts", "open"]
-    reproduced: bool = False
     exercised: bool = False
     steps: list[str] = []
     notes: str = ""
@@ -1624,6 +1619,7 @@ def _cited_problems(
             for digest, item in observed
             if item.observation in standing(*runs[digest])
         ]
+        later: set[tuple[str, str]] = set()
         for digest, item in observed:
             if (digest, item) in standing_cites:
                 continue
@@ -1631,11 +1627,16 @@ def _cited_problems(
                 problems.append(
                     f"it cites {item.step}/{item.observation}, which is not in a pair that differs, so it is no contradiction"
                 )
+            elif not item.matched and standing_cites:
+                later.add((item.step, item.observation))
             elif not item.matched:
                 problems.append(
                     f"it cites {item.step}/{item.observation}, which follows an earlier step that did not match or was not "
                     "attempted, so it is no contradiction"
                 )
+        # Beside a cited mismatch that stands, a later one costs only its own citation, unless it stands in another run.
+        later -= {(item.step, item.observation) for _, item in standing_cites}
+        citations = [cite for cite in citations if (cite.step, cite.observation) not in later]
         if not refuted and not standing_cites:
             problems.append(
                 "a contradiction needs the cited cut mismatch of a trace run, a pair that differs in a relation run, "
@@ -1694,8 +1695,9 @@ def _assessed(
     out: AssessOut, proposed: Verdict, known: dict[str, tuple[RunRecord, Check]], ref: str
 ) -> Critique:
     """The critique a blind review gives. Its verdict counts only when it is the proposed one and passes the engine's check
-    on a positive review. Any other answer is a negative critique that says what the reviewer concluded. The steps it names
-    must be matched steps among the runs shown, which for a supports finding are all the fresh runs of the obligation."""
+    on a positive review. Any other answer is a negative critique that says what the reviewer concluded. A contradiction
+    reaches this review only after the engine saw its mismatch in a fresh run, so the reviewer is not asked about that. The
+    steps it names must be matched steps among the runs shown, which for a supports finding are all the fresh runs of the obligation."""
     assessed = Verdict(out.verdict)
     if assessed is not proposed:
         return Critique(
@@ -1705,10 +1707,8 @@ def _assessed(
             blind=True,
             assessed=assessed,
         )
-    if proposed is Verdict.CONTRADICTS:
-        trouble = None if out.reproduced else "the fresh run did not show the same mismatch"
-        positive = CritiqueVerdict.REPRODUCED
-    else:
+    trouble, positive = None, CritiqueVerdict.REPRODUCED
+    if proposed is Verdict.SUPPORTS:
         trouble = _exercise_problem(out, known, list(known), ref)
         positive = CritiqueVerdict.CONFIRMED
     return Critique(

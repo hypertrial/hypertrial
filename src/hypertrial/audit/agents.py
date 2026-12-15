@@ -368,8 +368,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "that reached the obligation passed it (a proof validated), the matched steps that test it exercise its statement, and no run contradicts "
         "it. Then answer exercised yes or no, and name those matched steps by their bare step_id values (e.g. s2). Answer "
         "contradicts when a run reached the obligation and a tested observation did not match, a pair of a relation run differs, "
-        "or a proof was refuted. Then "
-        "answer reproduced yes only when a fresh run, shown after the original, shows the same mismatch. Answer open when the "
+        "or a proof was refuted. Answer open when the "
         "runs do not settle the obligation. Set the fields that do not apply to your verdict to false or to an "
         "empty list. Give your notes in plain words.",
     ),

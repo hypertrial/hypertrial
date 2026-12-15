@@ -19,7 +19,7 @@ from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial import canonical
 from hypertrial.audit import engine, export, human, ivl, trace_harness
-from hypertrial.audit.agents import AgentStop, FakeBackend
+from hypertrial.audit.agents import TASKS, AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
 from hypertrial.audit.ledger import (
     Ledger,
@@ -432,8 +432,7 @@ def assess(material):
     if answer["verdict"] == "contradicts":
         return {
             "verdict": "contradicts",
-            "reproduced": True,
-            "notes": "the fresh run shows the same mismatch",
+            "notes": "a tested step did not match",
         }
     if answer["verdict"] == "supports":
         confirmed = confirm(material)
@@ -1088,7 +1087,18 @@ def test_a_reproduction_that_does_not_match_is_not_corroborated(repo, tmp_path):
     (finding,) = [f for f in stored(store, Finding) if f.obligation == REJECTS]
     assert finding.state is FindingState.REJECTED
     assert finding.reproduction is not None
+    assert (finding.critiques[0].agent, finding.critiques[0].notes) == (
+        "engine",
+        "the fresh run did not show the same mismatch",
+    )
+    # The engine compares the runs itself: neither reviewer is asked.
+    assert [call for call in backend.tasks("findings.assess") if REJECTS in call.prompt] == []
     assert backend.tasks("findings.corroborate") == []
+
+
+def test_the_blind_review_is_never_asked_whether_the_mismatch_was_reproduced():
+    assert "reproduced" not in ivl.ASSESS_SCHEMA["properties"]
+    assert "reproduced" not in TASKS["findings.assess"][1]
 
 
 def test_one_discriminator_that_rejects_leaves_the_bug_uncorroborated(repo, tmp_path):
@@ -1441,6 +1451,33 @@ def test_a_finding_citing_a_mismatch_that_follows_the_first_is_refused_and_its_o
     )
     problems, _, citations = ivl._cited_problems(finding, {"r1": (run, check)}, REJECTS, False)
 
+    assert any("follows an earlier step" in problem for problem in problems)
+    assert citations == []
+
+
+def test_a_finding_citing_the_first_mismatch_keeps_it_and_drops_the_later_ones():
+    check = _tagged_trace({"s2": [REJECTS], "s3": [REJECTS], "s4": [REJECTS]}, [REJECTS])
+    run = _order_run({"s3", "s4"})
+
+    def problems_of(*steps, runs):
+        finding = ivl.FindingOut.model_validate(
+            {
+                "verdict": "contradicts",
+                "runs": list(runs),
+                "cited": [{"step": step, "observation": f"{step}.o"} for step in steps],
+                "statement": "the queue loses C, and then D",
+            }
+        )
+        problems, _, citations = ivl._cited_problems(finding, runs, REJECTS, False)
+        return problems, [cite.step for cite in citations]
+
+    assert problems_of("s3", "s4", runs={"r1": (run, check)}) == ([], ["s3"])
+    assert problems_of("s4", "s3", runs={"r1": (run, check)}) == ([], ["s3"])
+    # s4 is the first mismatch of the second run, so its citation stands there.
+    later = {"r1": (run, check), "r2": (_order_run({"s4"}), check)}
+    assert problems_of("s3", "s4", runs=later) == ([], ["s3", "s4"])
+    # With only the later mismatch cited, the finding is still refused.
+    problems, citations = problems_of("s4", runs={"r1": (run, check)})
     assert any("follows an earlier step" in problem for problem in problems)
     assert citations == []
 
