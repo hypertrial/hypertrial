@@ -213,10 +213,11 @@ CallKey = tuple[str, str, str, str]  # role, task, prompt digest, schema digest
 
 class CallIndex:
     """The agent calls a step attempt may replay: the answers journaled since the last committed step, each under its role,
-    task, prompt and schema digests, and why each call that ran out of tokens failed. Built once per run from the journal, then kept current as calls settle."""
+    task, prompt and schema digests. Also why each call of the audit that ran out of tokens failed. Built once per run from the journal, then kept current as calls settle."""
 
     def __init__(self, store: Store) -> None:
         self._answers: list[tuple[CallKey, str]] = []
+        # Kept across steps: the same prompt would run out again.
         self.out_of_tokens: dict[CallKey, str] = {}
         for event in store.events():
             if event.kind == "step":
@@ -237,7 +238,6 @@ class CallIndex:
     def reset(self) -> None:
         """A committed step ends its attempt: the next attempt makes its calls again."""
         self._answers = []
-        self.out_of_tokens = {}
 
 
 def _call_key(note: dict[str, Any]) -> CallKey:
@@ -282,8 +282,8 @@ class Request:
     notes: str | None = None
     parse: Callable[[dict[str, Any]], Any] = dict
     obligations: Sequence[str] = ()
-    # The caller asks for less when the answer runs out of tokens: it is given OutOfTokens, and a resumed step is given it
-    # again without the call being sent.
+    # The caller asks for less when the answer runs out of tokens: it is given OutOfTokens, and is given it again,
+    # without the call being sent, whenever it makes the same request in this audit.
     divisible: bool = False
 
 

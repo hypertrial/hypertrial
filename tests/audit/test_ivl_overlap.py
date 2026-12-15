@@ -276,6 +276,22 @@ def test_a_check_of_another_batch_beats_running_out_of_tokens(whole):
     assert gaps_of(whole) == []
 
 
+def test_a_later_round_that_would_ask_the_same_goes_straight_to_the_halves(whole):
+    answers = script(
+        **{
+            "checks.propose": proposing_all(CHECKS),
+            "findings.propose": lambda shown: {**finding_for(shown), "verdict": "open"},
+        }
+    )
+    backend = Limited(answers, most=2)
+
+    drive(whole, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert {item.round for item in stored(whole, Proposal)} == {1, 2}
+    assert len(backend.limited) == 1 and len(backend.limited[0]) == 3
+    assert len(proposed_for(backend)) == 4
+
+
 def test_a_round_stopped_among_its_halves_never_sends_the_batch_again(whole):
     answers = script(**{"checks.propose": proposing_all(CHECKS)})
     backend = Limited(answers, most=1, fails=("checks.propose", BACKLOG))
