@@ -202,7 +202,7 @@ export default function Compare({ data }: { data: Snapshot }) {
               <h2>Historical or Replaced Obligations</h2>
               <p>These are excluded from current pairing.</p>
               <div className="rw-columns">
-                <Historical label="From" obligations={leftParts?.historical ?? []} />
+                <Historical label="From" obligations={leftParts?.historical ?? []} results={left.results} />
                 <Historical label="To" obligations={rightParts?.historical ?? []} results={right.results} />
               </div>
               <h2>Unavailable Outcomes</h2>
