@@ -502,6 +502,33 @@ def test_a_claims_dispute_that_names_no_claim_is_flagged_on_the_top_level_claims
     assert top and {gap.ref for gap in gaps if "the set misses ordering" in gap.reason} == top
 
 
+def test_a_stop_while_the_judge_reads_an_accepted_version_uses_no_repair(repo_with_doc, tmp_path):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    approved(store)
+    with pytest.raises(Crashed):
+        run(store, DyingOnce({"fas.derive": FAS}, "fas.qualify"))
+    assert store.head().fas is None  # an accepted version is not the head until it is judged
+
+    # The derivation is replayed, not asked again, and this time the engine refuses it: the round still has its repair.
+    resumed = FakeBackend({"fas.refine": FAS, "fas.qualify": QUALIFIED})
+    derive, refused = scl._derive, []
+
+    def refuse_once(*args):
+        records, merges, reasons, problems, locked = derive(*args)
+        if not refused:
+            refused.append(True)
+            problems = [*problems, "refused by the test"]
+        return records, merges, reasons, problems, locked
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(scl, "_derive", refuse_once)
+        audit = run(store, resumed)
+
+    assert audit.resume_from is AuditStatus.VERIFYING
+    assert tasks(resumed) == ["fas.refine", "fas.qualify"]
+
+
 def test_a_mechanical_failure_on_the_last_round_holds_and_never_qualifies(repo_with_doc, tmp_path):
     root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})

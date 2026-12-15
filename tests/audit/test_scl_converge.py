@@ -12,7 +12,7 @@ from test_scl_intent import material, tasks
 from hypertrial.audit import engine, human, scl
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Meter, read_meter
-from hypertrial.audit.records import AuditStatus, Budget, CasVersion, HeldKind
+from hypertrial.audit.records import Audit, AuditStatus, Budget, CasVersion, HeldKind
 
 BAD = {
     **DRAFT,
@@ -463,6 +463,40 @@ def test_a_repair_that_stops_is_not_given_again_on_resume(repo, tmp_path):
         audit.status is AuditStatus.HELD
     )  # as an uninterrupted run ends: one repair, then the cap
     assert tasks(resumed) == ["cas.refine"]
+
+
+def test_a_failure_while_the_step_commits_counts_the_round_once_and_does_not_repeat_it(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    put, failed = store.put, []
+
+    def fail_once(record):
+        if (
+            isinstance(record, Audit)
+            and record.status is AuditStatus.AWAITING_CAS_APPROVAL
+            and not failed
+        ):
+            failed.append(True)
+            raise OSError("disk full")
+        return put(record)
+
+    monkeypatch.setattr(store, "put", fail_once)
+    script = {"cas.draft": DRAFT, "cas.qualify": QUALIFIED, "cas.challenge": NO_HITS}
+    audit = run(store, FakeBackend(script))
+    assert audit.status is AuditStatus.HELD and "disk full" in (audit.hold_reason or "")
+    assert read_meter(store).rounds["cas"] == 1
+
+    resumed = FakeBackend(script)
+    assert run(store, resumed).status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert tasks(resumed) == [] and read_meter(store).rounds["cas"] == 1
+
+
+def test_a_blocking_objection_always_leaves_the_author_a_note():
+    # Empty notes on an unqualified version would read as a person's edit.
+    assert scl._defect_line(scl.BlockingDefect(ids=["c1"], defect="", confirmed=True), {"c1"})
+    assert scl._defect_line(scl.BlockingDefect(ids=[], defect="x", confirmed=True), set())
 
 
 def test_a_blocking_objection_counts_only_the_ids_not_yet_exhausted():
