@@ -24,7 +24,6 @@ from .cas import (
     Content,
     CoverageIn,
     MergeIn,
-    SetAssumption,
     UpdateClaim,
     Wire,
     apply_edits,
@@ -1117,7 +1116,7 @@ def _generate(
 
 def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]) -> Content:
     """The stored version with the edits applied, checked as a whole draft is. Raises ValueError with the reason the edits
-    do not stand: one does not decode, apply or validate, a removed claim has no merge, a record the edits do not name
+    do not stand: one does not decode, apply or validate, a removed claim has no merge, a claim the edits do not name
     changed, or nothing changed at all."""
     content = load(ctx, current)
     edits = REFINE_EDITS.validate_python([decode_json(text) for text in texts])
@@ -1127,17 +1126,14 @@ def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]
     _, lost = _carried_merges(ctx, current, {claim.id for claim in edited.claims}, edited.merges)
     if lost:
         raise ValueError("; ".join(lost))
-    # A record is changed when its digest is: a claim that cites a changed assumption changes too, as an amendment's does.
-    named_claims = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
-    named_assumptions = {edit.assumption.id for edit in edits if isinstance(edit, SetAssumption)}
-    before_claims = {claim.id: digest_of(claim) for claim in content.claims}
+    # Removing a claim also rewrites the claims that point to it. A claim whose only change is the text of an assumption it
+    # cites is not refused: the edit names the assumption, and the judge is given the claim in changedClaims.
+    named = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
+    before_ids, after_ids = ids_of(content.assumptions), ids_of(edited.assumptions)
+    before = {claim.id: claim_wire(claim, before_ids) for claim in content.claims}
     for claim in edited.claims:
-        if claim.id not in named_claims and digest_of(claim) != before_claims.get(claim.id):
+        if claim.id not in named and claim_wire(claim, after_ids) != before.get(claim.id):
             raise ValueError(f"claim {claim.id} changed though no edit names it")
-    before_assumptions = {row.id: digest_of(row) for row in content.assumptions}
-    for row in edited.assumptions:
-        if row.id not in named_assumptions and digest_of(row) != before_assumptions.get(row.id):
-            raise ValueError(f"assumption {row.id} changed though no edit names it")
     return edited
 
 

@@ -446,15 +446,22 @@ def test_the_round_cap_holds_a_draft_whose_repairs_run_out_in_its_last_round(rep
     bad_lines = {"path": "src/queue.py", "lines": [1, 99], "basis": "observation"}
     bad = {**DRAFT, "claims": [{**DRAFT["claims"][0], "sources": [bad_lines]}]}
     backend = FakeBackend(
-        {"cas.draft": bad, "cas.refine": bad, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": bad,
+            "cas.refine": {"edits": []},
+            "cas.refine.whole": bad,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == "Claims round limit reached: 1 rounds used"
-    # The draft and one repair share the one round; the refusal after the repair ends it.
-    assert [call.task for call in backend.calls] == ["cas.draft", "cas.refine"]
+    # The draft and one repair share the one round; the repair changes nothing, so it is a whole draft, which is refused
+    # again and ends the round.
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.refine", "cas.refine.whole"]
     assert read_meter(store).rounds["cas"] == 1
 
 

@@ -45,7 +45,7 @@ CHANGED = {
 REFINE_C2 = {
     "verdict": "refine",
     "notes": "c2 is vague",
-    "blockingDefects": [{"ids": ["c2"], "defect": "c2 is vague"}],
+    "blockingDefects": [{"ids": ["c2"], "defect": "c2 is vague", "confirmed": True}],
 }
 UNKNOWN_ID = {"edits": [json.dumps({"op": "remove_claim", "id": "c9", "mergedInto": []})]}
 
@@ -163,7 +163,7 @@ def test_an_unknown_id_is_one_whole_refinement_in_the_same_round(repo, tmp_path)
         "cas.qualify",
         "cas.challenge",
     ]
-    assert read_meter(store).rounds["scl"] == 2  # the fallback is no round of its own
+    assert read_meter(store).rounds["cas"] == 2  # the fallback is no round of its own
     [event] = [event for event in store.events() if event.kind == "refine.fallback"]
     assert "no claim c9 in this CAS version" in event.note
     whole = next(call for call in backend.calls if call.task == "cas.refine.whole")
@@ -188,7 +188,7 @@ def test_a_merged_draft_that_fails_validation_falls_back(repo, tmp_path):
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     assert "cas.refine.whole" in tasks(backend)
-    assert read_meter(store).rounds["scl"] == 2
+    assert read_meter(store).rounds["cas"] == 2
     assert ids(store) == ["c1", "c2", "c3"]
     assert stored(store)["claims"][1]["text"] == "Dequeue returns the oldest entry."
 
@@ -203,7 +203,7 @@ def test_a_claim_the_edits_do_not_name_cannot_change(repo, tmp_path):
         ],
         "coverage": COVERAGE,
     }
-    # Removing c2 would silently drop c3's dependsOn, so the edits name c3 and the answer is refused.
+    # Removing c2 would silently drop c3's dependsOn, and no edit names c3, so the answer is refused.
     removal = {
         "edits": [
             json.dumps({"op": "remove_claim", "id": "c2", "mergedInto": ["c1"]}),
@@ -243,9 +243,7 @@ def test_an_empty_refinement_with_named_defects_falls_back(repo, tmp_path):
     assert stored(store)["claims"][1]["text"] == "Dequeue returns the oldest entry."
 
 
-def test_a_fallback_that_also_fails_validation_goes_back_as_notes_for_the_next_round(
-    repo, tmp_path
-):
+def test_a_fallback_that_also_fails_validation_is_repaired_in_the_same_round(repo, tmp_path):
     root, revision = repo
     broken = {
         "claims": [
@@ -277,8 +275,8 @@ def test_a_fallback_that_also_fails_validation_goes_back_as_notes_for_the_next_r
     refines = [call for call in backend.calls if call.task == "cas.refine"]
     assert (
         "which has 2 lines" in refines[1].prompt
-    )  # the problem the fallback stored reached the next round
-    assert read_meter(store).rounds["scl"] == 3
+    )  # the problem the fallback stored reached its repair, in the same round
+    assert read_meter(store).rounds["cas"] == 2  # the draft, then one refinement with its repair
 
 
 def assumption(assumption_id, text="Clear keeps the queue's order.", depends_on=()):
@@ -360,7 +358,9 @@ def test_edits_may_come_in_any_order_and_are_checked_as_one_version(repo, tmp_pa
     assert [row["id"] for row in stored(store)["assumptions"]] == ["a1", "a2"]  # dependencies first
 
 
-def test_a_changed_assumption_changes_the_claim_that_cites_it_and_must_be_named(repo, tmp_path):
+def test_an_assumption_edit_stands_alone_and_the_judge_is_told_which_claims_it_changed(
+    repo, tmp_path
+):
     root, revision = repo
     cited = {**THREE["claims"][0], "assumptions": ["a1"]}
     draft = {
@@ -369,38 +369,20 @@ def test_a_changed_assumption_changes_the_claim_that_cites_it_and_must_be_named(
         "coverage": COVERAGE,
     }
     reworded = assumption("a1", "Clear keeps the queue's order for one restart.")
-    only_assumption = {"edits": [json.dumps({"op": "set_assumption", "assumption": reworded})]}
-    whole = {**draft, "assumptions": [reworded]}
+    edits = {"edits": [json.dumps({"op": "set_assumption", "assumption": reworded})]}
 
-    store, audit, backend = refined(
-        tmp_path, root, revision, only_assumption, draft=draft, whole=whole
-    )
-
-    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    assert "cas.refine.whole" in tasks(
-        backend
-    )  # c1 cites a1, so c1 changed and the edit did not name it
-    [event] = [event for event in store.events() if event.kind == "refine.fallback"]
-    assert "claim c1 changed though no edit names it" in event.note
-    assert stored(store)["assumptions"][0]["text"] == reworded["text"]
-
-    both = {
-        "edits": [
-            json.dumps({"op": "set_assumption", "assumption": reworded}),
-            json.dumps({"op": "update_claim", "claim": cited}),
-        ]
-    }
-    store, audit, backend = refined(
-        tmp_path / "named", root, revision, both, draft=draft, whole=whole
-    )
+    store, audit, backend = refined(tmp_path, root, revision, edits, draft=draft)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     assert "cas.refine.whole" not in tasks(backend)
+    assert stored(store)["assumptions"][0]["text"] == reworded["text"]
+    judged = [call.prompt for call in backend.calls if call.task == "cas.qualify"][-1]
+    assert material(judged)["artifact"]["changedClaims"] == ["c1"]
 
 
-def test_a_resumed_round_replays_the_edits_and_is_counted_again(repo, tmp_path):
-    """Pinned as it is today: a hold mid-round resumes the step, which replays the answers already journaled and counts
-    the round again. The engine is not changed for it."""
+def test_a_resumed_round_replays_the_edits_and_is_counted_once(repo, tmp_path):
+    """Pinned as it is today: a hold mid-round resumes the step, which replays the answers already journaled. The round is
+    counted once, when the step completes."""
     root, revision = repo
     store = store_at(tmp_path, root, revision)
     held = FakeBackend(
@@ -426,6 +408,6 @@ def test_a_resumed_round_replays_the_edits_and_is_counted_again(repo, tmp_path):
         "cas.challenge",
     ]  # the edits were replayed
     assert (
-        read_meter(store).rounds["scl"] == 3
-    )  # two rounds were made; the resumed one is counted again
+        read_meter(store).rounds["cas"] == 2
+    )  # the draft and the refinement; the held refinement counts once, when it completes
     assert [event.kind for event in store.events()].count("refine.fallback") == 1

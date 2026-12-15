@@ -5,7 +5,7 @@ objections, the rounds of each loop are counted apart, and a person's edit keeps
 from typing import Any
 
 import pytest
-from helpers import NO_HITS
+from helpers import NO_HITS, delta_from
 from test_scl import BUDGET, DRAFT, QUALIFIED, new_audit, run
 from test_scl_intent import material, tasks
 
@@ -29,6 +29,16 @@ REFINED = {
         {**DRAFT["claims"][0], "text": "Queue entries are returned in arrival order, oldest first."}
     ],
 }  # c1 changes, so the judge sees it as a changed claim
+# Refused by the engine's checks: the citation runs past the file's two lines.
+WORSE = {
+    **DRAFT,
+    "claims": [
+        {
+            **DRAFT["claims"][0],
+            "sources": [{"path": "src/queue.py", "lines": [1, 98], "basis": "observation"}],
+        }
+    ],
+}  # refused again: the file has two lines
 
 
 def objection(
@@ -109,7 +119,7 @@ def test_an_objection_to_a_claim_on_every_pass_is_refined_twice_then_held_as_one
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": [delta_from(DRAFT, REFINED), delta_from(REFINED, DRAFT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [qualify(objection("tighten c1"))] * 3,
         }
@@ -140,7 +150,7 @@ def test_an_objection_to_a_claim_on_every_pass_ends_at_approval_in_bounded_round
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": [delta_from(DRAFT, REFINED), delta_from(REFINED, DRAFT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": qualify(objection("tighten c1")),
         }
@@ -162,7 +172,7 @@ def test_two_differently_worded_disputed_objections_to_one_claim_share_one_held_
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": [delta_from(DRAFT, REFINED), delta_from(REFINED, DRAFT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 qualify(objection("first wording")),
@@ -193,7 +203,7 @@ def test_a_judge_that_names_a_new_id_or_none_each_pass_still_ends_at_approval_wi
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": [delta_from(DRAFT, REFINED), delta_from(REFINED, DRAFT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [qualify(objection("the same defect", ids=ids)) for ids in named],
         }
@@ -214,7 +224,7 @@ def test_a_judge_that_retracts_its_objection_on_a_later_pass_ends_at_once(repo, 
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": REFINED,
+            "cas.refine": delta_from(DRAFT, REFINED),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 qualify(objection("tighten c1")),
@@ -240,7 +250,12 @@ def test_a_refusal_by_the_engine_is_repaired_within_its_round_and_charges_one_ro
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
     backend = FakeBackend(
-        {"cas.draft": BAD, "cas.refine": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": BAD,
+            "cas.refine": delta_from(BAD, DRAFT),
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
@@ -258,7 +273,8 @@ def test_a_round_repairs_a_refusal_once_and_the_next_round_refines_again(repo, t
     backend = FakeBackend(
         {
             "cas.draft": BAD,
-            "cas.refine": [BAD, DRAFT],
+            "cas.refine": [delta_from(BAD, WORSE), delta_from(WORSE, DRAFT)],
+            "cas.refine.whole": WORSE,
             "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         }
@@ -267,10 +283,12 @@ def test_a_round_repairs_a_refusal_once_and_the_next_round_refines_again(repo, t
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    # The draft and one repair use round one; the refusal after the repair ends it, and round two refines.
+    # The draft and one repair use round one; the repair's edits do not apply, so it is a whole draft, which is refused
+    # again and ends the round. Round two refines.
     assert tasks(backend) == [
         "cas.draft",
         "cas.refine",
+        "cas.refine.whole",
         "cas.refine",
         "cas.qualify",
         "cas.challenge",
@@ -284,7 +302,7 @@ def test_a_crash_after_a_repair_is_stored_resumes_without_repeating_the_paid_dra
     store = new_audit(tmp_path, root, revision)
     script = {
         "cas.draft": BAD,
-        "cas.refine": DRAFT,
+        "cas.refine": delta_from(BAD, DRAFT),
         "cas.challenge": NO_HITS,
         "cas.qualify": QUALIFIED,
     }
@@ -322,7 +340,8 @@ def test_the_second_pass_gives_the_judge_its_objection_and_exactly_the_changed_c
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": [REFINED, REFINED],
+            "cas.refine": [delta_from(DRAFT, REFINED), {"edits": []}],
+            "cas.refine.whole": REFINED,
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 qualify(objection("tighten c1")),
@@ -349,7 +368,7 @@ def test_an_unconfirmed_objection_is_never_given_back_to_the_judge(repo, tmp_pat
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": REFINED,
+            "cas.refine": delta_from(DRAFT, REFINED),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 qualify(
@@ -374,7 +393,7 @@ def test_no_generator_note_reaches_the_judge(repo, tmp_path):
     backend = FakeBackend(
         {
             "cas.draft": BAD,
-            "cas.refine": [DRAFT, REFINED],
+            "cas.refine": [delta_from(BAD, DRAFT), delta_from(DRAFT, REFINED)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
@@ -404,7 +423,7 @@ def test_a_run_that_dies_after_the_judge_answered_resumes_with_the_same_later_pr
     root, revision = repo
     script = {
         "cas.draft": DRAFT,
-        "cas.refine": REFINED,
+        "cas.refine": delta_from(DRAFT, REFINED),
         "cas.challenge": NO_HITS,
         "cas.qualify": [qualify(objection("tighten c1")), QUALIFIED],
     }
@@ -456,13 +475,18 @@ def test_a_repair_that_stops_is_not_given_again_on_resume(repo, tmp_path):
     with pytest.raises(Crashed):
         run(store, DyingOnce({"cas.draft": BAD}, "cas.refine"))
 
-    resumed = FakeBackend({"cas.refine": [BAD, DRAFT]})
+    resumed = FakeBackend(
+        {
+            "cas.refine": [delta_from(BAD, WORSE), delta_from(WORSE, DRAFT)],
+            "cas.refine.whole": WORSE,
+        }
+    )
     audit = run(store, resumed)
 
     assert (
         audit.status is AuditStatus.HELD
     )  # as an uninterrupted run ends: one repair, then the cap
-    assert tasks(resumed) == ["cas.refine"]
+    assert tasks(resumed) == ["cas.refine", "cas.refine.whole"]
 
 
 def test_a_failure_while_the_step_commits_counts_the_round_once_and_does_not_repeat_it(
@@ -511,7 +535,7 @@ def test_a_person_edit_keeps_the_dispute_counts(repo, tmp_path):
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": [delta_from(DRAFT, REFINED), delta_from(REFINED, DRAFT)],
             "cas.challenge": NO_HITS,
             "cas.qualify": [qualify(objection("tighten c1"))] * 3,
         }
