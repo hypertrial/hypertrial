@@ -12,6 +12,7 @@ import {
   uniqueObligations,
   type Obligation,
   type ReportPage,
+  type Result,
 } from './report-workspace-model';
 import { projectHref } from './ProjectPanel';
 import { Empty, ErrorNotice } from './ui';
@@ -202,7 +203,7 @@ export default function Compare({ data }: { data: Snapshot }) {
               <p>These are excluded from current pairing.</p>
               <div className="rw-columns">
                 <Historical label="From" obligations={leftParts?.historical ?? []} />
-                <Historical label="To" obligations={rightParts?.historical ?? []} />
+                <Historical label="To" obligations={rightParts?.historical ?? []} results={right.results} />
               </div>
               <h2>Unavailable Outcomes</h2>
               <p>These obligations have no result record in the loaded report and are excluded from pairing.</p>
@@ -223,16 +224,22 @@ export default function Compare({ data }: { data: Snapshot }) {
     </div>
   );
 }
-function Historical({ label, obligations }: { label: string; obligations: Obligation[] }) {
+function Historical({ label, obligations, results = [] }: { label: string; obligations: Obligation[]; results?: Result[] }) {
   return (
     <div>
       <h3>{label}</h3>
       {obligations.length ? (
-        obligations.map((o) => (
-          <p key={refOf(o)}>
-            {o.statement} · <code>{refOf(o)}</code>
-          </p>
-        ))
+        obligations.map((o) => {
+          const note = results.find((row) => row.obligation === refOf(o))?.prior_note;
+          return (
+            <div key={refOf(o)}>
+              <p>
+                {o.statement} · <code>{refOf(o)}</code>
+              </p>
+              {note && <p>Prior Result · {note}</p>}
+            </div>
+          );
+        })
       ) : (
         <p>None recorded.</p>
       )}
@@ -274,6 +281,7 @@ function Unpaired({ obligation, report }: { obligation: Obligation; report: Load
             {result.concrete_coverage || 'Not recorded'} · Limits:{' '}
             {result.limits.join('; ') || 'Not recorded'}
           </p>
+          {result.prior_note && <p>Prior Result · {result.prior_note}</p>}
           <EvidenceView
             auditId={report.audit.id}
             digest={report.pages[0].digest}

@@ -751,12 +751,14 @@ test('comparison shows scope and trace input differences, limits reports to this
         digest: isPrior ? priorDigest : targetDigest,
         revision: isPrior ? 'c'.repeat(40) : head,
         scope: isPrior ? { paths: ['src/old.py'], note: 'Old scope' } : { paths: ['src/queue.py'], note: 'Queue scope' },
-        total: 1,
+        total: isPrior ? 1 : 2,
         offset: 0,
         next: null,
-        results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)], prior_note: isPrior ? null : 'The prior audit reported this obligation as established.' }],
+        results: [{ ...baseReport.results[0], replay: ['d'.repeat(64)], prior_note: isPrior ? null : 'The prior audit reported this obligation as established.' },
+          // A gap whose obligation the prior audit settled is not fresh, so it is listed as historical.
+          ...(isPrior ? [] : [{ ...baseReport.results[0], obligation: 'o9@1', result: 'gap', fresh: false, replay: [], prior_note: 'The prior audit reported o9 as a bug.' }])],
         guidance: [],
-        obligations: [obligation],
+        obligations: isPrior ? [obligation] : [obligation, { ...obligation, digest: '9'.repeat(64), id: 'o9', version: 1 }],
         findings: [],
         rejected: [],
         gaps: [],
@@ -774,6 +776,7 @@ test('comparison shows scope and trace input differences, limits reports to this
   await expect(page.getByText(/Scope changed/)).toBeVisible();
   await expect(page.getByText(/Different inputs · initial state/)).toBeVisible();
   await expect(page.getByText('Prior Result · The prior audit reported this obligation as established.')).toHaveCount(1);
+  await expect(page.getByText('Prior Result · The prior audit reported o9 as a bug.')).toBeVisible();
   await expect(page.getByText('src/old.py')).toBeVisible();
   await expect(page.getByText('Scope: src/queue.py', { exact: true })).toBeVisible();
   await expect(page.getByRole('combobox', { name: 'From' }).locator('option')).toHaveCount(3);

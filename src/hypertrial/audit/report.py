@@ -122,7 +122,7 @@ def _prior_rows(ctx: "Context") -> dict[tuple[str, str], _Prior]:
         found[(item.id, item.statement)] = _Prior(
             sentence=(
                 f"The prior audit {ctx.audit.prior} at revision {report.revision} reported this obligation as "
-                f"{row.result}; that result is stale for this revision."
+                f"{row.result}; that result does not carry over to this audit."
             ),
             settled=row.result is not ResultKind.GAP,
             obligation=name,
@@ -464,17 +464,24 @@ def build_draft(ctx: "Context") -> Report:
             ctx.put(Gap(ref=ref, label=GapLabel.INCONCLUSIVE, reason=REPLACED, depends=[digest]))
         )
         rows.append(
-            ResultRow(
-                obligation=ref,
-                cornerstone=obligation.cornerstone,
-                result=ResultKind.GAP,
-                evidence=obligation.evidence,
-                formal_coverage="none",
-                concrete_coverage="none",
-                limits=[REPLACED],
-                applicability="none",
-                fresh=False,
-                cost=costs[ref],
+            _compared(
+                ctx,
+                priors,
+                gaps,
+                digest,
+                obligation,
+                ResultRow(
+                    obligation=ref,
+                    cornerstone=obligation.cornerstone,
+                    result=ResultKind.GAP,
+                    evidence=obligation.evidence,
+                    formal_coverage="none",
+                    concrete_coverage="none",
+                    limits=[REPLACED],
+                    applicability="none",
+                    fresh=False,
+                    cost=costs[ref],
+                ),
             )
         )
     findings = list(dict.fromkeys(findings))
