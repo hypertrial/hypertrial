@@ -1164,16 +1164,22 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
 
 def _returned(
     issues: Sequence[IssueOut], open_refs: Collection[str], counts: dict[str, int]
-) -> tuple[dict[str, str], dict[str, str], dict[str, int]]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, int], str]:
     """The obligations a round sends back to be refined, with the reason; those sent back MAX_REFINEMENTS times already,
-    which are gapped instead; and the counts after this round, by obligation ID as in the FAS loop, so a rewrite does not
-    restart them. An issue that names no open obligation may mean any of them, so it returns them all and counts under "";
+    which are gapped instead; the counts after this round, by obligation ID as in the FAS loop, so a rewrite does not
+    restart them; and the note to the refinement, which names only what is returned. An issue that names no open obligation may mean any of them, so it returns them all and counts under "";
     once that is spent it is ignored, because it cannot say which obligation to gap."""
     returned: dict[str, str] = {}
     spent: dict[str, str] = {}
     keys: set[str] = set()
+    lines: list[str] = []
     for issue in issues:
         named = _open_named(issue.obligations, open_refs)
+        sent = [ref for ref in named if counts.get(ref.rsplit("@", 1)[0], 0) < scl.MAX_REFINEMENTS]
+        if sent or (not named and counts.get("", 0) < scl.MAX_REFINEMENTS):
+            lines.append(
+                f"{', '.join(sent) or 'an obligation'} is not atomic or accurate: {issue.reason or 'see the sources'}"
+            )
         for ref in named or open_refs:
             key = ref.rsplit("@", 1)[0] if named else ""
             why = issue.reason or "see the sources"
@@ -1183,7 +1189,8 @@ def _returned(
             elif named:
                 spent.setdefault(ref, why)
     returned = {ref: why for ref, why in returned.items() if ref not in spent}
-    return returned, spent, {**counts, **{key: counts.get(key, 0) + 1 for key in keys}}
+    counted = {**counts, **{key: counts.get(key, 0) + 1 for key in keys}}
+    return returned, spent, counted, "; ".join(lines)
 
 
 def _unconfirmed(check: Check, row: VerdictOut) -> list[str]:
@@ -2384,7 +2391,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
     fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
-    returned, spent, disputes = _returned(fas_issues, open_refs, fas.disputes)
+    returned, spent, disputes, note = _returned(fas_issues, open_refs, fas.disputes)
     for ref, why in spent.items():
         if not Ledger(ctx).settled(open_refs[ref], ref):
             text = f"It was returned to be refined {scl.MAX_REFINEMENTS} times and is still disputed: {why}"
@@ -2403,11 +2410,6 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
     _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, returned)
     if returned:
-        note = "; ".join(
-            f"{', '.join(issue.obligations) or 'an obligation'} is not atomic or accurate: "
-            f"{issue.reason or 'see the sources'}"
-            for issue in fas_issues
-        )
         # Stored before the other checks run, so a round that stops among them still returns the FAS when it resumes.
         status = _refer_fas(
             ctx, fas, disputes, f"Verification found an obligation to refine. {note}"

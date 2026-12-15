@@ -716,3 +716,24 @@ def test_an_obligation_disputed_after_every_rewrite_is_returned_at_most_twice(
         assert "still disputed: the obligation covers two claims" in row.limits[0]
     else:
         assert row.result is ResultKind.ESTABLISHED  # the issue says nothing about which is wrong
+
+
+def test_the_note_to_the_refinement_names_only_what_is_returned():
+    def issue(refs, reason):
+        return ivl.IssueOut.model_validate(
+            {"kind": "fas_issue", "obligations": refs, "reason": reason}
+        )
+
+    issues = [
+        issue([REJECTS, BACKLOG], "unclear"),
+        issue([BACKLOG], "too broad"),
+        issue([], "vague"),
+    ]
+    spent_id = BACKLOG.split("@")[0]
+
+    returned, spent, _, note = ivl._returned(issues[:2], [REJECTS, BACKLOG], {spent_id: 2})
+    assert (set(returned), set(spent)) == ({REJECTS}, {BACKLOG})
+    assert note == f"{REJECTS} is not atomic or accurate: unclear"
+
+    assert "vague" in ivl._returned(issues[2:], [REJECTS], {})[3]
+    assert ivl._returned(issues[2:], [REJECTS], {"": 2}) == ({}, {}, {"": 2}, "")
