@@ -48,7 +48,6 @@ from hypertrial.canonical import decode_json
 REASON = "The Generator stated it cannot be checked: "
 NO_CHECK = "no check was proposed for queue.rejects-when-full@1"
 IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: this answer also names it in a check"
-UNQUALIFIED = "No check qualified after 2 revisions"
 # The worked example's checks: a rejection trace, a backlog trace, the bound's proof and the trace that ties its model.
 WORKED_CHECKS = [WORKED, BACKLOG_CHECK, Z3, TIE]
 BACKLOG_V2 = "queue.backlog-preserved@2"
@@ -358,7 +357,7 @@ def test_a_refined_obligation_with_a_new_digest_is_not_settled_by_the_old_gap(re
     audit = drive(store, backend, FakeRunner())
 
     (gap,) = gapped(store, BACKLOG)
-    assert gap.reason.startswith(UNQUALIFIED)
+    assert "it was returned to be refined" in gap.reason
     assert not gapped(store, BACKLOG_V2)
     assert rows(store)[BACKLOG_V2].result is ResultKind.ESTABLISHED
     assert audit.status is AuditStatus.AWAITING_REVIEW
@@ -507,3 +506,148 @@ def test_a_check_that_names_bare_ids_in_its_steps_is_stored_with_the_full_refs(r
     assert check.obligations == [BACKLOG]
     assert {ref for step in check.body.steps for ref in step.expect.obligations} == {BACKLOG}
     assert "queue-backlog" in fake.trace_runs
+
+
+def test_a_returned_obligations_checks_are_dropped_and_the_others_run_before_the_fas_returns(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    fake = FakeRunner()
+    seen = []
+    real = ivl.verify
+
+    def spy(ctx, runner=ivl.DOCKER):
+        result = real(ctx, runner)
+        tested = {ref for check in stored(store, Check) for ref in check.obligations}
+        seen.append((result, tested, list(fake.trace_runs)))
+        return result
+
+    monkeypatch.setattr(ivl, "verify", spy)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    proposal(SHORT, BACKLOG_CHECK, Z3, TIE),
+                    proposal(BACKLOG_CHECK),
+                ],
+                "checks.qualify": [qualify_with_issues([[BACKLOG]]), qualify_all()],
+                "fas.refine": [FAS],
+                "fas.qualify": [QUALIFIED] * 2,
+            }
+        )
+    )
+
+    audit = drive(store, backend, fake)
+
+    result, tested, traces = seen[0]
+    assert result is AuditStatus.DERIVING_FAS
+    assert tested == {REJECTS, BOUND}  # no check of the returned obligation is stored
+    assert SHORT["id"] in traces and BACKLOG_CHECK["id"] not in traces
+    assert (
+        f"check {BACKLOG_CHECK['id']} is dropped: {BACKLOG} is returned to be refined"
+        in notes_of(store)
+    )
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert {ref: row.result for ref, row in rows(store).items()} == dict.fromkeys(
+        (REJECTS, BACKLOG, BOUND), ResultKind.ESTABLISHED
+    )
+    second = material(backend.tasks("checks.propose")[1].prompt)["artifact"]["obligations"]
+    assert [item["ref"] for item in second] == [BACKLOG]  # the others were settled before
+
+
+def test_an_obligation_returned_unchanged_twice_gets_a_gap_with_the_issues_reason(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    proposal(SHORT, BACKLOG_CHECK, Z3, TIE),
+                    proposal(BACKLOG_CHECK),
+                ],
+                "checks.qualify": qualify_with_issues([[BACKLOG]]),
+                "fas.refine": [FAS, FAS],
+                "fas.qualify": [QUALIFIED] * 3,
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    (gap,) = gapped(store, BACKLOG)
+    assert gap.label is GapLabel.UNATTEMPTED
+    assert gap.reason == (
+        "No check was run in 2 rounds: it was returned to be refined: the obligation covers two claims"
+    )
+    assert not any(run for run in stored(store, Check) if BACKLOG in run.obligations)
+
+
+def test_a_check_that_also_tests_a_returned_obligation_runs_but_does_not_judge_it(repo, tmp_path):
+    """The trace tests the rejection and the returned backlog. Its bug is found, and the backlog, returned
+    every round, gets its gap after two more rounds instead of a finding."""
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    proposal(WORKED, Z3, TIE),
+                    proposal(BACKLOG_CHECK),
+                    proposal(BACKLOG_CHECK),
+                ],
+                "checks.qualify": qualify_with_issues([[BACKLOG]]),
+                "fas.refine": [FAS] * 3,
+                "fas.qualify": [QUALIFIED] * 4,
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    assert not [item for item in stored(store, Finding) if item.obligation == BACKLOG]
+    (gap,) = gapped(store, BACKLOG)
+    assert "returned to be refined: the obligation covers two claims" in gap.reason
+
+
+def test_a_stop_among_the_other_checks_still_returns_the_obligation_when_it_resumes(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE), worked_round()],
+                "checks.qualify": [qualify_with_issues([[BACKLOG]]), qualify_all()],
+                "fas.refine": [FAS],
+                "fas.qualify": [QUALIFIED] * 2,
+            }
+        )
+    )
+    fake = FakeRunner()
+    real = ivl.execute_check
+    stopped = []
+
+    def stop_once(*args, **kwargs):
+        if not stopped:
+            stopped.append(True)
+            raise Interrupted
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ivl, "execute_check", stop_once)
+    with pytest.raises(Interrupted):
+        drive(store, backend, fake)
+    assert not stored(store, Finding)
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    tasks = [call.task for call in backend.calls]
+    refined = tasks.index("fas.refine")
+    assert tasks[:refined].count("checks.propose") == 1  # returned before anything is asked again
+    assert "findings.propose" not in tasks[:refined]
+    assert all(row.result is ResultKind.ESTABLISHED for row in rows(store).values())

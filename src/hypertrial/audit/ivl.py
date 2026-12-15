@@ -1162,6 +1162,16 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
     )
 
 
+def _returned(issues: Sequence[IssueOut], open_refs: Collection[str]) -> dict[str, str]:
+    """The obligations a round sends back to be refined, with the reason. An issue that names no open obligation may mean
+    any of them, so it returns them all."""
+    returned: dict[str, str] = {}
+    for issue in issues:
+        for ref in _open_named(issue.obligations, open_refs) or open_refs:
+            returned.setdefault(ref, issue.reason or "see the sources")
+    return returned
+
+
 def _unconfirmed(check: Check, row: VerdictOut) -> list[str]:
     """The answers a qualified proof or relation check's Discriminator did not confirm. A proof is qualified only when all
     three hold, and a relation only when its premise follows; a trace and a check not qualified have none."""
@@ -1232,15 +1242,19 @@ def _unqualified_gaps(
     ledger: Ledger,
     batch: Sequence[tuple[str, Obligation]],
     blocked: dict[str, CheckKind],
+    returned: dict[str, str],
 ) -> None:
-    """An obligation that stayed unqualified through its revisions gets a gap, with the last notes as the reason. An
-    obligation blocked on a missing checker is held, not gapped."""
+    """An obligation that stayed unqualified through its revisions gets a gap, with the last notes as the reason, or that it
+    is returned to be refined again. An obligation blocked on a missing checker is held, not gapped."""
     for digest, obligation in batch:
         ref = ref_of(obligation)
         if ledger.settled(digest, ref) or ref in blocked:
             continue
         rounds = ledger.unqualified(digest, ref)
-        if len(rounds) >= UNQUALIFIED_LIMIT:
+        if len(rounds) >= UNQUALIFIED_LIMIT and ref in returned:
+            text = f"No check was run in {len(rounds)} rounds: it was returned to be refined: {returned[ref]}"
+            _gap(ctx, digest, ref, GapLabel.UNATTEMPTED, text)
+        elif len(rounds) >= UNQUALIFIED_LIMIT:
             last = max(rounds, key=lambda item: item.round)
             # The round's notes cover its whole batch: the reason keeps the lines that name this obligation.
             named = re.compile(rf"(?<![A-Za-z0-9._-]){re.escape(ref)}(?![0-9])")
@@ -2079,14 +2093,15 @@ def _settle(
     runner: Runner,
     image: str,
     pending: Sequence[tuple[str, Obligation]],
-    fas: FasVersion,
     stored: list[tuple[str, Check]],
     rerunning: set[str],
     blocked: dict[str, CheckKind],
-) -> Status:
+    returned: dict[str, str],
+) -> None:
     """Run the stored checks, then find and corroborate each pending obligation the runs test, and apply the gap rule.
     A propose round and a rerun round both end here. An obligation a check still due a rerun tests waits for that rerun,
-    except the checks this round reruns, which the gap rule judges now."""
+    except the checks this round reruns, which the gap rule judges now. An obligation the round returns to be refined is not
+    judged: a check that also tests others runs, and gives it no finding."""
     round_runs: list[tuple[str, RunRecord, Check]] = []
     for check_digest, check in stored:
         fields = execute_check(runner, ctx.audit, check, image)
@@ -2097,7 +2112,7 @@ def _settle(
     for digest, obligation in pending:
         ref = ref_of(obligation)
         fresh = [entry for entry in round_runs if ref in entry[2].obligations]
-        if not fresh or ledger.corroborated(digest, ref):
+        if not fresh or ref in returned or ledger.corroborated(digest, ref):
             continue
         _finding(ctx, runner, image, ledger, digest, obligation, fresh)
     # An obligation that rounds have tried without settling stays open until the attempt limit, then gets its gap.
@@ -2120,6 +2135,8 @@ def _settle(
             observed = any(item.step == failed for item in runs[0][1].observations)
             how = "did not match" if observed else "was not attempted"
             why = f"starting condition not reached: step {failed} {how}"
+        elif ref in returned:
+            why = f"it was returned to be refined: {returned[ref]}"
         elif ledger.findings(digest, ref):
             why = "its findings were not corroborated"
         elif reached:
@@ -2134,7 +2151,6 @@ def _settle(
             f"No run settled {ref} in {len(tries)} rounds: {why}"
             + (f" ({'; '.join(limits)})" if limits else ""),
         )
-    return _finished(ctx, fas.obligations)
 
 
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
@@ -2147,6 +2163,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     if head.fas is None or head.approved_cas is None:
         return Hold("There are no qualified obligations to verify")
     fas = ctx.get(head.fas, FasVersion)
+    if fas.qualification.status is not QualStatus.QUALIFIED:
+        return Status.DERIVING_FAS  # the round that returned this FAS stopped before it ended
     ledger = Ledger(ctx)
     pending = []
     for digest in fas.obligations:
@@ -2188,7 +2206,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     }
     if ready:
         ctx.use_round()
-        status = _settle(ctx, runner, image, pending, fas, list(ready.items()), set(ready), blocked)
+        _settle(ctx, runner, image, pending, list(ready.items()), set(ready), blocked, {})
+        status = _finished(ctx, fas.obligations)
         # Journaled last: a stop before this leaves the checks due, so the round is repeated.
         for check_digest in ready:
             ctx.event(RERUN, check_digest)
@@ -2247,7 +2266,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     if not checks:
         _uncheckable_gaps(ctx, open_refs, uncheckable)
         _proposal(ctx, batch_digests, [], "\n".join(problems), blocked)
-        _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
+        _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, {})
         return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
 
     touched_refs = {ref for check in checks for ref in check.obligations}
@@ -2291,7 +2310,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         notes_out.append(
             "A cas_issue must name the approved claims it concerns; it was treated as a revision."
         )
-    stored: list[tuple[str, Check]] = []  # the qualified checks, with their digests
+    kept: list[Check] = []  # the qualified checks
     gapped: list[tuple[Check, str]] = []  # a gap verdict settles nothing by itself: see below
     for check in checks:
         row = rows.get(check.id)
@@ -2334,31 +2353,45 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                     "qualification": Qualification(status=QualStatus.QUALIFIED, notes=row.notes)
                 }
             )
-            stored.append((ctx.put(qualified_check), qualified_check))
-    stored = list({digest: (digest, check) for digest, check in stored}.values())
-    # A runnable check stored this round ends a block carried over on its refs, so the round records it as unblocked.
-    for _, qualified_check in stored:
+            kept.append(qualified_check)
+    # A runnable check qualified this round ends a block carried over on its refs, so the round records it as unblocked.
+    for qualified_check in kept:
         for ref in qualified_check.obligations:
             if ref not in newly_blocked:
                 blocked.pop(ref, None)
     # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
-    stored_refs = {ref for _, check in stored for ref in check.obligations}
+    stored_refs = {ref for check in kept for ref in check.obligations}
     current = Ledger(ctx)
     for check, reason_text in gapped:
         for ref in check.obligations:
             if ref not in stored_refs and not current.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
-    _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
-    _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
     fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
+    returned = _returned(fas_issues, open_refs)
+    # A check that tests only returned obligations is not stored, so it neither runs nor counts as a try.
+    stored: list[tuple[str, Check]] = []
+    for check in kept:
+        if set(check.obligations) <= set(returned):
+            notes_out += [
+                f"check {check.id} is dropped: {ref} is returned to be refined: {returned[ref]}"
+                for ref in check.obligations
+            ]
+        else:
+            stored.append((ctx.put(check), check))
+    _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
+    _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, returned)
     if fas_issues:
         note = "; ".join(
             f"{', '.join(issue.obligations) or 'an obligation'} is not atomic or accurate: "
             f"{issue.reason or 'see the sources'}"
             for issue in fas_issues
         )
-        return _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
+        # Stored before the other checks run, so a round that stops among them still returns the FAS when it resumes.
+        status = _refer_fas(ctx, fas, f"Verification found an obligation to refine. {note}")
+        _settle(ctx, runner, image, pending, stored, set(), blocked, returned)
+        return status
+    _settle(ctx, runner, image, pending, stored, set(), blocked, returned)
 
     runnable = {ref for _, check in stored for ref in check.obligations}
     return _held(
@@ -2367,5 +2400,5 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         blocked,
         unready,
         runnable,
-        _settle(ctx, runner, image, pending, fas, stored, set(), blocked),
+        _finished(ctx, fas.obligations),
     )
