@@ -1,0 +1,509 @@
+"""The verification round's answers: uncheckable entries, rows that do not fit, bare ids, and malformed controls text.
+Scripted through test_ivl's agents and fake runner, with no Docker and no network."""
+
+import json
+
+import pytest
+from test_ivl import (
+    BACKLOG,
+    BACKLOG_CHECK,
+    BOUND,
+    BUDGET,
+    DROPPED,
+    FAS,
+    QUALIFIED,
+    REJECTS,
+    SHORT,
+    TIE,
+    WORKED,
+    Z3,
+    Z3_MISSING,
+    Answering,
+    FakeRunner,
+    drive,
+    gaps_of,
+    make_repo,
+    material,
+    new_store,
+    proposal,
+    qualify_all,
+    rows,
+    script,
+    stored,
+    worked_round,
+)
+
+from hypertrial.audit import ivl
+from hypertrial.audit.records import (
+    AuditStatus,
+    Check,
+    Finding,
+    FindingState,
+    GapLabel,
+    Proposal,
+    ResultKind,
+)
+from hypertrial.canonical import decode_json
+
+REASON = "The Generator stated it cannot be checked: "
+NO_CHECK = "no check was proposed for queue.rejects-when-full@1"
+IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: this answer also names it in a check"
+UNQUALIFIED = "No check qualified after 2 revisions"
+# The worked example's checks: a rejection trace, a backlog trace, the bound's proof and the trace that ties its model.
+WORKED_CHECKS = [WORKED, BACKLOG_CHECK, Z3, TIE]
+BACKLOG_V2 = "queue.backlog-preserved@2"
+# The backlog trace for the refined obligation: the same steps, tested against version 2.
+BACKLOG_CHECK_V2 = json.loads(
+    json.dumps(BACKLOG_CHECK).replace("queue.backlog-preserved@1", BACKLOG_V2)
+)
+# Each refinement is a specification round, so the refining tests allow more than the default three.
+REFINING = {**BUDGET, "scl_rounds": 12}
+# The FAS after a refinement that changes the backlog obligation's statement, so the refined obligation is version 2.
+REFINED_FAS = {
+    "obligations": [
+        {
+            **obligation,
+            "statement": "Entries already queued stay in order when a new entry is rejected, and never reorder.",
+        }
+        if obligation["id"] == "queue.backlog-preserved"
+        else obligation
+        for obligation in FAS["obligations"]
+    ]
+}
+
+
+class Interrupted(BaseException):
+    """Stands in for a process that dies mid-step: not an Exception, so the engine does not catch it."""
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return make_repo(tmp_path)
+
+
+def answer(*checks, uncheckable=()):
+    """A checks.propose answer with its uncheckable entries."""
+    return {"checks": list(checks), "uncheckable": list(uncheckable)}
+
+
+def qualify_with_issues(groups, revise=None, gap=None):
+    """A Discriminator that qualifies every check and names one fas_issue per group of obligations. The check whose ID is
+    `revise`, when one is given, is sent back for revision and the one whose ID is `gap` gets a gap verdict."""
+    base = qualify_all()
+
+    def verdicts(material):
+        answered = base(material)
+        for row in answered["verdicts"]:
+            if row["id"] == revise:
+                row.update(verdict="revise", notes="still unclear")
+            if row["id"] == gap:
+                row.update(verdict="gap", notes="no trace can show it")
+        issues = [
+            {
+                "kind": "fas_issue",
+                "obligations": list(group),
+                "claimIds": [],
+                "reason": "the obligation covers two claims",
+            }
+            for group in groups
+        ]
+        return {**answered, "issues": issues}
+
+    return verdicts
+
+
+def notes_of(store):
+    return "\n".join(item.notes for item in sorted(stored(store, Proposal), key=lambda p: p.round))
+
+
+def gapped(store, ref):
+    return [gap for gap in gaps_of(store) if gap.ref == ref]
+
+
+def unsupported(store):
+    return [gap for gap in gaps_of(store) if gap.label is GapLabel.UNSUPPORTED]
+
+
+def returns_of(monkeypatch):
+    """Records what each verification round returns, in order."""
+    returned = []
+    real = ivl.verify
+
+    def spy(ctx, runner=ivl.DOCKER):
+        result = real(ctx, runner)
+        returned.append(result)
+        return result
+
+    monkeypatch.setattr(ivl, "verify", spy)
+    return returned
+
+
+def test_an_uncheckable_entry_gaps_its_obligation_at_once_and_the_round_asks_no_more(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    reason = "no trace reaches the rejection of a full queue"
+    entry = {"obligation": REJECTS, "reason": reason}
+    backend = Answering(
+        script(**{"checks.propose": answer(BACKLOG_CHECK, TIE, Z3, uncheckable=[entry])})
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("checks.propose")) == 1
+    (gap,) = gapped(store, REJECTS)
+    assert gap.label is GapLabel.UNSUPPORTED and gap.reason == REASON + reason
+    assert rows(store)[REJECTS].result is ResultKind.GAP
+    assert NO_CHECK not in notes_of(store)
+
+
+def test_a_check_for_the_same_ref_wins_over_its_uncheckable_entry(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    entry = {"obligation": REJECTS, "reason": "no trace reaches it"}
+    backend = Answering(script(**{"checks.propose": answer(*WORKED_CHECKS, uncheckable=[entry])}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    assert not unsupported(store)
+    assert IGNORED_SAME_REF in notes_of(store)
+
+
+@pytest.mark.parametrize(
+    "entry, note",
+    [
+        ({"obligation": REJECTS, "reason": "  "}, "its reason is blank"),
+        (
+            {"obligation": "queue.unknown@1", "reason": "no trace reaches it"},
+            "it is not an obligation of this batch",
+        ),
+    ],
+    ids=["blank", "outside-the-batch"],
+)
+def test_an_entry_that_earns_no_gap_is_noted_and_its_obligation_takes_the_old_path(
+    repo, tmp_path, entry, note
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    answer(BACKLOG_CHECK, TIE, Z3, uncheckable=[entry]),
+                    proposal(SHORT),
+                ]
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert note in notes_of(store)
+    assert NO_CHECK in notes_of(store)
+    assert not gapped(store, REJECTS)
+    assert len(backend.tasks("checks.propose")) == 2
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_an_entry_does_not_gap_an_obligation_waiting_for_a_missing_checker(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    entry = {"obligation": BOUND, "reason": "no trace reaches the bound"}
+    backend = Answering(
+        script(
+            **{"checks.propose": [proposal(BACKLOG_CHECK, Z3), answer(SHORT, uncheckable=[entry])]}
+        )
+    )
+    fake = FakeRunner(defects={"d": DROPPED}, missing=("z3",))
+
+    audit = drive(store, backend, fake)
+
+    assert len(backend.tasks("checks.propose")) == 2
+    assert not gapped(store, BOUND) and not unsupported(store)
+    assert (
+        "uncheckable entry for queue.bound@1 is ignored: it waits for the z3 checker"
+        in notes_of(store)
+    )
+    assert any(
+        f.obligation == REJECTS and f.state is FindingState.CORROBORATED
+        for f in stored(store, Finding)
+    )
+    assert audit.status is AuditStatus.HELD and audit.hold_reason == Z3_MISSING
+
+
+def test_a_blocked_obligation_is_checked_normally_once_its_checker_is_ready(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    backend = Answering(script(**{"checks.propose": [worked_round(), worked_round()]}))
+    fake = FakeRunner(missing=("z3",))
+
+    held = drive(store, backend, fake)
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == Z3_MISSING
+    assert fake.z3_runs == []
+    fake.missing.clear()
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert "bound-z3" in fake.z3_runs
+    assert rows(store)[BOUND].result is ResultKind.ESTABLISHED
+    assert not gapped(store, BOUND) and not unsupported(store)
+
+
+NO_BODY = {"id": "broken-reject", "kind": "trace"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {**NO_BODY, "obligations": [REJECTS]},
+        {**NO_BODY, "obligations": ["queue.rejects-when-full"]},
+        {**SHORT, "id": "broken-reject", "body": {**SHORT["body"], "entry_point": "os.getcwd"}},
+    ],
+    ids=["no-body-with-version", "no-body-bare-id", "refused-by-the-engine"],
+)
+def test_a_check_row_that_is_not_kept_still_beats_an_uncheckable_entry_for_its_ref(
+    repo, tmp_path, row
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    entry = {"obligation": REJECTS, "reason": "no trace reaches it"}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    answer(row, BACKLOG_CHECK, TIE, Z3, uncheckable=[entry]),
+                    proposal(SHORT),
+                ]
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert not unsupported(store)
+    assert "check broken-reject" in notes_of(store)
+    assert IGNORED_SAME_REF in notes_of(store) and NO_CHECK not in notes_of(store)
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    assert len(backend.tasks("checks.propose")) == 2
+
+
+def test_a_crash_between_the_gap_and_the_proposal_gaps_once_and_the_resumed_round_finishes(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    entry = {"obligation": REJECTS, "reason": "no trace reaches it"}
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    answer(BACKLOG_CHECK, TIE, Z3, uncheckable=[entry]),
+                    proposal(BACKLOG_CHECK, TIE, Z3),
+                ]
+            }
+        )
+    )
+    fake = FakeRunner(defects={"d": DROPPED})
+    real = ivl._proposal
+    crashed = []
+
+    def crash_once(*args, **kwargs):
+        if not crashed:
+            crashed.append(True)
+            raise Interrupted
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ivl, "_proposal", crash_once)
+    with pytest.raises(Interrupted):
+        drive(store, backend, fake)
+
+    audit = drive(store, backend, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(gapped(store, REJECTS)) == 1
+    resumed = material(backend.tasks("checks.propose")[1].prompt)["artifact"]["obligations"]
+    assert REJECTS not in {item["ref"] for item in resumed}
+
+
+def test_a_refined_obligation_with_a_new_digest_is_not_settled_by_the_old_gap(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [
+                    proposal(BACKLOG_CHECK),
+                    proposal(BACKLOG_CHECK),
+                    proposal(BACKLOG_CHECK_V2),
+                ],
+                "checks.qualify": [
+                    qualify_with_issues([[BACKLOG]], revise=BACKLOG_CHECK["id"]),
+                    qualify_with_issues([[BACKLOG]], revise=BACKLOG_CHECK["id"]),
+                    qualify_all(),
+                ],
+                "fas.refine": [FAS, REFINED_FAS],
+                "fas.qualify": [QUALIFIED] * 3,
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner())
+
+    (gap,) = gapped(store, BACKLOG)
+    assert gap.reason.startswith(UNQUALIFIED)
+    assert not gapped(store, BACKLOG_V2)
+    assert rows(store)[BACKLOG_V2].result is ResultKind.ESTABLISHED
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+
+
+@pytest.mark.parametrize("groups", [[[]], [["queue.unknown@1"]]], ids=["names-none", "unknown-ref"])
+def test_a_fas_issue_that_names_no_open_obligation_runs_nothing(
+    repo, tmp_path, monkeypatch, groups
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner(defects={"d": DROPPED})
+    seen = []
+    real = ivl.verify
+
+    def spy(ctx, runner=ivl.DOCKER):
+        result = real(ctx, runner)
+        seen.append((result, list(fake.trace_runs), list(fake.z3_runs), stored(store, Finding)))
+        return result
+
+    monkeypatch.setattr(ivl, "verify", spy)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": [worked_round(), worked_round()],
+                "checks.qualify": [qualify_with_issues(groups), qualify_all()],
+                "fas.refine": [FAS],
+                "fas.qualify": [QUALIFIED, QUALIFIED],
+            }
+        )
+    )
+
+    drive(store, backend, fake)
+
+    result, traces, z3, findings = seen[0]
+    assert result is AuditStatus.DERIVING_FAS
+    assert traces == [] and z3 == [] and findings == []
+
+
+def test_controls_with_one_extra_bracket_before_the_final_brace_are_accepted(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    controls = WORKED["controls"]
+    assert controls.endswith("]]}")
+    bracketed = {**WORKED, "controls": controls.removesuffix("]]}") + "]]]}"}
+    backend = Answering(script(**{"checks.propose": proposal(bracketed, BACKLOG_CHECK, Z3, TIE)}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert "queue-trace" in {check.id for check in stored(store, Check)}
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_controls_that_still_do_not_decode_without_the_bracket_are_refused_with_the_original_error():
+    text = '{"known_good": [[]]], "known_bad": ]]]}'
+    with pytest.raises(ValueError) as sent:
+        decode_json(text)
+    with pytest.raises(ValueError) as refused:
+        ivl._controls_json(text)
+    assert str(refused.value) == str(sent.value)
+
+
+def test_controls_that_decode_as_sent_are_read_unchanged():
+    assert ivl._controls_json('{"known_good": [], "known_bad": []}') == {
+        "known_good": [],
+        "known_bad": [],
+    }
+
+
+def test_an_uncheckable_entry_in_a_round_with_a_fas_issue_gaps_before_the_fas_returns(
+    repo, tmp_path, monkeypatch
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, budget=REFINING)
+    reason = "no trace reaches the backlog order"
+    entry = {"obligation": BACKLOG, "reason": reason}
+    seen = []
+    real = ivl.verify
+
+    def spy(ctx, runner=ivl.DOCKER):
+        result = real(ctx, runner)
+        seen.append((result, [gap.ref for gap in unsupported(store)]))
+        return result
+
+    monkeypatch.setattr(ivl, "verify", spy)
+    backend = Answering(
+        script(
+            **{
+                "checks.propose": answer(Z3, TIE, uncheckable=[entry]),
+                "checks.qualify": qualify_with_issues([[BACKLOG]]),
+                "fas.refine": [FAS, FAS],
+                "fas.qualify": [QUALIFIED] * 3,
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner())
+
+    assert seen[0] == (AuditStatus.DERIVING_FAS, [BACKLOG])
+    (gap,) = gapped(store, BACKLOG)
+    assert gap.label is GapLabel.UNSUPPORTED and gap.reason == REASON + reason
+
+
+def test_a_check_row_that_names_an_open_obligation_by_its_bare_id_is_stored_under_the_full_ref(
+    repo, tmp_path
+):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    bare = {**BACKLOG_CHECK, "obligations": ["queue.backlog-preserved"]}
+    backend = Answering(script(**{"checks.propose": proposal(bare)}))
+
+    drive(store, backend, FakeRunner())
+
+    (check,) = [item for item in stored(store, Check) if item.id == BACKLOG_CHECK["id"]]
+    assert check.obligations == [BACKLOG]
+
+
+def test_an_uncheckable_entry_with_a_bare_id_gaps_its_obligation_at_once(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    reason = "no trace reaches the rejection of a full queue"
+    entry = {"obligation": "queue.rejects-when-full", "reason": reason}
+    backend = Answering(
+        script(**{"checks.propose": answer(BACKLOG_CHECK, TIE, Z3, uncheckable=[entry])})
+    )
+
+    drive(store, backend, FakeRunner())
+
+    (gap,) = gapped(store, REJECTS)
+    assert gap.label is GapLabel.UNSUPPORTED and gap.reason == REASON + reason
+
+
+def test_a_check_that_names_bare_ids_in_its_steps_is_stored_with_the_full_refs(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    fake = FakeRunner()
+    bare = json.loads(
+        json.dumps(BACKLOG_CHECK).replace("queue.backlog-preserved@1", "queue.backlog-preserved")
+    )
+    backend = Answering(script(**{"checks.propose": proposal(bare)}))
+
+    drive(store, backend, fake)
+
+    (check,) = [item for item in stored(store, Check) if item.id == BACKLOG_CHECK["id"]]
+    assert check.obligations == [BACKLOG]
+    assert {ref for step in check.body.steps for ref in step.expect.obligations} == {BACKLOG}
+    assert "queue-backlog" in fake.trace_runs

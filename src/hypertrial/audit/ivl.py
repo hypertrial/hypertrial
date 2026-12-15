@@ -15,7 +15,7 @@ import hashlib
 import re
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -187,7 +187,7 @@ EXPECT = _object(
         "observation": {**STRING, "description": "an ID unique in the trace"},
         "obligations": {
             **STRINGS,
-            "description": "the obligation refs this observation tests; [] for a setup step, which tests none",
+            "description": "the refs this step tests; [] for setup",
         },
         "outcome": OUTCOME,
     }
@@ -201,7 +201,7 @@ STEP = _object(
         "id": {**STRING, "description": "an ID unique in the trace"},
         "execution": {
             **_choice("", "left", "right"),
-            "description": 'relation only: the execution the step belongs to, "left" or "right"; "" for a trace',
+            "description": 'relation only: "left" or "right"; "" for a trace',
         },
         "target": {
             **STRING,
@@ -213,7 +213,7 @@ STEP = _object(
         },
         "method": {
             **STRING,
-            "description": 'call only: a public method, a public attribute read with no args, or "__len__" for len(x); "" for construct',
+            "description": 'call only: a public method or attribute name; "" for construct',
         },
         "args": ARGS,
         "expect": EXPECT,
@@ -269,7 +269,7 @@ BODY = _object(
         },
         "steps": {
             **_array(STEP),
-            "description": "trace or relation only: the ordered steps; a relation lists both executions, each step tagged with its execution; [] otherwise",
+            "description": "trace or relation: the ordered steps; [] otherwise",
         },
         "premise": {
             **STRING,
@@ -331,11 +331,12 @@ CHECK = _object(
         },
         "controls": {
             **JSON_TEXT,
-            "description": 'trace only: one JSON object as text, {"known_good": [...], "known_bad": [...]}, each a list of sequences of {"step", "observation", "outcome"}, one per trace step in order; "{}" for relation, z3 and lean',
+            "description": 'trace only: the controls as JSON text; "{}" for relation, z3 and lean',
         },
     }
 )
-PROPOSE_SCHEMA = _object({"checks": _array(CHECK)})
+UNCHECKABLE = _object({"obligation": STRING, "reason": STRING})
+PROPOSE_SCHEMA = _object({"checks": _array(CHECK), "uncheckable": _array(UNCHECKABLE)})
 QUALIFY_SCHEMA = _object(
     {
         "verdicts": _array(
@@ -533,7 +534,14 @@ class CheckOut(Wire):
 
 
 class ProposeOut(Wire):
-    checks: list[CheckOut] = []
+    # each row is validated on its own by _each, so a row that does not fit drops only itself
+    checks: list[Any]
+    uncheckable: list[Any] = []
+
+
+class UncheckableOut(Wire):
+    obligation: str
+    reason: str
 
 
 class VerdictOut(Wire):
@@ -892,6 +900,34 @@ def _json(text: str) -> Any:
     return decode_json(text)
 
 
+def _controls_json(text: str) -> Any:
+    """The controls text as JSON. The model's recorded slip is one extra ] before the final }: that bracket is dropped only
+    when the text does not decode as sent, and text that still does not decode is refused with its original error."""
+    try:
+        return decode_json(text)
+    except ValueError as exc:
+        stripped = text.rstrip()
+        if not stripped.endswith("]]]}"):
+            raise
+        try:
+            return decode_json(stripped.removesuffix("]]]}") + "]]}")
+        except ValueError:
+            raise exc from None
+
+
+def _each[T: Wire](rows: Sequence[Any], model: type[T], what: str) -> tuple[list[T], list[str]]:
+    """Each row validated on its own. A row that does not fit becomes a note naming its id, when it has one, and the others go on."""
+    fitted: list[T] = []
+    notes: list[str] = []
+    for row in rows:
+        try:
+            fitted.append(model.model_validate(row))
+        except ValueError as exc:
+            name = f" {row['id']}" if isinstance(row, dict) and "id" in row else ""
+            notes.append(f"{what}{name} was refused: {reason(exc)}")
+    return fitted, notes
+
+
 def _outcome(out: OutcomeOut) -> Returns | Raises:
     if out.kind == "returns" and out.value and not out.exception:
         return Returns(value=_json(out.value))
@@ -994,7 +1030,7 @@ def _body(row: CheckOut) -> TraceBody | RelationBody | ProofBody:
     ):  # the empty object is what a proof body sends when it has no initial state
         if out.initial_state not in ("", "{}"):
             stray.append("initial_state")
-        if ControlsOut.model_validate(_json(row.controls)) != ControlsOut():
+        if ControlsOut.model_validate(_controls_json(row.controls)) != ControlsOut():
             stray.append("controls")
     if stray:
         raise ValueError(f"a {row.kind} check does not take {', '.join(stray)}")
@@ -1025,11 +1061,12 @@ def _check(
 ) -> Check | str:
     """The Check record a proposed check becomes, or the engine's reason for refusing it."""
     try:
-        refs = list(dict.fromkeys(row.obligations))
+        refs = list(dict.fromkeys(_resolve(ref, digests) for ref in row.obligations))
         unknown = [ref for ref in refs if ref not in digests]
         if not refs or unknown:
             return f"check {row.id} names no open obligation of this FAS: {', '.join(unknown) or 'none'}"
-        controls = _controls(ControlsOut.model_validate(_json(row.controls)))
+        row = row.model_copy(update={"body": _full_steps(row.body, refs)})
+        controls = _controls(ControlsOut.model_validate(_controls_json(row.controls)))
         body = _body(row)
         if isinstance(body, TraceBody):
             problem = _trace_problem(body, refs, packages)
@@ -1216,6 +1253,85 @@ def _unqualified_gaps(
                 f"No check qualified after {len(rounds)} revisions: "
                 + ("\n".join(own) or "no check that tests it was accepted"),
             )
+
+
+def _row_refs(row: Any) -> list[str]:
+    """The refs a proposed check row names, read from the raw row, so a row that does not fit CheckOut still names its refs."""
+    refs = row.get("obligations") if isinstance(row, dict) else None
+    return [ref for ref in refs if isinstance(ref, str)] if isinstance(refs, list) else []
+
+
+def _uncheckable(
+    ledger: Ledger,
+    entries: Sequence[UncheckableOut],
+    batch: Sequence[tuple[str, Obligation]],
+    proposed: set[str],
+    blocked: dict[str, CheckKind],
+) -> tuple[dict[str, str], list[str]]:
+    """The gap reason each uncheckable entry earns, by ref, and a note for each entry that earns none. An entry earns its gap
+    when its ref is of this batch, its reason is not blank, no proposed check names it, no stored check tests it and no
+    missing checker blocks it. Every other entry is noted, so the Generator sees why it earned nothing."""
+    digests = {ref_of(obligation): digest for digest, obligation in batch}
+    gaps: dict[str, str] = {}
+    notes: list[str] = []
+    for entry in entries:
+        ref = _resolve(entry.obligation, digests)
+        if ref not in digests:
+            notes.append(
+                f"uncheckable entry for {ref} is ignored: it is not an obligation of this batch"
+            )
+        elif not entry.reason.strip():
+            notes.append(f"uncheckable entry for {ref} is ignored: its reason is blank")
+        elif ref in proposed:
+            notes.append(
+                f"uncheckable entry for {ref} is ignored: this answer also names it in a check"
+            )
+        elif ref in blocked:
+            notes.append(
+                f"uncheckable entry for {ref} is ignored: it waits for the {blocked[ref]} checker"
+            )
+        elif ledger.checks(digests[ref]):
+            notes.append(f"uncheckable entry for {ref} is ignored: a stored check tests it")
+        else:
+            gaps.setdefault(
+                ref, f"The Generator stated it cannot be checked: {entry.reason.strip()}"
+            )
+    return gaps, notes
+
+
+def _uncheckable_gaps(ctx: Context, digests: dict[str, str], gaps: dict[str, str]) -> None:
+    """Gap the refs that uncheckable entries earned, just before the round stores its proposal, after the propose and qualify
+    calls. A crash between the two leaves the gaps stored and no proposal, so the resumed round's batch is smaller and
+    checks.propose is asked again. Each ref is gapped once: a settled obligation is not in the resumed batch."""
+    for ref, text in gaps.items():
+        _gap(ctx, digests[ref], ref, GapLabel.UNSUPPORTED, text)
+
+
+def _resolve(name: str, open_refs: Collection[str]) -> str:
+    """The open ref a name stands for, as id@version or as the bare id; the name itself when no open ref has it."""
+    return next((ref for ref in open_refs if name in (ref, ref.partition("@")[0])), name)
+
+
+def _open_named(names: Iterable[str], open_refs: Collection[str]) -> set[str]:
+    """The open refs that the names reach. A name is a ref as id@version, or the bare id, which reaches its open version."""
+    resolved = {_resolve(name, open_refs) for name in names}
+    return {ref for ref in open_refs if ref in resolved}
+
+
+def _full_steps(body: dict[str, Any], refs: list[str]) -> dict[str, Any]:
+    """The body with each step's obligations written as the check's full refs, so a step that names a bare id tests the ref it stands for."""
+
+    def full(step: Any) -> Any:
+        expect = step.get("expect") if isinstance(step, dict) else None
+        if not isinstance(expect, dict) or not isinstance(expect.get("obligations"), list):
+            return step
+        names = [
+            _resolve(ref, refs) if isinstance(ref, str) else ref for ref in expect["obligations"]
+        ]
+        return {**step, "expect": {**expect, "obligations": names}}
+
+    steps = body.get("steps")
+    return {**body, "steps": [full(step) for step in steps]} if isinstance(steps, list) else body
 
 
 def execute_check(
@@ -2097,8 +2213,8 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     )
     open_refs = {ref_of(obligation): digest for digest, obligation in pending}
     checks: list[Check] = []
-    problems: list[str] = []
-    for row in answer.checks:
+    fitted, problems = _each(answer.checks, CheckOut, "check")
+    for row in fitted:
         built = _check(ctx, row, open_refs, packages, runner)
         if isinstance(built, str):
             problems.append(built)
@@ -2106,11 +2222,14 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             problems.append(f"check {built.id} is listed twice")
         else:
             checks.append(built)
-    proposed = {ref for row in answer.checks for ref in row.obligations}
+    proposed = _open_named([ref for row in answer.checks for ref in _row_refs(row)], open_refs)
+    entries, entry_problems = _each(answer.uncheckable, UncheckableOut, "uncheckable entry")
+    uncheckable, ignored = _uncheckable(ledger, entries, batch, proposed, blocked)
+    problems += [*entry_problems, *ignored]
     problems += [
         f"no check was proposed for {ref_of(obligation)}"
         for _, obligation in batch
-        if ref_of(obligation) not in proposed
+        if ref_of(obligation) not in proposed and ref_of(obligation) not in uncheckable
     ]
     unready.update(_unready(runner, {check.kind for check in checks}))
     newly_blocked: set[str] = (
@@ -2126,6 +2245,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             newly_blocked.update(check.obligations)
     checks = [check for check in checks if check.kind not in unready]
     if not checks:
+        _uncheckable_gaps(ctx, open_refs, uncheckable)
         _proposal(ctx, batch_digests, [], "\n".join(problems), blocked)
         _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
         return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
@@ -2228,6 +2348,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         for ref in check.obligations:
             if ref not in stored_refs and not current.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
+    _uncheckable_gaps(ctx, open_refs, uncheckable)
     _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
     _unqualified_gaps(ctx, Ledger(ctx), batch, blocked)
     fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
