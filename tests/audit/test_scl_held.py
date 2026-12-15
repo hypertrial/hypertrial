@@ -2,11 +2,12 @@
 summary counts what is still held, and the view ranks held items and names each by its stored index."""
 
 import pytest
-from helpers import CLAIM_EXAMPLES, NO_HITS
+from helpers import CLAIM_EXAMPLES, NO_HITS, delta_from
 from pydantic import ValidationError
 from test_scl_intent import (
     DRAFT,
     INTENT,
+    TIGHTER,
     UNCLEAR,
     approve,
     audit_of,
@@ -55,6 +56,7 @@ TWO_CLAIMS = {
     "claims": [DRAFT["claims"][0], C2],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c2"]}],
 }
+TWO_TIGHT = {**TWO_CLAIMS, "claims": [TIGHTER["claims"][0], C2]}
 DISAGREEMENT = {
     "statement": "Dequeue returns arrival order in the code but priority order in the comments.",
     "sources": [
@@ -80,7 +82,7 @@ def test_a_supported_hit_sends_a_qualified_draft_back_to_refinement_with_its_rea
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": {"hits": [HIT]},
             "cas.qualify": [
                 {"verdict": "qualified", "blockingDefects": []},
@@ -149,7 +151,7 @@ def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_p
     backend = FakeBackend(
         {
             "cas.draft": TWO_CLAIMS,
-            "cas.refine": TWO_CLAIMS,
+            "cas.refine": delta_from(TWO_CLAIMS, TWO_TIGHT),
             "cas.challenge": [{"hits": [HIT]}, {"hits": []}],
             "cas.qualify": [
                 {"verdict": "qualified", "blockingDefects": []},
@@ -174,7 +176,7 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {

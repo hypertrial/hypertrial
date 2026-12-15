@@ -155,3 +155,20 @@ def test_removing_the_only_claim_that_maps_a_lock_file_drops_its_entry_and_anoth
 
     assert "uv.lock" not in out.coverage
     assert out.coverage["docs/notes.md"] == Coverage(status=CoverageStatus.UNRESOLVED)
+
+
+def test_coverage_of_an_in_scope_lock_file_is_mapped_by_a_claim_or_has_no_entry():
+    paths = frozenset({"src/queue.py", "uv.lock"})
+    citable = Citable(known=paths, in_scope=paths, lines=lambda path: 20)
+    with pytest.raises(ValueError, match="is a lock file"):
+        apply_edits(
+            content(),
+            edits([{"op": "set_coverage", "path": "uv.lock", "status": "unresolved"}]),
+            citable,
+        )
+    out = apply_edits(
+        content(),
+        edits([{"op": "set_coverage", "path": "uv.lock", "status": "mapped", "claimIds": ["c1"]}]),
+        citable,
+    )
+    assert out.coverage["uv.lock"] == Coverage(status=CoverageStatus.MAPPED, claim_ids=["c1"])

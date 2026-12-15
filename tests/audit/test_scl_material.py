@@ -2,8 +2,18 @@
 range of a file the material sends whole is sent once; the 400 KB limit counts only the material sent; and the approver
 sees which lock files were left out."""
 
-from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
-from test_scl_intent import DRAFT, INTENT, QUALIFIED, UNCLEAR, material, new_audit, run, tasks
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
+from test_scl_intent import (
+    DRAFT,
+    INTENT,
+    QUALIFIED,
+    TIGHTER,
+    UNCLEAR,
+    material,
+    new_audit,
+    run,
+    tasks,
+)
 
 from hypertrial.audit import human
 from hypertrial.audit.agents import FakeBackend, Source, build_prompt
@@ -126,7 +136,10 @@ def test_the_refinement_is_shown_the_lock_lines_a_claim_cites_but_never_a_refuse
     backend = FakeBackend(
         {
             "cas.draft": cites(1, 3),  # the whole file, as a range
-            "cas.refine": [cites(2, 2), cites(2, 3)],
+            "cas.refine": [
+                delta_from(cites(1, 3), cites(2, 2)),
+                delta_from(cites(2, 2), cites(2, 3)),
+            ],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
@@ -176,7 +189,7 @@ def test_a_lock_file_cited_without_lines_is_refused_and_the_generator_is_told(tm
     backend = FakeBackend(
         {
             "cas.draft": cites_whole,
-            "cas.refine": cites_lines,
+            "cas.refine": delta_from(cites_whole, cites_lines),
             "cas.challenge": NO_HITS,
             "cas.qualify": QUALIFIED,
         }
@@ -271,7 +284,7 @@ def test_the_lock_file_notice_reaches_the_refinement_and_the_intent_calls(tmp_pa
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "qualified", "unclearIntent": [UNCLEAR], "blockingDefects": []},

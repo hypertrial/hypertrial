@@ -12,16 +12,21 @@ from typing import Any, Literal
 from pydantic import Field, ValidationError
 
 from .. import identity
+from ..canonical import decode_json
 from .agents import OUTSIDE_PREMISE, Source
 from .cas import (
     BEHAVIOURAL,
+    REFINE_EDITS,
+    AddClaim,
     AssumptionIn,
     Citable,
     ClaimIn,
     Content,
     CoverageIn,
     MergeIn,
+    UpdateClaim,
     Wire,
+    apply_edits,
     assumption_wire,
     assumptions_wire,
     bind,
@@ -185,6 +190,15 @@ DRAFT_SCHEMA = _object(
         "merges": MERGES,
     }
 )
+# A refinement answers with edits to the stored version, each written as JSON text in apply_edits' vocabulary, as chat edits are.
+REFINE_SCHEMA = _object(
+    {
+        "edits": {
+            **_array(STRING),
+            "description": "each edit, as JSON text: one object of the editVocabulary schema, applied in order",
+        }
+    }
+)
 UNCLEAR_SCHEMA = _object(
     {
         "question": STRING,
@@ -323,6 +337,11 @@ class DraftOut(Wire):
     assumptions: list[AssumptionIn] = []
     coverage: list[CoverageIn] = []
     merges: list[MergeIn] = []
+
+
+class RefineOut(Wire):
+    # Each edit is decoded and applied by _edited; a malformed one is a failed refinement, not a hold.
+    edits: list[str] = []
 
 
 class Unclear(Wire):
@@ -485,10 +504,13 @@ def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
 
 
 LEFT_OUT_NOTE = (
-    "The contents of these in-scope lock files are not shown, so they need no claim. A claim may cite specific lines of one, "
-    "and the calls after that draft are shown those lines. A pinned version a claim relies on that the shown text cannot establish is an outside "
-    "premise. " + OUTSIDE_PREMISE
+    "The contents of these in-scope lock files are left out of the material, so they need no claim. A claim may cite "
+    "specific lines of one, and the calls after that draft are shown those lines. A claim that cites a whole lock file is "
+    "refused. A pinned version a claim relies on that the shown text cannot establish is an outside premise. "
+    + OUTSIDE_PREMISE
 )
+# The problem a claim that vanished without a merge entry is stored with, which the next refinement recognises.
+LOST_MERGE = "is not in the new version and has no merge entry"
 
 
 def _left_out(pinned: _Pinned) -> dict[str, dict[str, Any]]:
@@ -565,8 +587,7 @@ def _carried_merges(
     }
     carried = {prior: targets for prior, targets in carried.items() if targets}
     lost = [
-        f"claim {cid} is not in the new version and has no merge entry: merge it into the claims that absorb it, or "
-        "restate it"
+        f"claim {cid} {LOST_MERGE}: merge it into the claims that absorb it, or restate it"
         for cid in sorted(gone - set(carried) - set(given))
     ]
     return carried, lost
@@ -1036,13 +1057,14 @@ def _challenge(ctx: Context, pinned: _Pinned, content: Content, sources: list[So
 def _generate(
     ctx: Context, pinned: _Pinned, material: list[Source], current: CasVersion | None
 ) -> tuple[Content, list[str]]:
-    """The Generator's draft or refinement as content, with the problems the engine found in it."""
+    """The Generator's draft or refinement as content, with the problems the engine found in it. A refinement answers with
+    edits to the stored version; one that does not stand is retried once, as a whole draft, in the same round."""
     if current is None:
         prior = _prior_cas(ctx)
         artifact: dict[str, Any] = {"scopeItems": _scope_items(pinned), **_left_out(pinned)}
         if prior is not None:
             artifact["prior"] = prior
-        answer = ctx.ask(
+        draft = ctx.ask(
             "generator",
             "cas.draft",
             artifact=artifact,
@@ -1050,29 +1072,83 @@ def _generate(
             sources=material,
             parse=DraftOut.model_validate,
         )
-        held: list[HeldIntent] = []
-        disputes: dict[str, int] = {}
-        objections: list[Objection] = []
-        judged: str | None = None
+        return _bound(ctx, pinned, draft, None)
+    notes = current.qualification.notes
+    content = load(ctx, current)
+    sources = _with_cited(ctx, pinned, material, content.claims)
+    previous = {
+        "scopeItems": _scope_items(pinned),
+        **_left_out(pinned),
+        "previous": _cas_artifact(content, current.version),
+    }
+    if LOST_MERGE in notes:
+        # An edit cannot merge a claim that vanished in an earlier round, so the whole draft is asked for directly.
+        why = "a claim vanished without a merge entry, and an edit cannot give one"
+        whole_notes = notes
     else:
-        previous = load(ctx, current)
-        answer = ctx.ask(
+        edited = ctx.ask(
             "generator",
             "cas.refine",
-            artifact={
-                "scopeItems": _scope_items(pinned),
-                **_left_out(pinned),
-                "previous": _cas_artifact(previous, current.version),
-            },
-            schema=DRAFT_SCHEMA,
-            sources=_with_cited(ctx, pinned, material, previous.claims),
-            notes=current.qualification.notes,
-            parse=DraftOut.model_validate,
+            artifact={**previous, "editVocabulary": REFINE_EDITS.json_schema()},
+            schema=REFINE_SCHEMA,
+            sources=sources,
+            notes=notes,
+            parse=RefineOut.model_validate,
         )
-        held = list(current.held)
-        disputes = dict(current.disputes)
-        objections = list(current.objections)
-        judged = current.judged
+        try:
+            return _edited(ctx, pinned, current, edited.edits), []
+        except ValueError as exc:
+            why = reason(exc)
+        whole_notes = f"{notes}\nThe edits did not apply: {why}"
+    whole = ctx.ask(
+        "generator",
+        "cas.refine.whole",
+        artifact=previous,
+        schema=DRAFT_SCHEMA,
+        sources=sources,
+        notes=whole_notes,
+        parse=DraftOut.model_validate,
+    )
+    # Journaled once the whole draft is answered, so a live audit tallies each fallback with its reason.
+    ctx.event("refine.fallback", note=why)
+    return _bound(ctx, pinned, whole, current)
+
+
+def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]) -> Content:
+    """The stored version with the edits applied, checked as a whole draft is. Raises ValueError with the reason the edits
+    do not stand: one does not decode, apply or validate, a removed claim has no merge, a claim the edits do not name
+    changed, an edited claim points to a removed one, or nothing changed at all."""
+    content = load(ctx, current)
+    edits = REFINE_EDITS.validate_python([decode_json(text) for text in texts])
+    edited = apply_edits(content, edits, pinned.citable())
+    if edited == content:
+        raise ValueError("the edits change nothing")
+    _, lost = _carried_merges(ctx, current, {claim.id for claim in edited.claims}, edited.merges)
+    if lost:
+        raise ValueError("; ".join(lost))
+    # Removing a claim also rewrites the claims that point to it. A claim whose only change is the text of an assumption it
+    # cites is not refused: the edit names the assumption, and the judge is given the claim in changedClaims.
+    named = {
+        edit.claim.id: edit.claim for edit in edits if isinstance(edit, AddClaim | UpdateClaim)
+    }
+    before_ids, after_ids = ids_of(content.assumptions), ids_of(edited.assumptions)
+    before = {claim.id: claim_wire(claim, before_ids) for claim in content.claims}
+    for claim in edited.claims:
+        given = named.get(claim.id)
+        if given is None and claim_wire(claim, after_ids) != before.get(claim.id):
+            raise ValueError(f"claim {claim.id} changed though no edit names it")
+        if given is not None and (given.parent, given.depends_on) != (
+            claim.parent,
+            claim.depends_on,
+        ):
+            raise ValueError(f"claim {claim.id} points to a claim the edits remove")
+    return edited
+
+
+def _bound(
+    ctx: Context, pinned: _Pinned, answer: DraftOut, current: CasVersion | None
+) -> tuple[Content, list[str]]:
+    """A whole draft as content: its rows bound to records, its coverage and merges checked, with the problems found."""
     prior = [] if current is None else load(ctx, current).assumptions
     claims, assumptions, problems = bind(answer.claims, answer.assumptions, prior, pinned.citable())
     ids = {claim.id for claim in claims}
@@ -1085,6 +1161,7 @@ def _generate(
             prior: list(dict.fromkeys([*carried.get(prior, []), *merges.get(prior, [])]))
             for prior in {*carried, *merges}
         }
+    held = [] if current is None else list(current.held)
     kept = [
         item.model_copy(
             update={"affected_claim_ids": [cid for cid in item.affected_claim_ids if cid in ids]}
@@ -1097,9 +1174,9 @@ def _generate(
         held=kept,
         merges=merges,
         assumptions=assumptions,
-        disputes=disputes,
-        objections=objections,
-        judged=judged,
+        disputes={} if current is None else dict(current.disputes),
+        objections=[] if current is None else list(current.objections),
+        judged=None if current is None else current.judged,
     ), (problems + more + extra + lost)
 
 

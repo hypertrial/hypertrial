@@ -7,7 +7,7 @@ record's own. The wire and the edits name assumptions by ID: `rows` turns conten
 back into records, setting each assumption's version and digest.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, Protocol
@@ -139,6 +139,12 @@ Edit = Annotated[
     Field(discriminator="op"),
 ]
 EDITS: TypeAdapter[list[Edit]] = TypeAdapter(list[Edit])
+# A refinement's edits: every kind but ResolveHeld. A held item is resolved only by a person or by the intent judgment.
+RefineEdit = Annotated[
+    AddClaim | UpdateClaim | RemoveClaim | SetCoverage | SetAssumption | RemoveAssumption,
+    Field(discriminator="op"),
+]
+REFINE_EDITS: TypeAdapter[list[RefineEdit]] = TypeAdapter(list[RefineEdit])
 
 
 @dataclass
@@ -608,7 +614,7 @@ def _redirect(merges: dict[str, list[str]], removed: str, into: list[str]) -> di
     return moved
 
 
-def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Content:
+def apply_edits(content: Content, edits: Sequence[Edit], citable: Citable) -> Content:
     """The content after a person's edits, in order. Raises ValueError with a plain reason for an edit the version cannot
     take; the result is bound and checked as a whole, so an invalid version is never returned.
 
@@ -669,6 +675,11 @@ def apply_edits(content: Content, edits: list[Edit], citable: Citable) -> Conten
             in_scope = edit.path in citable.in_scope
             if in_scope and edit.status is CoverageStatus.OUT_OF_SCOPE:
                 raise ValueError(f"{edit.path} is in scope, so its coverage cannot be out of scope")
+            if in_scope and is_lock(edit.path) and edit.status is not CoverageStatus.MAPPED:
+                # An unmapped lock file has no entry: it is neither covered nor a gap, as the checks define it.
+                raise ValueError(
+                    f"{edit.path} is a lock file: it is mapped by a claim or has no coverage entry"
+                )
             if not in_scope and edit.status is not CoverageStatus.OUT_OF_SCOPE:
                 raise ValueError(
                     f"{edit.path} is out of scope, so its coverage must be out of scope"

@@ -3,9 +3,9 @@ hand-off to verification. Each answer is scripted per task, and the Discriminato
 
 import pytest
 from builders import audit as make_audit
-from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
+from helpers import CLAIM_EXAMPLES, NO_HITS, commit, delta_from, git
 from test_scl_held import DISAGREEMENT
-from test_scl_intent import INTENT, UNCLEAR, material
+from test_scl_intent import INTENT, TIGHTER, UNCLEAR, material
 
 from hypertrial.audit import cas, engine, human
 from hypertrial.audit.agents import FakeBackend
@@ -113,7 +113,7 @@ def test_a_refine_verdict_drafts_again_with_its_objections_and_its_free_notes_re
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {
@@ -173,7 +173,7 @@ def test_a_refine_that_names_a_blocking_defect_refines_with_it_as_the_note(repo,
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "cite it", "blockingDefects": [defect]},
@@ -207,7 +207,7 @@ def test_a_qualified_verdict_that_names_a_blocking_defect_refines(repo, tmp_path
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [{"verdict": "qualified", "blockingDefects": [defect]}, QUALIFIED],
         }
@@ -235,7 +235,7 @@ def test_a_defect_with_ids_and_no_text_still_refines_and_is_named_by_its_ids(rep
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
@@ -258,7 +258,7 @@ def test_a_defect_that_names_only_an_unknown_id_refines_and_labels_the_id_unknow
     backend = FakeBackend(
         {
             "cas.draft": DRAFT,
-            "cas.refine": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
@@ -354,7 +354,12 @@ def test_an_engine_check_failure_is_fed_back_as_a_note(repo, tmp_path):
         ],
     }
     backend = FakeBackend(
-        {"cas.draft": bad, "cas.refine": DRAFT, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": bad,
+            "cas.refine": delta_from(bad, DRAFT),
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
@@ -393,7 +398,12 @@ def test_in_scope_coverage_that_is_missing_is_fed_back_and_set_unresolved(tmp_pa
         "coverage": DRAFT["coverage"] + readme["coverage"],
     }
     backend = FakeBackend(
-        {"cas.draft": DRAFT, "cas.refine": both, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": delta_from(DRAFT, both),
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
@@ -436,15 +446,22 @@ def test_the_round_cap_holds_a_draft_whose_repairs_run_out_in_its_last_round(rep
     bad_lines = {"path": "src/queue.py", "lines": [1, 99], "basis": "observation"}
     bad = {**DRAFT, "claims": [{**DRAFT["claims"][0], "sources": [bad_lines]}]}
     backend = FakeBackend(
-        {"cas.draft": bad, "cas.refine": bad, "cas.challenge": NO_HITS, "cas.qualify": QUALIFIED}
+        {
+            "cas.draft": bad,
+            "cas.refine": {"edits": []},
+            "cas.refine.whole": bad,
+            "cas.challenge": NO_HITS,
+            "cas.qualify": QUALIFIED,
+        }
     )
 
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.HELD
     assert audit.hold_reason == "Claims round limit reached: 1 rounds used"
-    # The draft and one repair share the one round; the refusal after the repair ends it.
-    assert [call.task for call in backend.calls] == ["cas.draft", "cas.refine"]
+    # The draft and one repair share the one round; the repair changes nothing, so it is a whole draft, which is refused
+    # again and ends the round.
+    assert [call.task for call in backend.calls] == ["cas.draft", "cas.refine", "cas.refine.whole"]
     assert read_meter(store).rounds["cas"] == 1
 
 

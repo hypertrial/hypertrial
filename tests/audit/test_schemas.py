@@ -32,9 +32,11 @@ def _objects(node, path):
 
 def test_every_schema_sent_to_claude_fully_specifies_each_object():
     schemas = _schemas()
-    assert {"hypertrial.audit.ivl.PROPOSE_SCHEMA", "hypertrial.audit.chat.CHAT_SCHEMA"} <= set(
-        schemas
-    )
+    assert {
+        "hypertrial.audit.ivl.PROPOSE_SCHEMA",
+        "hypertrial.audit.chat.CHAT_SCHEMA",
+        "hypertrial.audit.scl.REFINE_SCHEMA",
+    } <= set(schemas)
     checked = 0
     for name, schema in schemas.items():
         for path, node in _objects(schema, name):
