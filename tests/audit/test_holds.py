@@ -125,10 +125,8 @@ def test_a_missing_api_key_holds_for_the_settings_page(repo, tmp_path):
 )
 def test_the_claude_backend_reports_a_missing_or_rejected_key_as_an_open_settings_failure(failure):
     class Cap:
-        spent_dollars = 0.0
-
         def run(self, system, prompt, schema, *, timeout_seconds, max_tokens, effort):
-            return {"status": "failed", **failure}
+            return {"status": "failed", "cost_dollars": 0.0, **failure}
 
     settled = ClaudeBackend("claude-haiku-5-5", Cap()).send(
         "generator", "cas.draft", "s", "p", {}, 60

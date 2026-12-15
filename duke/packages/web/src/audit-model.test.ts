@@ -257,12 +257,20 @@ describe('live audit', () => {
     expect(auditStages({ status: 'interrupted', meter: { resumeFrom: 'drafting_cas' }, events: [], preparing: 'Starting the runner' } as unknown as Parameters<typeof auditStages>[0])).toEqual(['current', 'todo', 'todo', 'todo', 'todo', 'todo']);
   });
 
-  it('names the agent at work from its start, until a call for the same role and task answers it', () => {
+  it('names the agent at work from its start, until its own call settles', () => {
     const start = { kind: 'agent.start', note: JSON.stringify({ call: 'a1', role: 'generator', task: 'cas.draft', reserve: 0.1 }) };
-    const answered = { kind: 'agent.call', note: JSON.stringify({ role: 'generator', task: 'cas.draft', cost: 0.02, status: 'succeeded' }) };
+    const answered = { kind: 'agent.call', note: JSON.stringify({ call: 'a1', role: 'generator', task: 'cas.draft', cost: 0.02, status: 'succeeded' }) };
     expect(currentAgent([{ kind: 'created', note: '' }, start])).toBe('A generator is drafting the specification.');
     expect(currentAgent([start, answered])).toBeNull();
     expect(currentAgent([start, answered, { ...start, note: JSON.stringify({ role: 'discriminator', task: 'fas.qualify' }) }])).toBe('A discriminator is checking the obligations.');
+  });
+
+  it('names an agent while any overlapping call is open, and none once the run stops', () => {
+    const start = (call: string) => ({ kind: 'agent.start', note: JSON.stringify({ call, role: 'generator', task: 'cas.draft' }) });
+    const settled = (call: string) => ({ kind: 'agent.call', note: JSON.stringify({ call, role: 'generator', task: 'cas.draft' }) });
+    expect(currentAgent([start('a'), start('b'), settled('b')])).toBe('A generator is drafting the specification.');
+    expect(currentAgent([start('a'), start('b'), settled('b'), settled('a')])).toBeNull();
+    expect(currentAgent([start('a'), { kind: 'held', note: '' }])).toBeNull();
   });
 
   it('says what is happening now: the preparation step first, then the agent, then the status', () => {

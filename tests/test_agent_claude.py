@@ -409,6 +409,32 @@ def test_a_key_rotated_in_settings_is_read_again_after_it_is_refused(fake_messag
     assert keys == [KEY, KEY, ROTATED_KEY]
 
 
+def test_a_refused_key_does_not_cut_a_call_that_overlaps_it(fake_messages):
+    agent = ClaudeAgent(MODEL)
+    fake_messages.reply(message_stream(), split=200)
+    results = []
+    slow = threading.Thread(target=lambda: results.append(run(agent=agent)))
+    slow.start()
+    assert fake_messages.partial_sent.wait(10)
+    keychain.store(keychain.ANTHROPIC, ROTATED_KEY)
+    fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
+    fake_messages.reply(message_stream())
+    assert run(agent=agent)["status"] == "succeeded"
+    fake_messages.release.set()
+    slow.join(10)
+    assert [result["status"] for result in results] == ["succeeded"]
+
+
+def test_a_late_refusal_of_the_old_key_keeps_the_client_another_call_renewed():
+    agent = ClaudeAgent(MODEL)
+    _, old = agent._connection()
+    keychain.store(keychain.ANTHROPIC, ROTATED_KEY)
+    agent._forget(old)
+    renewed = agent._connection()
+    agent._forget(old)
+    assert agent._connection() == renewed and renewed[0] == ROTATED_KEY
+
+
 def test_a_refused_key_that_is_unchanged_fails_after_one_request(fake_messages):
     fake_messages.reply(error_body("authentication_error", "invalid x-api-key"), 401)
     result = run()

@@ -38,7 +38,7 @@ class FakeCap:
         self.runs.append((system, prompt))
         self.efforts.append(effort)
         self.spent_dollars += self.cost
-        return self.result
+        return {**self.result, "cost_dollars": self.cost}
 
     def cancel_all(self):
         self.cancelled = True

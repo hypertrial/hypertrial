@@ -2,6 +2,8 @@
 
 import fcntl
 import json
+import threading
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -12,9 +14,18 @@ from helpers import commit, git
 
 from hypertrial import decision_store
 from hypertrial.audit import engine
-from hypertrial.audit.agents import AgentStop, FakeBackend, Source
-from hypertrial.audit.engine import AuditBusy, Context, Engine, Hold, Meter, Running, read_meter
-from hypertrial.audit.records import Audit, AuditStatus, Budget, Inventory, Scope
+from hypertrial.audit.agents import AgentStop, FakeBackend, Settled, Source
+from hypertrial.audit.engine import (
+    AuditBusy,
+    Context,
+    Engine,
+    Hold,
+    Meter,
+    Request,
+    Running,
+    read_meter,
+)
+from hypertrial.audit.records import Audit, AuditStatus, Budget, HoldAction, Inventory, Scope
 from hypertrial.audit.store import Store
 from hypertrial.canonical import digest as digest_of
 from hypertrial.canonical import json_bytes
@@ -715,6 +726,160 @@ class DiesInSend(FakeBackend):
 
     def send(self, *args, **kwargs):
         raise Interrupted
+
+
+class Overlapping(FakeBackend):
+    """A backend that takes several calls at once. Each answers with its artifact's name and costs its artifact's dollars.
+    No call settles before `together` of them are in flight. A call named in `outcomes` settles to that instead."""
+
+    def __init__(self, *, together=1, outcomes=None, reserve=0.0, overlap=8):
+        super().__init__({}, overlap=overlap)
+        self.together = threading.Barrier(together)
+        self.outcomes = outcomes or {}
+        self.reserve = reserve
+        self.lock = threading.Lock()
+        self.sent = []
+
+    def reservation(self, system, prompt, schema):
+        return self.reserve
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        asked = json.loads(prompt.split("<<<UNTRUSTED MATERIAL\n")[1].split("\nUNTRUSTED")[0])
+        name, cost = asked["artifact"]["name"], asked["artifact"]["cost"]
+        with self.lock:
+            self.sent.append(name)
+        self.together.wait(10)
+        if name in self.outcomes:
+            return self.outcomes[name]()
+        with self.lock:
+            self._spent += cost
+        return Settled("succeeded", cost, "fake", answer=json.dumps({"name": name}))
+
+
+COSTS = {"a": 0.1, "b": 0.2, "c": 0.3}
+
+
+def ask_together(answers, status=WAITING):
+    """A step that asks for a, b and c together."""
+
+    def draft(ctx: Context):
+        answers.append(
+            ctx.ask_all(
+                [
+                    Request("generator", "cas.draft", {"name": name, "cost": cost}, {})
+                    for name, cost in COSTS.items()
+                ]
+            )
+        )
+        return status
+
+    return {DRAFTING: draft}
+
+
+def call_notes(store, kind="agent.call"):
+    return [json.loads(event.note) for event in store.events() if event.kind == kind]
+
+
+def test_calls_asked_together_overlap_and_answer_in_request_order_each_at_its_own_cost(store):
+    answers = []
+    backend = Overlapping(together=3)
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_together(answers))
+
+    assert audit.status is WAITING
+    assert answers == [[{"name": "a"}, {"name": "b"}, {"name": "c"}]]
+    agent = [kind for kind in kinds(store) if kind.startswith("agent.")]
+    assert agent == ["agent.start"] * 3 + ["agent.call"] * 3
+    assert sorted(note["cost"] for note in call_notes(store)) == [0.1, 0.2, 0.3]
+    assert {note["call"] for note in call_notes(store)} == {
+        note["call"] for note in call_notes(store, "agent.start")
+    }
+    assert read_meter(store).spent == pytest.approx(0.6)
+
+
+def test_a_resumed_step_replays_every_answer_of_calls_that_overlapped(store):
+    answers = []
+    first = Overlapping(together=3)
+    run_engine(store, Clock(), backend=first, steps=ask_together(answers, Hold("wait")))
+    records = [event.record for event in store.events() if event.kind == "agent.call"]
+    again = Overlapping()
+
+    audit = run_engine(store, Clock(), backend=again, steps=ask_together(answers))
+
+    assert audit.status is WAITING and again.sent == []
+    assert answers[0] == answers[1]
+    replayed = [event.record for event in store.events() if event.kind == "agent.replay"]
+    assert sorted(replayed) == sorted(records)
+
+
+@pytest.mark.parametrize(
+    "outcome", [lambda: Settled("failed", 0.0, "fake", error="it broke"), lambda: 1 / 0]
+)
+def test_a_failed_call_holds_the_step_once_the_calls_beside_it_are_kept(store, outcome):
+    answers = []
+    backend = Overlapping(together=3, outcomes={"a": outcome})
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_together(answers))
+
+    assert audit.status is HELD and answers == []
+    kept = [note for note in call_notes(store) if note["status"] == "succeeded"]
+    assert sorted(note["cost"] for note in kept) == [0.2, 0.3]
+
+    again = Overlapping()
+    audit = run_engine(store, Clock(), backend=again, steps=ask_together(answers))
+    assert audit.status is WAITING and again.sent == ["a"]
+    assert answers == [[{"name": "a"}, {"name": "b"}, {"name": "c"}]]
+
+
+def test_a_process_that_dies_among_overlapping_calls_sends_only_the_unanswered_one_again(store):
+    def die_last():
+        deadline = time.monotonic() + 10
+        while len(call_notes(store)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        raise Interrupted
+
+    answers = []
+    backend = Overlapping(together=3, outcomes={"b": die_last}, reserve=0.5)
+    with pytest.raises(Interrupted):
+        run_engine(store, Clock(), backend=backend, steps=ask_together(answers))
+
+    again = Overlapping(reserve=0.5)
+    audit = run_engine(store, Clock(), backend=again, steps=ask_together(answers))
+
+    assert audit.status is WAITING and again.sent == ["b"]
+    # The call that never settled counts at its reservation, beside the costs of the three that did.
+    assert read_meter(store).spent == pytest.approx(0.1 + 0.3 + 0.5 + 0.2)
+
+
+def test_near_the_budget_fewer_calls_are_sent_together(state, repo):
+    store = make_store(state, *repo, budget={**BUDGET, "dollars": 1.0})
+    answers = []
+    # Two reservations fit at first. Once those calls settle at 0.3 in all, the third fits too.
+    backend = Overlapping(reserve=0.5)
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_together(answers))
+
+    assert audit.status is WAITING and len(answers[0]) == 3
+    agent = [kind.removeprefix("agent.") for kind in kinds(store) if kind.startswith("agent.")]
+    assert agent == ["start", "start", "call", "call", "start", "call"]
+
+
+def test_no_more_calls_are_sent_together_than_the_backend_takes(store):
+    backend = Overlapping(overlap=2)
+    run_engine(store, Clock(), backend=backend, steps=ask_together([]))
+    agent = [kind.removeprefix("agent.") for kind in kinds(store) if kind.startswith("agent.")]
+    assert agent == ["start", "start", "call", "call", "start", "call"]
+
+
+def test_a_call_that_does_not_fit_after_its_group_holds_for_the_budget(state, repo):
+    store = make_store(state, *repo, budget={**BUDGET, "dollars": 1.0})
+    backend = Overlapping(reserve=0.8)
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_together([]))
+
+    # One fits at a time: a at 0.1, then b finds 0.9 left, then c finds 0.7 left and needs 0.8.
+    assert audit.status is HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+    assert sorted(note["cost"] for note in call_notes(store)) == [0.1, 0.2]
 
 
 def test_an_answer_that_fails_its_parse_is_rejected_and_never_replayed(store):

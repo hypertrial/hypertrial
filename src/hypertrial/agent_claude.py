@@ -209,14 +209,12 @@ class ClaudeAgent:
                 self._key = key
             return self._key, self._client
 
-    def _forget(self) -> None:
-        """Drop the key and client, and close the client, so the next call reads the Keychain again. Calls on one agent run
-        one at a time, so no call is using the client that is closed."""
+    def _forget(self, refused: anthropic.Anthropic | None) -> None:
+        """Drop the client whose key was refused, so the next call reads the Keychain again. A client another call has
+        already renewed is kept. The refused one is not closed: a call that overlaps this one may still be using it."""
         with self._client_lock:
-            client, self._key, self._client = self._client, None, None
-        if client is not None:
-            with contextlib.suppress(Exception):
-                client.close()
+            if self._client is refused:
+                self._key, self._client = None, None
 
     def cancel_all(self) -> None:
         self._cancelled.set()
@@ -245,6 +243,7 @@ class ClaudeAgent:
             time.monotonic() + timeout_seconds
         )  # a total bound: _stream checks it before every event
         key: str | None = None
+        client: anthropic.Anthropic | None = None
         usage: dict | None = None
         state: dict[str, Any] = {}
         try:
@@ -258,7 +257,7 @@ class ClaudeAgent:
             except anthropic.AuthenticationError:
                 # A key rotated in Settings since it was read is picked up here, and this call retried once with it. A 401 is
                 # answered before any message starts, so the retry is unbilled. The same key, or a refusal again, fails.
-                self._forget()
+                self._forget(client)
                 if state.get("started"):
                     raise
                 fresh, client = self._connection()
@@ -343,7 +342,7 @@ class ClaudeAgent:
                     failure["usage"] = _partial_usage(state["stream"])
             if isinstance(exc, anthropic.AuthenticationError):
                 failure["credential_rejected"] = True  # the fix is in Settings, not a resume
-                self._forget()
+                self._forget(client)
             if cancelled:
                 failure["cancelled"] = True
             if isinstance(exc, _Unmetered):

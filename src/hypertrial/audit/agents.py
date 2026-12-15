@@ -390,6 +390,11 @@ class Settled:
 
 class Backend(Protocol):
     @property
+    def overlap(self) -> int:
+        """The most calls it takes at once."""
+        ...
+
+    @property
     def spent_dollars(self) -> float: ...
 
     def send(
@@ -464,7 +469,12 @@ def parse_answer[T](task: str, text: str, parse: Callable[[dict[str, Any]], T]) 
         raise AgentStop(f"invalid answer for {task}") from exc
 
 
+MAX_OVERLAP = 8  # model calls in flight at once
+
+
 class ClaudeBackend:
+    overlap = MAX_OVERLAP
+
     def __init__(self, model: str, cost_cap: CostCap) -> None:
         self.model = model
         self._cost = cost_cap
@@ -488,7 +498,6 @@ class ClaudeBackend:
         schema: dict[str, Any],
         timeout_seconds: int,
     ) -> Settled:
-        before = self._cost.spent_dollars
         result = self._cost.run(
             system,
             prompt,
@@ -505,7 +514,7 @@ class ClaudeBackend:
         )
         return Settled(
             status=result["status"],
-            cost=self._cost.spent_dollars - before,
+            cost=result["cost_dollars"],
             model=self.model,
             answer=result.get("answer", ""),
             error=result.get("error"),
@@ -530,7 +539,8 @@ class Call:
 
 
 class FakeBackend:
-    """Answers from a script keyed by task. A list is consumed in order, a dict answers every call, and an AgentStop entry fails the call."""
+    """Answers from a script keyed by task. A list is consumed in order, a dict answers every call, and an AgentStop entry fails the call.
+    It takes one call at a time by default, so a list keeps its order; with overlap, script each task with one dict."""
 
     def __init__(
         self,
@@ -538,7 +548,9 @@ class FakeBackend:
         *,
         spent: float = 0.0,
         cost_per_call: float = 0.0,
+        overlap: int = 1,
     ) -> None:
+        self.overlap = overlap
         self._script = {
             task: list(answers) if isinstance(answers, list) else answers
             for task, answers in script.items()

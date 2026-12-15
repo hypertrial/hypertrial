@@ -131,14 +131,17 @@ const agentDoing: Record<string, string> = {
   'fas.qualify': 'is checking the obligations',
 };
 const agentWho: Record<string, string> = { generator: 'A generator', discriminator: 'A discriminator' };
-// The agent call under way: the newest agent.start that no later agent.call answers for the same role and task. Null when none is.
+// The agent call under way: the newest agent.start whose call has no agent.call yet. Calls can overlap. Any other event means that none is: a stopped run leaves its calls open.
 export function currentAgent(events: { kind: string; note: string }[]): string | null {
-  const note = (text: string): { role?: string; task?: string } => { try { return JSON.parse(text); } catch { return {}; } };
-  let open: { role?: string; task?: string } | null = null;
+  type Note = { call?: string; role?: string; task?: string };
+  const note = (text: string): Note => { try { return JSON.parse(text); } catch { return {}; } };
+  let calls: Note[] = [];
   for (const event of events) {
-    if (event.kind === 'agent.start') open = note(event.note);
-    if (event.kind === 'agent.call' && open) { const done = note(event.note); if (done.role === open.role && done.task === open.task) open = null; }
+    if (event.kind === 'agent.start') calls.push(note(event.note));
+    else if (event.kind === 'agent.call') { const { call } = note(event.note); calls = calls.filter((open) => open.call !== call); }
+    else if (event.kind !== 'agent.replay') calls = [];
   }
+  const open = calls.at(-1);
   const doing = open?.task ? agentDoing[open.task] : undefined;
   return open && doing ? `${agentWho[open.role ?? ''] ?? 'An agent'} ${doing}.` : null;
 }

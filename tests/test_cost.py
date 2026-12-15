@@ -147,6 +147,31 @@ def test_settled_spend_plus_reservations_never_exceed_the_cap_under_concurrency(
     assert cap._in_flight == 0 and cap._reserved_units == 0
 
 
+def test_each_of_two_overlapping_calls_reports_its_own_cost():
+    both = threading.Barrier(2)
+
+    def respond(prompt, max_tokens):
+        both.wait(10)
+        return succeeded(output_tokens=100 if prompt == "short" else 900)
+
+    cap, _ = make_cap(FakeAgent(respond), 1.0)
+    costs = {}
+
+    def worker(prompt):
+        costs[prompt] = call(cap, prompt=prompt)["cost_dollars"]
+
+    threads = [threading.Thread(target=worker, args=(prompt,)) for prompt in ("short", "long")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert costs == {
+        "short": (10 * 2 + 100 * 10) / pricing.UNITS_PER_DOLLAR,
+        "long": (10 * 2 + 900 * 10) / pricing.UNITS_PER_DOLLAR,
+    }
+    assert cap.spent_dollars == pytest.approx(sum(costs.values()))
+
+
 def test_a_failed_call_that_was_sent_is_charged_its_reported_usage():
     refused = {
         "status": "failed",
@@ -159,7 +184,8 @@ def test_a_failed_call_that_was_sent_is_charged_its_reported_usage():
     }
     cap, stops = make_cap(FakeAgent(lambda prompt, max_tokens: refused), 1.0)
     result = call(cap)
-    assert result == refused
+    dollars = (10000 * 2 + 500 * 10) / pricing.UNITS_PER_DOLLAR
+    assert result == {**refused, "cost_dollars": dollars}
     assert cap.spent_dollars == pytest.approx((10000 * 2 + 500 * 10) / pricing.UNITS_PER_DOLLAR)
     assert stops == []
 
@@ -219,7 +245,8 @@ def test_a_call_cut_short_by_our_own_stop_is_returned_not_judged():
         "usage_unknown": True,
     }
     cap, _ = make_cap(FakeAgent(lambda prompt, max_tokens: cancelled), 1.0, stopping=lambda: True)
-    assert call(cap, max_tokens=1000) == cancelled
+    result = call(cap, max_tokens=1000)
+    assert result == {**cancelled, "cost_dollars": cap.spent_dollars}
 
 
 def test_a_resumed_run_starts_from_its_prior_spend():
