@@ -359,6 +359,10 @@ class AgentStop(Exception):
         self.action = action  # what fixes the hold: the audit's holdAction
 
 
+class OutOfTokens(AgentStop):
+    """A call whose answer reached the output limit, raised to a caller that can ask for less."""
+
+
 @dataclass(frozen=True)
 class Source:
     """Text the engine read from the pinned revision. lines is 1-based and inclusive when set."""
@@ -378,6 +382,7 @@ class Settled:
     answer: str = ""  # the answer's JSON text, as returned
     error: str | None = None  # plain words, for a failed call
     action: HoldAction = HoldAction.RESUME  # what fixes a failed call, when it is not a retry
+    out_of_tokens: bool = False  # it failed because its answer reached the output limit
     effort: Effort | None = None  # what the call asked for; None from a backend without one
     # Measured by the backend, else None. Cached input is refused by pricing, so input_tokens is the whole prompt.
     input_tokens: int | None = None
@@ -521,6 +526,7 @@ class ClaudeBackend:
             action=HoldAction.OPEN_SETTINGS
             if result.get("error") == NO_KEY or result.get("credential_rejected")
             else HoldAction.RESUME,
+            out_of_tokens=result.get("out_of_tokens", False),
             effort=EFFORT[task],
             input_tokens=usage.get("input_tokens"),
             output_tokens=usage.get("output_tokens"),

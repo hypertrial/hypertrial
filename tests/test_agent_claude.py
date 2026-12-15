@@ -584,6 +584,7 @@ def test_stop_reasons_other_than_end_turn_fail(fake_messages, stop_reason, error
     result = run()
     assert result["status"] == "failed" and result["error"] == error
     assert result["usage"]["output_tokens"] == 4
+    assert result.get("out_of_tokens", False) is (stop_reason == "max_tokens")
 
 
 def test_wrong_model_is_billed_but_flagged_unpriceable(fake_messages):

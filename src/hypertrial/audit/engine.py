@@ -33,6 +33,7 @@ from .agents import (
     TIMEOUT_SECONDS,
     AgentStop,
     Backend,
+    OutOfTokens,
     Role,
     Settled,
     Source,
@@ -212,16 +213,20 @@ CallKey = tuple[str, str, str, str]  # role, task, prompt digest, schema digest
 
 class CallIndex:
     """The agent calls a step attempt may replay: the answers journaled since the last committed step, each under its role,
-    task, prompt and schema digests. Built once per run from the journal, then kept current as calls settle."""
+    task, prompt and schema digests. Also why each call of the audit that ran out of tokens failed. Built once per run from the journal, then kept current as calls settle."""
 
     def __init__(self, store: Store) -> None:
         self._answers: list[tuple[CallKey, str]] = []
+        # Kept across steps: the same prompt would run out again.
+        self.out_of_tokens: dict[CallKey, str] = {}
         for event in store.events():
             if event.kind == "step":
-                self._answers = []
-            elif event.kind == "agent.call" and event.record:
+                self.reset()
+            elif event.kind == "agent.call":
                 note = _note(event.note)
-                if note.get("status") == "succeeded":
+                if note.get("out_of_tokens"):
+                    self.out_of_tokens[_call_key(note)] = str(note.get("error"))
+                elif event.record and note.get("status") == "succeeded":
                     self._answers.append((_call_key(note), event.record))
 
     def matches(self, key: CallKey) -> list[str]:
@@ -277,6 +282,9 @@ class Request:
     notes: str | None = None
     parse: Callable[[dict[str, Any]], Any] = dict
     obligations: Sequence[str] = ()
+    # The caller asks for less when the answer runs out of tokens: it is given OutOfTokens, and is given it again,
+    # without the call being sent, whenever it makes the same request in this audit.
+    divisible: bool = False
 
 
 @dataclass(frozen=True)
@@ -441,7 +449,7 @@ class Context:
         for index, request in enumerate(requests):
             try:
                 call = self._prepare(index, request)
-            except AgentStop as exc:  # the prompt is too large
+            except AgentStop as exc:  # the prompt is too large, or is known to run out of tokens
                 if on_failure == "stop":
                     raise
                 outcomes[index] = exc
@@ -495,6 +503,8 @@ class Context:
                 HoldAction.NEW_AUDIT,
             )
         key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(request.schema)))
+        if request.divisible and key in self.calls.out_of_tokens:
+            raise OutOfTokens(self.calls.out_of_tokens[key])
         return _Call(index, request, system, prompt, key, secrets.token_hex(8))
 
     def _admit(self, waiting: Sequence[_Call]) -> list[_Call]:
@@ -594,6 +604,8 @@ class Context:
         }
         if error is not None:
             note["error"] = error
+        if settled.out_of_tokens:
+            note["out_of_tokens"] = True
         # Only what a backend reports: a fake call keeps the note it always had.
         measured = {
             "effort": settled.effort,
@@ -606,6 +618,10 @@ class Context:
         self._store.record_event("agent.call", kept, json_bytes(note).decode())
         if status != "succeeded":
             reason = error or f"The {request.task} call failed"
+            if settled.out_of_tokens:
+                self.calls.out_of_tokens[key] = reason
+                if request.divisible:
+                    raise OutOfTokens(reason, settled.action)
             # A billed call is not replayed, so resuming pays for it again: the hold says so.
             if settled.cost > 0:
                 reason += "; resuming sends this call again"
