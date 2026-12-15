@@ -646,10 +646,10 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
     the outcome the step expected, and what it observed. tests_obligation marks the steps that expect the obligation; the
     rest are the context that shows how the trace reached them, such as the construct and the fill before a rejection.
     The list ends at the last step that expects the obligation and keeps at most CONTEXT_ROWS context rows, the nearest
-    ones, so a long trace cannot fill the prompt. A relation's expectations are guesses, so it sends no expected or matched
-    value; it sends each pair with whether the two sides hold the same value."""
+    ones, so a long trace cannot fill the prompt. A relation's paired expectations are guesses, so a paired observation sends no expected or
+    matched value; the relation sends each pair with whether the two sides hold the same value."""
     steps = set(expecting_steps(check, ref))
-    relation = isinstance(check.body, RelationBody)
+    paired = {name for pair in run.pairs for name in (pair.left, pair.right)}
     seen = {item.observation: item for item in run.observations}
     last = max((i for i, item in enumerate(run.observations) if item.step in steps), default=-1)
     shown = run.observations[: last + 1] if last >= 0 else run.observations
@@ -672,7 +672,7 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
                 **_step_wire(by_id[item.step]),
                 **(
                     {}
-                    if relation
+                    if item.observation in paired
                     else {
                         "expected": item.expected.model_dump(mode="json"),
                         "matched": item.matched,
@@ -1396,8 +1396,9 @@ def _relation_run(
 ) -> dict:
     """The RunRecord fields of a relation run. Each execution runs once as a trace of the entry point, in fresh state. The run
     passes when both ran every step and every pair holds the same value, fails when a pair differs, and errors when an
-    execution could not run to its end or a pair compares no value (a raise, or two nulls). A step's own expectation does
-    not decide a relation."""
+    execution could not run to its end, a pair compares no value (a raise, or two nulls), or a step outside the pairs did
+    not match, since the pairs were then compared from another starting condition. A paired call's expectation is a guess and
+    decides nothing."""
     body = check.body
     if not isinstance(body, RelationBody):
         raise ValueError("a relation run needs a relation check")
@@ -1425,8 +1426,20 @@ def _relation_run(
     incomplete = any(
         side["outcome"] is RunOutcome.ERROR or side["unattempted"] for side in sides
     ) or any(uncompared(first, second) for first, second in pairs)
+    paired = {name for pair in body.equal for name in (pair.left, pair.right)}
+    setup = {step.id for step in [*body.left, *body.right] if step.expect.observation not in paired}
+    unmet: list[str] = []
+    for side in sides:
+        # The first step of the execution that missed its starting condition: later ones may only follow from it.
+        wrong = [item.step for item in side["observations"] if not item.matched]
+        first = next((step for step in wrong if step in setup), None)
+        if first is not None:
+            unmet.append(f"starting condition not reached: step {first} did not match")
+        elif side["unattempted"] and side["unattempted"][0] in setup:
+            step = side["unattempted"][0]
+            unmet.append(f"starting condition not reached: step {step} was not attempted")
     differs = any(not same_outcome(first, second) for first, second in pairs)
-    if incomplete:
+    if incomplete or unmet:
         outcome = RunOutcome.ERROR
     else:
         outcome = RunOutcome.FAILED if differs else RunOutcome.PASSED
@@ -1439,7 +1452,7 @@ def _relation_run(
         "unattempted": [*left["unattempted"], *right["unattempted"]],
         "pairs": list(body.equal),
         "outcome": outcome,
-        "limits": list(dict.fromkeys([*left["limits"], *right["limits"], RELATION_LIMIT])),
+        "limits": list(dict.fromkeys([*unmet, *left["limits"], *right["limits"], RELATION_LIMIT])),
     }
 
 

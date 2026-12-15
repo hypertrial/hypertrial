@@ -821,7 +821,8 @@ class RunRecord(Record):
     def _relation_outcome(self) -> Self:
         """A relation run's outcome follows from its pairs: a failed run has a pair that differs, and a passed one ran every
         step and has every pair the same. A pair that compares no value makes the run an error. An errored run needs no more
-        than its reason."""
+        than its reason. A step outside the pairs sets the starting condition, so a run in which one did not match is an
+        error too."""
         if self.outcome not in (RunOutcome.PASSED, RunOutcome.FAILED):
             return self
         seen = {item.observation: item for item in self.observations}
@@ -829,6 +830,9 @@ class RunRecord(Record):
             raise ValueError("a relation run's pairs name observations it does not hold")
         if any(uncompared(seen[pair.left], seen[pair.right]) for pair in self.pairs):
             raise ValueError("a relation run with a pair that compares no value is an error")
+        paired = {name for pair in self.pairs for name in (pair.left, pair.right)}
+        if any(not item.matched and item.observation not in paired for item in self.observations):
+            raise ValueError("a relation run whose starting condition did not match is an error")
         differs = any(not same_outcome(seen[pair.left], seen[pair.right]) for pair in self.pairs)
         if self.outcome is RunOutcome.PASSED and (self.unattempted or differs):
             raise ValueError("a passed relation run ran every step and has every pair the same")

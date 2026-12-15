@@ -4594,7 +4594,9 @@ def test_the_export_lists_the_compared_pairs_of_a_relation_run(repo, tmp_path):
     assert "Compared pairs" in page and "differs" in page
 
 
-def test_a_relation_run_is_sent_to_reviewers_as_its_pairs_not_its_guessed_outcomes(repo, tmp_path):
+def test_a_relation_run_is_sent_with_its_pairs_and_only_its_setup_steps_expected_outcomes(
+    repo, tmp_path
+):
     root, revision = repo
     store = new_store(tmp_path, root, revision)
     backend = Answering(script(**{"checks.propose": [proposal(WORKED, _relation(), Z3, TIE)]}))
@@ -4603,7 +4605,9 @@ def test_a_relation_run_is_sent_to_reviewers_as_its_pairs_not_its_guessed_outcom
 
     wire = ivl._run_wire("d" * 64, run, store.get(run.check, Check), BACKLOG)
 
-    assert all("expected" not in item and "matched" not in item for item in wire["observations"])
+    paired = {name for pair in run.pairs for name in (pair.left, pair.right)}
+    sent = {item["observation_id"]: "expected" in item for item in wire["observations"]}
+    assert sent == {name: name not in paired for name in sent} and not all(sent.values())
     assert wire["pairs"] == [{"left": "deq1.o", "right": "rdeq1.o", "same": False}]
 
 
