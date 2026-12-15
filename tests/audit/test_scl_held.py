@@ -180,7 +180,7 @@ def test_a_refine_verdict_makes_no_challenge_call(repo, tmp_path):
                 {
                     "verdict": "refine",
                     "notes": "tighten c1",
-                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1"}],
+                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1", "confirmed": True}],
                 },
                 {"verdict": "qualified", "blockingDefects": []},
             ],

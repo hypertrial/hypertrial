@@ -86,7 +86,7 @@ test('a budget hold says what it needs, shows the engine reason beneath, and the
   fake.seed(detail({
     status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5,
     budget: { dollars: 5, wallClockSeconds: 3600, sclRounds: 3, ivlRounds: 5 },
-    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null },
+    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null },
   }));
   await fake.install();
   await page.goto(auditPath);
@@ -431,7 +431,7 @@ test('a proposed change against a specification that moved on is refused, and th
 
 test('a held audit offers chat, and a question is answered; a proposed change is not offered unless the specification is editable', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'The runner is stopped.', holdAction: 'resume', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'awaiting_cas_approval', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'The runner is stopped.', holdAction: 'resume', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'awaiting_cas_approval', running: null, inventory: null } }), casView());
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByRole('heading', { name: 'Ask About This Audit', exact: true })).toBeVisible();
@@ -462,7 +462,7 @@ test('a proposed change at report review is not offered, since the specification
 
 test('chat is not available while a run is live, and a question refused by Hypertrial says so', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'awaiting_cas_approval', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { scl: 1, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }), casView());
+  fake.seed(detail({ status: 'awaiting_cas_approval', meter: { spentDollars: 0, elapsedSeconds: 1, rounds: { cas: 1, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }), casView());
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByText('Chat is not available while a run is live.', { exact: true })).toBeVisible();
@@ -479,7 +479,7 @@ test('chat is not available while a run is live, and a question refused by Hyper
 function runningDetail(overrides: Record<string, unknown> = {}) {
   return detail({
     status: 'verifying', spentDollars: 1.5,
-    meter: { spentDollars: 1.5, elapsedSeconds: 600, rounds: { scl: 2, ivl: 1 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null },
+    meter: { spentDollars: 1.5, elapsedSeconds: 600, rounds: { cas: 2, fas: 0, reentry: 0, ivl: 1 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null },
     events: [
       { at: '2026-12-11T12:00:00Z', kind: 'created', record: digest('4'), note: '' },
       { at: '2026-12-11T12:00:02Z', kind: 'agent.call', record: digest('2'), note: JSON.stringify({ role: 'generator', task: 'cas.draft', cost: 0.42, status: 'succeeded' }) },
@@ -500,7 +500,7 @@ test('a running audit marks its stage, says what is happening, and shows its spe
   await expect(page.getByText('A discriminator is checking the obligations.', { exact: true })).toBeVisible();
   await expect(page.getByRole('progressbar', { name: 'Spend' })).toHaveAttribute('aria-valuetext', '$1.50 of $10.00');
   await expect(page.getByRole('progressbar', { name: 'Time' })).toHaveAttribute('aria-valuetext', '10 of 60 minutes');
-  await expect(page.getByText('Specification rounds 2 of 6 · Verification rounds 1 of 6')).toBeVisible();
+  await expect(page.getByText('Claim rounds 2 of 6 · Obligation rounds 0 of 6 · Verification rounds 1 of 6')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Raise Budget', exact: true })).toHaveCount(0);
 });
 
@@ -509,7 +509,7 @@ test('a held audit marks the stage it stopped at, with a warning, and offers Rai
   fake.seed(detail({
     status: 'held', holdReason: 'Dollar budget reached: $5.00 of $5.00 spent', holdAction: 'raise_budget', spentDollars: 5,
     budget: { dollars: 5, wallClockSeconds: 3600, sclRounds: 3, ivlRounds: 5 },
-    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'verifying', running: null, inventory: null },
+    meter: { spentDollars: 5, elapsedSeconds: 12.5, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'verifying', running: null, inventory: null },
   }));
   await fake.install();
   await page.goto(auditPath);
@@ -547,7 +547,7 @@ test('Stop Audit on the audit page stops the run; the audit then reads as Stoppe
 
 test('Delete Audit on the audit page erases a stopped audit and lands on the project', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
+  fake.seed(detail({ status: 'held', holdReason: 'Cancelled by the user', holdAction: 'resume', stoppedByUser: true, meter: { spentDollars: 0, elapsedSeconds: 3, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }), casView());
   await fake.install();
   await page.goto(auditPath);
   await page.getByRole('button', { name: 'Delete Audit', exact: true }).click();
@@ -589,7 +589,7 @@ test('a running row on the project page offers Stop, and Stop stops it', async (
 
 test('while Duke prepares a run, the page says which step it is on and offers neither Stop nor Resume', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'interrupted', preparing: 'Starting the runner', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
+  fake.seed(detail({ status: 'interrupted', preparing: 'Starting the runner', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
   await fake.install();
   await page.goto(auditPath);
   await expect(page.getByText('Getting This Mac Ready: Starting the runner.', { exact: true })).toBeVisible();
@@ -601,7 +601,7 @@ test('while Duke prepares a run, the page says which step it is on and offers ne
 
 test('Resume prepares the Mac first: the page names the step until the preparation ends, then the audit runs', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'interrupted', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { scl: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
+  fake.seed(detail({ status: 'interrupted', meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: 'drafting_cas', running: null, inventory: null } }));
   fake.holdPreparation = true;
   await fake.install();
   await page.goto(auditPath);

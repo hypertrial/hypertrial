@@ -156,7 +156,7 @@ def test_the_round_cap_holds_the_loop_once_its_rounds_are_used(state, repo):
     audit = run_engine(store, Clock(), steps={DRAFTING: again})
 
     assert audit.status is HELD
-    assert audit.hold_reason == "Specification round limit reached: 2 rounds used"
+    assert audit.hold_reason == "Claims round limit reached: 2 rounds used"
     assert len(calls) == 2
 
 

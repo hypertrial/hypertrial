@@ -385,23 +385,24 @@ def test_the_round_cap_holds_the_fas_loop_and_a_raised_budget_lets_the_run_conti
 ):
     root, revision = repo_with_doc
     store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 2})
-    approved(store)  # the draft used round 1 of 2
+    approved(store)  # the draft used one claims round; the obligations loop has its own count
     refine = {"verdict": "refine", "notes": "tighten o2"}
 
     held_backend = FakeBackend({"fas.derive": FAS, "fas.qualify": refine, "fas.refine": FAS})
     audit = run(store, held_backend)
 
     assert audit.status is AuditStatus.HELD
-    assert audit.hold_reason == "Specification round limit reached: 2 rounds used"
-    assert tasks(held_backend) == ["fas.derive", "fas.qualify"]  # the cap stopped the third round
-    assert read_meter(store).rounds["scl"] == 2
+    assert audit.hold_reason == "Obligations round limit reached: 2 rounds used"
+    # Two obligations rounds ran; the cap stopped the third.
+    assert tasks(held_backend) == ["fas.derive", "fas.qualify", "fas.refine", "fas.qualify"]
+    assert read_meter(store).rounds["fas"] == 2 and read_meter(store).rounds["cas"] == 1
 
     engine.set_budget(store, Budget.model_validate({**BUDGET, "scl_rounds": 3}))
     backend = FakeBackend({"fas.refine": FAS_REFINED, "fas.qualify": QUALIFIED})
     audit = run(store, backend)
 
     assert tasks(backend) == ["fas.refine", "fas.qualify"]
-    assert read_meter(store).rounds["scl"] == 3
+    assert read_meter(store).rounds["fas"] == 3
     assert audit.resume_from is AuditStatus.VERIFYING
     assert "handoff" in kinds(store)
 

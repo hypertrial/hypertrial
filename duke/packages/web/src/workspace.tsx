@@ -263,7 +263,7 @@ export function HeldFacts({ item }: { item: HeldItem }) {
   return (
     <>
       <span className="kind">{heldKindLabels[item.kind]}</span>
-      <p>{item.question}</p>
+      <p className="held-question">{item.question}</p>
       <p className="claim-meta">Consequence: {item.consequence}</p>
       {item.example && <p className="claim-meta">Example: {item.example}</p>}
       <small>Affects {item.affectedClaimIds.length ? item.affectedClaimIds.join(', ') : 'no claims'}</small>

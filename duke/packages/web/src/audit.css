@@ -21,6 +21,8 @@
 .held-item{padding:10px 0;border-top:1px solid var(--line)}
 .held-item p{font-size:var(--type-control)}
 .held-item small{color:var(--muted);display:block;margin-bottom:6px}
+/* A held question holds one objection per line. */
+.held-question{white-space:pre-line}
 .claim-tree{list-style:none;margin:0 0 22px;padding:0;border-top:1px solid var(--line)}
 .claim{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 .claim-head{display:flex;align-items:center;gap:10px;margin-bottom:4px}

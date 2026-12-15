@@ -38,7 +38,7 @@ export function detail(overrides: Record<string, unknown> = {}) {
     model: 'claude-haiku-5-5', created: '2026-12-11T12:00:00+00:00', spentDollars: 0,
     head: { audit: digest('4'), cas: null, fas: null, report: null, approvedCas: null },
     budget: { ...defaultBudget },
-    meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { scl: 0, ivl: 0 }, resumeFrom: null, running: null, inventory: null },
+    meter: { spentDollars: 0, elapsedSeconds: 0, rounds: { cas: 0, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: null, running: null, inventory: null },
     events: [{ at: '2026-12-11T12:00:00Z', kind: 'created', record: digest('4'), note: '' }],
     ...overrides,
   } as Record<string, any>;

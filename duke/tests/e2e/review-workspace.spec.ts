@@ -842,7 +842,7 @@ test('verification round exhaustion focuses the limiting field and never silentl
   const { fake, mutations } = await reviewFixture(page);
   const audit = detail({ status: 'held', holdAction: 'raise_budget', holdReason: 'Verification round limit reached' });
   audit.meter.resumeFrom = 'verifying';
-  audit.meter.rounds.scl = audit.budget.sclRounds;
+  audit.meter.rounds.cas = audit.budget.sclRounds;
   audit.meter.rounds.ivl = audit.budget.ivlRounds;
   fake.seed(audit);
   await page.goto(path);

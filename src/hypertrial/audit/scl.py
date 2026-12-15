@@ -60,6 +60,7 @@ from .records import (
     Inventory,
     InventoryItem,
     InventoryKind,
+    Objection,
     Obligation,
     Qualification,
     QualStatus,
@@ -72,6 +73,10 @@ from .records import Source as Place
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
 MAX_NEW_QUESTIONS = 2
+# Refinements an objection may send a claim or assumption back for; a further confirmed objection to it is disputed and held.
+MAX_REFINEMENTS = 2
+# Refusals by the engine's own checks that one round repairs by refining again before it ends.
+MAX_REPAIRS = 1
 REFINE_FALLBACK = "Refine the CAS: the Discriminator found it unqualified."
 FAS_FALLBACK = "Refine the FAS: the Discriminator found it unqualified."
 
@@ -216,6 +221,11 @@ BLOCKING_DEFECT = _object(
     {
         "ids": {**STRINGS, "description": "the claim or assumption IDs the defect concerns"},
         "defect": {**STRING, "description": "the defect and its fix, in one sentence"},
+        "confirmed": {
+            "type": "boolean",
+            "description": "true only when, having checked the entry again, you still find a defect that needs a fix; "
+            "false when you no longer stand behind it or it needs no change",
+        },
     }
 )
 QUALIFY_SCHEMA = _object(
@@ -224,7 +234,7 @@ QUALIFY_SCHEMA = _object(
         "notes": STRING,
         "blockingDefects": {
             **_array(BLOCKING_DEFECT),
-            "description": "each blocking defect; empty when there is none",
+            "description": "each objection, confirmed or not; empty when there is none",
         },
         "unclearIntent": {
             **_array(UNCLEAR_SCHEMA),
@@ -335,6 +345,7 @@ class Disagreement(Wire):
 class BlockingDefect(Wire):
     ids: list[str]
     defect: str
+    confirmed: bool
 
 
 class QualifyOut(Wire):
@@ -582,7 +593,8 @@ def _set_cas(ctx: Context, content: Content, *, version: int, qualification: Qua
 
 def draft_cas(ctx: Context) -> Status | Hold:
     """One round of the CAS loop: draft or refine (or take a person's edit as it stands), check, qualify, and judge the
-    unclear intents. Qualified and free of supported intents ends in awaiting approval; anything else is a refinement."""
+    unclear intents. Qualified and free of supported intents ends in awaiting approval; anything else is a refinement. A
+    version the engine's checks refuse is refined again within the same round, up to MAX_REPAIRS times."""
     pinned = _pinned(ctx)
     head = ctx.head()
     current = ctx.get(head.cas, CasVersion) if head.cas is not None else None
@@ -591,41 +603,77 @@ def draft_cas(ctx: Context) -> Status | Hold:
     material = _material(pinned)
     if isinstance(material, Hold):
         return material
-    ctx.use_round()
-    if (
-        current is not None
-        and current.qualification.status is QualStatus.UNQUALIFIED
-        and not current.qualification.notes
-    ):
-        # A person's edit or an amendment is qualified as it stands; the head is already that version.
-        content = load(ctx, current)
-        version = current.version
-        problems = claim_problems(content.claims, pinned.citable())
-    else:
-        content, problems = _generate(ctx, pinned, material, current)
-        version = 1 if current is None else current.version + 1
-    problems += _unqualifiable(content)
-    _set_cas(ctx, content, version=version, qualification=Qualification(notes="\n".join(problems)))
-    if problems:
-        return Status.DRAFTING_CAS
+    last = ctx.use_round()
+    repairs = 0
+    while True:
+        if (
+            current is not None
+            and current.qualification.status is QualStatus.UNQUALIFIED
+            and not current.qualification.notes
+        ):
+            # A person's edit or an amendment is qualified as it stands; the head is already that version.
+            content = load(ctx, current)
+            version = current.version
+            problems = claim_problems(content.claims, pinned.citable())
+        else:
+            content, problems = _generate(ctx, pinned, material, current)
+            version = 1 if current is None else current.version + 1
+        problems += _unqualifiable(content)
+        digest = _set_cas(
+            ctx, content, version=version, qualification=Qualification(notes="\n".join(problems))
+        )
+        if not problems:
+            break
+        if repairs == MAX_REPAIRS:
+            return Status.DRAFTING_CAS
+        repairs += 1
+        current = ctx.get(digest, CasVersion)
 
     sources = _dedupe([*material, *_cited(ctx, content.claims)])
+    artifact: dict[str, Any] = {
+        **_cas_artifact(content, version),
+        "openQuestions": [item.question for item in content.held],
+    }
+    if content.judged is not None:
+        # The judge's memory: its own earlier objections, and the claims that differ from the CAS it last read.
+        read = set(ctx.get(content.judged, CasVersion).claims)
+        artifact["earlierObjections"] = [
+            {"ids": row.ids, "defect": row.defect} for row in content.objections
+        ]
+        artifact["changedClaims"] = [
+            claim.id for claim in content.claims if digest_of(claim) not in read
+        ]
     qualified = ctx.ask(
         "discriminator",
         "cas.qualify",
-        artifact={
-            **_cas_artifact(content, version),
-            "openQuestions": [item.question for item in content.held],
-        },
+        artifact=artifact,
         schema=QUALIFY_SCHEMA,
         sources=sources,
         parse=QualifyOut.model_validate,
     )
-    # The named defects decide the verdict: a refine that names none qualifies, and a qualified that names one refines.
-    blocking = [item for item in qualified.blocking_defects if _names_defect(item)]
+    claim_ids = {claim.id for claim in content.claims}
+    known_ids = claim_ids | {assumption.id for assumption in content.assumptions}
+    # The confirmed objections decide the verdict: a refine that confirms none qualifies, and a qualified that confirms one
+    # refines. An objection is disputed, and held rather than refined, on the last round or once each ID it names has been
+    # sent back MAX_REFINEMENTS times.
+    objections = [
+        (item, _keys(item, known_ids))
+        for item in qualified.blocking_defects
+        if item.confirmed and _names_defect(item)
+    ]
+    disputes = dict(content.disputes)
+    blocking: list[tuple[BlockingDefect, list[str]]] = []
+    disputed: list[tuple[BlockingDefect, list[str]]] = []
+    for item, keys in objections:
+        if last or all(disputes.get(key, 0) >= MAX_REFINEMENTS for key in keys):
+            disputed.append((item, keys))
+        else:
+            blocking.append((item, keys))
     refines = bool(blocking)
+    for key in {key for _, keys in blocking for key in keys}:
+        disputes[key] = disputes.get(key, 0) + 1
     overruled: list[str] = []  # records a verdict the named defects overrule
-    if qualified.verdict == "refine" and not refines:
+    if qualified.verdict == "refine" and not refines and not objections:
         overruled.append("The Discriminator answered refine but named no blocking defect.")
     if qualified.verdict == "qualified" and refines:
         overruled.append("The Discriminator answered qualified but named a blocking defect.")
@@ -637,8 +685,6 @@ def draft_cas(ctx: Context) -> Status | Hold:
     hits = _challenge(ctx, content, sources) if not refines else []
     held = list(content.held)
     open_questions = {item.question for item in held}
-    claim_ids = {claim.id for claim in content.claims}
-    known_ids = claim_ids | {assumption.id for assumption in content.assumptions}
     pending = [
         _Pending(
             kind=HeldKind(hit.kind),
@@ -648,7 +694,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
             claim_ids=[hit.claim_id],
             example=hit.outcome,
             # A hit that names no claim of this draft is held as it stands: there is no claim to infer intent about.
-            judge=hit.claim_id in claim_ids,
+            judge=not last and hit.claim_id in claim_ids,
         )
         for hit in hits
     ] + [
@@ -659,6 +705,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
             material=item.material,
             claim_ids=item.claim_ids,
             example=(item.example or "").strip() or None,
+            judge=not last,
         )
         for item in qualified.unclear_intent
     ]
@@ -752,7 +799,36 @@ def draft_cas(ctx: Context) -> Status | Hold:
                 sources=cited,
             )
         )
-    if qualified.verdict == "refine" and not refines and not supported:
+    for item, keys in disputed:
+        line = _defect_line(item, known_ids)
+        affected = _disputed_claims(content, keys)
+        # One unresolved dispute item per set of affected claims: a further objection to them is one more line in it.
+        index = next(
+            (
+                position
+                for position, row in enumerate(held)
+                if row.kind is HeldKind.DISPUTE
+                and row.resolution is None
+                and row.affected_claim_ids == affected
+            ),
+            None,
+        )
+        if index is None:
+            held.append(
+                HeldIntent(
+                    kind=HeldKind.DISPUTE,
+                    question=line,
+                    consequence="If the objection is right, the claim is wrong, and what is derived "
+                    "from it rests on an error.",
+                    material=True,
+                    affected_claim_ids=affected,
+                )
+            )
+        elif line not in held[index].question.split("\n"):
+            held[index] = held[index].model_copy(
+                update={"question": f"{held[index].question}\n{line}"}
+            )
+    if qualified.verdict == "refine" and not refines and not supported and not objections:
         # Qualified on the named defects alone, so the judge's notes stay with the approver as a held item.
         held.append(
             HeldIntent(
@@ -764,15 +840,23 @@ def draft_cas(ctx: Context) -> Status | Hold:
                 material=True,
             )
         )
+    memory = list(content.objections)
+    for item, _ in objections:
+        entry = Objection(ids=list(item.ids), defect=item.defect)
+        if entry not in memory:
+            memory.append(entry)
     shaped = Content(
         claims=content.claims,
         coverage=content.coverage,
         held=held,
         merges=content.merges,
         assumptions=content.assumptions,
+        disputes=disputes,
+        objections=memory,
+        judged=digest,  # the CAS the judge read, stored just before the ask
     )
     if refines or supported:
-        lines = [_defect_line(item, known_ids) for item in blocking]
+        lines = [_defect_line(item, known_ids) for item, _ in blocking]
         own = [qualified.notes.strip()] if qualified.verdict == "refine" else []
         reasons = [*overruled, *lines, *own]
         notes = (
@@ -780,13 +864,28 @@ def draft_cas(ctx: Context) -> Status | Hold:
         )
         _set_cas(ctx, shaped, version=version, qualification=Qualification(notes=notes))
         return Status.DRAFTING_CAS
+    # The approver reads the disputed objections and the unconfirmed ones that have text, each on its own line.
+    notes = [
+        *overruled,
+        qualified.notes,
+        *dropped,
+        *(
+            f"Disputed, held for the approver: {_defect_line(item, known_ids)}"
+            for item, _ in disputed
+        ),
+        *(
+            f"Not confirmed: {_defect_line(item, known_ids)}"
+            for item in qualified.blocking_defects
+            if not item.confirmed and item.defect.strip()
+        ),
+    ]
     _set_cas(
         ctx,
         shaped,
         version=version,
         qualification=Qualification(
             status=QualStatus.QUALIFIED,
-            notes="\n".join([*overruled, qualified.notes, *dropped]).strip(),
+            notes="\n".join(notes).strip(),
         ),
     )
     return Status.AWAITING_CAS_APPROVAL
@@ -821,6 +920,23 @@ def _defect_line(item: BlockingDefect, known_ids: set[str]) -> str:
     named = [cid.strip() for cid in item.ids if cid.strip()]
     labels = [cid if cid in known_ids else f"{cid} (unknown ID)" for cid in named]
     return f"{', '.join(labels) or 'no ID'}: {item.defect.strip() or 'no description given'}"
+
+
+def _keys(item: BlockingDefect, known_ids: set[str]) -> list[str]:
+    """The known IDs an objection names, which its disputes count under, or the one key "" when it names none."""
+    named = [cid for cid in dict.fromkeys(part.strip() for part in item.ids) if cid in known_ids]
+    return named or [""]
+
+
+def _disputed_claims(content: Content, keys: list[str]) -> list[str]:
+    """The claims a disputed objection concerns: the claims it names and those that rest directly on an assumption it
+    names, in claim order."""
+    resting = {digest for digest, cid in ids_of(content.assumptions).items() if cid in keys}
+    return [
+        claim.id
+        for claim in content.claims
+        if claim.id in keys or resting.intersection(claim.assumptions)
+    ]
 
 
 def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
@@ -885,6 +1001,9 @@ def _generate(
             parse=DraftOut.model_validate,
         )
         held: list[HeldIntent] = []
+        disputes: dict[str, int] = {}
+        objections: list[Objection] = []
+        judged: str | None = None
     else:
         answer = ctx.ask(
             "generator",
@@ -899,6 +1018,9 @@ def _generate(
             parse=DraftOut.model_validate,
         )
         held = list(current.held)
+        disputes = dict(current.disputes)
+        objections = list(current.objections)
+        judged = current.judged
     prior = [] if current is None else load(ctx, current).assumptions
     claims, assumptions, problems = bind(answer.claims, answer.assumptions, prior, pinned.citable())
     ids = {claim.id for claim in claims}
@@ -918,7 +1040,14 @@ def _generate(
         for item in held
     ]
     return Content(
-        claims=claims, coverage=coverage, held=kept, merges=merges, assumptions=assumptions
+        claims=claims,
+        coverage=coverage,
+        held=kept,
+        merges=merges,
+        assumptions=assumptions,
+        disputes=disputes,
+        objections=objections,
+        judged=judged,
     ), (problems + more + extra + lost)
 
 

@@ -47,12 +47,14 @@ def test_a_merge_survives_a_refine_round_that_does_not_restate_it(repo, tmp_path
                 {
                     "verdict": "refine",
                     "notes": "merge c2 away",
-                    "blockingDefects": [{"ids": ["c2"], "defect": "merge c2 away"}],
+                    "blockingDefects": [
+                        {"ids": ["c2"], "defect": "merge c2 away", "confirmed": True}
+                    ],
                 },
                 {
                     "verdict": "refine",
                     "notes": "tighten c1",
-                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1"}],
+                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1", "confirmed": True}],
                 },
                 CAS_QUALIFIED,
             ],
@@ -77,7 +79,7 @@ def test_a_claim_that_vanishes_without_a_merge_is_a_note_for_the_next_round(repo
                 {
                     "verdict": "refine",
                     "notes": "tighten",
-                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten"}],
+                    "blockingDefects": [{"ids": ["c1"], "defect": "tighten", "confirmed": True}],
                 },
                 CAS_QUALIFIED,
             ],

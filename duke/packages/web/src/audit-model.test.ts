@@ -1,6 +1,6 @@
 import type { AuditListItem, CasView } from '@hypertrial/contracts';
 import { describe, expect, it } from 'vitest';
-import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, costLine, countsSentence, coverageEdit, nextId, removeAssumptionEdit, setAssumptionEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
+import { auditStages, auditStatusText, auditTitle, auditTone, canApprove, canDeleteAudit, canResumeAudit, claimRows, costLine, countsSentence, coverageEdit, nextId, removeAssumptionEdit, setAssumptionEdit, coverageGroups, currentAgent, currentSentence, descendantIds, editFailure, editSentence, eventSentence, heldKindLabels, isActiveAudit, isEditedSpecification, isLiveAudit, nextClaimId, parseBudget, parseSources, removeClaimEdit, resolveHeldEdit, runningAuditOf, spendAcross, statusLabels, statusSentence, updateClaimEdit, type Claim } from './audit-model';
 
 const claim = (id: string, parent: string | null = null, text = `Claim ${id}`): Claim => ({
   id, parent, text, kind: 'observation', sources: [{ path: 'src/queue.py', lines: [1, 2], basis: 'observation' }], examples: [], dependsOn: [], assumptions: [],
@@ -270,5 +270,11 @@ describe('live audit', () => {
     expect(currentSentence({ ...base, preparing: 'Building the Lean image' })).toBe('Getting This Mac Ready: Building the Lean image.');
     expect(currentSentence({ ...base, events: [{ at: '', kind: 'agent.start', record: '', note: JSON.stringify({ role: 'generator', task: 'cas.draft' }) }] })).toBe('A generator is drafting the specification.');
     expect(currentSentence(base)).toBe('Agents are drafting the specification.');
+  });
+});
+
+describe('held kinds', () => {
+  it('labels a dispute as Disputed', () => {
+    expect(heldKindLabels.dispute).toBe('Disputed');
   });
 });

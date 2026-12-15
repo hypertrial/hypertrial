@@ -472,7 +472,9 @@
         "spentDollars": 0.42,
         "elapsedSeconds": 12.5,
         "rounds": {
-          "scl": 0,
+          "cas": 0,
+          "fas": 0,
+          "reentry": 0,
           "ivl": 0
         },
         "resumeFrom": "drafting_cas",
@@ -892,7 +894,9 @@
         "spentDollars": 0.42,
         "elapsedSeconds": 12.5,
         "rounds": {
-          "scl": 0,
+          "cas": 0,
+          "fas": 0,
+          "reentry": 0,
           "ivl": 0
         },
         "resumeFrom": "drafting_cas",

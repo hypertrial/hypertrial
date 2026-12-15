@@ -5,7 +5,7 @@ import { mock, snapshot } from '../fixtures/ui';
 // A running audit is one the sidebar lists under its project, and Home lists under Running Now.
 test('a running audit is reachable from Home and from the sidebar', async ({ page }) => {
   const fake = new FakeAudits(page);
-  fake.seed(detail({ status: 'verifying', spentDollars: 1.5, meter: { spentDollars: 1.5, elapsedSeconds: 60, rounds: { scl: 1, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }));
+  fake.seed(detail({ status: 'verifying', spentDollars: 1.5, meter: { spentDollars: 1.5, elapsedSeconds: 60, rounds: { cas: 1, fas: 0, reentry: 0, ivl: 0 }, resumeFrom: null, running: { pid: 4242, since: '2026-12-11T12:00:01+00:00' }, inventory: null } }));
   await fake.install();
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Running Now', exact: true })).toBeVisible();

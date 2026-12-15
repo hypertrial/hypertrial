@@ -88,7 +88,9 @@ def test_the_qualifier_is_shown_the_open_questions_so_it_does_not_ask_them_again
                 {
                     "verdict": "refine",
                     "notes": "Cite c1 more precisely.",
-                    "blockingDefects": [{"ids": ["c1"], "defect": "Cite c1 more precisely."}],
+                    "blockingDefects": [
+                        {"ids": ["c1"], "defect": "Cite c1 more precisely.", "confirmed": True}
+                    ],
                     "unclearIntent": [UNCLEAR],
                 },
                 {"verdict": "qualified", "blockingDefects": []},
