@@ -105,7 +105,7 @@ def test_a_draft_that_qualifies_rests_at_the_approval_gate(repo, tmp_path):
     assert [call.task for call in backend.calls] == ["cas.draft", "cas.qualify", "cas.challenge"]
 
 
-def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_never_sees_them(
+def test_a_refine_verdict_drafts_again_with_its_objections_and_its_free_notes_reach_no_one(
     repo, tmp_path
 ):
     root, revision = repo
@@ -132,7 +132,7 @@ def test_a_refine_verdict_drafts_again_with_its_notes_and_the_discriminator_neve
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     refine = next(call for call in backend.calls if call.task == "cas.refine")
-    assert "tighten c1 wording" in refine.prompt and "cite it precisely" in refine.prompt
+    assert "tighten c1 wording" in refine.prompt and "cite it precisely" not in refine.prompt
     # The judge's own objection goes back to it as an earlier objection; its notes never do.
     assert all("cite it precisely" not in prompt for prompt in discriminator_prompts(backend))
     assert all('"notes"' not in prompt for prompt in discriminator_prompts(backend))

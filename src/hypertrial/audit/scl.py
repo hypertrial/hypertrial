@@ -77,7 +77,6 @@ MAX_NEW_QUESTIONS = 2
 MAX_REFINEMENTS = 2
 # Refusals by the engine's own checks that one round repairs by refining again before it ends.
 MAX_REPAIRS = 1
-REFINE_FALLBACK = "Refine the CAS: the Discriminator found it unqualified."
 FAS_FALLBACK = "Refine the FAS: the Discriminator found it unqualified."
 
 
@@ -555,6 +554,13 @@ def _carried_merges(
     return carried, lost
 
 
+def _repairs(current: CasVersion | FasVersion | None) -> int:
+    """The repairs a round has used when it starts from this version. A round ends on a refusal only after its last repair,
+    so a refused version with repairs left is the middle of a round that stopped, and what comes next is its next repair."""
+    used = current.qualification.repairs if current is not None else None
+    return used + 1 if used is not None and used < MAX_REPAIRS else 0
+
+
 def _unqualifiable(content: Content) -> list[str]:
     """A CAS with no claim mapped to an in-scope item cannot qualify."""
     if any(cover.status is CoverageStatus.MAPPED for cover in content.coverage.values()):
@@ -607,7 +613,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
     if isinstance(material, Hold):
         return material
     last = ctx.use_round()
-    repairs = 0
+    repairs = _repairs(current)
     while True:
         if (
             current is not None
@@ -623,7 +629,12 @@ def draft_cas(ctx: Context) -> Status | Hold:
             version = 1 if current is None else current.version + 1
         problems += _unqualifiable(content)
         digest = _set_cas(
-            ctx, content, version=version, qualification=Qualification(notes="\n".join(problems))
+            ctx,
+            content,
+            version=version,
+            qualification=Qualification(
+                notes="\n".join(problems), repairs=repairs if problems else None
+            ),
         )
         if not problems:
             break
@@ -851,11 +862,8 @@ def draft_cas(ctx: Context) -> Status | Hold:
     )
     if refines or supported:
         lines = [_defect_line(item, known_ids) for item, _ in blocking]
-        own = [qualified.notes.strip()] if qualified.verdict == "refine" else []
-        reasons = [*overruled, *lines, *own]
-        notes = (
-            "\n".join(part for part in [*reasons, *supported, *dropped] if part) or REFINE_FALLBACK
-        )
+        # The judge's free notes may hold a retraction, so the Generator is given its confirmed objections only.
+        notes = "\n".join([*overruled, *lines, *supported, *dropped])
         _set_cas(ctx, shaped, version=version, qualification=Qualification(notes=notes))
         return Status.DRAFTING_CAS
     # The approver reads the disputed objections and the unconfirmed ones that have text, each on its own line.
@@ -939,7 +947,7 @@ def _split(
             blocking.append((item, keys))
     counts = dict(disputes)
     for key in {key for _, keys in blocking for key in keys}:
-        counts[key] = counts.get(key, 0) + 1
+        counts[key] = min(counts.get(key, 0) + 1, MAX_REFINEMENTS)
     return blocking, disputed, counts
 
 
@@ -1251,10 +1259,10 @@ def _carried(
     records: list[Obligation],
     merges: dict[Ref, list[Ref]],
     *,
-    refused: bool = False,
+    keep: bool = False,
 ) -> list[Objection]:
     """The disputed objections, following each obligation to the ones it became by the merges map. One whose obligations are
-    all gone is dropped, except from a refused version, whose repair may bring them back. One that named none is kept."""
+    all gone is dropped, unless `keep`: a refused version's repair may bring them back, and the judge's memory is a history. One that named none is kept."""
     live = {obligation.id for obligation in records}
     carried: list[Objection] = []
     for row in disputed:
@@ -1269,7 +1277,7 @@ def _carried(
                 if _id_of(key) == oid
                 for target in targets
             ]
-            named.extend(became or ([oid] if refused else []))
+            named.extend(became or ([oid] if keep else []))
         entry = Objection(ids=list(dict.fromkeys(named)), defect=row.defect)
         if (named or not row.ids) and entry not in carried:
             carried.append(entry)
@@ -1398,7 +1406,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     digests = dict(zip((claim.id for claim in content.claims), approved.claims, strict=True))
     last = ctx.use_round()
     cited = _cited(ctx, content.claims)
-    repairs = 0
+    repairs = _repairs(fas if fas is not None and fas.cas == head.approved_cas else None)
     while True:
         records, merges, reasons, problems, locked = _derive(
             ctx, head.approved_cas, content, digests, cited, fas
@@ -1416,9 +1424,13 @@ def derive_fas(ctx: Context) -> Status | Hold:
             merges,
             version=version,
             versions=versions,
-            qualification=Qualification(notes="\n".join([*problems, memory.objection]).strip()),
+            qualification=Qualification(
+                notes="\n".join([*problems, memory.objection]).strip(), repairs=repairs
+            ),
             memory=replace(
-                memory, disputed=_carried(memory.disputed, records, merges, refused=True)
+                memory,
+                disputed=_carried(memory.disputed, records, merges, keep=True),
+                objections=_carried(memory.objections, records, merges, keep=True),
             ),
         )
         ctx.set_fas(digest)
@@ -1427,7 +1439,12 @@ def derive_fas(ctx: Context) -> Status | Hold:
         repairs += 1
         fas = ctx.get(digest, FasVersion)
 
-    memory = replace(memory, disputed=_carried(memory.disputed, records, merges))
+    # The judge's own objections follow a merge too, so one it restates names the obligation's current ID.
+    memory = replace(
+        memory,
+        disputed=_carried(memory.disputed, records, merges),
+        objections=_carried(memory.objections, records, merges, keep=True),
+    )
     judged = memory.judged
     read = set(ctx.get(judged, FasVersion).obligations) if judged is not None else set()
     cited_ids = {cid for obligation in records for cid in obligation.claim_ids}
@@ -1521,8 +1538,7 @@ def derive_fas(ctx: Context) -> Status | Hold:
     )
     if refines:
         lines = [_defect_line(item, known_ids) for item, _ in blocking]
-        own = [qualified.notes.strip()] if qualified.verdict == "refine" else []
-        notes = "\n".join(part for part in [*overruled, *lines, *own] if part) or FAS_FALLBACK
+        notes = "\n".join([*overruled, *lines])
         digest = _store_fas(
             ctx,
             head.approved_cas,
@@ -1573,7 +1589,9 @@ def derive_fas(ctx: Context) -> Status | Hold:
         for claim_id, reason in reasons.items()
     ]
     # An intent still held at handoff is an open question for verification: one gap on each claim it affects, since a
-    # gap names exactly one claim. A held item that names no claim stays on the handoff's held list alone.
+    # gap names exactly one claim. A dispute that names no claim is about the whole set, so it is flagged on the top-level
+    # claims; another held item that names none stays on the handoff's held list alone.
+    top = [claim.id for claim in content.claims if claim.parent is None]
     gaps += [
         ctx.put(
             Gap(
@@ -1585,13 +1603,12 @@ def derive_fas(ctx: Context) -> Status | Hold:
         )
         for item in content.held
         if item.resolution is None
-        for cid in item.affected_claim_ids
+        for cid in item.affected_claim_ids or (top if item.kind is HeldKind.DISPUTE else [])
     ]
     # A disputed obligation stays in force and is verified as normal. Its claims are flagged, not the obligation: a gap on
     # the obligation would settle it, and verification would never run it.
     by_id = {obligation.id: obligation for obligation in records}
     # One that names no obligation is about the set, so it is flagged on the top-level claims.
-    top = [claim.id for claim in content.claims if claim.parent is None]
     flags = [
         (cid, f"Disputed obligation {_ref(by_id[oid])}", row)
         for row in disputed_now

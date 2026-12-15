@@ -437,6 +437,8 @@ class HeldIntent(Record):
 class Qualification(Record):
     status: QualStatus = QualStatus.UNQUALIFIED
     notes: str = ""  # the Discriminator's notes
+    # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
+    repairs: int | None = None
 
 
 class Objection(BaseModel):

@@ -9,7 +9,7 @@ from helpers import NO_HITS
 from test_scl import BUDGET, DRAFT, QUALIFIED, new_audit, run
 from test_scl_intent import material, tasks
 
-from hypertrial.audit import engine, human
+from hypertrial.audit import engine, human, scl
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.engine import Meter, read_meter
 from hypertrial.audit.records import AuditStatus, Budget, CasVersion, HeldKind
@@ -390,8 +390,11 @@ def test_no_generator_note_reaches_the_judge(repo, tmp_path):
     run(store, backend)
 
     refine = [call for call in backend.calls if call.task == "cas.refine"][-1]
-    assert "JUDGE-NOTE-MARK" in refine.prompt  # the Generator is given the judge's notes
-    for marker in ("which has 2 lines", "JUDGE-NOTE-MARK", "Refine the CAS"):
+    assert (
+        "tighten c1" in refine.prompt
+    )  # the Generator is given the objection, never the free notes
+    assert "JUDGE-NOTE-MARK" not in refine.prompt
+    for marker in ("which has 2 lines", "JUDGE-NOTE-MARK"):
         assert all(marker not in prompt for prompt in qualify_prompts(backend))
 
 
@@ -445,6 +448,27 @@ def test_a_round_that_dies_resumes_as_the_same_round(repo, tmp_path, cap):
     assert tasks(resumed) == ["cas.challenge"]
     assert read_meter(store).rounds["cas"] == 1
     assert (HeldKind.DISPUTE in {item.kind for item in held(store)}) == (cap == 1)
+
+
+def test_a_repair_that_stops_is_not_given_again_on_resume(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    with pytest.raises(Crashed):
+        run(store, DyingOnce({"cas.draft": BAD}, "cas.refine"))
+
+    resumed = FakeBackend({"cas.refine": [BAD, DRAFT]})
+    audit = run(store, resumed)
+
+    assert (
+        audit.status is AuditStatus.HELD
+    )  # as an uninterrupted run ends: one repair, then the cap
+    assert tasks(resumed) == ["cas.refine"]
+
+
+def test_a_blocking_objection_counts_only_the_ids_not_yet_exhausted():
+    item = scl.BlockingDefect(ids=["c1", "c2"], defect="they conflict", confirmed=True)
+    _, _, counts = scl._split([(item, ["c1", "c2"])], {"c1": 2}, last=False)
+    assert counts == {"c1": 2, "c2": 1}
 
 
 def test_a_person_edit_keeps_the_dispute_counts(repo, tmp_path):

@@ -46,6 +46,7 @@ from test_scl_fas import (
     run,
     tasks,
 )
+from test_scl_fas import DRAFT as CAS_DRAFT
 
 from hypertrial.audit import scl
 from hypertrial.audit.agents import FakeBackend
@@ -289,6 +290,25 @@ def test_the_last_allowed_round_holds_a_first_objection_as_a_dispute_and_qualifi
     ]
 
 
+def test_the_judges_earlier_objection_follows_a_merge(repo_with_doc, tmp_path):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    approved(store)
+    backend = FakeBackend(
+        {
+            "fas.derive": FAS,
+            "fas.refine": MERGED,
+            "fas.qualify": [judge(objection("tighten o1")), QUALIFIED],
+        }
+    )
+
+    run(store, backend)
+
+    assert qualify_artifacts(backend)[1]["earlierObjections"] == [
+        {"ids": ["o3"], "defect": "tighten o1"}
+    ]
+
+
 def test_a_refusal_that_drops_a_disputed_obligation_does_not_drop_its_dispute(
     repo_with_doc, tmp_path
 ):
@@ -322,7 +342,7 @@ def test_the_carry_follows_a_merge_and_drops_an_objection_whose_obligation_is_go
         )
     ]
     assert scl._carried(disputed, records, {}) == []
-    assert scl._carried(disputed, records, {}, refused=True) == disputed
+    assert scl._carried(disputed, records, {}, keep=True) == disputed
     assert scl._carried(disputed, records, {"o1@1": ["o2@1"]}) == [
         Objection(ids=["o2"], defect="tighten o1")
     ]
@@ -373,9 +393,8 @@ def test_no_generator_note_or_refusal_reaches_the_judge(repo_with_doc, tmp_path)
     run(store, backend)
 
     refine = [call for call in backend.calls if call.task == "fas.refine"][1]
-    assert (
-        "JUDGE-NOTE-MARK" in material(refine.prompt)["notes"]
-    )  # the Generator is given the judge's notes
+    # The Generator is given the objection, never the judge's free notes.
+    assert material(refine.prompt)["notes"] == "o1: tighten o1"
     for prompt in qualify_prompts(backend):
         for marker in ("JUDGE-NOTE-MARK", "do not exist", "Refine the FAS"):
             assert marker not in prompt
@@ -439,6 +458,48 @@ def test_a_refusal_is_repaired_within_its_round_and_charges_one_round(repo_with_
     assert read_meter(store).rounds["fas"] == 1
     repair = next(call for call in backend.calls if call.task == "fas.refine")
     assert "do not exist" in material(repair.prompt)["notes"]  # the refusal reached the repair
+
+
+def test_a_repair_that_stops_is_not_given_again_on_resume(repo_with_doc, tmp_path):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    approved(store)
+    with pytest.raises(Crashed):
+        run(store, DyingOnce({"fas.derive": MISNAMED}, "fas.refine"))
+
+    resumed = FakeBackend({"fas.refine": [MISNAMED, FAS], "fas.qualify": QUALIFIED})
+    audit = run(store, resumed)
+
+    assert (
+        audit.status is AuditStatus.HELD
+    )  # as an uninterrupted run ends: one repair, then the cap
+    assert tasks(resumed) == ["fas.refine"]
+
+
+def test_a_claims_dispute_that_names_no_claim_is_flagged_on_the_top_level_claims(
+    repo_with_doc, tmp_path
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision, budget={**BUDGET, "scl_rounds": 1})
+    run(
+        store,
+        FakeBackend(
+            {
+                "cas.draft": CAS_DRAFT,
+                "cas.challenge": NO_HITS,
+                "cas.qualify": judge(objection("the set misses ordering", ids=())),
+            }
+        ),
+    )
+    approve(store, store.head().cas)
+
+    run(store, FakeBackend({"fas.derive": FAS, "fas.qualify": QUALIFIED}))
+
+    cas = store.get(head_fas(store).cas, CasVersion)
+    top = {c.id for c in (store.get(d, Claim) for d in cas.claims) if c.parent is None}
+    [event] = [event for event in store.events() if event.kind == "handoff"]
+    gaps = [store.get(digest, Gap) for digest in store.get(event.record, Handoff).gaps]
+    assert top and {gap.ref for gap in gaps if "the set misses ordering" in gap.reason} == top
 
 
 def test_a_mechanical_failure_on_the_last_round_holds_and_never_qualifies(repo_with_doc, tmp_path):
