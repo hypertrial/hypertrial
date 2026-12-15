@@ -478,8 +478,9 @@ class Context:
         }
         if error is not None:
             note["error"] = error
-        # Only the measurements a backend reports: a fake call keeps the note it always had.
+        # Only what a backend reports: a fake call keeps the note it always had.
         measured = {
+            "effort": settled.effort,
             "input_tokens": settled.input_tokens,
             "output_tokens": settled.output_tokens,
             "first_delta_seconds": settled.first_delta_seconds,

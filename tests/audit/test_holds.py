@@ -127,7 +127,7 @@ def test_the_claude_backend_reports_a_missing_or_rejected_key_as_an_open_setting
     class Cap:
         spent_dollars = 0.0
 
-        def run(self, system, prompt, schema, *, timeout_seconds, max_tokens):
+        def run(self, system, prompt, schema, *, timeout_seconds, max_tokens, effort):
             return {"status": "failed", **failure}
 
     settled = ClaudeBackend("claude-haiku-5-5", Cap()).send(

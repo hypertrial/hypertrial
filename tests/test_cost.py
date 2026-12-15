@@ -43,7 +43,7 @@ class FakeAgent:
         self.calls = 0
         self.lock = threading.Lock()
 
-    def run(self, system, prompt, schema, *, timeout_seconds, max_tokens):
+    def run(self, system, prompt, schema, *, timeout_seconds, max_tokens, effort):
         with self.lock:
             self.calls += 1
         return self.respond(prompt, max_tokens)
@@ -62,7 +62,9 @@ def reservation_dollars(prompt, max_tokens, model=MODEL):
 
 
 def call(cap, prompt="review", max_tokens=1000):
-    return cap.run("system", prompt, SCHEMA, timeout_seconds=30, max_tokens=max_tokens)
+    return cap.run(
+        "system", prompt, SCHEMA, timeout_seconds=30, max_tokens=max_tokens, effort="high"
+    )
 
 
 def test_a_small_cap_allows_a_small_call():
@@ -288,7 +290,7 @@ def test_a_real_call_refused_at_the_request_start_is_not_billed(real_agent, mess
 def test_a_real_call_that_gets_no_reply_is_charged_its_reservation(real_agent, messages):
     messages.reply(HANG)
     cap, stops = make_cap(real_agent, 1.0)
-    result = cap.run("system", "review", SCHEMA, timeout_seconds=2, max_tokens=1000)
+    result = cap.run("system", "review", SCHEMA, timeout_seconds=2, max_tokens=1000, effort="high")
     assert result["status"] == "failed" and result["error"] == "usage unknown"
     assert cap.spent_dollars == pytest.approx(reservation_dollars("review", 1000))
     assert stops == [1]

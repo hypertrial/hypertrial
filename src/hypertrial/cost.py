@@ -6,7 +6,7 @@ from collections.abc import Callable
 from fractions import Fraction
 
 from . import pricing
-from .agent_claude import ClaudeAgent
+from .agent_claude import ClaudeAgent, Effort
 
 _FRAMING_BYTES = 4096  # the API adds framing and structured-output instructions to the input; a fixed allowance covers them
 
@@ -78,7 +78,14 @@ class CostCap:
         return self._spent_units + self._reserved_units + reserve <= self._cap_units
 
     def run(
-        self, system: str, prompt: str, schema: dict, *, timeout_seconds: int, max_tokens: int
+        self,
+        system: str,
+        prompt: str,
+        schema: dict,
+        *,
+        timeout_seconds: int,
+        max_tokens: int,
+        effort: Effort,
     ) -> dict:
         reserve = _reservation(self._agent.model, system, prompt, schema, max_tokens)
         with self._idle:
@@ -115,7 +122,12 @@ class CostCap:
         reason: str | None = "agent call raised"
         try:
             result = self._agent.run(
-                system, prompt, schema, timeout_seconds=timeout_seconds, max_tokens=max_tokens
+                system,
+                prompt,
+                schema,
+                timeout_seconds=timeout_seconds,
+                max_tokens=max_tokens,
+                effort=effort,
             )
             cost, reason = _outcome(self._agent.model, result, reserve, self._stopping)
         finally:
