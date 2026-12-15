@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound=Record)
 RERUN = "rerun"  # the event kind for a check the loop ran again after its only run errored
+CONFLICT = "conflicting evidence is not resolved"  # the reason of a conflict gap
 NATIVE = "native"  # the event kind for the target's own test run, which no record depends on
 
 
@@ -243,7 +244,12 @@ class Ledger:
         return next(((name, self._ctx.get(name, NativeRun)) for name in self._natives), None)
 
     def gaps(self, obligation: str, ref: str) -> list[tuple[str, Gap]]:
-        return [(name, gap) for name, gap in self._all(obligation, Gap) if gap.ref == ref]
+        """The gaps that settle an obligation. A conflict gap is not one: it stands beside a result, which settles it."""
+        return [
+            (name, gap)
+            for name, gap in self._all(obligation, Gap)
+            if gap.ref == ref and gap.reason != CONFLICT
+        ]
 
     def proposals(self, obligation: str) -> list[tuple[str, Proposal]]:
         """The proposals on the obligation that are not stale: a round that tested a since-changed check does not count."""

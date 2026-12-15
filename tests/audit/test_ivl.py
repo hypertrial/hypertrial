@@ -3284,6 +3284,7 @@ def test_a_supported_bug_keeps_its_passing_run_and_the_passing_native_run_as_con
     ((native_digest, _),) = named(store, NativeRun).items()
     assert clean_runs and set(clean_runs) <= set(row.conflicts)
     assert native_digest in row.conflicts
+    assert not [gap for gap in gaps_of(store) if gap.ref == REJECTS]  # the bug itself is reviewed
     assert not set(row.conflicts) & set(row.replay)
 
 
