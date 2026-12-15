@@ -43,6 +43,7 @@ from hypertrial.audit.records import (
     Check,
     Finding,
     FindingState,
+    GapLabel,
     HoldAction,
     Proposal,
     ResultKind,
@@ -201,6 +202,95 @@ def test_a_failed_call_holds_the_round_and_a_resume_sends_only_that_call_again(s
     assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
     assert [refs_of(material(call.prompt)) for call in again.tasks(task)] == [[BACKLOG]]
     assert len(stored(store, Finding)) == 3
+
+
+LIMIT = "The output limit of 64000 tokens was reached"
+
+
+class Limited(Overlapping):
+    """Overlapping whose checks.propose runs out of tokens whenever it is asked about more than `most` obligations, or
+    about one in `never`."""
+
+    def __init__(self, answers, most=3, never=(), **kwargs):
+        super().__init__(answers, **kwargs)
+        self.most, self.never, self.limited = most, set(never), []
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        if task == "checks.propose":
+            refs = refs_of(material(prompt))
+            if len(refs) > self.most or self.never & set(refs):
+                self.limited.append(refs)
+                return Settled("failed", 0.0, "fake", error=LIMIT, out_of_tokens=True)
+        return super().send(role, task, system, prompt, schema, timeout_seconds)
+
+
+def proposing_all(checks):
+    """A Generator that answers a batch of any size with the checks given for its obligations."""
+    return lambda asked: proposal(*[check for ref in refs_of(asked) for check in checks[ref]])
+
+
+@pytest.fixture
+def whole(tmp_path):
+    """The worked example with its three obligations in one batch."""
+    root, revision = make_repo(tmp_path)
+    return new_store(tmp_path, root, revision)
+
+
+def proposed_for(backend):
+    return [refs_of(material(call.prompt)) for call in backend.tasks("checks.propose")]
+
+
+def test_a_batch_that_runs_out_of_tokens_is_asked_again_as_halves_in_the_same_round(whole):
+    backend = Limited(script(**{"checks.propose": proposing_all(CHECKS)}), most=1)
+
+    audit = drive(whole, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(whole) == []
+    [batch, half] = backend.limited
+    assert len(batch) == 3 and half == batch[1:]
+    assert sorted(proposed_for(backend)) == sorted([ref] for ref in batch)
+    assert [item.round for item in stored(whole, Proposal)] == [1, 1, 1]
+    assert rows(whole)[REJECTS].result is ResultKind.BUG
+
+
+def test_an_obligation_that_runs_out_of_tokens_alone_gets_a_gap_and_the_others_go_on(whole):
+    backend = Limited(script(**{"checks.propose": proposing_all(CHECKS)}), never=[BACKLOG])
+
+    audit = drive(whole, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    [gap] = gaps_of(whole)
+    assert gap.ref == BACKLOG and gap.label is GapLabel.UNATTEMPTED and LIMIT in gap.reason
+    assert backend.limited.count([BACKLOG]) == 1
+    assert rows(whole)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_check_of_another_batch_beats_running_out_of_tokens(whole):
+    checks = {**CHECKS, BOUND: [Z3, TIE, BACKLOG_CHECK], REJECTS: [SHORT, BACKLOG_CHECK]}
+    checks[REJECTS][1] = {**BACKLOG_CHECK, "id": "backlog-too"}
+    backend = Limited(script(**{"checks.propose": proposing_all(checks)}), never=[BACKLOG])
+
+    audit = drive(whole, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and [BACKLOG] in backend.limited
+    assert gaps_of(whole) == []
+
+
+def test_a_round_stopped_among_its_halves_never_sends_the_batch_again(whole):
+    answers = script(**{"checks.propose": proposing_all(CHECKS)})
+    backend = Limited(answers, most=1, fails=("checks.propose", BACKLOG))
+
+    held = drive(whole, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == "the connection dropped"
+
+    again = Limited(answers, most=1)
+    audit = run_engine(whole, again, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(whole) == []
+    assert len(backend.limited) == 2 and again.limited == []
+    assert proposed_for(again) == [[BACKLOG]]
+    assert len(stored(whole, Finding)) == 3
 
 
 @pytest.mark.parametrize("batch", [REJECTS, BOUND], ids=["first", "last"])

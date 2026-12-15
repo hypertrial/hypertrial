@@ -115,7 +115,7 @@ def _stop_error(message: anthropic.types.Message, max_tokens: int) -> ValueError
         category = message.stop_details.category if message.stop_details else None
         return ValueError(f"Claude refused the request ({category or 'no category given'})")
     if message.stop_reason == "max_tokens":
-        return ValueError(f"The output limit of {max_tokens} tokens was reached")
+        return _OutOfTokens(f"The output limit of {max_tokens} tokens was reached")
     return ValueError(f"response stopped without end_turn: {message.stop_reason}")
 
 
@@ -183,6 +183,10 @@ class _Cancelled(RuntimeError):
 
 class _Unmetered(ValueError):
     """A final message arrived, but its billed usage cannot be read or priced at the pinned rates."""
+
+
+class _OutOfTokens(ValueError):
+    """The answer, thinking included, reached the output limit."""
 
 
 class ClaudeAgent:
@@ -347,6 +351,8 @@ class ClaudeAgent:
                 failure["cancelled"] = True
             if isinstance(exc, _Unmetered):
                 failure["usage_unknown"] = True
+            if isinstance(exc, _OutOfTokens):
+                failure["out_of_tokens"] = True
             return failure
 
     def _send(

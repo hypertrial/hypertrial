@@ -416,6 +416,27 @@ def test_an_agent_call_journals_the_usage_its_backend_reports(store):
     assert note["effort"] == "low"
 
 
+def test_a_call_no_caller_can_divide_is_sent_again_after_it_ran_out_of_tokens(store):
+    class Limited(FakeBackend):
+        def send(self, *args, **kwargs):
+            return replace(super().send(*args, **kwargs), out_of_tokens=True)
+
+    failing = Limited({"cas.draft": [AgentStop("ran out")]}, cost_per_call=0.5)
+    assert journal_one_call(store, failing)["out_of_tokens"] is True
+    held = store.get(store.head().audit, Audit)
+    assert held.status is AuditStatus.HELD
+    assert held.hold_reason == "ran out; resuming sends this call again"
+
+    backend = FakeBackend({"cas.draft": {"ok": True}}, spent=0.5)
+
+    def draft(ctx: Context):
+        ctx.ask("generator", "cas.draft", artifact={}, schema={})
+        return WAITING
+
+    run_engine(store, Clock(), backend=backend, steps={DRAFTING: draft})
+    assert len(backend.calls) == 1
+
+
 def test_an_agent_call_from_a_fake_backend_journals_no_usage(store):
     note = journal_one_call(store, FakeBackend({"cas.draft": {"ok": True}}, cost_per_call=0.5))
     assert not {"effort", "input_tokens", "output_tokens", "first_delta_seconds"} & note.keys()

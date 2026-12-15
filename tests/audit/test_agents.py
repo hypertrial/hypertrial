@@ -102,6 +102,15 @@ def test_a_claude_call_settles_with_its_answer_and_its_cost_even_when_it_failed(
     assert settled.cost == 0.25  # a refused call is still journaled with the dollars it cost
 
 
+def test_a_claude_call_says_when_it_ran_out_of_tokens():
+    def settle(**failure):
+        result = {"status": "failed", "error": "x", "events": [], **failure}
+        backend = ClaudeBackend(MODEL, cast(CostCap, FakeCap(result)))
+        return backend.send("generator", "checks.propose", "s", "p", SCHEMA, 60)
+
+    assert settle(out_of_tokens=True).out_of_tokens and not settle().out_of_tokens
+
+
 def test_every_task_runs_at_high_effort_by_default():
     assert dict(EFFORT) == dict.fromkeys(TASKS, "high")
 

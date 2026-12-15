@@ -24,7 +24,7 @@ from .. import proof_checker
 from ..canonical import decode_json, json_bytes
 from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
-from .agents import MAX_OVERLAP, AgentStop, Source
+from .agents import MAX_OVERLAP, AgentStop, OutOfTokens, Source
 from .cas import Wire, reached, reason
 from .engine import Context, Hold, Request
 from .engine import in_scope as items_in_scope
@@ -2353,7 +2353,27 @@ def _proposing(
         notes=_notes(ledger, asked),
         parse=ProposeOut.model_validate,
         obligations=[digest for digest, _ in asked],
+        divisible=True,
     )
+
+
+def _proposals(
+    ctx: Context, ledger: Ledger, packages: set[str], batches: Sequence[_Batch]
+) -> list[tuple[_Batch, ProposeOut | OutOfTokens]]:
+    """Each batch with its answer. A batch whose answer ran out of tokens is asked about again as two halves, after the
+    others; one obligation that runs out alone keeps that failure. Any other failure is raised before a half is sent."""
+    answers = ctx.ask_each([_proposing(ctx, ledger, packages, batch.asked) for batch in batches])
+    answered: list[tuple[_Batch, ProposeOut | OutOfTokens]] = []
+    halves: list[_Batch] = []
+    for batch, answer in zip(batches, answers, strict=True):
+        if isinstance(answer, Exception) and not isinstance(answer, OutOfTokens):
+            raise answer
+        if isinstance(answer, OutOfTokens) and len(batch.asked) > 1:
+            middle = len(batch.asked) // 2
+            halves += [_Batch(batch.asked[:middle]), _Batch(batch.asked[middle:])]
+        else:
+            answered.append((batch, answer))
+    return answered + (_proposals(ctx, ledger, packages, halves) if halves else [])
 
 
 def _qualifying(
@@ -2426,7 +2446,8 @@ def _judge(batch: _Batch, out: QualifyOut) -> None:
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for up to
     MAX_OVERLAP batches of open obligations, the most consequential first (see _order). The batches share no obligation, so
-    their propose calls overlap, then their qualify calls; everything after the answers is done in batch order. A round in
+    their propose calls overlap, then their qualify calls; a batch whose answer runs out of tokens is split, see
+    _proposals. Everything after the answers is done in batch order. A round in
     which a check's run errored repeats that check once and proposes nothing. So does one that finds work a stopped round
     left: a stored check without a run, or a run it did not judge. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
     checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
@@ -2449,7 +2470,7 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     ranked = sorted(pending, key=lambda item: _order(ledger, claims, *item))[
         : MAX_BATCH * MAX_OVERLAP
     ]
-    batches = [_Batch(ranked[at : at + MAX_BATCH]) for at in range(0, len(ranked), MAX_BATCH)]
+    asking = [_Batch(ranked[at : at + MAX_BATCH]) for at in range(0, len(ranked), MAX_BATCH)]
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
@@ -2499,7 +2520,15 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
     ctx.use_round()
-    answers = ctx.ask_all([_proposing(ctx, ledger, packages, batch.asked) for batch in batches])
+    answers: list[ProposeOut] = []
+    unanswered: dict[str, str] = {}  # why, by ref: asked about alone, its answer ran out of tokens
+    batches = []
+    for batch, outcome in _proposals(ctx, ledger, packages, asking):
+        if isinstance(outcome, OutOfTokens):
+            unanswered[ref_of(batch.asked[0][1])] = outcome.reason
+            outcome = ProposeOut(checks=[])
+        batches.append(batch)
+        answers.append(outcome)
     open_refs = {ref_of(obligation): digest for digest, obligation in pending}
     rows = [row for answer in answers for row in answer.checks]
     proposed = _open_named([ref for row in rows for ref in _row_refs(row)], open_refs)
@@ -2578,6 +2607,10 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
             if ref not in stored_refs and not ledger.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
+    for ref, why in unanswered.items():
+        if ref not in proposed and ref not in blocked and not ledger.checks(open_refs[ref]):
+            text = f"No check was proposed, even when it was asked about alone: {why}"
+            _gap(ctx, open_refs[ref], ref, GapLabel.UNATTEMPTED, text)
     fas_issues = [
         (issue, sorted({ref for check in batch.checks for ref in check.obligations}))
         for batch, out in zip(judging, judged, strict=True)
