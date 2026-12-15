@@ -1117,7 +1117,7 @@ def _generate(
 def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]) -> Content:
     """The stored version with the edits applied, checked as a whole draft is. Raises ValueError with the reason the edits
     do not stand: one does not decode, apply or validate, a removed claim has no merge, a claim the edits do not name
-    changed, or nothing changed at all."""
+    changed, an edited claim points to a removed one, or nothing changed at all."""
     content = load(ctx, current)
     edits = REFINE_EDITS.validate_python([decode_json(text) for text in texts])
     edited = apply_edits(content, edits, pinned.citable())
