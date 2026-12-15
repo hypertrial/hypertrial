@@ -171,6 +171,32 @@ def test_an_unknown_id_is_one_whole_refinement_in_the_same_round(repo, tmp_path)
     assert stored(store)["claims"][1]["text"] == "Dequeue returns the oldest entry."
 
 
+def test_assumptions_no_claim_uses_after_the_edits_are_dropped_without_a_fallback(repo, tmp_path):
+    root, revision = repo
+    a2 = {
+        "id": "a2",
+        "text": "The queue has one consumer.",
+        "justification": "The worker loop is the only reader.",
+        "scope": "The in-process queue.",
+        "invalidatedWhen": "A second reader starts.",
+        "dependsOn": [],
+    }
+    a1 = {**a2, "id": "a1", "text": "The consumer reads in order.", "dependsOn": ["a2"]}
+    citing = {**THREE["claims"][1], "assumptions": ["a1"]}
+    draft = {
+        **THREE,
+        "claims": [THREE["claims"][0], citing, THREE["claims"][2]],
+        "assumptions": [a2, a1],
+    }
+    edits = {"edits": [json.dumps({"op": "update_claim", "claim": CHANGED["claims"][1]})]}
+
+    store, audit, backend = refined(tmp_path, root, revision, edits, draft=draft)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert "cas.refine.whole" not in tasks(backend)
+    assert stored(store)["assumptions"] == []  # a1 lost its claim, and a2 then lost a1
+
+
 def test_a_merged_draft_that_fails_validation_falls_back(repo, tmp_path):
     root, revision = repo
     bad_citation = {

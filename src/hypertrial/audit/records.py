@@ -459,11 +459,14 @@ class CasVersion(Record):
     merges: dict[Ident, list[Ident]] = {}  # prior claim ID to the claim IDs it became
     disputes: dict[
         str, int
-    ] = {}  # claim or assumption ID to the refinements a confirmed objection sent it back for
+    ] = {}  # claim or assumption ID to the refinements a confirmed objection or supported hit sent it back for
     objections: list[
         Objection
     ] = []  # the confirmed objections the judge raised on earlier passes, in order
     judged: Digest | None = None  # the CasVersion the judge last read
+    challenged: list[
+        Digest
+    ] = []  # every Claim a challenge has read, so each text is challenged once
     # On a version the engine's checks refused: the repairs its round had used, so a stopped round resumes its count.
     repairs: int | None = None
     qualification: Qualification = Field(default_factory=Qualification)

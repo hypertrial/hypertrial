@@ -2,9 +2,11 @@
 summary counts what is still held, and the view ranks held items and names each by its stored index."""
 
 import pytest
+from builders import audit as make_audit
 from helpers import CLAIM_EXAMPLES, NO_HITS, delta_from
 from pydantic import ValidationError
 from test_scl_intent import (
+    BUDGET,
     DRAFT,
     INTENT,
     TIGHTER,
@@ -20,6 +22,7 @@ from test_scl_intent import (
 from hypertrial.audit import cas, human
 from hypertrial.audit.agents import FakeBackend
 from hypertrial.audit.cas import EDITS, Citable, Content, apply_edits
+from hypertrial.audit.engine import read_meter
 from hypertrial.audit.records import (
     AuditStatus,
     Basis,
@@ -35,6 +38,7 @@ from hypertrial.audit.records import (
     Source,
 )
 from hypertrial.audit.scl import MAX_NEW_QUESTIONS
+from hypertrial.audit.store import Store
 
 HIT_QUESTION = "Should a full queue drop its oldest entry?"
 HIT = {
@@ -56,7 +60,8 @@ TWO_CLAIMS = {
     "claims": [DRAFT["claims"][0], C2],
     "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c2"]}],
 }
-TWO_TIGHT = {**TWO_CLAIMS, "claims": [TIGHTER["claims"][0], C2]}
+C2_CHANGED = {**C2, "text": "Dequeue returns the entry enqueued first."}
+TWO_CHANGED = {**TWO_CLAIMS, "claims": [TIGHTER["claims"][0], C2_CHANGED]}
 DISAGREEMENT = {
     "statement": "Dequeue returns arrival order in the code but priority order in the comments.",
     "sources": [
@@ -145,13 +150,93 @@ def test_an_unsupported_hit_is_held_with_its_kind_and_approval_is_still_possible
     assert audit_of(store).status is AuditStatus.DERIVING_FAS
 
 
-def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_path):
+def long_audit(path, root, revision):
+    """An audit with rounds to spare, so no round is the last one, where every hit is held anyway."""
+    budget = {**BUDGET, "scl_rounds": 9}
+    audit = make_audit(repo=str(root), revision=revision, scope={"paths": []}, budget=budget)
+    return Store.create(path / "state", audit)
+
+
+class AlwaysHits(FakeBackend):
+    """A challenger that finds a new weakness in the last claim it is given, every time it is asked."""
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        if task == "cas.challenge":
+            n = len(challenges(self)) + 1
+            claim = material(prompt)["artifact"]["claims"][-1]["id"]
+            hit = {**HIT, "claimId": claim, "question": f"Question {n}?"}
+            self._script["cas.challenge"] = {"hits": [hit]}
+        return super().send(role, task, system, prompt, schema, timeout_seconds)
+
+
+def test_a_challenger_that_always_hits_an_unchanged_claim_reads_each_claim_once(repo, tmp_path):
+    root, revision = repo
+    store = long_audit(tmp_path, root, revision)
+    extra = [{**C2, "id": cid, "text": f"Dequeue rule {cid}."} for cid in ("c3", "c4", "c5")]
+    draft = {**TWO_CLAIMS, "claims": [*TWO_CLAIMS["claims"], *extra]}
+    tight = [{**claim, "text": f"{claim['text']} It is exact."} for claim in draft["claims"]]
+    after = {**draft, "claims": [*draft["claims"][:4], tight[4]]}
+    again = {**draft, "claims": [*draft["claims"][:3], tight[3], tight[4]]}
+    backend = AlwaysHits(
+        {
+            "cas.draft": draft,
+            "cas.refine": [delta_from(draft, after), delta_from(after, again)],
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
+            "intent.infer": INTENT,
+            "intent.judge": {"verdict": "supported", "notes": ""},
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    # The hit refines c5, which the held weakness then names; c1 to c4 are unchanged, so nothing is left to challenge.
+    [only] = challenges(backend)
+    assert [c["id"] for c in material(only.prompt)["artifact"]["claims"]] == [
+        "c1",
+        "c2",
+        "c3",
+        "c4",
+        "c5",
+    ]
+    assert read_meter(store).rounds["cas"] == 2
+    version = store.get(store.head().cas, CasVersion)
+    assert len(version.challenged) == 5 and version.disputes == {"c5": 1}
+
+
+def test_a_hit_on_a_claim_already_refined_twice_is_held_unjudged(repo, tmp_path):
+    root, revision = repo
+    store = long_audit(tmp_path, root, revision)
+    objection = {
+        "verdict": "refine",
+        "blockingDefects": [{"ids": ["c1"], "defect": "tighten c1", "confirmed": True}],
+    }
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": [delta_from(DRAFT, TIGHTER), delta_from(TIGHTER, DRAFT)],
+            "cas.challenge": {"hits": [HIT]},
+            "cas.qualify": [objection, objection, {"verdict": "qualified", "blockingDefects": []}],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL and audit.hold_reason is None
+    assert tasks(backend).count("intent.infer") == 0 and tasks(backend).count("cas.refine") == 2
+    [item] = held(store)
+    assert item["kind"] == "weakness" and item["question"] == HIT_QUESTION
+    assert item["resolution"] is None and item["affectedClaimIds"] == ["c1"]
+
+
+def test_a_changed_claim_is_challenged_again_unless_a_held_hit_names_it(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
     backend = FakeBackend(
         {
             "cas.draft": TWO_CLAIMS,
-            "cas.refine": delta_from(TWO_CLAIMS, TWO_TIGHT),
+            "cas.refine": delta_from(TWO_CLAIMS, TWO_CHANGED),
             "cas.challenge": [{"hits": [HIT]}, {"hits": []}],
             "cas.qualify": [
                 {"verdict": "qualified", "blockingDefects": []},
@@ -165,7 +250,7 @@ def test_a_claim_already_named_by_a_held_hit_is_not_challenged_again(repo, tmp_p
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    first, second = challenges(backend)
+    first, second = challenges(backend)  # both claims changed, and the held weakness names c1
     assert [c["id"] for c in material(first.prompt)["artifact"]["claims"]] == ["c1", "c2"]
     assert [c["id"] for c in material(second.prompt)["artifact"]["claims"]] == ["c2"]
 

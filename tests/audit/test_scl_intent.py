@@ -220,10 +220,8 @@ def test_a_held_item_resolved_by_a_cas_edit_requalifies_as_a_new_version_with_it
     audit = run(store, backend)
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
-    assert tasks(backend) == [
-        "cas.qualify",
-        "cas.challenge",
-    ]  # only the requalification: no new intent round
+    # Only the requalification: no new intent round, and no challenge of claims that did not change.
+    assert tasks(backend) == ["cas.qualify"]
     requalified = cas.view(store, store.head().cas)
     assert requalified["version"] == 2 and requalified["qualification"]["status"] == "qualified"
     assert requalified["held"][0]["resolution"] == resolution

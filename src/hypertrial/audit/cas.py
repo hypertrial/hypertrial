@@ -156,11 +156,14 @@ class Content:
     assumptions: list[Assumption] = field(default_factory=list)  # in dependency order
     disputes: dict[str, int] = field(
         default_factory=dict
-    )  # refinements each ID was sent back for, by a confirmed objection
+    )  # refinements each ID was sent back for, by a confirmed objection or a supported hit
     objections: list[Objection] = field(
         default_factory=list
     )  # the judge's earlier confirmed objections
     judged: str | None = None  # the digest of the CasVersion the judge last read
+    challenged: list[str] = field(
+        default_factory=list
+    )  # the digest of every claim a challenge has read
 
 
 def digest_of(record: Record) -> str:
@@ -183,6 +186,7 @@ def load(store: Reader, version: CasVersion) -> Content:
         disputes=dict(version.disputes),
         objections=list(version.objections),
         judged=version.judged,
+        challenged=list(version.challenged),
     )
 
 
@@ -209,6 +213,7 @@ def save(
             disputes=content.disputes,
             objections=content.objections,
             judged=content.judged,
+            challenged=content.challenged,
             qualification=qualification,
             repairs=repairs,
             depends=[*digests, *assumptions],
@@ -614,9 +619,12 @@ def _redirect(merges: dict[str, list[str]], removed: str, into: list[str]) -> di
     return moved
 
 
-def apply_edits(content: Content, edits: Sequence[Edit], citable: Citable) -> Content:
-    """The content after a person's edits, in order. Raises ValueError with a plain reason for an edit the version cannot
-    take; the result is bound and checked as a whole, so an invalid version is never returned.
+def apply_edits(
+    content: Content, edits: Sequence[Edit], citable: Citable, *, drop_unused: bool = False
+) -> Content:
+    """The content after the edits, in order. Raises ValueError with a plain reason for an edit the version cannot take;
+    the result is bound and checked as a whole, so an invalid version is never returned. An assumption left unused is
+    refused, or with `drop_unused` dropped.
 
     A removed claim is taken out of coverage, held items and the claims that name it; the merge map re-points the merges
     that named it to the claims that absorb it, or drops them. An assumption cited by a claim, or depended on by another
@@ -713,6 +721,13 @@ def apply_edits(content: Content, edits: Sequence[Edit], citable: Citable) -> Co
                     f"assumption {edit.id} is depended on by {', '.join(depending)}, so it cannot be removed"
                 )
             assumptions = [row for row in assumptions if row.id != edit.id]
+    while drop_unused:
+        used = {aid for claim in claims for aid in claim.assumptions}
+        used |= {aid for row in assumptions for aid in row.depends_on}
+        kept_rows = [row for row in assumptions if row.id in used]
+        if len(kept_rows) == len(assumptions):
+            break
+        assumptions = kept_rows  # dropping one may leave another it depended on unused
     ids = {claim.id for claim in claims}
     bound_claims, bound_assumptions, problems = bind(
         claims, assumptions, content.assumptions, citable
@@ -731,6 +746,7 @@ def apply_edits(content: Content, edits: Sequence[Edit], citable: Citable) -> Co
         disputes=content.disputes,
         objections=content.objections,
         judged=content.judged,
+        challenged=content.challenged,
     )
 
 
