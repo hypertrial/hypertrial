@@ -208,7 +208,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
     ),
     "checks.propose": (
         "generator",
-        "Propose checks for these FAS obligations. Start small: a few checks, cornerstones first. Use each obligation's ref "
+        "Propose checks for these FAS obligations. Answer for every obligation given: each ref is tested by at least one check, "
+        "or has one `uncheckable` entry {obligation, reason} whose reason says what no trace, relation, z3 or lean check can "
+        "reach. Never leave one out. Keep each check small, and one stateful trace may serve several obligations. Use "
+        "uncheckable only when no such check can exist, never because a check is hard to write. Use each obligation's ref "
         "exactly as given. A trace check is data that a fixed harness interprets. Its body fills entry_point (the dotted path "
         'of a class or function in one of the listed packages), initial_state (a JSON object as text, "{}" when none), '
         "steps, in order. Starting conditions must be trace steps, never free text: setup calls and observations such as reading "
@@ -253,8 +256,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "concrete types such as Nat, Bool and List Nat, never a type variable or Type; explicit binders, match, fun, let, "
         "if-then-else and forall; the operators = != < > <= >= + * ++ && || and the conjunction and product signs, and no "
         "others: write List.cons x xs or [x] ++ xs, never x :: xs, and no or, not, iff, exists or subtraction. The solution "
-        "repeats those declarations with the proof in place of sorry and may use tactics. Use only the public API of the listed packages, and one "
-        "stateful trace may serve several obligations. An obligation whose evidence is proof needs a z3 check or a lean check, "
+        "repeats those declarations with the proof in place of sorry and may use tactics. Use only the public API of the listed packages. An obligation whose evidence is proof needs a z3 check or a lean check, "
         "and a proof also needs a trace that constructs the model's target and calls its operation. Use lean for a property over every list or sequence of a list "
         "model (for example an inductive step about order), and z3 for a bound over integers. A z3 check proves one property it states: a base case or one "
         "inductive step, never a universal claim over every sequence of operations, which needs its base case and its step "
