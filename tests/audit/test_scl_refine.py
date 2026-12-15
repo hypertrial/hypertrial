@@ -227,8 +227,32 @@ def test_a_claim_the_edits_do_not_name_cannot_change(repo, tmp_path):
 
     assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
     assert "cas.refine.whole" in tasks(backend)
+    [event] = [event for event in store.events() if event.kind == "refine.fallback"]
+    assert "claim c3 changed though no edit names it" in event.note
     assert ids(store) == ["c1", "c3"]
     assert stored(store)["claims"][1]["dependsOn"] == []
+
+
+def test_an_edited_claim_may_not_point_to_a_claim_the_edits_remove(repo, tmp_path):
+    root, revision = repo
+    pointing = claim("c3", "Peek leaves the first entry in place.", depends_on=["c2"])
+    edits = {
+        "edits": [
+            json.dumps({"op": "update_claim", "claim": pointing}),
+            json.dumps({"op": "remove_claim", "id": "c2", "mergedInto": ["c1"]}),
+        ]
+    }
+    whole = {
+        "claims": [THREE["claims"][0], claim("c3", "Peek leaves the first entry in place.")],
+        "coverage": [{"path": "src/queue.py", "claimIds": ["c1", "c3"]}],
+        "merges": [{"prior": "c2", "into": ["c1"]}],
+    }
+
+    store, audit, _ = refined(tmp_path, root, revision, edits, whole=whole)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    [event] = [event for event in store.events() if event.kind == "refine.fallback"]
+    assert "claim c3 points to a claim the edits remove" in event.note
 
 
 def test_an_empty_refinement_with_named_defects_falls_back(repo, tmp_path):

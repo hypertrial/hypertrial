@@ -85,7 +85,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "concerns: correct the claim or assumption it names, or map the item it names. Use update_claim with the whole "
         "corrected claim; add_claim only when a note says an in-scope item or behaviour has no claim, never to restate a "
         "fix; remove_claim with mergedInto to merge a claim away; set_assumption and remove_assumption for assumptions; and "
-        "set_coverage for an item whose mapping changes. Do not repeat a claim or assumption that is unchanged. Every edit "
+        "set_coverage for an item whose mapping changes. Edits apply in order. A claim whose parent or dependsOn names a "
+        "removed claim needs its own update_claim without it, and remove_assumption comes after the update_claim that stops "
+        "citing it. Changing an assumption needs no edit to the claims that cite it. Do not repeat a claim or assumption that is unchanged. Every edit "
         "must change something, and an answer that changes nothing is refused. A supported intent is an assumption the "
         "affected claims must state. " + RULES,
     ),

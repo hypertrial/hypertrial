@@ -1128,12 +1128,20 @@ def _edited(ctx: Context, pinned: _Pinned, current: CasVersion, texts: list[str]
         raise ValueError("; ".join(lost))
     # Removing a claim also rewrites the claims that point to it. A claim whose only change is the text of an assumption it
     # cites is not refused: the edit names the assumption, and the judge is given the claim in changedClaims.
-    named = {edit.claim.id for edit in edits if isinstance(edit, AddClaim | UpdateClaim)}
+    named = {
+        edit.claim.id: edit.claim for edit in edits if isinstance(edit, AddClaim | UpdateClaim)
+    }
     before_ids, after_ids = ids_of(content.assumptions), ids_of(edited.assumptions)
     before = {claim.id: claim_wire(claim, before_ids) for claim in content.claims}
     for claim in edited.claims:
-        if claim.id not in named and claim_wire(claim, after_ids) != before.get(claim.id):
+        given = named.get(claim.id)
+        if given is None and claim_wire(claim, after_ids) != before.get(claim.id):
             raise ValueError(f"claim {claim.id} changed though no edit names it")
+        if given is not None and (given.parent, given.depends_on) != (
+            claim.parent,
+            claim.depends_on,
+        ):
+            raise ValueError(f"claim {claim.id} points to a claim the edits remove")
     return edited
 
 

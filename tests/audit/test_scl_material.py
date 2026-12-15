@@ -136,7 +136,10 @@ def test_the_refinement_is_shown_the_lock_lines_a_claim_cites_but_never_a_refuse
     backend = FakeBackend(
         {
             "cas.draft": cites(1, 3),  # the whole file, as a range
-            "cas.refine": [cites(2, 2), cites(2, 3)],
+            "cas.refine": [
+                delta_from(cites(1, 3), cites(2, 2)),
+                delta_from(cites(2, 2), cites(2, 3)),
+            ],
             "cas.challenge": NO_HITS,
             "cas.qualify": [
                 {"verdict": "refine", "notes": "", "blockingDefects": [defect]},
