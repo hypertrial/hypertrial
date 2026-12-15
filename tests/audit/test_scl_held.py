@@ -205,13 +205,15 @@ def test_a_challenger_that_always_hits_an_unchanged_claim_reads_each_claim_once(
     assert len(version.challenged) == 5 and version.disputes == {"c5": 1}
 
 
-def test_hits_on_two_claims_with_the_same_question_are_both_held(repo, tmp_path):
+def test_hits_with_the_same_question_are_held_once_for_each_claim(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)
     backend = FakeBackend(
         {
             "cas.draft": TWO_CLAIMS,
-            "cas.challenge": {"hits": [HIT, HIT, {**HIT, "claimId": "c2"}]},
+            "cas.challenge": {
+                "hits": [HIT, HIT, {**HIT, "claimId": "c2"}, {**HIT, "claimId": "zz"}]
+            },
             "cas.qualify": {"verdict": "qualified", "blockingDefects": []},
             "intent.infer": INTENT,
             "intent.judge": {"verdict": "insufficient", "notes": ""},
@@ -221,7 +223,32 @@ def test_hits_on_two_claims_with_the_same_question_are_both_held(repo, tmp_path)
     run(store, backend)
 
     # Each claim is challenged once, so a hit dropped here would never be found again. An exact repeat is dropped.
-    assert [item["affectedClaimIds"] for item in held(store)] == [["c1"], ["c2"]]
+    assert sorted(item["affectedClaimIds"] for item in held(store)) == [[], ["c1"], ["c2"]]
+
+
+def test_a_hit_that_repeats_the_text_of_a_held_question_is_still_held(repo, tmp_path):
+    root, revision = repo
+    store = new_audit(tmp_path, root, revision)
+    asked = {**UNCLEAR, "question": HIT_QUESTION, "claimIds": ["c1"]}
+    qualified = {"verdict": "qualified", "blockingDefects": []}
+    backend = FakeBackend(
+        {
+            "cas.draft": DRAFT,
+            "cas.refine": delta_from(DRAFT, TIGHTER),
+            "cas.challenge": [NO_HITS, {"hits": [HIT]}],
+            "cas.qualify": [{**qualified, "unclearIntent": [asked]}, qualified],
+            "intent.infer": INTENT,
+            "intent.judge": [
+                {"verdict": "supported", "notes": ""},
+                {"verdict": "insufficient", "notes": ""},
+            ],
+        }
+    )
+
+    audit = run(store, backend)
+
+    assert audit.status is AuditStatus.AWAITING_CAS_APPROVAL
+    assert sorted(item["kind"] for item in held(store)) == ["question", "weakness"]
 
 
 def test_a_hit_on_a_claim_already_refined_twice_is_held_unjudged(repo, tmp_path):

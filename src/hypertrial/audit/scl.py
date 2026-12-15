@@ -772,11 +772,11 @@ def draft_cas(ctx: Context) -> Status | Hold:
     for item in pending:
         question = item.question.strip()
         affected = _affected(claim_ids, item.claim_ids)
-        # A claim is challenged once, so a hit is a repeat only when an item with its question already names its claim.
+        # A claim is challenged once, so a hit is a repeat only of a held hit of its kind on the same claim.
         repeated = question in open_questions and (
             item.kind is HeldKind.QUESTION
             or any(
-                row.question == question and set(affected) <= set(row.affected_claim_ids)
+                (row.kind, row.question, row.affected_claim_ids) == (item.kind, question, affected)
                 for row in held
             )
         )
