@@ -867,7 +867,7 @@ def test_a_real_call_from_a_step_is_journaled_and_counted_by_settled_spend(
     assert engine.settled_spend(store, engine.read_meter(store)) == pytest.approx(cost)
     note = json.loads(call.note)
     assert (note["input_tokens"], note["output_tokens"]) == (3, 4)  # BASE_USAGE
-    assert note["effort"] == "high"
+    assert note["effort"] == "medium"
     if streamed:
         assert isinstance(note["first_delta_seconds"], float)
     else:
