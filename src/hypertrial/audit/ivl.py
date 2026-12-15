@@ -29,6 +29,7 @@ from .cas import Wire, reached, reason
 from .engine import Context, Hold, Request
 from .engine import in_scope as items_in_scope
 from .ledger import (
+    JUDGED,
     NATIVE,
     RERUN,
     Ledger,
@@ -1663,21 +1664,11 @@ def _exercise_problem(
     return None
 
 
-def _assess(
-    ctx: Context,
-    digest: str,
-    obligation: Obligation,
-    material: list[Source],
-    shown: list[dict[str, Any]],
-    proposed: Verdict,
-    known: dict[str, tuple[RunRecord, Check]],
-    ref: str,
-) -> Critique:
-    """The blind first review: a Discriminator assesses the obligation from the runs shown, never the Generator's proposal.
-    Its verdict counts only when it is the proposed one and passes the engine's check on a positive review. Any other answer
-    is a negative critique that says what the reviewer concluded. The steps it names must be matched steps among the runs
-    shown, which for a supports finding are all the fresh runs of the obligation."""
-    out = ctx.ask(
+def _assessing(
+    digest: str, obligation: Obligation, material: list[Source], shown: list[dict[str, Any]]
+) -> Request:
+    """The blind first review: a Discriminator assesses the obligation from the runs shown, never the Generator's proposal."""
+    return Request(
         "discriminator",
         "findings.assess",
         artifact={"review": 1, "obligation": _obligation_wire(obligation), "runs": shown},
@@ -1686,6 +1677,14 @@ def _assess(
         parse=AssessOut.model_validate,
         obligations=[digest],
     )
+
+
+def _assessed(
+    out: AssessOut, proposed: Verdict, known: dict[str, tuple[RunRecord, Check]], ref: str
+) -> Critique:
+    """The critique a blind review gives. Its verdict counts only when it is the proposed one and passes the engine's check
+    on a positive review. Any other answer is a negative critique that says what the reviewer concluded. The steps it names
+    must be matched steps among the runs shown, which for a supports finding are all the fresh runs of the obligation."""
     assessed = Verdict(out.verdict)
     if assessed is not proposed:
         return Critique(
@@ -1834,151 +1833,233 @@ def _shrink(
     return kept
 
 
-def _finding(
+@dataclass
+class _Case:
+    """One obligation's finding as it is made: its runs, the Generator's proposal, and the reviews of it."""
+
+    digest: str
+    obligation: Obligation
+    ref: str
+    material: list[Source]  # the sources of the obligation's own claims
+    history: list[tuple[str, RunRecord, Check]]  # its fresh runs
+    answer: FindingOut
+    runs: list[str]  # the runs the finding rests on
+    cited: list[str]
+    citations: list[Cite]
+    critiques: list[Critique] = field(default_factory=list)
+    reproduction: str | None = None
+    # A contradiction whose mismatch a fresh run showed again: the original run's digest, and the fresh run.
+    reproduced: tuple[str, RunRecord] | None = None
+    again: RunRecord | None = None  # the reproduction, whatever it showed: stored with the finding
+
+    @property
+    def verdict(self) -> Verdict:
+        return Verdict(self.answer.verdict)
+
+    @property
+    def known(self) -> dict[str, tuple[RunRecord, Check]]:
+        return {digest: (run, check) for digest, run, check in self.history}
+
+
+def _findings(
     ctx: Context,
     runner: Runner,
     image: str,
     ledger: Ledger,
-    digest: str,
-    obligation: Obligation,
-    fresh: list[tuple[str, RunRecord, Check]],
+    due: Sequence[tuple[str, Obligation, list[tuple[str, RunRecord, Check]]]],
 ) -> None:
-    """Propose a finding on one obligation from its runs, then review it twice. A contradiction is reproduced in a fresh
-    run. The first review is blind: it assesses the runs without the proposal, and the finding is positive only when its
-    verdict matches the proposal. The second review sees the proposal, as a corroboration (a contradiction) or a
-    confirmation (a supports finding). Both are stored as critiques. Its verdict and its state are stored as a Finding.
-    The sources are the obligation's own claims."""
-    ref = ref_of(obligation)
-    material = _material(ctx, _claims(ctx, [obligation]))
-    history = ledger.fresh_runs_of(digest, ref)
-    known = {run_digest: (run, check) for run_digest, run, check in history}
-    answer = ctx.ask(
-        "generator",
-        "findings.propose",
-        artifact={
-            "obligation": _obligation_wire(obligation),
-            "runs": [_run_wire(d, run, check, ref) for d, run, check in history],
-        },
-        schema=FINDING_SCHEMA,
-        sources=material,
-        parse=FindingOut.model_validate,
-        obligations=[digest],
-    )
-    if answer.verdict == "open":
-        return
-    problems, cited, citations = _cited_problems(
-        answer, known, ref, obligation.evidence is Evidence.PROOF
-    )
-    runs = list(dict.fromkeys(cited or [run_digest for run_digest, _, _ in fresh]))
-    critiques: list[Critique] = []
-    reproduction: str | None = None
-    reduced: str | None = None
-    state = FindingState.REJECTED
-    verdict = Verdict(answer.verdict)
-    if problems:
-        critiques.append(
-            Critique(agent="engine", verdict=CritiqueVerdict.REJECTED, notes="; ".join(problems))
-        )
-    elif verdict is Verdict.CONTRADICTS:
-        mismatched = [d for d in cited if _mismatched(known[d][0], known[d][1], ref)]
-        # A trace or relation mismatch is the bug; a refuted proof alone is a model result, so the behavioural run is reproduced first.
-        primary = next(
-            (d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS), mismatched[0]
-        )
-        original, check = known[primary]
-        again = run_record(
-            ctx.audit, original.check, check, execute_check(runner, ctx.audit, check, image)
-        )
-        reproduction = ctx.put(again)
-        runs = list(dict.fromkeys([*runs, reproduction]))
-        if not _reproduces(original, check, again, ref):
-            critiques.append(
-                Critique(
-                    agent="engine",
-                    verdict=CritiqueVerdict.REJECTED,
-                    notes="the fresh run did not show the same mismatch",
-                )
-            )
-        else:
-            blind = _blind_runs(history, ref, (reproduction, again, check))
-            critiques.append(_assess(ctx, digest, obligation, material, blind, verdict, known, ref))
-            shown = [
-                _run_wire(primary, original, check, ref),
-                _run_wire(reproduction, again, check, ref),
-            ]
-            judged = ctx.ask(
-                "discriminator",
-                "findings.corroborate",
+    """Propose a finding on each obligation from its runs, then review each twice. The proposals are asked for together, and
+    then the reviews, since no review sees another. A contradiction is reproduced in a fresh run first. The first review is
+    blind: it assesses the runs without the proposal, and the finding is positive only when its verdict matches the
+    proposal. The second review sees the proposal, as a corroboration (a contradiction) or a confirmation (a supports
+    finding). Both are stored as critiques. A failed call costs only its own obligation's finding: the others are stored,
+    and then the failure is raised."""
+    sources = [_material(ctx, _claims(ctx, [obligation])) for _, obligation, _ in due]
+    histories = [ledger.fresh_runs_of(digest, ref_of(obligation)) for digest, obligation, _ in due]
+    answers = ctx.ask_each(
+        [
+            Request(
+                "generator",
+                "findings.propose",
                 artifact={
-                    "review": 2,
                     "obligation": _obligation_wire(obligation),
-                    "finding": {"statement": answer.statement, "verdict": verdict},
-                    "runs": shown,
+                    "runs": [
+                        _run_wire(d, run, check, ref_of(obligation)) for d, run, check in history
+                    ],
                 },
-                schema=CORROBORATE_SCHEMA,
+                schema=FINDING_SCHEMA,
                 sources=material,
-                parse=CorroborateOut.model_validate,
+                parse=FindingOut.model_validate,
                 obligations=[digest],
             )
-            critiques.append(
+            for (digest, obligation, _), material, history in zip(
+                due, sources, histories, strict=True
+            )
+        ]
+    )
+    failures = [answer for answer in answers if isinstance(answer, Exception)]
+    cases: list[_Case] = []
+    for (digest, obligation, fresh), material, history, answer in zip(
+        due, sources, histories, answers, strict=True
+    ):
+        if isinstance(answer, Exception) or answer.verdict == "open":
+            continue
+        ref = ref_of(obligation)
+        problems, cited, citations = _cited_problems(
+            answer,
+            {d: (run, check) for d, run, check in history},
+            ref,
+            obligation.evidence is Evidence.PROOF,
+        )
+        runs = list(dict.fromkeys(cited or [run_digest for run_digest, _, _ in fresh]))
+        case = _Case(digest, obligation, ref, material, history, answer, runs, cited, citations)
+        cases.append(case)
+        if problems:
+            case.critiques.append(
                 Critique(
-                    agent="findings.corroborate.2",
-                    verdict=CritiqueVerdict(judged.verdict),
-                    notes=judged.notes,
+                    agent="engine", verdict=CritiqueVerdict.REJECTED, notes="; ".join(problems)
                 )
             )
-            if all(critique.verdict in CORROBORATING for critique in critiques):
-                state = FindingState.CORROBORATED
-                reduced = _reduce(ctx, runner, image, original, check, ref)
-                if reduced is not None:
-                    runs.append(reduced)
-    else:  # supports
-        shown = [_run_wire(d, known[d][0], known[d][1], ref) for d in cited]
-        critiques.append(
-            _assess(
-                ctx, digest, obligation, material, _blind_runs(history, ref), verdict, known, ref
+        elif case.verdict is Verdict.CONTRADICTS:
+            try:
+                stop = ctx.gate()
+                if stop is not None:
+                    raise AgentStop(stop.reason, stop.action)
+                _reproduce(ctx, runner, image, case)
+            except Exception as exc:  # costs only this finding, as a failed call does
+                failures.append(exc)
+                cases.remove(case)
+    reviewed = [case for case in cases if not case.critiques]
+    reviews = ctx.ask_each([request for case in reviewed for request in _reviewing(case)])
+    failures += [review for review in reviews if isinstance(review, Exception)]
+    for case, first, second in zip(reviewed, reviews[::2], reviews[1::2], strict=True):
+        if isinstance(first, Exception) or isinstance(second, Exception):
+            cases.remove(case)
+        else:
+            case.critiques += [
+                _assessed(first, case.verdict, case.known, case.ref),
+                _second_critique(case, second),
+            ]
+    for case in cases:
+        _store_finding(ctx, runner, image, case)
+    if failures:
+        raise failures[0]
+
+
+def _reproduce(ctx: Context, runner: Runner, image: str, case: _Case) -> None:
+    """Run a contradiction's check again. A run that does not show the same mismatch rejects the finding."""
+    known = case.known
+    mismatched = [d for d in case.cited if _mismatched(known[d][0], known[d][1], case.ref)]
+    # A trace or relation mismatch is the bug; a refuted proof alone is a model result, so the behavioural run is reproduced first.
+    primary = next((d for d in mismatched if known[d][1].kind in BEHAVIORAL_KINDS), mismatched[0])
+    original, check = known[primary]
+    again = run_record(
+        ctx.audit, original.check, check, execute_check(runner, ctx.audit, check, image)
+    )
+    # Not stored before its reviews: a resumed round would show it to the Generator as one more run, and ask again.
+    case.again = again
+    case.reproduction = digest_of(json_bytes(again.model_dump(mode="json")))
+    case.runs = list(dict.fromkeys([*case.runs, case.reproduction]))
+    if not _reproduces(original, check, again, case.ref):
+        case.critiques.append(
+            Critique(
+                agent="engine",
+                verdict=CritiqueVerdict.REJECTED,
+                notes="the fresh run did not show the same mismatch",
             )
         )
-        judged = ctx.ask(
+        return
+    case.reproduced = (primary, again)
+
+
+def _reviewing(case: _Case) -> list[Request]:
+    """The two review requests of a finding: the blind assessment, then the corroboration or confirmation."""
+    known, ref = case.known, case.ref
+    if case.reproduced is not None:
+        primary, again = case.reproduced
+        original, check = known[primary]
+        assert case.reproduction is not None
+        blind = _blind_runs(case.history, ref, (case.reproduction, again, check))
+        shown = [
+            _run_wire(primary, original, check, ref),
+            _run_wire(case.reproduction, again, check, ref),
+        ]
+        task, schema, parse = (
+            "findings.corroborate",
+            CORROBORATE_SCHEMA,
+            CorroborateOut.model_validate,
+        )
+    else:
+        blind = _blind_runs(case.history, ref)
+        shown = [_run_wire(d, *known[d], ref) for d in case.cited]
+        task, schema, parse = "findings.confirm", CONFIRM_SCHEMA, ConfirmOut.model_validate
+    return [
+        _assessing(case.digest, case.obligation, case.material, blind),
+        Request(
             "discriminator",
-            "findings.confirm",
+            task,
             artifact={
                 "review": 2,
-                "obligation": _obligation_wire(obligation),
-                "finding": {"statement": answer.statement, "verdict": verdict},
+                "obligation": _obligation_wire(case.obligation),
+                "finding": {"statement": case.answer.statement, "verdict": case.verdict},
                 "runs": shown,
             },
-            schema=CONFIRM_SCHEMA,
-            sources=material,
-            parse=ConfirmOut.model_validate,
-            obligations=[digest],
+            schema=schema,
+            sources=case.material,
+            parse=parse,
+            obligations=[case.digest],
+        ),
+    ]
+
+
+def _second_critique(case: _Case, judged: CorroborateOut | ConfirmOut) -> Critique:
+    if isinstance(judged, CorroborateOut):
+        return Critique(
+            agent="findings.corroborate.2",
+            verdict=CritiqueVerdict(judged.verdict),
+            notes=judged.notes,
         )
-        trouble = (
-            _exercise_problem(judged, known, cited, ref) if judged.verdict == "confirmed" else None
-        )
-        critiques.append(
-            Critique(
-                agent="findings.confirm.2",
-                verdict=CritiqueVerdict.REJECTED if trouble else CritiqueVerdict(judged.verdict),
-                notes=trouble or judged.notes,
-            )
-        )
-        if all(critique.verdict in CONFIRMING for critique in critiques):
-            state = FindingState.CORROBORATED
+    trouble = (
+        _exercise_problem(judged, case.known, case.cited, case.ref)
+        if judged.verdict == "confirmed"
+        else None
+    )
+    return Critique(
+        agent="findings.confirm.2",
+        verdict=CritiqueVerdict.REJECTED if trouble else CritiqueVerdict(judged.verdict),
+        notes=trouble or judged.notes,
+    )
+
+
+def _store_finding(ctx: Context, runner: Runner, image: str, case: _Case) -> None:
+    """Store a finding with its critiques. A corroborated contradiction is first reduced to its smallest reproduction."""
+    positive = CORROBORATING if case.verdict is Verdict.CONTRADICTS else CONFIRMING
+    # all() is true of no critiques, and an unreviewed finding is never corroborated.
+    corroborated = bool(case.critiques) and all(
+        critique.verdict in positive for critique in case.critiques
+    )
+    runs, reduced = case.runs, None
+    if corroborated and case.reproduced is not None:
+        original, check = case.known[case.reproduced[0]]
+        reduced = _reduce(ctx, runner, image, original, check, case.ref)
+        if reduced is not None:
+            runs = [*runs, reduced]
+    if case.again is not None:
+        ctx.put(case.again)
     ctx.put(
         Finding(
             id=f"finding-{ctx.meter.rounds['ivl']}-"
-            + hashlib.sha256(json_bytes({"obligation": ref, "runs": runs})).hexdigest()[:12],
-            obligation=ref,
-            verdict=verdict,
-            state=state,
-            statement=answer.statement.strip() or "No statement was given.",
+            + hashlib.sha256(json_bytes({"obligation": case.ref, "runs": runs})).hexdigest()[:12],
+            obligation=case.ref,
+            verdict=case.verdict,
+            state=FindingState.CORROBORATED if corroborated else FindingState.REJECTED,
+            statement=case.answer.statement.strip() or "No statement was given.",
             proposer="findings.propose",
             runs=runs,
-            reproduction=reproduction,
+            reproduction=case.reproduction,
             reduced=reduced,
-            cited=citations,
-            critiques=critiques,
+            cited=case.citations,
+            critiques=case.critiques,
             depends=runs,
         )
     )
@@ -2183,12 +2264,17 @@ def _settle(
         round_runs.append((ctx.put(run), run, check))
 
     ledger = Ledger(ctx)
+    due = []
     for digest, obligation in pending:
         ref = ref_of(obligation)
+        # With the runs of a round that stopped before it judged them.
+        owed = ledger.unjudged_runs_of(digest, ref)
         fresh = [entry for entry in round_runs if ref in entry[2].obligations]
-        if not fresh or ref in returned or ledger.corroborated(digest, ref):
-            continue
-        _finding(ctx, runner, image, ledger, digest, obligation, fresh)
+        fresh += [entry for entry in owed if entry not in fresh]
+        if fresh and ref not in returned and not ledger.corroborated(digest, ref):
+            due.append((digest, obligation, fresh))
+    _findings(ctx, runner, image, ledger, due)
+    _mark_judged(ctx, pending)
     # An obligation that rounds have tried without settling stays open until the attempt limit, then gets its gap.
     ledger = Ledger(ctx)
     for digest, obligation in pending:
@@ -2225,6 +2311,18 @@ def _settle(
             f"No run settled {ref} in {len(tries)} rounds: {why}"
             + (f" ({'; '.join(limits)})" if limits else ""),
         )
+
+
+def _mark_judged(ctx: Context, pending: Sequence[tuple[str, Obligation]]) -> None:
+    """Journal that the round has made its findings from every run so far, a reproduction's included."""
+    ledger = Ledger(ctx)
+    runs = {
+        run_digest: None
+        for digest, obligation in pending
+        for run_digest, _, _ in ledger.unjudged_runs_of(digest, ref_of(obligation))
+    }
+    for run_digest in runs:
+        ctx.event(JUDGED, run_digest)
 
 
 @dataclass
@@ -2328,8 +2426,9 @@ def _judge(batch: _Batch, out: QualifyOut) -> None:
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for up to
     MAX_OVERLAP batches of open obligations, the most consequential first (see _order). The batches share no obligation, so
-    their propose calls overlap, then their qualify calls; everything after the answers is done in batch order. A round in which a check's
-    run errored repeats that check once and proposes nothing, and so does one that finds a stored check its round stopped before running. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
+    their propose calls overlap, then their qualify calls; everything after the answers is done in batch order. A round in
+    which a check's run errored repeats that check once and proposes nothing. So does one that finds work a stopped round
+    left: a stored check without a run, or a run it did not judge. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
     checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
     when every open obligation is blocked on a missing checker."""
     head = ctx.head()
@@ -2380,16 +2479,23 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     ready = {
         check_digest: check for check_digest, check in rerun.items() if check.kind not in unready
     }
-    if ready:
-        ctx.use_round()
+    owed = {
+        ref_of(obligation)
+        for digest, obligation in pending
+        if ledger.unjudged_runs_of(digest, ref_of(obligation))
+    }
+    if ready or owed:
         # A check that never ran gets its first run here, so it may still be repeated once if that run errors.
         repeats = {check_digest for check_digest in ready if ledger.runs(check_digest)}
+        # Only a repeat is a new round: the rest finishes a round that was counted when it began.
+        if repeats:
+            ctx.use_round()
         _settle(ctx, runner, image, pending, list(ready.items()), repeats, blocked, {})
         status = _finished(ctx, fas.obligations)
         # Journaled last: a stop before this leaves the checks due, so the round is repeated.
         for check_digest in repeats:
             ctx.event(RERUN, check_digest)
-        runnable = {ref for check in ready.values() for ref in check.obligations}
+        runnable = owed | {ref for check in ready.values() for ref in check.obligations}
         return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
     ctx.use_round()

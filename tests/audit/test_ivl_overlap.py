@@ -21,6 +21,7 @@ from test_ivl import (
     FakeRunner,
     _rejecting_citations,
     drive,
+    finding_for,
     gaps_of,
     make_repo,
     material,
@@ -41,6 +42,7 @@ from hypertrial.audit.records import (
     Budget,
     Check,
     Finding,
+    FindingState,
     HoldAction,
     Proposal,
     ResultKind,
@@ -57,7 +59,9 @@ def store(tmp_path, monkeypatch):
 
 
 def refs_of(prompt_material):
-    return [row["ref"] for row in prompt_material["artifact"]["obligations"]]
+    artifact = prompt_material["artifact"]
+    rows_ = [artifact["obligation"]] if "obligation" in artifact else artifact["obligations"]
+    return [row["ref"] for row in rows_]
 
 
 def proposing(checks, uncheckable=None):
@@ -311,3 +315,159 @@ def test_the_time_limit_stops_a_round_between_its_runs_and_a_resume_runs_the_res
 
     assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
     assert fake.trace_runs[2] == "bound-trace"
+
+
+def sent(backend):
+    """The calls sent, as task and obligations, in task order."""
+    tasks = ["checks.propose", "checks.qualify", "findings.propose"]
+    tasks += ["findings.assess", "findings.corroborate", "findings.confirm"]
+    return [
+        (task, *refs_of(material(call.prompt))) for task in tasks for call in backend.tasks(task)
+    ]
+
+
+def test_the_findings_of_a_round_are_proposed_together_and_then_reviewed_together(store):
+    # Three proposals, then six reviews: both reviews of each finding. A barrier breaks if fewer are in flight at once.
+    together = {"findings.propose": 3, "findings.assess": 3, "findings.confirm": 2}
+    backend = Overlapping(script(**{"checks.propose": proposing(CHECKS)}), together)
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    order = [call.task for call in backend.calls if call.task.startswith("findings.")]
+    assert order[:3] == ["findings.propose"] * 3 and len(order) == 9
+    assert {f.obligation: f.state for f in stored(store, Finding)} == dict.fromkeys(
+        CHECKS, FindingState.CORROBORATED
+    )
+
+
+@pytest.mark.parametrize(
+    "task, ref, again",
+    [
+        ("findings.propose", BACKLOG, ["findings.propose", "findings.assess", "findings.confirm"]),
+        ("findings.assess", BACKLOG, ["findings.assess"]),
+        ("findings.confirm", BACKLOG, ["findings.confirm"]),
+        # A contradiction is reproduced afresh, so both its reviews see a new run.
+        ("findings.assess", REJECTS, ["findings.assess", "findings.corroborate"]),
+    ],
+)
+def test_a_failed_finding_call_keeps_the_other_findings_and_a_resume_judges_the_stored_runs(
+    store, task, ref, again
+):
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+    fake = FakeRunner(defects={"d": DROPPED})
+
+    held = drive(store, Overlapping(answers, fails=(task, ref)), fake)
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == "the connection dropped"
+    assert {finding.obligation for finding in stored(store, Finding)} == CHECKS.keys() - {ref}
+    runs = list(fake.trace_runs)
+    rounds = engine.read_meter(store).rounds["ivl"]
+
+    resumed = Overlapping(answers)
+    audit = run_engine(store, resumed, fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+    assert sent(resumed) == [(name, ref) for name in again]
+    assert engine.read_meter(store).rounds["ivl"] == rounds
+    if ref == BACKLOG:
+        assert fake.trace_runs == runs
+    assert len(stored(store, Finding)) == 3
+
+
+def test_runs_a_stop_cut_off_are_judged_with_the_rest_when_the_round_resumes(store):
+    fake = FakeRunner()
+    clock = lambda: 2000.0 * len(fake.trace_runs)  # noqa: E731
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+    drive(store, Overlapping(answers), fake, clock=clock)
+    engine.set_budget(store, Budget.model_validate({**BUDGET, "wall_clock_seconds": 90000}))
+
+    resumed = Overlapping(answers)
+    run_engine(store, resumed, fake, clock=clock)
+
+    # The two that ran before the stop are not run again, and no new checks are asked for.
+    assert fake.trace_runs == ["queue-short", "queue-backlog", "bound-trace"]
+    assert not resumed.tasks("checks.propose")
+    assert len(resumed.tasks("findings.propose")) == 3
+    assert engine.read_meter(store).rounds["ivl"] == 1
+
+
+def test_an_open_answer_is_not_asked_for_again_in_the_next_round(store):
+    asked = []
+
+    def finding(shown):
+        asked.append((shown["artifact"]["obligation"]["ref"], len(shown["artifact"]["runs"])))
+        if asked[-1] == (REJECTS, 1):
+            return {"verdict": "open", "runs": [], "cited": [], "statement": "not yet"}
+        return finding_for(shown)
+
+    backend = Overlapping(
+        script(**{"checks.propose": proposing(CHECKS), "findings.propose": finding})
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    # The second round proposes and runs a check before it asks again, with both runs.
+    assert [entry for entry in asked if entry[0] == REJECTS] == [(REJECTS, 1), (REJECTS, 2)]
+    assert sent(backend).count(("checks.propose", REJECTS)) == 2
+
+
+def test_a_finding_with_no_review_is_never_corroborated(store, monkeypatch):
+    real = ivl._store_finding
+
+    def unreviewed(ctx, runner, image, case):
+        case.critiques.clear()
+        real(ctx, runner, image, case)
+
+    monkeypatch.setattr(ivl, "_store_finding", unreviewed)
+
+    drive(
+        store,
+        Overlapping(script(**{"checks.propose": proposing(CHECKS)})),
+        FakeRunner(defects={"d": DROPPED}),
+    )
+
+    assert {finding.state for finding in stored(store, Finding)} == {FindingState.REJECTED}
+
+
+def test_a_stopped_round_is_finished_at_the_round_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    root, revision = make_repo(tmp_path)
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+    fake = FakeRunner(defects={"d": DROPPED})
+    held = drive(store, Overlapping(answers, fails=("findings.assess", BACKLOG)), fake)
+    assert held.hold_reason == "the connection dropped"
+
+    audit = run_engine(store, Overlapping(answers), fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+
+
+def test_a_cancel_while_findings_are_proposed_starts_no_reproduction(store):
+    flag = {"reason": None}
+
+    def finding(shown):
+        flag["reason"] = engine.CANCELLED
+        return finding_for(shown)
+
+    fake = FakeRunner(defects={"d": DROPPED})
+    answers = script(**{"checks.propose": proposing(CHECKS), "findings.propose": finding})
+
+    held = drive(store, Overlapping(answers), fake, cancelled=lambda: flag["reason"])
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == engine.CANCELLED
+    assert fake.trace_runs == ["queue-short", "queue-backlog", "bound-trace"]
+
+
+def test_a_reproduction_that_breaks_costs_only_its_own_finding(store, monkeypatch):
+    def broken(ctx, runner, image, case):
+        raise OSError("the runner went away")
+
+    monkeypatch.setattr(ivl, "_reproduce", broken)
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+
+    held = drive(store, Overlapping(answers), FakeRunner(defects={"d": DROPPED}))
+
+    assert held.status is AuditStatus.HELD and "the runner went away" in held.hold_reason
+    assert {finding.obligation for finding in stored(store, Finding)} == {BACKLOG, BOUND}

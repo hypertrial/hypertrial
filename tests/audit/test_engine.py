@@ -928,6 +928,68 @@ def test_a_call_that_does_not_fit_after_its_group_holds_for_the_budget(state, re
     assert sorted(note["cost"] for note in call_notes(store)) == [0.1, 0.2]
 
 
+def ask_each(outcomes):
+    """A step that asks for a, b and c, keeps each outcome, and then raises the first failure."""
+
+    def draft(ctx: Context):
+        outcomes.extend(
+            ctx.ask_each(
+                [
+                    Request("generator", "cas.draft", {"name": name, "cost": cost}, {})
+                    for name, cost in COSTS.items()
+                ]
+            )
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                raise outcome
+        return WAITING
+
+    return {DRAFTING: draft}
+
+
+def test_calls_each_worth_keeping_go_on_after_one_fails(store):
+    outcomes = []
+    failed = lambda: Settled("failed", 0.0, "fake", error="it broke")  # noqa: E731
+    backend = Overlapping(overlap=1, outcomes={"a": failed})
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_each(outcomes))
+
+    assert backend.sent == ["a", "b", "c"]
+    assert str(outcomes[0]) == "it broke" and outcomes[1:] == [{"name": "b"}, {"name": "c"}]
+    assert audit.status is HELD and audit.hold_reason == "it broke"
+
+
+def test_a_prompt_too_large_to_send_does_not_stop_the_calls_worth_keeping(store, monkeypatch):
+    real = engine.Context._prepare
+
+    def prepare(self, index, request):
+        if request.artifact["name"] == "a":
+            raise AgentStop("too large", HoldAction.NEW_AUDIT)
+        return real(self, index, request)
+
+    monkeypatch.setattr(engine.Context, "_prepare", prepare)
+    outcomes = []
+    backend = Overlapping()
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_each(outcomes))
+
+    assert sorted(backend.sent) == ["b", "c"] and outcomes[1:] == [{"name": "b"}, {"name": "c"}]
+    assert audit.status is HELD and audit.hold_action is HoldAction.NEW_AUDIT
+
+
+def test_a_limit_stops_every_call_after_it_and_keeps_the_answers_before_it(state, repo):
+    store = make_store(state, *repo, budget={**BUDGET, "dollars": 1.0})
+    outcomes = []
+    backend = Overlapping(reserve=0.95)
+
+    audit = run_engine(store, Clock(), backend=backend, steps=ask_each(outcomes))
+
+    assert backend.sent == ["a"] and outcomes[0] == {"name": "a"}
+    assert all(isinstance(outcome, AgentStop) for outcome in outcomes[1:])
+    assert audit.status is HELD and audit.hold_action is HoldAction.RAISE_BUDGET
+
+
 def test_an_answer_that_fails_its_parse_is_rejected_and_never_replayed(store):
     backend = FakeBackend({"cas.draft": [{"bad": 1}, {"ok": True}]}, cost_per_call=0.5)
 
