@@ -916,8 +916,9 @@ def _controls_json(text: str) -> Any:
 
 
 def _listed(controls: Any, refs: list[str]) -> Any:
-    """The decoded controls with each field as a list of sequences. Two recorded shapes have one reading and are read so: a
-    sequence wrapped with the name of an obligation the check tests, and one sequence given where a list of them belongs.
+    """The decoded controls with each field as a list of sequences. Three recorded shapes have one reading and are read so: a
+    sequence wrapped with the name of an obligation the check tests, or with no name, and one sequence given where a list of
+    them belongs.
     Any other shape is left as it is, for the schema to refuse."""
     if not isinstance(controls, dict):
         return controls
@@ -927,9 +928,12 @@ def _listed(controls: Any, refs: list[str]) -> Any:
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             continue
         if all(
-            row.keys() == {"obligation", "sequence"}
-            and isinstance(row["obligation"], str)
-            and _resolve(row["obligation"], refs) in refs
+            row.keys() == {"sequence"}
+            or (
+                row.keys() == {"obligation", "sequence"}
+                and isinstance(row["obligation"], str)
+                and _resolve(row["obligation"], refs) in refs
+            )
             for row in rows
         ):
             read[name] = [row["sequence"] for row in rows]
