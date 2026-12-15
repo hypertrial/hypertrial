@@ -441,6 +441,12 @@ def test_control_sequences_wrapped_with_the_checks_own_obligation_are_accepted(
     assert read in [check.controls for check in stored(store, Check) if check.id == "queue-trace"]
 
 
+def test_control_sequences_wrapped_with_no_obligation_are_read_as_the_sequences():
+    sent = json.loads(WORKED["controls"])
+    wrapped = {name: [{"sequence": row} for row in rows] for name, rows in sent.items()}
+    assert _read(wrapped) == sent
+
+
 def test_one_control_sequence_without_its_list_is_read_as_that_sequence():
     sent = json.loads(WORKED["controls"])
     assert len(sent["known_good"]) == 1 and len(sent["known_good"][0]) > 1
@@ -467,6 +473,7 @@ def test_near_misses_of_the_two_readable_control_shapes_are_left_to_be_refused()
     for near in (
         _relabelled("o99@1"),  # an obligation the check does not test
         _relabelled(["o1@1"]),  # a name that is not text
+        {**sent, "known_good": [{"sequence": good, "why": "x"}]},  # no name, and an unknown key
         _relabelled(WORKED["obligations"][0], why="x"),  # a key the recorded shape does not have
         {**sent, "known_good": [*good, good[0]]},  # a step twice: one sequence, or more?
         {**sent, "known_good": [good, *good]},  # a list and loose rows together
