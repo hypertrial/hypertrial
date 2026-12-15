@@ -486,7 +486,7 @@ def _scope_items(pinned: _Pinned) -> list[dict[str, str]]:
 
 LEFT_OUT_NOTE = (
     "The contents of these in-scope lock files are not shown, so they need no claim. A claim may cite specific lines of one, "
-    "and those lines are shown. A pinned version a claim relies on that the shown text cannot establish is an outside "
+    "and the calls after that draft are shown those lines. A pinned version a claim relies on that the shown text cannot establish is an outside "
     "premise. " + OUTSIDE_PREMISE
 )
 
