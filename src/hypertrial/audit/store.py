@@ -451,11 +451,15 @@ class Store:
                 pass
 
     def _keys(self, dependency: str) -> set[str]:
-        """The claim ID or obligation ref that a gap's dependency is known by."""
+        """The claim ID or obligation ref that a gap's dependency is known by; none for evidence, which a conflict gap names."""
         try:
             return {self._load(dependency, Claim).id}
         except ValueError:
+            pass
+        try:
             return {_ref(self._load(dependency, Obligation))}
+        except ValueError:
+            return set()
 
     def _load[T: Record](self, record_digest: str, kind: type[T]) -> T:
         """Load a dependency as `kind`, reporting a missing or wrong-kind record as a ValueError."""

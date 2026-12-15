@@ -1160,7 +1160,8 @@ class Bridge:
                     try:
                         gap = store.get(name, Gap)
                         if gap.ref in refs:
-                            candidates.extend(gap.depends)
+                            # The obligation comes first; a conflict gap then names its evidence.
+                            candidates.extend(gap.depends[:1])
                     except (OSError, ValueError):
                         value["missing"].append(name)
                 for name in report.findings:

@@ -22,6 +22,7 @@ from test_ivl import (
     LEAN_BACKLOG,
     LEAN_MISSING,
     LENGTH,
+    NATIVE,
     NONE,
     REJECTED,
     REJECTS,
@@ -51,6 +52,7 @@ from test_ivl import DRAFT as IVL_DRAFT
 
 from hypertrial import proof_checker
 from hypertrial.audit import execute, human, ivl, trace_harness
+from hypertrial.audit.ledger import CONFLICT
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
@@ -58,6 +60,9 @@ from hypertrial.audit.records import (
     CheckKind,
     Finding,
     FindingState,
+    Gap,
+    NativeOutcome,
+    NativeRun,
     Obligation,
     ProofStatus,
     Report,
@@ -673,3 +678,35 @@ def test_v11_010_a_relation_whose_setup_was_not_attempted_names_the_step(repo, t
         finding.verdict is Verdict.CONTRADICTS and finding.state is FindingState.CORROBORATED
         for finding in stored(store, Finding)
     )
+
+
+# V11-020: conflicts.
+
+
+def test_v11_020_a_result_with_conflicting_evidence_has_a_gap_that_names_the_evidence(
+    repo, tmp_path
+):
+    """V11-020 (Conflicts): disagreement stays visible until it is resolved or recorded as a gap."""
+    root, revision = repo
+    store = new_store(tmp_path, root, revision, native_command=NATIVE)
+    fake = FakeRunner(native=(NativeOutcome.FAILED, 1, "1 failed"))
+
+    audit = drive(store, Answering(script()), fake)
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    (native,) = _names(store, NativeRun)
+    report = store.get(store.head().report, Report)
+    results = [row for row in report.results if row.result is not ResultKind.GAP]
+    assert any(row.result is ResultKind.ESTABLISHED for row in results)  # its kind is unchanged
+    reported = [store.get(name, Gap) for name in report.gaps]
+    for row in results:
+        assert row.conflicts == [native]
+        (gap,) = [gap for gap in reported if gap.ref == row.obligation and gap.reason == CONFLICT]
+        assert gap.depends[1:] == row.conflicts
+    refs = [row.obligation for row in results]
+    view = Bridge(store.path.parent.parent).call(
+        "report.view",
+        {"auditId": store.get(store.head().audit, Audit).id, "digest": store.head().report},
+    )
+    assert {gap["ref"] for gap in view["gaps"] if gap["reason"] == CONFLICT} == set(refs)
+    assert view["missing"] == []

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
 from .cas import reached
-from .ledger import Ledger, cut_step, passes, ref_of, unmatched, validated
+from .ledger import CONFLICT, Ledger, cut_step, passes, ref_of, unmatched, validated
 from .records import (
     BEHAVIORAL_KINDS,
     Call,
@@ -382,6 +382,15 @@ def build_draft(ctx: "Context") -> Report:
         ]
         unexercised_limits: list[str] = [UNEXERCISED] if unexercised else []
         limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits]))
+        conflicts = _conflicts(runs, ref, kind, replay, stale, native)
+        if conflicts and kind is not ResultKind.BUG:  # a bug is already put to a person
+            conflict_gap = Gap(
+                ref=ref,
+                label=GapLabel.INCONCLUSIVE,
+                reason=CONFLICT,
+                depends=[digest, *conflicts],
+            )
+            gaps.append(ctx.put(conflict_gap))
         rows.append(
             _noted(
                 ctx,
@@ -396,7 +405,7 @@ def build_draft(ctx: "Context") -> Report:
                     evidence=obligation.evidence,
                     formal_coverage=_coverage(runs, replay, trace=False),
                     concrete_coverage=_coverage(runs, replay, trace=True),
-                    conflicts=_conflicts(runs, ref, kind, replay, stale, native),
+                    conflicts=conflicts,
                     guidance=_guidance(ledger, ref, bugs) if fresh else [],
                     limits=limits,
                     applicability="none" if kind is ResultKind.GAP else applicability,
@@ -507,9 +516,9 @@ def _conflicts(
     stale: frozenset[str],
     native: tuple[str, NativeRun] | None,
 ) -> list[str]:
-    """The fresh evidence that disagrees with a result, kept with it and not routed. For a supported bug, the runs that pass
+    """The fresh evidence that disagrees with a result, kept with it. For a supported bug, the runs that pass
     the obligation and a passing native run. For an established or model result, the runs that mismatch it without being
-    corroborated and the refuted proofs, outside its replay. A gap disagrees with nothing it shows."""
+    corroborated and the refuted proofs, outside its replay, and a failed native run. A gap disagrees with nothing it shows."""
     fresh = {digest: item for digest, item in runs.items() if digest not in stale}
     if kind is ResultKind.BUG:
         found = [
@@ -517,12 +526,7 @@ def _conflicts(
             for digest, (run, check) in fresh.items()
             if digest not in replay and passes(run, check, ref)
         ]
-        if (
-            native is not None
-            and native[0] not in stale
-            and native[1].outcome is NativeOutcome.PASSED
-        ):
-            found.append(native[0])
+        disagrees = NativeOutcome.PASSED
     elif kind in (ResultKind.ESTABLISHED, ResultKind.MODEL_RESULT_WITH_GAP):
         found = [
             digest
@@ -533,8 +537,11 @@ def _conflicts(
                 or (run.proof is not None and run.proof.status is ProofStatus.REFUTED)
             )
         ]
+        disagrees = NativeOutcome.FAILED
     else:
-        found = []
+        return []
+    if native is not None and native[0] not in stale and native[1].outcome is disagrees:
+        found.append(native[0])
     return list(dict.fromkeys(found))
 
 
