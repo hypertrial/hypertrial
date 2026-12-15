@@ -4172,10 +4172,11 @@ DEPENDED_FAS = {
 }
 
 
-def test_a_batch_smaller_than_the_open_obligations_takes_the_ranked_first(
+def test_a_round_smaller_than_the_open_obligations_takes_the_ranked_first(
     repo, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(ivl, "MAX_BATCH", 2)
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    monkeypatch.setattr(ivl, "MAX_OVERLAP", 2)
     root, revision = repo
     store = new_store(tmp_path, root, revision)
     backend = Answering(
@@ -4183,17 +4184,18 @@ def test_a_batch_smaller_than_the_open_obligations_takes_the_ranked_first(
             **{
                 "cas.draft": DEPENDED_DRAFT,
                 "fas.derive": DEPENDED_FAS,
-                "checks.propose": [proposal()],
+                "checks.propose": proposal(),
             }
         )
     )
 
     drive(store, backend, FakeRunner())
 
-    first = backend.tasks("checks.propose")[0].prompt
+    first, second = [call.prompt for call in backend.tasks("checks.propose")[:2]]
     # The cornerstone comes first, then the obligation whose claim the other claim depends on; the rest wait a round.
-    assert "queue.backlog-preserved@1" in first and "queue.bound@1" in first
-    assert "queue.rejects-when-full@1" not in first and "queue.capacity-holds@1" not in first
+    assert "queue.backlog-preserved@1" in first and "queue.bound@1" in second
+    assert "queue.rejects-when-full@1" not in first + second
+    assert "queue.capacity-holds@1" not in first + second
 
 
 def journal_calls(store):

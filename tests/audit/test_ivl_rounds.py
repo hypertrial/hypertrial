@@ -48,7 +48,7 @@ from hypertrial.canonical import decode_json
 
 REASON = "The Generator stated it cannot be checked: "
 NO_CHECK = "no check was proposed for queue.rejects-when-full@1"
-IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: this answer also names it in a check"
+IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: a check proposed this round names it"
 # The worked example's checks: a rejection trace, a backlog trace, the bound's proof and the trace that ties its model.
 WORKED_CHECKS = [WORKED, BACKLOG_CHECK, Z3, TIE]
 BACKLOG_V2 = "queue.backlog-preserved@2"
@@ -801,9 +801,16 @@ def test_the_note_to_the_refinement_names_only_what_is_returned():
     ]
     spent_id = BACKLOG.split("@")[0]
 
-    returned, spent, _, note = ivl._returned(issues[:2], [REJECTS, BACKLOG], {spent_id: 2})
+    returned, spent, _, note = ivl._returned(
+        [(issue, []) for issue in issues[:2]], [REJECTS, BACKLOG], {spent_id: 2}
+    )
     assert (set(returned), set(spent)) == ({REJECTS}, {BACKLOG})
     assert note == f"{REJECTS} is not atomic or accurate: unclear"
 
-    assert "vague" in ivl._returned(issues[2:], [REJECTS], {})[3]
-    assert ivl._returned(issues[2:], [REJECTS], {"": 2}) == ({}, {}, {"": 2}, "")
+    assert "vague" in ivl._returned([(issue, [REJECTS]) for issue in issues[2:]], [REJECTS], {})[3]
+    assert ivl._returned([(issue, [REJECTS]) for issue in issues[2:]], [REJECTS], {"": 2}) == (
+        {},
+        {},
+        {"": 2},
+        "",
+    )

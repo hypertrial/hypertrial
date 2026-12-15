@@ -1,13 +1,13 @@
 """The Implementation Verification Loop: checks the pinned implementation against the FAS obligations, corroborates the
 bug findings, and hands the draft report to review.
 
-verify runs one round per call over a batch of up to MAX_BATCH open obligations, ranked by _order. The round proposes
-checks, qualifies them, stores the qualified ones with a Proposal, runs them through the trusted runner, proposes a finding
+verify runs one round per call over up to MAX_OVERLAP batches of MAX_BATCH open obligations, ranked by _order. The round
+proposes checks and qualifies them, with the batches' calls overlapping, stores the qualified ones with a Proposal, runs them through the trusted runner, proposes a finding
 from each obligation's runs and corroborates each finding. The engine checks every proposal before a Discriminator counts,
 and decides the outcome from the records: a contradiction is a bug only when a fresh run reproduces the mismatch and two
 separate Discriminators confirm it. An obligation is settled by a Gap or a corroborated finding; when every obligation is
 settled, the draft report is built. A budget stop holds the audit, and the hold says how far each open obligation got (see
-open_stages). Each agent call goes through ctx.ask and each record through ctx.put, so a resumed
+open_stages). Each agent call goes through ctx.ask or ctx.ask_all and each record through ctx.put, so a resumed
 round replays its answers and stores the same records.
 """
 
@@ -16,7 +16,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,9 +24,9 @@ from .. import proof_checker
 from ..canonical import decode_json, json_bytes
 from ..canonical import digest as digest_of
 from . import execute, report, scl, trace_harness
-from .agents import AgentStop, Source
+from .agents import MAX_OVERLAP, AgentStop, Source
 from .cas import Wire, reached, reason
-from .engine import Context, Hold
+from .engine import Context, Hold, Request
 from .engine import in_scope as items_in_scope
 from .ledger import (
     NATIVE,
@@ -93,7 +93,7 @@ from .records import (
 from .records import AuditStatus as Status
 from .records import Source as Place
 
-MAX_BATCH = 4  # obligations one round proposes checks for
+MAX_BATCH = 4  # obligations in one batch; a round takes up to MAX_OVERLAP batches
 UNQUALIFIED_LIMIT = 2  # rounds an obligation may go unqualified before its gap is recorded
 TRACE_SECONDS = 600
 PROOF_SECONDS = 120  # the Lean checker accepts 1 to 120 seconds
@@ -1196,24 +1196,27 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
 
 
 def _returned(
-    issues: Sequence[IssueOut], open_refs: Collection[str], counts: dict[str, int]
+    issues: Sequence[tuple[IssueOut, Collection[str]]],
+    open_refs: Collection[str],
+    counts: dict[str, int],
 ) -> tuple[dict[str, str], dict[str, str], dict[str, int], str]:
     """The obligations a round sends back to be refined, with the reason; those sent back MAX_REFINEMENTS times already,
     which are gapped instead; the counts after this round, by obligation ID as in the FAS loop, so a rewrite does not
-    restart them; and the note to the refinement, which names only what is returned. An issue that names no open obligation may mean any of them, so it returns them all and counts under "";
+    restart them; and the note to the refinement, which names only what is returned. Each issue comes with the obligations
+    its reviewer was shown. One that names no open obligation may mean any of those, so it returns them and counts under "";
     once that is spent it is ignored, because it cannot say which obligation to gap."""
     returned: dict[str, str] = {}
     spent: dict[str, str] = {}
     keys: set[str] = set()
     lines: list[str] = []
-    for issue in issues:
+    for issue, shown in issues:
         named = _open_named(issue.obligations, open_refs)
         sent = [ref for ref in named if counts.get(ref.rsplit("@", 1)[0], 0) < scl.MAX_REFINEMENTS]
         if sent or (not named and counts.get("", 0) < scl.MAX_REFINEMENTS):
             lines.append(
-                f"{', '.join(sent) or 'an obligation'} is not atomic or accurate: {issue.reason or 'see the sources'}"
+                f"{', '.join(sent) or 'one of ' + ', '.join(shown)} is not atomic or accurate: {issue.reason or 'see the sources'}"
             )
-        for ref in named or open_refs:
+        for ref in named or shown:
             key = ref.rsplit("@", 1)[0] if named else ""
             why = issue.reason or "see the sources"
             if counts.get(key, 0) < scl.MAX_REFINEMENTS:
@@ -1352,7 +1355,7 @@ def _uncheckable(
             notes.append(f"uncheckable entry for {ref} is ignored: its reason is blank")
         elif ref in proposed:
             notes.append(
-                f"uncheckable entry for {ref} is ignored: this answer also names it in a check"
+                f"uncheckable entry for {ref} is ignored: a check proposed this round names it"
             )
         elif ref in blocked:
             notes.append(
@@ -1369,7 +1372,7 @@ def _uncheckable(
 
 def _uncheckable_gaps(ctx: Context, digests: dict[str, str], gaps: dict[str, str]) -> None:
     """Gap the refs that uncheckable entries earned, just before the round stores its proposal, after the propose and qualify
-    calls. A crash between the two leaves the gaps stored and no proposal, so the resumed round's batch is smaller and
+    calls. A crash between the two leaves the gaps stored and no proposal, so the resumed round asks about fewer obligations and
     checks.propose is asked again. Each ref is gapped once: a settled obligation is not in the resumed batch."""
     for ref, text in gaps.items():
         _gap(ctx, digests[ref], ref, GapLabel.UNSUPPORTED, text)
@@ -2171,6 +2174,10 @@ def _settle(
     judged: a check that also tests others runs, and gives it no finding."""
     round_runs: list[tuple[str, RunRecord, Check]] = []
     for check_digest, check in stored:
+        # A round can hold many runs, and a stop here leaves the rest due: the resumed round runs them first.
+        stop = ctx.gate()
+        if stop is not None:
+            raise AgentStop(stop.reason, stop.action)
         fields = execute_check(runner, ctx.audit, check, image)
         run = run_record(ctx.audit, check_digest, check, fields)
         round_runs.append((ctx.put(run), run, check))
@@ -2220,10 +2227,109 @@ def _settle(
         )
 
 
+@dataclass
+class _Batch:
+    """The obligations one checks.propose call is asked about, and what the round makes of its answer."""
+
+    asked: list[tuple[str, Obligation]]
+    notes: list[str] = field(default_factory=list)  # what the Generator's next round refines from
+    checks: list[Check] = field(default_factory=list)  # accepted by the engine and able to run
+    kept: list[Check] = field(default_factory=list)  # the qualified checks
+    # A gap verdict settles nothing by itself: see verify.
+    gapped: list[tuple[Check, str]] = field(default_factory=list)
+
+
+def _proposing(
+    ctx: Context, ledger: Ledger, packages: set[str], asked: Sequence[tuple[str, Obligation]]
+) -> Request:
+    obligations = [obligation for _, obligation in asked]
+    return Request(
+        "generator",
+        "checks.propose",
+        artifact={
+            "packages": sorted(packages),
+            "obligations": [_obligation_wire(obligation) for obligation in obligations],
+        },
+        schema=PROPOSE_SCHEMA,
+        sources=_material(ctx, _claims(ctx, obligations)),
+        notes=_notes(ledger, asked),
+        parse=ProposeOut.model_validate,
+        obligations=[digest for digest, _ in asked],
+    )
+
+
+def _qualifying(
+    ctx: Context, pending: Sequence[tuple[str, Obligation]], checks: Sequence[Check]
+) -> Request:
+    """The request to qualify one batch's checks, with every open obligation they test."""
+    refs = {ref for check in checks for ref in check.obligations}
+    tested = [(digest, obligation) for digest, obligation in pending if ref_of(obligation) in refs]
+    return Request(
+        "discriminator",
+        "checks.qualify",
+        artifact={
+            "obligations": [_obligation_wire(obligation) for _, obligation in tested],
+            "checks": [_check_wire(check) for check in checks],
+        },
+        schema=QUALIFY_SCHEMA,
+        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in tested])),
+        parse=QualifyOut.model_validate,
+        obligations=[digest for digest, _ in tested],
+    )
+
+
+def _judge(batch: _Batch, out: QualifyOut) -> None:
+    """Sort a batch's checks by the Discriminator's verdicts: qualified, gapped, or noted for the next round."""
+    rows = {row.id: row for row in out.verdicts}
+    for check in batch.checks:
+        row = rows.get(check.id)
+        unconfirmed = [] if row is None else _unconfirmed(check, row)
+        if row is None:
+            batch.notes.append(f"check {check.id} got no verdict")
+        elif row.verdict == "gap":
+            batch.gapped.append((check, row.notes or "not checkable this way"))
+        elif row.verdict == "revise" or unconfirmed:
+            batch.notes.append(
+                f"check {check.id}: {row.notes or 'revise it'}"
+                if row.verdict == "revise"
+                else f"check {check.id} tests {', '.join(check.obligations)}: the reviewer did not confirm that the "
+                f"{'premise follows from the cited claim' if isinstance(check.body, RelationBody) else 'proof states the obligation'}; "
+                f"not true: {', '.join(unconfirmed)}"
+            )
+        else:
+            sound = [
+                ref for ref in check.obligations if not row.obligations or ref in row.obligations
+            ]
+            if not sound:
+                batch.notes.append(
+                    f"check {check.id}: {row.notes or 'it tests none of its obligations soundly'}"
+                )
+                continue
+            for ref in check.obligations:
+                if ref not in sound:
+                    batch.notes.append(
+                        f"check {check.id} does not soundly test {ref}: {row.notes or 'not tested'}"
+                    )
+            try:
+                qualified_check = (
+                    check if len(sound) == len(check.obligations) else _narrowed(check, sound)
+                )
+            except ValueError as exc:
+                batch.notes.append(f"check {check.id}: {reason(exc)}")
+                continue
+            qualified_check = qualified_check.model_copy(
+                update={
+                    "qualification": Qualification(status=QualStatus.QUALIFIED, notes=row.notes)
+                }
+            )
+            batch.kept.append(qualified_check)
+
+
 def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
-    """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for a batch of
-    open obligations, the most consequential first (see _order). A round in which a check's run errored repeats that check
-    once and proposes nothing, and so does one that finds a stored check its round stopped before running. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
+    """One round of the Implementation Verification Loop: propose, qualify, run, find and corroborate for up to
+    MAX_OVERLAP batches of open obligations, the most consequential first (see _order). The batches share no obligation, so
+    their propose calls overlap, then their qualify calls; everything after the answers is done in batch order. A round in which a check's
+    run errored repeats that check once and proposes nothing, and so does one that finds a stored check its round stopped before running. A round ends in another round, a returned FAS or CAS issue, or the draft report. A check's
     checker is probed where the check would run: a check whose checker is missing is not run, and the audit holds only
     when every open obligation is blocked on a missing checker."""
     head = ctx.head()
@@ -2241,7 +2347,10 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     if not pending:
         return _finished(ctx, fas.obligations)
     claims = [ctx.get(digest, Claim) for digest in ctx.get(head.approved_cas, CasVersion).claims]
-    batch = sorted(pending, key=lambda item: _order(ledger, claims, *item))[:MAX_BATCH]
+    ranked = sorted(pending, key=lambda item: _order(ledger, claims, *item))[
+        : MAX_BATCH * MAX_OVERLAP
+    ]
+    batches = [_Batch(ranked[at : at + MAX_BATCH]) for at in range(0, len(ranked), MAX_BATCH)]
     image = _image(ctx, runner)
     if isinstance(image, Hold):
         return image
@@ -2283,146 +2392,74 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
         runnable = {ref for check in ready.values() for ref in check.obligations}
         return _held(ctx, fas, blocked, unready, runnable, status)
     packages = _packages(_inventory(ctx))
-    notes = _notes(ledger, batch)
-    batch_digests = [digest for digest, _ in batch]
     ctx.use_round()
-    answer = ctx.ask(
-        "generator",
-        "checks.propose",
-        artifact={
-            "packages": sorted(packages),
-            "obligations": [_obligation_wire(obligation) for _, obligation in batch],
-        },
-        schema=PROPOSE_SCHEMA,
-        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in batch])),
-        notes=notes,
-        parse=ProposeOut.model_validate,
-        obligations=batch_digests,
-    )
+    answers = ctx.ask_all([_proposing(ctx, ledger, packages, batch.asked) for batch in batches])
     open_refs = {ref_of(obligation): digest for digest, obligation in pending}
-    checks: list[Check] = []
-    fitted, problems = _each(answer.checks, CheckOut, "check")
-    for row in fitted:
-        built = _check(ctx, row, open_refs, packages, runner)
-        if isinstance(built, str):
-            problems.append(built)
-        elif any(built.id == other.id for other in checks):
-            problems.append(f"check {built.id} is listed twice")
-        else:
-            checks.append(built)
-    proposed = _open_named([ref for row in answer.checks for ref in _row_refs(row)], open_refs)
-    entries, entry_problems = _each(answer.uncheckable, UncheckableOut, "uncheckable entry")
-    uncheckable, ignored = _uncheckable(ledger, entries, batch, proposed, blocked)
-    problems += [*entry_problems, *ignored]
-    problems += [
-        f"no check was proposed for {ref_of(obligation)}"
-        for _, obligation in batch
-        if ref_of(obligation) not in proposed and ref_of(obligation) not in uncheckable
-    ]
-    unready.update(_unready(runner, {check.kind for check in checks}))
+    rows = [row for answer in answers for row in answer.checks]
+    proposed = _open_named([ref for row in rows for ref in _row_refs(row)], open_refs)
+    uncheckable: dict[str, str] = {}
+    for batch, answer in zip(batches, answers, strict=True):
+        fitted, problems = _each(answer.checks, CheckOut, "check")
+        for row in fitted:
+            built = _check(ctx, row, open_refs, packages, runner)
+            if isinstance(built, str):
+                problems.append(built)
+            elif any(built.id == other.id for other in batch.checks):
+                problems.append(f"check {built.id} is listed twice")
+            else:
+                batch.checks.append(built)
+        entries, entry_problems = _each(answer.uncheckable, UncheckableOut, "uncheckable entry")
+        earned, ignored = _uncheckable(ledger, entries, batch.asked, proposed, blocked)
+        uncheckable.update(earned)
+        batch.notes += [*problems, *entry_problems, *ignored]
+        batch.notes += [
+            f"no check was proposed for {ref_of(obligation)}"
+            for _, obligation in batch.asked
+            if ref_of(obligation) not in proposed and ref_of(obligation) not in earned
+        ]
+    unready.update(_unready(runner, {check.kind for batch in batches for check in batch.checks}))
     newly_blocked: set[str] = (
         set()
     )  # refs this round's own checks block, as opposed to a block carried over
-    for check in checks:
-        if check.kind in unready:
-            problems.append(
-                f"check {check.id} is not run: it needs the {check.kind} checker, which is not ready: "
-                f"{unready[check.kind]}"
-            )
-            blocked.update({ref: check.kind for ref in check.obligations})
-            newly_blocked.update(check.obligations)
-    checks = [check for check in checks if check.kind not in unready]
-    if not checks:
-        _uncheckable_gaps(ctx, open_refs, uncheckable)
-        _proposal(ctx, batch_digests, [], "\n".join(problems), blocked)
-        _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, {})
-        return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
+    for batch in batches:
+        for check in batch.checks:
+            if check.kind in unready:
+                batch.notes.append(
+                    f"check {check.id} is not run: it needs the {check.kind} checker, which is not ready: "
+                    f"{unready[check.kind]}"
+                )
+                blocked.update({ref: check.kind for ref in check.obligations})
+                newly_blocked.update(check.obligations)
+        batch.checks = [check for check in batch.checks if check.kind not in unready]
 
-    touched_refs = {ref for check in checks for ref in check.obligations}
-    asked = [
-        (digest, obligation) for digest, obligation in pending if ref_of(obligation) in touched_refs
-    ]
-    qualified = ctx.ask(
-        "discriminator",
-        "checks.qualify",
-        artifact={
-            "obligations": [_obligation_wire(obligation) for _, obligation in asked],
-            "checks": [_check_wire(check) for check in checks],
-        },
-        schema=QUALIFY_SCHEMA,
-        sources=_material(ctx, _claims(ctx, [obligation for _, obligation in asked])),
-        parse=QualifyOut.model_validate,
-        obligations=[digest for digest, _ in asked],
-    )
-    cas_issues = [issue for issue in qualified.issues if issue.kind == "cas_issue"]
+    judging = [batch for batch in batches if batch.checks]
+    judged = ctx.ask_all([_qualifying(ctx, pending, batch.checks) for batch in judging])
     approved = {
         ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims
     }
-    if cas_issues and all(
-        issue.claim_ids and set(issue.claim_ids) <= approved for issue in cas_issues
-    ):
+    amending: list[IssueOut] = []
+    for batch, out in zip(judging, judged, strict=True):
+        cas_issues = [issue for issue in out.issues if issue.kind == "cas_issue"]
+        if all(issue.claim_ids and set(issue.claim_ids) <= approved for issue in cas_issues):
+            amending += cas_issues
+        else:
+            batch.notes.append(
+                "A cas_issue must name the approved claims it concerns; it was treated as a revision."
+            )
+    if amending:
         return scl.amend(
             ctx,
             [
                 scl.DeficiencyOut(
                     claim_ids=issue.claim_ids, reason=issue.reason or "see the sources"
                 )
-                for issue in cas_issues
+                for issue in amending
             ],
         )
 
-    rows = {row.id: row for row in qualified.verdicts}
-    notes_out: list[str] = list(
-        problems
-    )  # a refused check still reaches the Generator's next round
-    if cas_issues:
-        notes_out.append(
-            "A cas_issue must name the approved claims it concerns; it was treated as a revision."
-        )
-    kept: list[Check] = []  # the qualified checks
-    gapped: list[tuple[Check, str]] = []  # a gap verdict settles nothing by itself: see below
-    for check in checks:
-        row = rows.get(check.id)
-        unconfirmed = [] if row is None else _unconfirmed(check, row)
-        if row is None:
-            notes_out.append(f"check {check.id} got no verdict")
-        elif row.verdict == "gap":
-            gapped.append((check, row.notes or "not checkable this way"))
-        elif row.verdict == "revise" or unconfirmed:
-            notes_out.append(
-                f"check {check.id}: {row.notes or 'revise it'}"
-                if row.verdict == "revise"
-                else f"check {check.id} tests {', '.join(check.obligations)}: the reviewer did not confirm that the "
-                f"{'premise follows from the cited claim' if isinstance(check.body, RelationBody) else 'proof states the obligation'}; "
-                f"not true: {', '.join(unconfirmed)}"
-            )
-        else:
-            sound = [
-                ref for ref in check.obligations if not row.obligations or ref in row.obligations
-            ]
-            if not sound:
-                notes_out.append(
-                    f"check {check.id}: {row.notes or 'it tests none of its obligations soundly'}"
-                )
-                continue
-            for ref in check.obligations:
-                if ref not in sound:
-                    notes_out.append(
-                        f"check {check.id} does not soundly test {ref}: {row.notes or 'not tested'}"
-                    )
-            try:
-                qualified_check = (
-                    check if len(sound) == len(check.obligations) else _narrowed(check, sound)
-                )
-            except ValueError as exc:
-                notes_out.append(f"check {check.id}: {reason(exc)}")
-                continue
-            qualified_check = qualified_check.model_copy(
-                update={
-                    "qualification": Qualification(status=QualStatus.QUALIFIED, notes=row.notes)
-                }
-            )
-            kept.append(qualified_check)
+    for batch, out in zip(judging, judged, strict=True):
+        _judge(batch, out)
+    kept = [check for batch in batches for check in batch.kept]
     # A runnable check qualified this round ends a block carried over on its refs, so the round records it as unblocked.
     for qualified_check in kept:
         for ref in qualified_check.obligations:
@@ -2430,41 +2467,57 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 blocked.pop(ref, None)
     # A gap verdict gaps an obligation only when no qualified check, this round or earlier, tests it.
     stored_refs = {ref for check in kept for ref in check.obligations}
-    current = Ledger(ctx)
-    for check, reason_text in gapped:
+    for check, reason_text in [entry for batch in batches for entry in batch.gapped]:
         for ref in check.obligations:
-            if ref not in stored_refs and not current.checks(open_refs[ref]):
+            if ref not in stored_refs and not ledger.checks(open_refs[ref]):
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
-    fas_issues = [issue for issue in qualified.issues if issue.kind == "fas_issue"]
+    fas_issues = [
+        (issue, sorted({ref for check in batch.checks for ref in check.obligations}))
+        for batch, out in zip(judging, judged, strict=True)
+        for issue in out.issues
+        if issue.kind == "fas_issue"
+    ]
     returned, spent, disputes, note = _returned(fas_issues, open_refs, fas.disputes)
     for ref, why in spent.items():
         if not Ledger(ctx).settled(open_refs[ref], ref):
             text = f"It was returned to be refined {scl.MAX_REFINEMENTS} times and is still disputed: {why}"
             _gap(ctx, open_refs[ref], ref, GapLabel.UNATTEMPTED, text)
     disputed = {**returned, **spent}
-    # A check that tests only disputed obligations is not stored, so it neither runs nor counts as a try.
-    stored: list[tuple[str, Check]] = []
-    for check in kept:
-        if set(check.obligations) <= set(disputed):
-            notes_out += [
-                f"check {check.id} is dropped: {ref} is {'returned to be refined' if ref in returned else 'still disputed'}: {disputed[ref]}"
-                for ref in check.obligations
-            ]
-        else:
-            stored.append((ctx.put(check), check))
-    _proposal(ctx, batch_digests, [digest for digest, _ in stored], "\n".join(notes_out), blocked)
-    _unqualified_gaps(ctx, Ledger(ctx), batch, blocked, returned)
+    stored: dict[str, Check] = {}  # by digest: two batches may propose the same check
+    for batch in batches:
+        # A check that tests only disputed obligations is not stored, so it neither runs nor counts as a try.
+        for check in batch.kept:
+            if set(check.obligations) <= set(disputed):
+                batch.notes += [
+                    f"check {check.id} is dropped: {ref} is {'returned to be refined' if ref in returned else 'still disputed'}: {disputed[ref]}"
+                    for ref in check.obligations
+                ]
+            else:
+                stored[ctx.put(check)] = check
+    for batch in batches:
+        # A check of another batch that tests one of these obligations is a try of it too.
+        refs = {ref_of(obligation) for _, obligation in batch.asked}
+        tests = [
+            digest
+            for digest, check in stored.items()
+            if check in batch.kept or refs & set(check.obligations)
+        ]
+        asked = [digest for digest, _ in batch.asked]
+        _proposal(ctx, asked, tests, "\n".join(batch.notes), blocked)
+    _unqualified_gaps(ctx, Ledger(ctx), ranked, blocked, returned)
+    if not judging:
+        return _held(ctx, fas, blocked, unready, set(), _finished(ctx, fas.obligations))
     if returned:
         # Stored before the other checks run, so a round that stops among them still returns the FAS when it resumes.
         status = _refer_fas(
             ctx, fas, disputes, f"Verification found an obligation to refine. {note}"
         )
-        _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
+        _settle(ctx, runner, image, pending, list(stored.items()), set(), blocked, disputed)
         return status
-    _settle(ctx, runner, image, pending, stored, set(), blocked, disputed)
+    _settle(ctx, runner, image, pending, list(stored.items()), set(), blocked, disputed)
 
-    runnable = {ref for _, check in stored for ref in check.obligations}
+    runnable = {ref for check in stored.values() for ref in check.obligations}
     return _held(
         ctx,
         fas,
