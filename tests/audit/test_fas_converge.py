@@ -739,7 +739,11 @@ def test_a_disputed_obligation_stays_flagged_when_a_fidelity_issue_sends_the_fas
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert len(backend.tasks("fas.refine")) >= 1  # the issue went back to derivation
-    assert store.get(store.head().fas, FasVersion).disputes == {"queue.rejects-when-full": 2}
+    # The return counts against the obligation it names, beside the two the FAS loop counted.
+    assert store.get(store.head().fas, FasVersion).disputes == {
+        "queue.rejects-when-full": 2,
+        "queue.backlog-preserved": 1,
+    }
     handoff = [event for event in store.events() if event.kind == "handoff"][-1]
     flags = [
         (gap.ref, gap.reason)
