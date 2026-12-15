@@ -1,0 +1,219 @@
+"""Verification rounds whose batches overlap: one obligation a batch, so the worked example's three make three batches.
+Scripted through test_ivl's agents and fake runner, with no Docker and no network."""
+
+import json
+import threading
+
+import pytest
+from test_ivl import (
+    BACKLOG,
+    BACKLOG_CHECK,
+    BOUND,
+    BUDGET,
+    DROPPED,
+    REJECTS,
+    SHORT,
+    TIE,
+    WORKED,
+    Z3,
+    Answering,
+    FakeRunner,
+    _rejecting_citations,
+    drive,
+    gaps_of,
+    make_repo,
+    material,
+    new_store,
+    proposal,
+    qualify_all,
+    rows,
+    run_engine,
+    script,
+    stored,
+)
+from test_ivl_rounds import gapped, notes_of, returns_of
+
+from hypertrial.audit import ivl
+from hypertrial.audit.agents import Settled
+from hypertrial.audit.records import AuditStatus, Check, Finding, Proposal, ResultKind
+
+CHECKS = {REJECTS: [SHORT], BACKLOG: [BACKLOG_CHECK], BOUND: [Z3, TIE]}
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    root, revision = make_repo(tmp_path)
+    return new_store(tmp_path, root, revision)
+
+
+def refs_of(prompt_material):
+    return [row["ref"] for row in prompt_material["artifact"]["obligations"]]
+
+
+def proposing(checks, uncheckable=None):
+    """A Generator that answers each batch with the checks given for its one obligation."""
+
+    def answer(asked):
+        [ref] = refs_of(asked)
+        return {**proposal(*checks[ref]), "uncheckable": (uncheckable or {}).get(ref, [])}
+
+    return answer
+
+
+class Overlapping(Answering):
+    """Answering that takes several calls at once. No call to a task settles before `together[task]` are in flight. A call
+    to the task and obligation in `fails` fails once."""
+
+    def __init__(self, answers, together=None, fails=None):
+        super().__init__(answers, overlap=8)
+        self.barriers = {task: threading.Barrier(n) for task, n in (together or {}).items()}
+        self.fails = fails
+        self.lock = threading.Lock()
+
+    def send(self, role, task, system, prompt, schema, timeout_seconds):
+        if task in self.barriers:
+            self.barriers[task].wait(10)
+        with self.lock:
+            if self.fails and self.fails[0] == task and self.fails[1] in refs_of(material(prompt)):
+                self.fails = None
+                return Settled("failed", 0.0, "fake", error="the connection dropped")
+            return super().send(role, task, system, prompt, schema, timeout_seconds)
+
+
+def test_one_round_proposes_and_qualifies_every_batch_together_each_on_its_own(store):
+    together = {"checks.propose": 3, "checks.qualify": 3}
+    backend = Overlapping(script(**{"checks.propose": proposing(CHECKS)}), together)
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    qualified = [material(call.prompt) for call in backend.tasks("checks.qualify")]
+    seen = {refs_of(sent)[0]: [c["id"] for c in sent["artifact"]["checks"]] for sent in qualified}
+    assert seen == {ref: [check["id"] for check in checks] for ref, checks in CHECKS.items()}
+    assert [item.round for item in stored(store, Proposal)] == [1, 1, 1]
+
+
+def test_batches_may_give_their_checks_the_same_id(store):
+    same = {
+        **CHECKS,
+        REJECTS: [{**SHORT, "id": "trace"}],
+        BACKLOG: [{**BACKLOG_CHECK, "id": "trace"}],
+    }
+    backend = Overlapping(script(**{"checks.propose": proposing(same)}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+    assert sorted(
+        check.obligations[0] for check in stored(store, Check) if check.id == "trace"
+    ) == [
+        BACKLOG,
+        REJECTS,
+        REJECTS,  # the smallest reproduction
+    ]
+
+
+def test_a_check_of_another_batch_beats_an_uncheckable_entry(store):
+    entry = {REJECTS: [{"obligation": REJECTS, "reason": "no trace reaches it"}]}
+    checks = {**CHECKS, REJECTS: [], BACKLOG: [BACKLOG_CHECK, SHORT]}
+    backend = Overlapping(script(**{"checks.propose": proposing(checks, entry)}))
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert gapped(store, REJECTS) == [] and rows(store)[REJECTS].result is ResultKind.BUG
+    assert "a check proposed this round names it" in notes_of(store)
+    assert "no check was proposed for" not in notes_of(store)
+
+
+def test_an_obligation_two_batches_tested_in_one_round_has_been_tried_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    root, revision = make_repo(tmp_path)
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 1})
+    checks = {**CHECKS, BACKLOG: [BACKLOG_CHECK, WORKED]}
+    backend = Overlapping(
+        script(**{"checks.propose": proposing(checks), "findings.propose": _rejecting_citations})
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    # Its gap waits for a second round, which the round budget does not allow.
+    assert audit.status is AuditStatus.HELD and gapped(store, REJECTS) == []
+    assert f"{REJECTS}: ran, not settled" in audit.hold_reason
+
+
+def test_an_obligation_only_another_batch_checks_does_not_count_as_unqualified(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(ivl, "MAX_BATCH", 1)
+    root, revision = make_repo(tmp_path)
+    store = new_store(tmp_path, root, revision, budget={**BUDGET, "ivl_rounds": 2})
+    checks = {**CHECKS, REJECTS: [], BACKLOG: [BACKLOG_CHECK, SHORT]}
+    again = {REJECTS: [], BACKLOG: [SHORT]}
+    first = proposing(checks)
+    backend = Overlapping(
+        script(
+            **{
+                "checks.propose": lambda asked: (
+                    first(asked)
+                    if len(stored(store, Proposal)) == 0
+                    else proposal(*again[refs_of(asked)[0]])
+                ),
+                "findings.propose": _rejecting_citations,
+            }
+        )
+    )
+
+    drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    # The first round ran a check of it, so only the second asked without one: too few for a gap that says none qualified.
+    assert sorted(item.round for item in stored(store, Proposal)) == [1, 1, 1, 2]
+    assert gapped(store, REJECTS) == []
+
+
+@pytest.mark.parametrize("task", ["checks.propose", "checks.qualify"])
+def test_a_failed_call_holds_the_round_and_a_resume_sends_only_that_call_again(store, task):
+    answers = script(**{"checks.propose": proposing(CHECKS)})
+    backend = Overlapping(answers, {task: 3}, fails=(task, BACKLOG))
+
+    held = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert held.status is AuditStatus.HELD and held.hold_reason == "the connection dropped"
+    assert stored(store, Check) == [] and stored(store, Proposal) == []
+
+    again = Overlapping(answers)
+    audit = run_engine(store, again, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW and gaps_of(store) == []
+    assert [refs_of(material(call.prompt)) for call in again.tasks(task)] == [[BACKLOG]]
+    assert len(stored(store, Finding)) == 3
+
+
+def test_a_specification_issue_is_taken_up_once_every_batch_has_been_judged(store, monkeypatch):
+    returned = returns_of(monkeypatch)
+
+    def judge(asked):
+        answer = qualify_all()(asked)
+        if refs_of(asked) == [REJECTS]:
+            claim = asked["artifact"]["obligations"][0]["claimIds"][0]
+            issue = {"kind": "cas_issue", "obligations": [], "claimIds": [claim], "reason": "wrong"}
+            return {**answer, "issues": [issue]}
+        return answer
+
+    amended = []
+    monkeypatch.setattr(
+        ivl.scl, "amend", lambda ctx, rows: amended.append(rows) or AuditStatus.DRAFTING_CAS
+    )
+    backend = Overlapping(
+        script(**{"checks.propose": proposing(CHECKS), "checks.qualify": judge}),
+        {"checks.qualify": 3},
+    )
+
+    drive(store, backend, FakeRunner())
+
+    assert returned[0] is AuditStatus.DRAFTING_CAS
+    assert [[row.reason for row in rows_] for rows_ in amended][0] == ["wrong"]
+    settled = [json.loads(e.note)["task"] for e in store.events() if e.kind == "agent.call"]
+    assert settled.count("checks.qualify") == 3
+    assert stored(store, Proposal) == []  # the amendment replaces the round

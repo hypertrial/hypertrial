@@ -851,6 +851,52 @@ def test_a_process_that_dies_among_overlapping_calls_sends_only_the_unanswered_o
     assert read_meter(store).spent == pytest.approx(0.1 + 0.3 + 0.5 + 0.2)
 
 
+def test_every_start_of_a_group_is_journaled_before_any_call_is_sent(store):
+    open_calls = []
+    count = lambda: open_calls.append(len(call_notes(store, "agent.start")))  # noqa: E731
+    fails = lambda: count() or Settled("failed", 0.0, "fake", error="it broke")  # noqa: E731
+    backend = Overlapping(outcomes=dict.fromkeys(COSTS, fails))
+
+    run_engine(store, Clock(), backend=backend, steps=ask_together([]))
+
+    assert open_calls == [3, 3, 3]
+
+
+def test_a_cancel_among_overlapping_calls_holds_the_audit_and_keeps_what_had_settled(store):
+    flag = {"cancelled": False}
+
+    def cut():
+        flag["cancelled"] = True
+        return Settled("failed", 0.0, "fake", error="operation cancelled")
+
+    backend = Overlapping(together=3, outcomes={"a": cut, "c": cut})
+
+    audit = run_engine(
+        store,
+        Clock(),
+        backend=backend,
+        steps=ask_together([]),
+        cancelled=lambda: flag["cancelled"],
+    )
+
+    assert audit.status is HELD and audit.hold_reason == engine.CANCELLED
+    assert sorted(note["status"] for note in call_notes(store)) == ["failed", "failed", "succeeded"]
+
+
+def test_two_identical_requests_are_both_sent_and_both_replayed(store):
+    def draft(ctx: Context):
+        same = Request("generator", "cas.draft", {"name": "a", "cost": 0.1}, {})
+        ctx.ask_all([same, same])
+        return Hold("wait")
+
+    first, again = Overlapping(together=2), Overlapping()
+    run_engine(store, Clock(), backend=first, steps={DRAFTING: draft})
+    run_engine(store, Clock(), backend=again, steps={DRAFTING: draft})
+
+    assert first.sent == ["a", "a"] and again.sent == []
+    assert kinds(store).count("agent.replay") == 2
+
+
 def test_near_the_budget_fewer_calls_are_sent_together(state, repo):
     store = make_store(state, *repo, budget={**BUDGET, "dollars": 1.0})
     answers = []

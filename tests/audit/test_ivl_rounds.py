@@ -48,7 +48,7 @@ from hypertrial.canonical import decode_json
 
 REASON = "The Generator stated it cannot be checked: "
 NO_CHECK = "no check was proposed for queue.rejects-when-full@1"
-IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: this answer also names it in a check"
+IGNORED_SAME_REF = "uncheckable entry for queue.rejects-when-full@1 is ignored: a check proposed this round names it"
 # The worked example's checks: a rejection trace, a backlog trace, the bound's proof and the trace that ties its model.
 WORKED_CHECKS = [WORKED, BACKLOG_CHECK, Z3, TIE]
 BACKLOG_V2 = "queue.backlog-preserved@2"
