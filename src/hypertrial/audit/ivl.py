@@ -1196,24 +1196,27 @@ def _narrowed(check: Check, sound: list[str]) -> Check:
 
 
 def _returned(
-    issues: Sequence[IssueOut], open_refs: Collection[str], counts: dict[str, int]
+    issues: Sequence[tuple[IssueOut, Collection[str]]],
+    open_refs: Collection[str],
+    counts: dict[str, int],
 ) -> tuple[dict[str, str], dict[str, str], dict[str, int], str]:
     """The obligations a round sends back to be refined, with the reason; those sent back MAX_REFINEMENTS times already,
     which are gapped instead; the counts after this round, by obligation ID as in the FAS loop, so a rewrite does not
-    restart them; and the note to the refinement, which names only what is returned. An issue that names no open obligation may mean any of them, so it returns them all and counts under "";
+    restart them; and the note to the refinement, which names only what is returned. Each issue comes with the obligations
+    its reviewer was shown. One that names no open obligation may mean any of those, so it returns them and counts under "";
     once that is spent it is ignored, because it cannot say which obligation to gap."""
     returned: dict[str, str] = {}
     spent: dict[str, str] = {}
     keys: set[str] = set()
     lines: list[str] = []
-    for issue in issues:
+    for issue, shown in issues:
         named = _open_named(issue.obligations, open_refs)
         sent = [ref for ref in named if counts.get(ref.rsplit("@", 1)[0], 0) < scl.MAX_REFINEMENTS]
         if sent or (not named and counts.get("", 0) < scl.MAX_REFINEMENTS):
             lines.append(
-                f"{', '.join(sent) or 'an obligation'} is not atomic or accurate: {issue.reason or 'see the sources'}"
+                f"{', '.join(sent) or 'one of ' + ', '.join(shown)} is not atomic or accurate: {issue.reason or 'see the sources'}"
             )
-        for ref in named or open_refs:
+        for ref in named or shown:
             key = ref.rsplit("@", 1)[0] if named else ""
             why = issue.reason or "see the sources"
             if counts.get(key, 0) < scl.MAX_REFINEMENTS:
@@ -2467,7 +2470,12 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
                 _gap(ctx, open_refs[ref], ref, GapLabel.UNSUPPORTED, reason_text)
                 gapped.add(ref)
     _uncheckable_gaps(ctx, open_refs, uncheckable)
-    fas_issues = [issue for out in judged for issue in out.issues if issue.kind == "fas_issue"]
+    fas_issues = [
+        (issue, sorted({ref for check in batch.checks for ref in check.obligations}))
+        for batch, out in zip(judging, judged, strict=True)
+        for issue in out.issues
+        if issue.kind == "fas_issue"
+    ]
     returned, spent, disputes, note = _returned(fas_issues, open_refs, fas.disputes)
     for ref, why in spent.items():
         if not Ledger(ctx).settled(open_refs[ref], ref):

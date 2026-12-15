@@ -801,9 +801,16 @@ def test_the_note_to_the_refinement_names_only_what_is_returned():
     ]
     spent_id = BACKLOG.split("@")[0]
 
-    returned, spent, _, note = ivl._returned(issues[:2], [REJECTS, BACKLOG], {spent_id: 2})
+    returned, spent, _, note = ivl._returned(
+        [(issue, []) for issue in issues[:2]], [REJECTS, BACKLOG], {spent_id: 2}
+    )
     assert (set(returned), set(spent)) == ({REJECTS}, {BACKLOG})
     assert note == f"{REJECTS} is not atomic or accurate: unclear"
 
-    assert "vague" in ivl._returned(issues[2:], [REJECTS], {})[3]
-    assert ivl._returned(issues[2:], [REJECTS], {"": 2}) == ({}, {}, {"": 2}, "")
+    assert "vague" in ivl._returned([(issue, [REJECTS]) for issue in issues[2:]], [REJECTS], {})[3]
+    assert ivl._returned([(issue, [REJECTS]) for issue in issues[2:]], [REJECTS], {"": 2}) == (
+        {},
+        {},
+        {"": 2},
+        "",
+    )

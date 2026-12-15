@@ -11,6 +11,8 @@ from test_ivl import (
     BOUND,
     BUDGET,
     DROPPED,
+    FAS,
+    QUALIFIED,
     REJECTS,
     SHORT,
     TIE,
@@ -217,3 +219,44 @@ def test_a_specification_issue_is_taken_up_once_every_batch_has_been_judged(stor
     settled = [json.loads(e.note)["task"] for e in store.events() if e.kind == "agent.call"]
     assert settled.count("checks.qualify") == 3
     assert stored(store, Proposal) == []  # the amendment replaces the round
+
+
+def test_an_issue_that_names_no_obligation_returns_only_what_its_reviewer_was_shown(
+    store, monkeypatch
+):
+    returned = returns_of(monkeypatch)
+    vague = {"kind": "fas_issue", "obligations": [], "claimIds": [], "reason": "two claims in one"}
+    notes = []
+    real = ivl._refer_fas
+    monkeypatch.setattr(
+        ivl, "_refer_fas", lambda ctx, fas, d, note: notes.append(note) or real(ctx, fas, d, note)
+    )
+
+    def judge(asked):
+        answer = qualify_all()(asked)
+        first = refs_of(asked) == [REJECTS] and not notes
+        return {**answer, "issues": [vague]} if first else answer
+
+    fake = FakeRunner(defects={"d": DROPPED})
+    backend = Overlapping(
+        script(
+            **{
+                "checks.propose": proposing(CHECKS),
+                "checks.qualify": judge,
+                "fas.refine": [FAS],
+                "fas.qualify": [QUALIFIED, QUALIFIED],
+            }
+        )
+    )
+
+    drive(store, backend, fake)
+
+    assert returned[0] is AuditStatus.DERIVING_FAS
+    assert notes == [
+        f"Verification found an obligation to refine. one of {REJECTS} is not atomic or accurate: two claims in one"
+    ]
+    first = [proposal for proposal in stored(store, Proposal) if proposal.round == 1]
+    assert sorted(len(proposal.checks) for proposal in first) == [0, 1, 2]
+    # The other two batches' findings came from the first round: no later round asks about them again.
+    asked = [refs_of(material(call.prompt)) for call in backend.tasks("checks.propose")]
+    assert asked.count([BACKLOG]) == asked.count([BOUND]) == 1 and asked.count([REJECTS]) == 2
