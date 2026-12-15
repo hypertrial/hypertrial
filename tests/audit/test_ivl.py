@@ -1860,6 +1860,7 @@ def drop_obligation(store, obligation_id):
                 cas=old.cas,
                 obligations=kept,
                 versions=old.versions,
+                qualification=old.qualification,
                 depends=[old.cas, *kept],
             )
         )
@@ -2655,9 +2656,10 @@ def test_a_returned_fas_version_keeps_the_merges_of_the_version_it_refers():
             self.head = digest
 
     context = Recorder()
-    ivl._refer_fas(context, previous, "the merge is still needed")
+    ivl._refer_fas(context, previous, {"queue.bound": 1}, "the merge is still needed")
     (referred,) = context.stored
     assert referred.version == 2 and referred.merges == merges
+    assert referred.disputes == {"queue.bound": 1}
 
 
 def test_a_gap_in_the_round_after_a_settled_proof_is_held_when_its_checker_is_missing(
