@@ -132,9 +132,9 @@ class CostCap:
             cost, reason = _outcome(self._agent.model, result, reserve, self._stopping)
         finally:
             self._settle(cost, reason, reserve)
-        if reason is not None:
-            return _refused(reason, self._agent.model)
-        return result
+        # The call's own cost: the shared total also moves with the calls that overlap it.
+        settled = result if reason is None else _refused(reason, self._agent.model)
+        return {**settled, "cost_dollars": float(cost / pricing.UNITS_PER_DOLLAR)}
 
     def _settle(self, cost: int | Fraction, reason: str | None, reserve: int) -> None:
         with self._idle:
@@ -168,4 +168,5 @@ def _refused(error: str, model: str) -> dict:
         "session_id": None,
         "model": model,
         "backend": "claude",
+        "cost_dollars": 0.0,
     }

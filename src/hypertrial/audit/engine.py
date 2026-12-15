@@ -10,12 +10,14 @@ marker and the pinned inventory. The resume point is on the Audit record itself.
 import fcntl
 import os
 import secrets
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any, Literal, Protocol
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -32,6 +34,7 @@ from .agents import (
     AgentStop,
     Backend,
     Role,
+    Settled,
     Source,
     build_prompt,
     parse_answer,
@@ -262,6 +265,32 @@ def in_scope(inventory: Inventory, scope: Sequence[str]) -> list[InventoryItem]:
     ]
 
 
+@dataclass(frozen=True)
+class Request:
+    """One model call to make, with what ask takes."""
+
+    role: Role
+    task: str
+    artifact: dict[str, Any]
+    schema: dict[str, Any]
+    sources: Sequence[Source] = ()
+    notes: str | None = None
+    parse: Callable[[dict[str, Any]], Any] = dict
+    obligations: Sequence[str] = ()
+
+
+@dataclass(frozen=True)
+class _Call:
+    """A request ready to send, at its place among the requests it was asked with."""
+
+    index: int
+    request: Request
+    system: str
+    prompt: str
+    key: CallKey
+    name: str  # its ID in the journal
+
+
 @dataclass
 class Context:
     """What a step works with: read access to the audit's records, and the narrow writes a step may make. A step counts
@@ -382,67 +411,126 @@ class Context:
         obligations are the digests of the obligations the call is made for; the journal keeps them, and the report
         attributes the call's cost to them.
         """
+        return self.ask_all(
+            [Request(role, task, artifact, schema, sources, notes, parse, obligations)]
+        )[0]
+
+    def ask_all(self, requests: Sequence[Request]) -> list[Any]:
+        """Several model calls whose prompts do not depend on each other, sent together. The answers come back in request
+        order. A replayed answer costs nothing, and the rest go out in groups: as many as the backend takes at once and
+        the dollars left can reserve. When a call fails, the others of its group still finish and are journaled, no further
+        group is sent, and the first failure in request order is raised, so a resume sends only what has no answer."""
+        answers: dict[int, Any] = {}
+        waiting: list[_Call] = []
+        for index, request in enumerate(requests):
+            call = self._prepare(index, request)
+            asked = self._asked[call.key]
+            self._asked[call.key] += 1
+            matches = self.calls.matches(call.key)
+            if asked < len(matches):
+                self._store.record_event("agent.replay", matches[asked], request.task)
+                answer = self._store.get(matches[asked], AgentAnswer)
+                answers[index] = parse_answer(request.task, answer.answer, request.parse)
+            else:
+                waiting.append(call)
+        while waiting:
+            group = self._admit(waiting)
+            waiting = waiting[len(group) :]
+            failures: dict[int, Exception] = {}
+            for call, outcome in self._deliver(group):
+                try:
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+                    answers[call.index] = self._record(call, outcome)
+                except Exception as exc:  # raised once the rest of the group is journaled
+                    failures[call.index] = exc
+            if failures:
+                raise failures[min(failures)]
+        return [answers[index] for index in range(len(requests))]
+
+    def _prepare(self, index: int, request: Request) -> _Call:
+        """Check a request and build its prompt."""
+        role, task = request.role, request.task
         known = TASKS.get(task)
         if known is None or known[0] != role:
             raise ValueError(f"{task} is not a {role} task")
         if role == "discriminator":
-            if notes is not None:
+            if request.notes is not None:
                 raise ValueError("A discriminator is given only the artifact and its sources")
-            if any(self._issued.get(id(source)) is not source for source in sources):
+            if any(self._issued.get(id(source)) is not source for source in request.sources):
                 raise ValueError("A discriminator is given only sources that the engine read")
-        system, prompt = build_prompt(task, artifact, sources, notes)
+        system, prompt = build_prompt(task, request.artifact, request.sources, request.notes)
         if len(system.encode()) + len(prompt.encode()) > MAX_PROMPT_BYTES:
             raise AgentStop(
                 f"The {task} prompt is {len(prompt) // 1000} KB, over the {MAX_PROMPT_BYTES // 1000} KB one call "
                 "may send: start a new audit with a narrower scope",
                 HoldAction.NEW_AUDIT,
             )
-        key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(schema)))
-        index = self._asked[key]
-        self._asked[key] += 1
-        matches = self.calls.matches(key)
-        if index < len(matches):
-            self._store.record_event("agent.replay", matches[index], task)
-            answer = self._store.get(matches[index], AgentAnswer)
-            return parse_answer(task, answer.answer, parse)
-        return self._send(role, task, system, prompt, key, schema, parse, obligations)
+        key: CallKey = (role, task, digest(prompt.encode()), digest(json_bytes(request.schema)))
+        return _Call(index, request, system, prompt, key, secrets.token_hex(8))
 
-    def _send(
-        self,
-        role: Role,
-        task: str,
-        system: str,
-        prompt: str,
-        key: CallKey,
-        schema: dict[str, Any],
-        parse: Callable[[dict[str, Any]], Any],
-        obligations: Sequence[str],
-    ) -> Any:
-        """Make one paid call. Its start and reservation are journaled before the backend is asked, so a process that dies
-        mid-call still has the reservation counted. An answer that fails parse is journaled as rejected, never replayed."""
+    def _admit(self, waiting: Sequence[_Call]) -> list[_Call]:
+        """The next calls to send together. Each start and reservation is journaled before any of them is sent, so a
+        process that dies mid-call still has the reservations counted."""
         stop = self.gate()
         if stop is not None:
             raise AgentStop(stop.reason, stop.action)
-        reserve = self.backend.reservation(system, prompt, schema)
         left = self.dollars_left()
-        if reserve > left:
-            raise AgentStop(
-                f"One {task} call may cost up to ${reserve:.2f}, more than the ${left:.2f} left of the budget: "
-                "raise the budget or narrow the scope",
-                HoldAction.RAISE_BUDGET,
-            )
-        call = secrets.token_hex(8)
-        start = {
-            "call": call,
-            "reserve": reserve,
-            "role": role,
-            "task": task,
-            "obligations": list(obligations),
-        }
-        self._store.record_event("agent.start", note=json_bytes(start).decode())
+        held = 0.0
+        group: list[tuple[_Call, float]] = []
+        for call in waiting[: self.backend.overlap]:
+            reserve = self.backend.reservation(call.system, call.prompt, call.request.schema)
+            if held + reserve > left:
+                if not group:
+                    raise AgentStop(
+                        f"One {call.request.task} call may cost up to ${reserve:.2f}, more than the ${left:.2f} left of the budget: "
+                        "raise the budget or narrow the scope",
+                        HoldAction.RAISE_BUDGET,
+                    )
+                break
+            held += reserve
+            group.append((call, reserve))
+        for call, reserve in group:
+            start = {
+                "call": call.name,
+                "reserve": reserve,
+                "role": call.request.role,
+                "task": call.request.task,
+                "obligations": list(call.request.obligations),
+            }
+            self._store.record_event("agent.start", note=json_bytes(start).decode())
         self.sync()
+        return [call for call, _ in group]
+
+    def _deliver(self, group: Sequence[_Call]) -> Iterator[tuple[_Call, Settled | BaseException]]:
+        """Send the calls, each on its own thread when there are several, and yield each as it settles. A thread only sends:
+        the store and the journal stay on this one."""
         timeout = max(1, int(min(TIMEOUT_SECONDS, self.seconds_left())))
-        settled = self.backend.send(role, task, system, prompt, schema, timeout)
+        settled: SimpleQueue[tuple[_Call, Settled | BaseException]] = SimpleQueue()
+
+        def send(call: _Call) -> None:
+            request = call.request
+            try:
+                outcome: Settled | BaseException = self.backend.send(
+                    request.role, request.task, call.system, call.prompt, request.schema, timeout
+                )
+            except BaseException as exc:  # handed over, so the main thread does not wait forever
+                outcome = exc
+            settled.put((call, outcome))
+
+        if len(group) == 1:
+            send(group[0])
+        else:
+            for call in group:
+                # A daemon, so a call that is slow to stop cannot keep the process from exiting.
+                threading.Thread(target=send, args=(call,), daemon=True).start()
+        for _ in group:
+            yield settled.get()
+
+    def _record(self, call: _Call, settled: Settled) -> Any:
+        """Journal a settled call and return its parsed answer. An answer that fails parse is journaled as rejected, never
+        replayed."""
+        request, key = call.request, call.key
         self.sync()
         status: str = settled.status
         error = settled.error
@@ -451,8 +539,8 @@ class Context:
         if settled.status == "succeeded":
             record = self.put(
                 AgentAnswer(
-                    role=role,
-                    task=task,
+                    role=request.role,
+                    task=request.task,
                     prompt=key[2],
                     model=settled.model,
                     cost=settled.cost,
@@ -460,21 +548,21 @@ class Context:
                 )
             )
             try:
-                value = parse_answer(task, settled.answer, parse)
+                value = parse_answer(request.task, settled.answer, request.parse)
             except AgentStop as exc:
                 status, error = "rejected", exc.reason
         note: dict[str, Any] = {
-            "call": call,
-            "role": role,
-            "task": task,
+            "call": call.name,
+            "role": request.role,
+            "task": request.task,
             "model": settled.model,
             "cost": settled.cost,
             "status": status,
-            "system": digest(system.encode()),
+            "system": digest(call.system.encode()),
             "prompt": key[2],
             "schema": key[3],
             "answer": digest(settled.answer.encode()) if settled.answer else "",
-            "obligations": list(obligations),
+            "obligations": list(request.obligations),
         }
         if error is not None:
             note["error"] = error
@@ -489,7 +577,7 @@ class Context:
         kept = record if status == "succeeded" else ""
         self._store.record_event("agent.call", kept, json_bytes(note).decode())
         if status != "succeeded":
-            reason = error or f"The {task} call failed"
+            reason = error or f"The {request.task} call failed"
             # A billed call is not replayed, so resuming pays for it again: the hold says so.
             if settled.cost > 0:
                 reason += "; resuming sends this call again"
