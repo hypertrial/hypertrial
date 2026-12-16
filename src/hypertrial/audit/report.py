@@ -70,6 +70,18 @@ UNSETTLED = "no run of the code established what its claims require"
 CONSTRUCTED = "only construction was observed: the object returned shows that it succeeded, nothing of its state"
 
 
+def _reasons(gaps: list[Gap], rows: list[ResultRow], unexplained: set[str]) -> dict[str, list[str]]:
+    """Why each obligation or claim is not settled, by its ref: its gap reasons, or else its result's limits, without the
+    sentences that do not say why."""
+    found: dict[str, list[str]] = {}
+    for gap in gaps:
+        if gap.reason not in unexplained:
+            found.setdefault(gap.ref, []).append(gap.reason)
+    for row in rows:
+        found.setdefault(row.obligation, [line for line in row.limits if line not in unexplained])
+    return found
+
+
 def _suspected(
     held: list[HeldIntent],
     results: list[tuple[Obligation, ResultRow]],
@@ -77,7 +89,7 @@ def _suspected(
     bug_claims: set[str],
 ) -> list[SuspectedDefect]:
     """The unresolved disagreements between code and a document whose claims have no bug and are not all established. The
-    reasons are the gap reasons by the obligation or claim each names."""
+    reasons are those of _reasons."""
     found = []
     for item in held:
         kinds = {classify(source.path) for source in item.sources}
@@ -98,7 +110,7 @@ def _suspected(
             for row in rows:
                 if row.result is not ResultKind.ESTABLISHED:
                     settled = False
-                    why += reasons.get(row.obligation) or row.limits
+                    why += reasons.get(row.obligation, [])
         if not item.affected_claim_ids:
             why = [UNCLAIMED]
         elif settled:
@@ -541,17 +553,13 @@ def build_draft(ctx: "Context") -> Report:
             bug_claims.update(obligation.claim_ids)
     # What the prior audit said, and a held question itself, do not say why this audit settled nothing.
     unexplained = prior_sentences | {item.question for item in approved.held}
-    reasons_by_ref: dict[str, list[str]] = {}
-    for gap in (ctx.get(name, Gap) for name in gaps):
-        if gap.reason not in unexplained:
-            reasons_by_ref.setdefault(gap.ref, []).append(gap.reason)
     suspected = _suspected(
         approved.held,
         [
             (ctx.get(digest, Obligation), row)
             for digest, row in zip(fas.obligations, rows, strict=True)
         ],
-        reasons_by_ref,
+        _reasons([ctx.get(name, Gap) for name in gaps], rows, unexplained),
         bug_claims,
     )
     for ref, (digest, names) in replaced.items():

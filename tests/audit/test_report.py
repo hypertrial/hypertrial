@@ -5,6 +5,7 @@ from builders import obligation
 
 from hypertrial.audit import report
 from hypertrial.audit.records import (
+    Gap,
     HeldIntent,
     NativeOutcome,
     NativeRun,
@@ -73,8 +74,7 @@ def disagreement(*sources, **changes):
             {"o1": ("c1", ESTABLISHED)},
             ["nothing tests c3"],
         ),
-        # With no gap record, the result's own limits say why.
-        (disagreement(CODE, DOC), {"model": ("c1", MODEL)}, ["model only"]),
+        (disagreement(CODE, DOC), {"o1": ("c1", MODEL)}, ["o1 has a gap"]),
         (disagreement(CODE, DOC), {"o1": ("c2", BUG)}, [report.UNSETTLED]),
         (disagreement(CODE, DOC, affected_claim_ids=[]), {"o1": ("c1", BUG)}, [report.UNCLAIMED]),
         (disagreement(CODE, DOC), {"o1": ("c1", ESTABLISHED)}, None),
@@ -92,7 +92,7 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     rows = [
         (
             obligation(id=name, claim_ids=[claim]),
-            ResultRow.model_construct(obligation=f"{name}@1", result=kind, limits=["model only"]),
+            ResultRow.model_construct(obligation=f"{name}@1", result=kind),
         )
         for name, (claim, kind) in results.items()
     ]
@@ -102,3 +102,19 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     found = report._suspected([item], rows, known, bugs)
 
     assert [entry.reasons for entry in found] == ([] if reasons is None else [reasons])
+
+
+def test_a_reason_is_the_gaps_or_else_the_limits_and_never_a_prior_result_or_a_held_question():
+    def gap(ref, reason):
+        return Gap.model_construct(ref=ref, reason=reason)
+
+    def row(ref, *limits):
+        return ResultRow.model_construct(obligation=ref, limits=list(limits))
+
+    found = report._reasons(
+        [gap("o1@1", "no check"), gap("o2@1", "the prior result"), gap("c1", "a held question")],
+        [row("o1@1", "a limit"), row("o2@1", "needs a validated proof", "the prior result")],
+        {"the prior result", "a held question"},
+    )
+
+    assert found == {"o1@1": ["no check"], "o2@1": ["needs a validated proof"]}
