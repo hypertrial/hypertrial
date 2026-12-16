@@ -27,7 +27,6 @@ from hypertrial.audit.records import (
     CasVersion,
     Check,
     Claim,
-    Construct,
     Coverage,
     Expected,
     FasVersion,
@@ -462,11 +461,6 @@ def test_a_call_step_may_name_len_or_a_public_method(method):
 def test_a_call_step_names_no_other_dunder_or_private_method(method):
     with pytest.raises(ValidationError):
         Call(id="n", receiver="mk", method=method, expect=_expect())
-
-
-def test_a_construct_step_that_names_an_obligation_is_rejected():
-    with pytest.raises(ValidationError):
-        Construct(id="mk", target="queue.Queue", expect=_expect())
 
 
 def _relation_run(outcome, *, differ, pairs=({"left": "lo", "right": "ro"},)):

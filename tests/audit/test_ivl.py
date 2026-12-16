@@ -18,7 +18,7 @@ from builders import run as make_run
 from helpers import CLAIM_EXAMPLES, NO_HITS, commit, git
 
 from hypertrial import canonical
-from hypertrial.audit import engine, export, human, ivl, trace_harness
+from hypertrial.audit import engine, execute, export, human, ivl, trace_harness
 from hypertrial.audit.agents import TASKS, AgentStop, FakeBackend
 from hypertrial.audit.engine import Engine
 from hypertrial.audit.ledger import (
@@ -2964,12 +2964,12 @@ def test_a_package_named_like_a_standard_library_module_cannot_be_traced():
     assert problem is not None and "collides with a standard library module" in problem
 
 
-def test_an_obligation_that_no_call_step_tests_is_refused_by_the_trace_problem():
+def test_an_obligation_that_no_step_tests_is_refused_by_the_trace_problem():
     body = ivl._trace_body(ivl.BodyOut.model_validate(WORKED["body"]))
 
     problem = ivl._trace_problem(body, [REJECTS, BACKLOG, BOUND], {"waiting_queue"})
 
-    assert problem == "no call step tests queue.bound@1"
+    assert problem == "no step tests queue.bound@1"
 
 
 def test_a_proof_run_records_that_its_statement_is_judged_by_a_discriminator(repo, tmp_path):
@@ -3091,7 +3091,10 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
     store = new_store(tmp_path, root, revision)
     unnamed = {
         **WORKED,
-        "body": {**WORKED["body"], "steps": [_construct("mk", [BACKLOG]), *WORKED_STEPS[1:]]},
+        "body": {
+            **WORKED["body"],
+            "steps": [{**_construct("mk"), "receiver": "x"}, *WORKED_STEPS[1:]],
+        },
     }
     backend = Answering(script(**{"checks.propose": [proposal(unnamed), worked_round()]}))
 
@@ -3099,7 +3102,7 @@ def test_a_refused_step_is_named_in_the_note_the_next_round_receives(repo, tmp_p
 
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert "step mk: " in backend.tasks("checks.propose")[1].prompt
-    assert "a construct step tests no obligation" in backend.tasks("checks.propose")[1].prompt
+    assert "names the fields of the other operation" in backend.tasks("checks.propose")[1].prompt
 
 
 def _verdicts(*rows):
@@ -4560,6 +4563,15 @@ def test_a_relation_that_meets_the_structural_rules_passes_them():
         ({"steps": _execution("", rejected=False)}, "names neither execution"),
         ({"equal": [{"left": "deq1.o", "right": "nope.o"}]}, "does not name a call observation"),
         ({"equal": [{"left": "mk.o", "right": "rdeq1.o"}]}, "does not name a call observation"),
+        (
+            {
+                "steps": [
+                    *_tagged([_construct("mk", [BACKLOG]), *_execution("", False)[1:]], "left"),
+                    *_tagged(_execution("r", rejected=True), "right"),
+                ]
+            },
+            "construct step mk of a relation tests no obligation",
+        ),
         ({"premise": "  "}, "premise is blank"),
         ({"premise_sources": []}, "at least 1 item"),
     ],
@@ -4567,6 +4579,131 @@ def test_a_relation_that_meets_the_structural_rules_passes_them():
 def test_a_relation_with_a_structural_fault_is_refused_before_any_run(changes, reason):
     with pytest.raises(ValueError, match=reason):
         ivl._body(ivl.CheckOut.model_validate(_relation(**changes)))
+
+
+BUILT = _construct("mk")["expect"]["outcome"]  # what a construct that succeeds returns
+
+
+def _shown(text):
+    """A returned object as the harness summarises it."""
+    return {"kind": "returns", "value": {"repr": text, "type": "Queue"}}
+
+
+BAD_CAPACITY = {"kind": "raises", "exception": "ValueError"}
+# An obligation about construction: the constructor must refuse a list. The two spare constructs are setup it does not need.
+REFUSES = _trace(
+    "queue-refuses",
+    [REJECTS],
+    [
+        _construct("spare1"),
+        _construct("spare2"),
+        {
+            **_step("bad", "construct", BAD_CAPACITY, [REJECTS]),
+            "target": "waiting_queue.WaitingQueue",
+            "args": ["[]"],
+        },
+    ],
+    "one refused capacity",
+    [{"bad": BUILT}],
+)
+
+
+@pytest.mark.parametrize(
+    "seen",
+    [
+        {"kind": "returns", "value": json.loads(BUILT["value"])},
+        {"kind": "raises", "exception": "TypeError"},
+    ],
+    ids=["accepts what it must refuse", "raises the wrong class"],
+)
+def test_a_constructor_that_does_not_refuse_as_required_is_a_bug(repo, tmp_path, seen):
+    backend = Answering(script(**{"checks.propose": [proposal(REFUSES, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"bad": seen}), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["bad"]
+
+
+def test_a_constructor_that_refuses_as_required_establishes_its_obligation(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(REFUSES, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+
+
+def test_a_known_bad_control_must_first_differ_at_the_construct_step_it_tests():
+    body = ivl._body(ivl.CheckOut.model_validate(REFUSES))
+    steps = REFUSES["body"]["steps"]
+
+    def judged(bad):
+        out = {"known_good": [_sequence(steps)], "known_bad": [_sequence(steps, bad)]}
+        controls = ivl._controls(ivl.ControlsOut.model_validate(out))
+        return execute.controls_ok(body, controls, [REJECTS])
+
+    assert judged({"bad": BUILT}) == (True, [])
+    ok, reasons = judged({"spare1": BAD_CAPACITY, "bad": BUILT})
+    assert not ok and "no known-bad sequence first differs" in reasons[0]
+
+
+@pytest.mark.parametrize(
+    "expected, observed, sha256, contradicts",
+    [
+        # Only the guessed description of the object differs: nothing about construction is contradicted.
+        (_shown("Queue()"), _shown("<Queue object>"), None, False),
+        (_shown("Queue()"), {"kind": "raises", "exception": "TypeError"}, None, True),
+        # A function's JSON value has a digest, so a wrong one is a real mismatch.
+        ({"kind": "returns", "value": 1}, {"kind": "returns", "value": 2}, "d" * 64, True),
+    ],
+)
+def test_a_tested_construct_contradicts_on_a_raise_or_a_json_value_never_on_a_summary(
+    expected, observed, sha256, contradicts
+):
+    check = make_check(
+        obligations=[REJECTS],
+        body={
+            "entry_point": "waiting_queue.WaitingQueue",
+            "steps": [
+                {
+                    "op": "construct",
+                    "id": "s1",
+                    "target": "waiting_queue.WaitingQueue",
+                    "args": [3],
+                    "expect": {
+                        "observation": "s1.o",
+                        "obligations": [REJECTS],
+                        "outcome": expected,
+                    },
+                }
+            ],
+        },
+    )
+    seen = {
+        "step": "s1",
+        "observation": "s1.o",
+        "expected": expected,
+        "observed": observed,
+        "sha256": sha256,
+        "matched": False,
+    }
+    run = make_run(observations=[seen], unattempted=[], outcome="failed")
+
+    assert bool(unmatched(run, check, REJECTS)) is contradicts
+    assert not passes(run, check, REJECTS)
+    assert starting_failure(run, check, REJECTS) == (None if contradicts else "s1")
+
+
+def test_a_trace_that_tests_the_obligation_only_by_constructing_ties_no_model(repo, tmp_path):
+    root, revision = repo
+    store = new_store(tmp_path, root, revision)
+    steps = [_construct("mk", [BOUND]), _call("e", "mk", "enqueue", NONE, [], ["A"])]
+    built = _trace("bound-trace", [BOUND], steps, "construct, enqueue", [{"mk": REJECTED}])
+    round_ = proposal(WORKED, BACKLOG_CHECK, Z3, built)
+
+    drive(store, Answering(script(**{"checks.propose": [round_]})), FakeRunner())
+
+    assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
 
 
 def test_a_trace_step_that_names_an_execution_is_refused():

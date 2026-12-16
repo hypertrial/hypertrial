@@ -862,11 +862,8 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"
-    tested = {
-        ref for step in body.steps if isinstance(step, Call) for ref in step.expect.obligations
-    }
-    if set(refs) - tested:
-        return f"no call step tests {', '.join(sorted(set(refs) - tested))}"
+    if set(refs) - expected:
+        return f"no step tests {', '.join(sorted(set(refs) - expected))}"
     if len(body.steps) > trace_harness.MAX_STEPS:
         return f"the trace has more than {trace_harness.MAX_STEPS} steps"
     if len(json_bytes(body.model_dump(mode="json"))) > execute.MAX_TRACE_ARGUMENT:
@@ -1632,7 +1629,7 @@ def _cited_problems(
             elif not item.matched:
                 problems.append(
                     f"it cites {item.step}/{item.observation}, which follows an earlier step that did not match or was not "
-                    "attempted, so it is no contradiction"
+                    "attempted, or differs only in how a constructed object is described, so it is no contradiction"
                 )
         # Beside a cited mismatch that stands, a later one costs only its own citation, unless it stands in another run.
         later -= {(item.step, item.observation) for _, item in standing_cites}

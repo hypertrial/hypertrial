@@ -635,6 +635,9 @@ def _tying(
         if digest not in stale  # a stale trace ties nothing: the proof is then a model result
         and check.kind is CheckKind.TRACE
         and isinstance(check.body, TraceBody)
+        and any(
+            isinstance(step, Call) and ref in step.expect.obligations for step in check.body.steps
+        )
         and passes(run, check, ref)
     ]
     ties: list[str] = []

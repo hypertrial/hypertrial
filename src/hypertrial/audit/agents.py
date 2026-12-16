@@ -278,8 +278,11 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every field '
         'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
         'and method "", and a trace has no source. Each step that assesses an obligation names the refs it tests in expect, '
-        "each listed in the check's obligations, and every listed obligation is assessed by a call step. Setup steps name no "
-        "refs, since setup can neither establish nor contradict an obligation: a construct step is setup, and so is a call "
+        "each listed in the check's obligations, and every listed obligation is assessed by some step. A construct step assesses "
+        "only an obligation about construction itself, such as WaitingQueue(capacity=[]) raises ValueError: it is judged on whether it raises and on the exception "
+        "class, and an object it returns shows only that construction succeeded, so read that object's state with a call step. "
+        "A construct step expected to raise builds nothing, so no call step names it as receiver. Setup steps name no "
+        "refs, since setup can neither establish nor contradict an obligation: any other construct step is setup, and so is a call "
         "that only prepares the starting conditions, such as enqueueing A or reading len(queue). controls is one JSON object written as text, "
         "holding known_good, sequences the trace must accept, and known_bad, "
         "sequences that differ from the expectations in some step and must be rejected; each sequence has one {step, "
@@ -292,7 +295,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "derives, where two executions of the entry point must still hold the same values: a relation fills premise (in "
         "words, why the two executions must agree), premise_sources (the sources of the obligation's claims that state that "
         "premise, copied as listed), steps (both executions' steps in one list, each tagged with execution 'left' or 'right', "
-        "written as a trace's steps are, with IDs distinct across both; a trace's steps are tagged '') and equal (pairs {left, right} of call observation IDs, one on each side, each tagged with the "
+        "written as a trace's steps are, with IDs distinct across both and no refs on a construct step; a trace's steps are tagged '') and equal (pairs {left, right} of call observation IDs, one on each side, each tagged with the "
         "obligation, whose returned values must be equal; pair only calls that return a value, since a call that raises or "
         "a pair of nulls compares nothing and makes the run an error). Every step outside the pairs sets the "
         "starting condition, so it must match its expected outcome or the run is an error; a paired call's expected outcome is not compared, so give a best guess. A relation "
@@ -326,8 +329,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
         "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
-        "step is setup and names no obligation, and so is a call step that only prepares the starting conditions: such a step "
-        "names no refs, and a call step that names none is not a reason to reject it. Reject a call step tagged to an obligation "
+        "step tests only an obligation about construction itself, on whether it raises and on the exception class: an object it returns shows only that construction succeeded. "
+        "Any other construct step is setup, and so is a call step that only prepares the starting conditions: such a step "
+        "names no refs, and a step that names none is not a reason to reject it. Reject a step tagged to an obligation "
         "it does not exercise. forbidden lists, for each claim, the results it rules out. When an obligation governs the case "
         "of a forbidden example that calls to the public API can reach, and no check given takes that action from that starting "
         "condition, or one that tells the two results apart in the same way, the checks do not test the obligation: leave its ref out of "
@@ -356,7 +360,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "plain statement. Each observation shows its step_id and observation_id, the outcome that step expected, and what "
         "it observed. Observations are listed in the order they ran: those with tests_obligation true test this "
         "obligation, and the others are context that shows the state the trace had reached. Cite only observations "
-        "with tests_obligation true. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
+        "with tests_obligation true. A construct step with tests_obligation true is judged on whether it raised and on the exception class: an object it returned shows only that construction succeeded. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
         "in the id fields.",
     ),
     "findings.assess": (
@@ -364,6 +368,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Assess this obligation on your own, from its runs and the sources. No one else's conclusion is given to you. Each "
         "observation shows its step_id and observation_id, the outcome its step expected, and what it observed. Observations "
         "with tests_obligation true test this obligation; the others are context that shows the state the trace had reached. "
+        "A construct step that tests it is judged on whether it raised and on the exception class: an object it returned shows only that construction succeeded. "
         "An errored run, or a run that did not reach a tested step, is not evidence either way. Answer supports when the runs "
         "that reached the obligation passed it (a proof validated), the matched steps that test it exercise its statement, and no run contradicts "
         "it. Then answer exercised yes or no, and name those matched steps by their bare step_id values (e.g. s2). Answer "
@@ -377,6 +382,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. "
         "Observations with tests_obligation false are context: read them to judge whether the state the obligation "
         "needs was reached before the mismatch. The mismatch itself must be an observation with tests_obligation true. "
+        "It may be a construct step's, when the obligation is about construction: raising against not raising, or the exception class. "
         "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
@@ -388,7 +394,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "that observed the claim, and a proof obligation needs a validated proof. The coverage must be stated. Judge whether "
         "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
         "(e.g. s2) of the matched steps that test it. Observations are listed in the order they ran: name only steps with "
-        "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
+        "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A construct step exercises only a statement about construction itself. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
         "and is exercised, else rejected with the reason.",
     ),
     "guidance.propose": (

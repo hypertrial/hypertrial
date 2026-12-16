@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, TypeVar
 from ..canonical import json_bytes
 from .records import (
     BEHAVIORAL_KINDS,
-    Call,
     Check,
     CheckKind,
+    Construct,
     Finding,
     FindingState,
     Gap,
@@ -26,6 +26,7 @@ from .records import (
     Proposal,
     Record,
     RelationBody,
+    Returns,
     RunOutcome,
     RunRecord,
     TraceBody,
@@ -47,14 +48,10 @@ def ref_of(obligation) -> str:
 
 
 def expecting_steps(check: Check, ref: str) -> list[str]:
-    """The IDs of a trace's or a relation's call steps that expect the obligation ref; empty for a proof. Setup never tests one."""
+    """The IDs of a trace's or a relation's steps that expect the obligation ref; empty for a proof. Setup names none."""
     if not isinstance(check.body, (TraceBody, RelationBody)):
         return []
-    return [
-        step.id
-        for step in check.body.steps
-        if isinstance(step, Call) and ref in step.expect.obligations
-    ]
+    return [step.id for step in check.body.steps if ref in step.expect.obligations]
 
 
 def cut_step(run: RunRecord, check: Check) -> str | None:
@@ -94,13 +91,28 @@ def agreeing(run: RunRecord, check: Check) -> set[str]:
 
 def standing(run: RunRecord, check: Check) -> set[str]:
     """The observation IDs that show a mismatch able to contradict: a trace's cut observation when it did not match, or a
-    relation's observations in pairs that differ. A proof, and an errored run, shows none."""
+    relation's observations in pairs that differ. A proof, and an errored run, shows none. Nor does a construct step that was
+    expected to return and did return an object JSON cannot carry: only its guessed summary differs."""
     if run.outcome is RunOutcome.ERROR:
         return set()
     if isinstance(check.body, RelationBody):
         return _paired(run)[1]
+    if not isinstance(check.body, TraceBody):
+        return set()
     cut = cut_step(run, check)
-    return {item.observation for item in run.observations if item.step == cut and not item.matched}
+    built = {step.id for step in check.body.steps if isinstance(step, Construct)}
+    return {
+        item.observation
+        for item in run.observations
+        if item.step == cut
+        and not item.matched
+        and not (
+            item.step in built
+            and isinstance(item.expected, Returns)
+            and isinstance(item.observed, Returns)
+            and item.sha256 is None
+        )
+    }
 
 
 def _from_cut(check: Check, cut: str | None) -> set[str]:
