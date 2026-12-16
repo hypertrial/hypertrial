@@ -28,3 +28,26 @@ def test_dev_passes_an_absolute_duke_root_with_spaces_as_one_argument():
 def test_stop_resolves_a_relative_duke_root_against_the_repository_root():
     args = _duke_args("stop", "my data/root one")
     assert args == ["-C", "duke", "install", "stop", f"DUKE_ROOT={ROOT}/my data/root one"]
+
+
+def test_bare_make_prints_the_help_target():
+    bare = subprocess.run(
+        ["make", "-s"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    help_text = subprocess.run(
+        ["make", "-s", "help"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    assert bare == help_text and bare.startswith("Hypertrial make targets.")
+
+
+def test_check_runs_each_routine_gate_once():
+    commands = subprocess.run(
+        ["make", "-n", "check"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout
+    for gate in (
+        "ruff format --check .",
+        "ruff check .",
+        "pyright",
+        "pytest -q -rs --ignore=tests/test_static_checks.py",
+    ):
+        assert commands.count(gate) == 1, gate
