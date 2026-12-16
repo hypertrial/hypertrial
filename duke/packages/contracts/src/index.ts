@@ -244,7 +244,7 @@ const traceStep = z.object({
 }).passthrough();
 const executionStep = z.discriminatedUnion('op', [
   traceStep.extend({ op: z.literal('construct'), target: z.string() }),
-  traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string() }),
+  traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string(), repeat: z.number().int().positive().optional() }),
 ]);
 const traceBody = z.object({
   entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()),

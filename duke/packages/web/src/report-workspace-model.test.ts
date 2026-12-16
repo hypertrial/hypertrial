@@ -10,6 +10,7 @@ import {
   nativeOutcomeLabel,
   obligationsOfClaim,
   observedOnly,
+  operationLabel,
   outcomeCounts,
   pairObligations,
   partitionObligations,
@@ -233,4 +234,12 @@ describe('replaySummary and differenceText', () => {
     expect(differenceText({ ...stepRow, replayed: null } as never)).toBe('Step s2 · e2 · recorded Returns "b" · replayed Not reached');
     expect(differenceText(outcomeRow as never)).toBe('Run outcome · recorded error · replayed passed');
   });
+});
+
+it('says how many times a repeated setup call runs', () => {
+  const expect_ = { observation: 'o', obligations: [], outcome: { kind: 'returns' as const, value: null } };
+  const call = { id: 's', op: 'call' as const, receiver: 'q', method: 'enqueue', args: ['A'], expect: expect_ };
+  expect(operationLabel({ ...call, repeat: 300 })).toBe('q.enqueue("A") × 300');
+  expect(operationLabel({ ...call, repeat: 1 })).toBe('q.enqueue("A")');
+  expect(operationLabel(call)).toBe('q.enqueue("A")');
 });

@@ -575,7 +575,14 @@ class Call(Record):
     receiver: Ident  # ID of the construct step that made the object
     method: MethodName
     args: list[JsonValue] = []
+    repeat: int = Field(1, ge=1)  # how many times the call runs with these arguments
     expect: Expected
+
+    @model_validator(mode="after")
+    def _setup_repeats(self) -> Self:
+        if self.repeat > 1 and self.expect.obligations:
+            raise ValueError("a step that tests an obligation may not repeat: only setup repeats")
+        return self
 
 
 Step = Annotated[Construct | Call, Field(discriminator="op")]

@@ -65,7 +65,7 @@ export function evidenceFields(evidence: ReportEvidence) {
 type TraceStep = Extract<ReportEvidence['check'], { kind: 'trace' }>['body']['steps'][number];
 export function operationLabel(step: TraceStep) {
   const operation = step.op === 'construct' ? step.target : step.receiver + '.' + step.method;
-  return operation + '(' + step.args.map((arg) => JSON.stringify(arg)).join(', ') + ')';
+  return operation + '(' + step.args.map((arg) => JSON.stringify(arg)).join(', ') + ')' + (step.op === 'call' && (step.repeat ?? 1) > 1 ? ' × ' + step.repeat : '');
 }
 
 // Canonicalize object keys, but never reorder trace steps or their arguments.
