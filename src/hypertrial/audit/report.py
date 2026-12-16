@@ -12,7 +12,17 @@ from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
 from .cas import reached
-from .ledger import CONFLICT, Ledger, cut_step, passes, ref_of, unmatched, validated
+from .ledger import (
+    CONFLICT,
+    Ledger,
+    built_object,
+    cut_step,
+    expecting_steps,
+    passes,
+    ref_of,
+    unmatched,
+    validated,
+)
 from .records import (
     BEHAVIORAL_KINDS,
     Call,
@@ -50,6 +60,7 @@ if TYPE_CHECKING:
 
 REPLACED = "the CAS amendment replaced this obligation, so its finding is stale"
 UNEXERCISED = "the modelled operation was not exercised in the target: no passing trace calls it on the class the model names"
+CONSTRUCTED = "only construction was observed: the object returned shows that it succeeded, nothing of its state"
 
 
 def _gap_digests(ctx: "Context") -> list[str]:
@@ -422,7 +433,14 @@ def build_draft(ctx: "Context") -> Report:
             if isinstance(check.body, ProofBody) and check.body.assumptions
         ]
         unexercised_limits: list[str] = [UNEXERCISED] if unexercised else []
-        limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits]))
+        shown = [
+            built_object(item, runs[run][1])
+            for run in replay
+            for item in runs[run][0].observations
+            if item.step in expecting_steps(runs[run][1], ref)
+        ]
+        constructed = [CONSTRUCTED] if supports and not bugs and not proven and all(shown) else []
+        limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits, *constructed]))
         conflicts = _conflicts(runs, ref, kind, replay, stale, native)
         if conflicts and kind is not ResultKind.BUG:  # a bug is already put to a person
             conflict_gap = Gap(
@@ -635,6 +653,9 @@ def _tying(
         if digest not in stale  # a stale trace ties nothing: the proof is then a model result
         and check.kind is CheckKind.TRACE
         and isinstance(check.body, TraceBody)
+        and any(
+            isinstance(step, Call) and ref in step.expect.obligations for step in check.body.steps
+        )
         and passes(run, check, ref)
     ]
     ties: list[str] = []

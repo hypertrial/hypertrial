@@ -568,14 +568,6 @@ class Construct(Record):
     args: list[JsonValue] = []
     expect: Expected
 
-    @model_validator(mode="after")
-    def _setup_only(self) -> Self:
-        if self.expect.obligations:
-            raise ValueError(
-                "a construct step tests no obligation: setup can neither establish nor contradict one"
-            )
-        return self
-
 
 class Call(Record):
     op: Literal["call"] = "call"
@@ -666,6 +658,11 @@ class RelationBody(Record):
             "observation ID across both executions",
         )
         _unique(((pair.left, pair.right) for pair in self.equal), "pair")
+        for step in self.steps:
+            if isinstance(step, Construct) and step.expect.obligations:
+                raise ValueError(
+                    f"construct step {step.id} of a relation tests no obligation: only its paired calls do"
+                )
         left = {step.expect.observation for step in self.left if isinstance(step, Call)}
         right = {step.expect.observation for step in self.right if isinstance(step, Call)}
         for pair in self.equal:

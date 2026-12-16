@@ -862,11 +862,8 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"
-    tested = {
-        ref for step in body.steps if isinstance(step, Call) for ref in step.expect.obligations
-    }
-    if set(refs) - tested:
-        return f"no call step tests {', '.join(sorted(set(refs) - tested))}"
+    if set(refs) - expected:
+        return f"no step tests {', '.join(sorted(set(refs) - expected))}"
     if len(body.steps) > trace_harness.MAX_STEPS:
         return f"the trace has more than {trace_harness.MAX_STEPS} steps"
     if len(json_bytes(body.model_dump(mode="json"))) > execute.MAX_TRACE_ARGUMENT:
@@ -1150,7 +1147,7 @@ def _check(
 
 
 def _narrowed(check: Check, sound: list[str]) -> Check:
-    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A call that tests
+    """The check kept to the obligations it tests soundly. Each step keeps the refs it tests among those. A step that tests
     only obligations dropped here is refused when a later step tests a kept one, since its mismatch would be a contradiction
     of a kept obligation it does not test; a setup step that tests none stays. The steps after the last step that tests a
     kept obligation are removed, which cannot change what earlier steps observe. Each control sequence is cut to the kept
@@ -1632,7 +1629,7 @@ def _cited_problems(
             elif not item.matched:
                 problems.append(
                     f"it cites {item.step}/{item.observation}, which follows an earlier step that did not match or was not "
-                    "attempted, so it is no contradiction"
+                    "attempted, or differs only in how a constructed object is described, so it is no contradiction"
                 )
         # Beside a cited mismatch that stands, a later one costs only its own citation, unless it stands in another run.
         later -= {(item.step, item.observation) for _, item in standing_cites}
@@ -2322,7 +2319,9 @@ def _settle(
         if failed:
             observed = any(item.step == failed for item in runs[0][1].observations)
             how = "did not match" if observed else "was not attempted"
-            why = f"starting condition not reached: step {failed} {how}"
+            tested = failed in expecting_steps(runs[0][2], ref)
+            what = "its own test settled nothing" if tested else "starting condition not reached"
+            why = f"{what}: step {failed} {how}"
         elif ref in returned:
             why = f"it was returned to be refined: {returned[ref]}"
         elif ledger.findings(digest, ref):
