@@ -106,6 +106,21 @@ def test_a_failed_document_is_failed_and_keeps_the_mismatch():
     assert [item.matched for item in fields["observations"]] == [True, False, True]
 
 
+def test_an_object_returned_where_a_raise_was_required_is_a_mismatch_not_an_error():
+    summary = {"returned": {"repr": "<Entry>", "type": "Entry"}, "sha256": None}
+    returned = {**OK_D, "observed": summary, "matched": False}
+
+    fields = execute.parse_output(document([OK_MK, returned, OK_E], outcome="failed"), trace_body())
+
+    assert fields["outcome"] is RunOutcome.FAILED
+    seen = fields["observations"][1]
+    assert (seen.step, seen.matched, seen.sha256) == ("d", False, None)
+    # Where a value was expected, an object cannot be compared, so the document is still refused.
+    uncomparable = {**OK_E, "observed": summary, "matched": False}
+    with pytest.raises(ValueError, match="not comparable"):
+        execute.parse_output(document([OK_MK, OK_D, uncomparable], outcome="failed"), trace_body())
+
+
 def test_a_stopped_document_names_each_unattempted_step_with_its_reason():
     doc = document(
         [OK_MK],

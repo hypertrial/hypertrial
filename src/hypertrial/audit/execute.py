@@ -174,6 +174,7 @@ def parse_output(text: str, body: TraceBody) -> dict:
             isinstance(observed, Returns)
             and comparable["sha256"] is None
             and not isinstance(step, Construct)
+            and isinstance(step.expect.outcome, Returns)
         ):
             raise ValueError(
                 f"step {step.id} returned a value with no digest, which is not comparable"
