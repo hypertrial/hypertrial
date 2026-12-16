@@ -10,9 +10,28 @@ Duke communicates with Core through the protocol 3 stdio bridge (`hypertrial bri
 
 ## Commands
 
-- `make install`: install Python dependencies with `uv sync --locked`.
-- `make check`: lint, format check, pyright and the test suite.
-- `scripts/verify-fast`: the development gate (Core checks, then Duke typecheck and tests).
-- `scripts/verify`: the completion gate (Core checks, then `duke/scripts/verify`).
-- `scripts/verify-docker`: the Docker-marked tests, against a running runner.
-- `uv run hypertrial --version --json`: print the package identity.
+We follow [Hypertrial Make v0.1.0](https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md).
+Run `make help` for this project's commands and prerequisites.
+
+| Command | Runs here |
+| --- | --- |
+| `make setup` | `make install`, then Duke's `pnpm install --frozen-lockfile` and Playwright Chromium (network) |
+| `make install` | `uv sync --locked`: creates or updates `.venv` |
+| `make dev` / `make stop` | Starts or stops Duke for a private data folder (`DUKE_ROOT`, default `duke/.dev`) |
+| `make build` | `uv build --no-sources` (sdist and wheel in `dist/`), then Duke's web bundle |
+| `make format` / `make format-check` | `ruff format .` (edits source) / `ruff format --check .` |
+| `make lint` | `ruff check .` |
+| `make typecheck` | `pyright` on `src/hypertrial`, then `tsc` in each Duke package |
+| `make test` | `pytest` without `tests/test_static_checks.py`, then Duke's Vitest suite |
+| `make check` | format-check, lint, typecheck and test |
+| `make verify` | Duke's Playwright suite on mocked API responses |
+| `make ci` | build, check, verify, then the Python syntax and `git diff --check` checks from hosted CI |
+| `make clean` | removes `dist/`, Python caches and Duke's test output; keeps `.venv`, source and Duke state |
+
+`make verify` checks the review workspace acceptance cases that the Duke suite covers. It does not check audit results, the Docker runner, or every width, contrast and theme case in [the workspace specification](docs/review-workspace.md). It needs no model credit.
+
+Not wrapped: `scripts/verify-docker`. It needs the running Docker runner and is required only for the changes listed in [CONTRIBUTING.md](CONTRIBUTING.md#docker-runner). Audit runs spend model credit, so no `make` target runs them.
+
+`scripts/verify-fast` (development gate) and `scripts/verify` (completion gate) still work directly and run the same native commands.
+
+Print the package identity with `uv run hypertrial --version --json`.
