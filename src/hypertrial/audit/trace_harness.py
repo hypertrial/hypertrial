@@ -134,7 +134,7 @@ def returned(value) -> dict:
     try:
         plain = _plain(value)
         text = canonical(plain)
-    except (_NotJson, RecursionError):
+    except (_NotJson, RecursionError, ValueError):  # ValueError: an int past Python's digit limit
         return {"returned": _summary(value), "sha256": None}
     shown = plain if len(text) <= MAX_VALUE else _summary(value)
     return {"returned": shown, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}

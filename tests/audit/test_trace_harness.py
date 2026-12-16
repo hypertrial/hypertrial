@@ -76,6 +76,9 @@ class Sleeper:
     def pair(self):
         return (1, "two")
 
+    def huge(self):
+        return 2**20000
+
     def me(self):
         return self
 
@@ -435,6 +438,24 @@ def test_a_large_or_non_json_value_is_summarised_not_dropped(packages):
     assert "odd" not in steps and "nan" not in steps
     assert steps["pair"]["observed"]["returned"] == [1, "two"] and steps["pair"]["matched"]
     assert "not comparable" in reasons["me"] and "me" not in steps
+
+
+@pytest.mark.parametrize("expected", [_returns(1), _raises("ValueError")])
+def test_an_integer_too_long_to_encode_is_never_the_targets_error(packages, expected):
+    # json.dumps raises ValueError past Python's digit limit; the target itself returned normally.
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Sleeper", _returns(None)),
+            _call("huge", "mk", "huge", expected),
+        ],
+    }
+    output = run_in_process(doc)
+    seen = observed_by_step(output).get("huge")
+    if expected["kind"] == "returns":
+        assert seen is None and "not comparable" in output["unattempted"][0]["reason"]
+    else:
+        assert seen["matched"] is False and "returned" in seen["observed"]
 
 
 def test_target_output_cannot_corrupt_the_document(packages):
