@@ -218,6 +218,10 @@ STEP = _object(
             "description": 'call only: a public method or attribute name; "" for construct',
         },
         "args": ARGS,
+        "repeat": {
+            "type": "integer",
+            "description": "a setup call only: how many times it runs with these arguments; 1 for any other step",
+        },
         "expect": EXPECT,
     }
 )
@@ -473,6 +477,7 @@ class StepOut(Wire):
     receiver: str = ""  # call
     method: str = ""  # call
     args: list[str] = []  # each a JSON text
+    repeat: int = 1  # call
     expect: ExpectOut
 
 
@@ -645,7 +650,13 @@ def _step_wire(step: Construct | Call) -> dict[str, Any]:
     """A step as the agents read it: its operation, what it names, and its arguments."""
     if isinstance(step, Construct):
         return {"op": "construct", "target": step.target, "args": step.args}
-    return {"op": "call", "receiver": step.receiver, "method": step.method, "args": step.args}
+    return {
+        "op": "call",
+        "receiver": step.receiver,
+        "method": step.method,
+        "args": step.args,
+        **({"repeat": step.repeat} if step.repeat > 1 else {}),
+    }
 
 
 def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, Any]:
@@ -866,6 +877,8 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
         return f"no step tests {', '.join(sorted(set(refs) - expected))}"
     if len(body.steps) > trace_harness.MAX_STEPS:
         return f"the trace has more than {trace_harness.MAX_STEPS} steps"
+    if sum(step.repeat for step in body.steps if isinstance(step, Call)) > trace_harness.MAX_CALLS:
+        return f"the trace runs more than {trace_harness.MAX_CALLS} calls"
     if len(json_bytes(body.model_dump(mode="json"))) > execute.MAX_TRACE_ARGUMENT:
         return "the trace is too large to run"
     return None
@@ -987,10 +1000,19 @@ def _built_step(out: StepOut) -> Construct | Call:
         obligations=out.expect.obligations,
         outcome=_outcome(out.expect.outcome),
     )
+    if out.op == "construct" and out.repeat != 1:
+        raise ValueError("a construct step may not repeat: only a setup call repeats")
     if out.op == "construct" and out.target and not out.receiver and not out.method:
         return Construct(id=out.id, target=out.target, args=args, expect=expect)
     if out.op == "call" and out.receiver and out.method and not out.target:
-        return Call(id=out.id, receiver=out.receiver, method=out.method, args=args, expect=expect)
+        return Call(
+            id=out.id,
+            receiver=out.receiver,
+            method=out.method,
+            args=args,
+            repeat=out.repeat,
+            expect=expect,
+        )
     raise ValueError(f"step {out.id} names the fields of the other operation")
 
 

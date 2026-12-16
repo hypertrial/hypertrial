@@ -11,13 +11,15 @@ The audited code runs in this process: a target that deliberately forges its res
 Input: one JSON document, on stdin or as the single argument when run with `-c`:
     {"allow": ["<top-level package>", ...], "steps": [<step>, ...]}
     step: {"op": "construct", "id", "target", "args", "expect"}
-          {"op": "call", "id", "receiver", "method", "args", "expect"}
+          {"op": "call", "id", "receiver", "method", "args", "expect"}, and optionally "repeat": <int of at least 1>
     expect: {"observation": <id>, "obligations": [<ref>, ...] (ignored here),
              "outcome": {"kind": "returns", "value": <json>}
                                              | {"kind": "raises", "exception": <class name>}}
 A returned value JSON cannot carry is not comparable: a construct step still matches on its summary, but a call step
 with an expected value is left unattempted rather than judged. So is a step the harness cannot carry out: a construct
 whose target is not a class or function, or a call that gives arguments to an attribute that is not callable.
+A setup call, one that names no obligation, may repeat: it runs that many times with the same arguments and gives one
+observation, the first run that does not match, after which it stops, or else the last run.
 A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error;
 an exception raised by the target's own code is an observation.
 Output: one JSON document on stdout, with no trailing newline:
@@ -33,6 +35,7 @@ trace was refused or the harness failed; no step then counts as attempted.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib
 import inspect
@@ -49,6 +52,7 @@ TARGET_PATHS = ("/work/src", "/work")
 sys.path.extend(path for path in TARGET_PATHS if path not in sys.path)
 
 MAX_STEPS = 500
+MAX_CALLS = 10_000  # calls one trace may run, each repeat of a step counted
 MAX_OUTPUT = 512 * 1024  # bytes of stdout; a larger document is replaced by an error document
 MAX_VALUE = 1024  # bytes of canonical JSON kept for one returned value; a larger one is summarised by its repr
 MAX_MESSAGE = 512
@@ -185,6 +189,7 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
     built: set[str] = set()
     ids: set[str] = set()
     observations: set[str] = set()
+    calls = 0
     for step in steps:
         if not isinstance(step, dict) or step.get("op") not in _OPS:
             raise RefusedTrace("every step is a construct or call object")
@@ -213,8 +218,16 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
                 raise RefusedTrace(f"{step['target']} is outside the allowed packages")
             built.add(step["id"])
         else:
-            if set(step) != {"op", "id", "receiver", "method", "args", "expect"}:
+            if set(step) - {"repeat"} != {"op", "id", "receiver", "method", "args", "expect"}:
                 raise RefusedTrace(f"step {step['id']} is malformed")
+            repeat = step.get("repeat", 1)
+            if type(repeat) is not int or repeat < 1:
+                raise RefusedTrace(f"step {step['id']} repeats a number of times below 1")
+            if repeat > 1 and expect.get("obligations"):
+                raise RefusedTrace(f"step {step['id']} tests an obligation, so it may not repeat")
+            calls += repeat
+            if calls > MAX_CALLS:
+                raise RefusedTrace(f"a trace runs at most {MAX_CALLS} calls")
             if step["method"] != "__len__" and not _NAME.match(str(step["method"])):
                 raise RefusedTrace(f"method {step['method']!r} is not a public name")
             if not isinstance(step["receiver"], str) or step["receiver"] not in built:
@@ -331,6 +344,7 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
     observations: list[dict] = []
     unattempted: list[dict] = []
     for step in steps:
+        expect = step["expect"]
         if step["op"] == "call" and step["receiver"] not in bound:
             unattempted.append(
                 {"step": step["id"], "reason": f"receiver {step['receiver']} was not constructed"}
@@ -344,15 +358,19 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                 if ok:
                     bound[step["id"]] = value
             else:
-                observed, _, _ = _attempt(
-                    lambda step=step: _call(
-                        bound[step["receiver"]], step["method"], step["args"], allowed
+                for _ in range(step.get("repeat", 1)):
+                    # Each run gets its own copy, as separate steps would: the target may change or keep an argument.
+                    args = copy.deepcopy(step["args"])
+                    observed, _, _ = _attempt(
+                        lambda step=step, args=args: _call(
+                            bound[step["receiver"]], step["method"], args, allowed
+                        )
                     )
-                )
+                    if not matches(expect["outcome"], observed):
+                        break
         except _CannotAttempt as exc:
             unattempted.append({"step": step["id"], "reason": str(exc)})
             continue
-        expect = step["expect"]
         if (
             step["op"] == "call"
             and expect["outcome"]["kind"] == "returns"

@@ -51,6 +51,10 @@ class WaitingQueue:
 QUEUE_DROPS = QUEUE.replace(
     'raise QueueFull(f"queue is full (capacity {self._capacity})")', "return None"
 )
+# A defect that shows only above 256, where equal integers stop being one object in CPython.
+QUEUE_LARGE = QUEUE.replace(
+    "len(self._items) >= self._capacity", "len(self._items) is self._capacity"
+)
 LIMITS = """
 import time
 
@@ -75,6 +79,10 @@ class Sleeper:
 
     def pair(self):
         return (1, "two")
+
+    def mark(self, item):
+        item["seen"] = item.get("seen", 0) + 1
+        return item["seen"]
 
     def huge(self):
         return 2**20000
@@ -168,6 +176,7 @@ def packages(tmp_path_factory):
     root = tmp_path_factory.mktemp("harness_packages")
     _write(root, "harness_queue_ok", QUEUE)
     _write(root, "harness_queue_drops", QUEUE_DROPS)
+    _write(root, "harness_queue_large", QUEUE_LARGE)
     _write(root, "harness_limits", LIMITS)
     escape = root / "harness_escape"
     escape.mkdir()
@@ -345,6 +354,84 @@ def test_len_is_the_one_dunder_a_call_step_may_name(packages):
     output = run_in_process(doc)
     assert output["outcome"] == "passed"
     assert observed_by_step(output)["n"]["matched"] is True
+
+
+def _filled(package, capacity, repeat):
+    """Fill a queue with one repeated setup step, then enqueue once more, expecting QueueFull."""
+    doc = worked_example(package)
+    doc["steps"] = [
+        {**doc["steps"][0], "args": [capacity]},
+        {**_call("fill", "mk", "enqueue", _returns(None), args=["A"]), "repeat": repeat},
+        _call("size", "mk", "__len__", _returns(repeat)),
+        _call("over", "mk", "enqueue", _raises(f"{package}.QueueFull"), args=["B"]),
+    ]
+    return doc
+
+
+def test_a_repeated_step_fills_a_queue_past_256_and_reaches_a_defect_that_shows_only_there(
+    packages,
+):
+    healthy = run_in_process(_filled("harness_queue_ok", 300, 300))
+    assert healthy["outcome"] == "passed"
+    assert [item["step"] for item in healthy["observations"]] == ["mk", "fill", "size", "over"]
+
+    assert run_in_process(_filled("harness_queue_large", 3, 3))["outcome"] == "passed"
+    defective = run_in_process(_filled("harness_queue_large", 300, 300))
+    assert defective["outcome"] == "failed"
+    assert [i["step"] for i in defective["observations"] if not i["matched"]] == ["over"]
+
+
+def test_a_repeated_step_records_its_first_mismatch_and_stops_there(packages):
+    output = run_in_process(_filled("harness_queue_ok", 3, 5))
+    steps = observed_by_step(output)
+    assert steps["fill"]["matched"] is False
+    assert steps["fill"]["observed"]["raised"] == "harness_queue_ok.QueueFull"
+
+    # The second dequeue is the first to mismatch; the third never runs, so C is still queued.
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [
+        *doc["steps"][:1],
+        *(_call(x, "mk", "enqueue", _returns(None), args=[x]) for x in "ABC"),
+        {**_call("drain", "mk", "dequeue", _returns("A")), "repeat": 3},
+        _call("left", "mk", "__len__", _returns(1)),
+    ]
+    steps = observed_by_step(run_in_process(doc))
+    assert steps["drain"]["observed"]["returned"] == "B" and steps["drain"]["matched"] is False
+    assert steps["left"]["matched"] is True
+
+
+def test_each_run_of_a_repeated_step_gets_its_own_copy_of_the_arguments(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Sleeper", _returns(None)),
+            {**_call("mark", "mk", "mark", _returns(1), args=[{}]), "repeat": 3},
+        ],
+    }
+    assert observed_by_step(run_in_process(doc))["mark"]["matched"] is True
+
+
+@pytest.mark.parametrize("repeat", [0, -1, True, 1.5, "3", None])
+def test_a_repeat_that_is_not_a_positive_integer_refuses_the_trace(packages, repeat):
+    assert run_in_process(_filled("harness_queue_ok", 3, repeat))["outcome"] == "error"
+
+
+def test_the_calls_of_a_trace_are_capped_with_every_repeat_counted(packages, monkeypatch):
+    monkeypatch.setattr(trace_harness, "MAX_CALLS", 7)  # five fills, then size and over
+    assert run_in_process(_filled("harness_queue_ok", 5, 5))["outcome"] == "passed"
+    over = run_in_process(_filled("harness_queue_ok", 6, 6))
+    assert over["outcome"] == "error" and over["reason"] == "a trace runs at most 7 calls"
+
+
+def test_a_step_that_tests_an_obligation_or_constructs_may_not_repeat(packages):
+    doc = _filled("harness_queue_ok", 3, 3)
+    doc["steps"][1]["expect"]["obligations"] = ["o1@1"]
+    tested = run_in_process(doc)
+    assert tested["outcome"] == "error" and "may not repeat" in tested["reason"]
+
+    doc = _filled("harness_queue_ok", 3, 3)
+    doc["steps"][0]["repeat"] = 2
+    assert run_in_process(doc)["outcome"] == "error"
 
 
 def test_a_call_on_an_object_no_step_built_is_refused(packages):

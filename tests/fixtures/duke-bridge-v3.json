@@ -1118,6 +1118,7 @@
               "id": "s2",
               "receiver": "s1",
               "method": "__len__",
+              "repeat": 1,
               "args": [],
               "expect": {
                 "observation": "size",

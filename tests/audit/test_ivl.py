@@ -4585,6 +4585,69 @@ def test_a_relation_with_a_structural_fault_is_refused_before_any_run(changes, r
         ivl._body(ivl.CheckOut.model_validate(_relation(**changes)))
 
 
+# The queue is filled by one repeated setup step, which the worked example's rejection needs; the spare is not needed.
+FILLED = _trace(
+    "queue-filled",
+    [REJECTS],
+    [
+        _construct("mk"),
+        _construct("spare"),
+        {**_call("fill", "mk", "enqueue", NONE, [], ["A"]), "repeat": 300},
+        _call("d", "mk", "enqueue", REJECTED, [REJECTS], ["D"]),
+    ],
+    "fill 300, reject one",
+    [{"d": DROPPED}],
+)
+
+
+class NeedsTheFill(FakeRunner):
+    """The drop shows only once the queue was filled, so the repeated step is part of the smallest reproduction."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        filled = any(getattr(step, "repeat", 1) == 300 for step in check.body.steps)
+        self.defects = {"d": DROPPED} if filled else {}
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_repeated_setup_step_is_stored_shown_to_reviewers_and_reduced_as_one_step(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(FILLED, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, NeedsTheFill(), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "fill", "d"]
+    assert reduced.body.steps[1].repeat == 300
+    (shown,) = material(backend.tasks("findings.corroborate")[0].prompt)["artifact"]["runs"][:1]
+    assert [row.get("repeat") for row in shown["observations"]] == [None, None, 300, None]
+
+
+@pytest.mark.parametrize(
+    "index, change, reason",
+    [
+        (0, {"repeat": 2}, "a construct step may not repeat"),
+        (2, {"repeat": 0}, "greater than or equal to 1"),
+        (3, {"repeat": 2}, "a step that tests an obligation may not repeat"),
+    ],
+)
+def test_only_a_setup_call_may_repeat(index, change, reason):
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[index] = {**steps[index], **change}
+    body = {**FILLED["body"], "steps": steps}
+    with pytest.raises(ValueError, match=reason):
+        ivl._trace_body(ivl.BodyOut.model_validate(body))
+
+
+def test_a_trace_that_runs_too_many_calls_is_refused_before_it_runs():
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[2] = {**steps[2], "repeat": trace_harness.MAX_CALLS}
+    body = ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
+
+    assert ivl._trace_problem(body, [REJECTS], {"waiting_queue"}) == (
+        "the trace runs more than 10000 calls"
+    )
+
+
 BUILT = _construct("mk")["expect"]["outcome"]  # what a construct that succeeds returns
 
 
@@ -4753,6 +4816,35 @@ def test_a_trace_that_tests_the_obligation_only_by_constructing_ties_no_model(re
     drive(store, Answering(script(**{"checks.propose": [round_]})), FakeRunner())
 
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def test_a_relation_between_the_same_calls_written_out_and_repeated_is_refused():
+    def execution(prefix, fills):
+        mk = f"{prefix}mk"
+        spare = _construct(f"{prefix}spare")
+        last = _call(f"{prefix}deq1", mk, "dequeue", _returns("A"), [BACKLOG])
+        return [_construct(mk), *fills(prefix, mk), spare, last]
+
+    def repeated(times):
+        return lambda prefix, mk: [
+            {**_call(f"{prefix}fill", mk, "enqueue", NONE, [], ["A"]), "repeat": times}
+        ]
+
+    def written(prefix, mk):
+        return [_call(f"{prefix}{n}", mk, "enqueue", NONE, [], ["A"]) for n in "xy"]
+
+    def relation(times):
+        left = _tagged(execution("", written), "left")
+        right = _tagged(execution("r", repeated(times)), "right")
+        return ivl.CheckOut.model_validate(_relation(steps=[*left, *right]))
+
+    with pytest.raises(ValueError, match="these are identical"):
+        ivl._body(relation(2))
+    assert ivl._body(relation(3)).right[1].repeat == 3
+    # Counted, never written out: the cap on calls refuses this one later.
+    huge = ivl._body(relation(10**12))
+    problem = ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    assert problem == "the trace runs more than 10000 calls"
 
 
 def test_a_trace_step_that_names_an_execution_is_refused():

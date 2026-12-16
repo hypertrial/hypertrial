@@ -575,7 +575,14 @@ class Call(Record):
     receiver: Ident  # ID of the construct step that made the object
     method: MethodName
     args: list[JsonValue] = []
+    repeat: int = Field(1, ge=1)  # how many times the call runs with these arguments
     expect: Expected
+
+    @model_validator(mode="after")
+    def _setup_repeats(self) -> Self:
+        if self.repeat > 1 and self.expect.obligations:
+            raise ValueError("a step that tests an obligation may not repeat: only setup repeats")
+        return self
 
 
 Step = Annotated[Construct | Call, Field(discriminator="op")]
@@ -612,16 +619,21 @@ class Pair(Record):
     right: Ident  # the ID of a call observation on the right side
 
 
-def _behaviour(steps: list[Step]) -> list[dict[str, object]]:
-    """An execution's steps as they run: IDs and expectations left out, and a call's receiver as its construct's position."""
-    position = {step.id: index for index, step in enumerate(steps)}
-    return [
-        {
-            **step.model_dump(exclude={"id", "expect"}),
-            **({"receiver": position[step.receiver]} if isinstance(step, Call) else {}),
-        }
-        for step in steps
-    ]
+def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
+    """An execution's steps as they run, each with how often it runs in a row: IDs and expectations left out, and a call's
+    receiver as its construct's position among the constructs. The same calls compare equal whether repeated or written out."""
+    built = [step.id for step in steps if isinstance(step, Construct)]
+    runs: list[tuple[dict[str, object], int]] = []
+    for step in steps:
+        entry: dict[str, object] = step.model_dump(exclude={"id", "expect", "repeat"})
+        times = 1
+        if isinstance(step, Call):
+            entry["receiver"] = built.index(step.receiver)
+            times = step.repeat
+        if runs and runs[-1][0] == entry:
+            times += runs.pop()[1]
+        runs.append((entry, times))
+    return runs
 
 
 class RelationBody(Record):
