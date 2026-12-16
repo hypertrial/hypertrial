@@ -164,6 +164,18 @@ test('rejected findings sit in a collapsed section, and opening it shows each re
   await expect(section.getByText('assessed open: the runs do not settle it')).toBeVisible();
 });
 
+test('a suspected defect is listed as a question with its sources and the reason, and only when there is one', async ({ page }) => {
+  await reviewFixture(page, true);
+  await page.goto(path);
+  const section = page.locator('details.rw-suspected');
+  await expect(section.locator('summary')).toHaveText('Suspected Defect, Not Reproduced · 1');
+  await expect(section.getByText('The README says a full queue raises an error, while enqueue returns None.')).toBeVisible();
+  await expect(section.getByText('README.md:12-14')).toBeVisible();
+  await expect(section.getByText('src/queue.py', { exact: true })).toBeVisible();
+  await expect(section.getByText('No check could show it.')).toBeVisible();
+  await expect(section).toContainText('not bugs');
+});
+
 test('a result shows its conflicting evidence, and each conflict opens without a Replay button', async ({ page }) => {
   await reviewFixture(page, true);
   await page.goto(path);

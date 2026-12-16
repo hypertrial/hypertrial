@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
 from .cas import reached
+from .inventory import classify
 from .ledger import (
     CONFLICT,
     Ledger,
@@ -39,6 +40,9 @@ from .records import (
     Gap,
     GapLabel,
     Handoff,
+    HeldIntent,
+    HeldKind,
+    InventoryKind,
     ModelLink,
     NativeOutcome,
     NativeRun,
@@ -50,6 +54,7 @@ from .records import (
     ResultKind,
     ResultRow,
     RunRecord,
+    SuspectedDefect,
     TraceBody,
     Verdict,
 )
@@ -60,7 +65,40 @@ if TYPE_CHECKING:
 
 REPLACED = "the CAS amendment replaced this obligation, so its finding is stale"
 UNEXERCISED = "the modelled operation was not exercised in the target: no passing trace calls it on the class the model names"
+UNSETTLED = "no run of the code established what its claims require"
 CONSTRUCTED = "only construction was observed: the object returned shows that it succeeded, nothing of its state"
+
+
+def _suspected(
+    held: list[HeldIntent],
+    results: list[tuple[Obligation, ResultRow]],
+    gaps: list[Gap],
+) -> list[SuspectedDefect]:
+    """The unresolved disagreements between code and a document whose claims have no bug and are not all established."""
+    found = []
+    for item in held:
+        kinds = {classify(source.path) for source in item.sources}
+        if (
+            item.kind is not HeldKind.DISAGREEMENT
+            or item.resolution is not None
+            or not {InventoryKind.CODE, InventoryKind.DOC} <= kinds
+        ):
+            continue
+        affected = set(item.affected_claim_ids)
+        rows = [row for obligation, row in results if affected & set(obligation.claim_ids)]
+        open_refs = {row.obligation for row in rows if row.result is not ResultKind.ESTABLISHED}
+        if any(row.result is ResultKind.BUG for row in rows) or (rows and not open_refs):
+            continue
+        reasons = list(dict.fromkeys(gap.reason for gap in gaps if gap.ref in open_refs))
+        found.append(
+            SuspectedDefect(
+                question=item.question,
+                claims=item.affected_claim_ids,
+                sources=item.sources,
+                reasons=reasons or [UNSETTLED],
+            )
+        )
+    return found
 
 
 def _gap_digests(ctx: "Context") -> list[str]:
@@ -320,7 +358,8 @@ def build_draft(ctx: "Context") -> Report:
     findings: list[str] = []
     rejected: list[str] = []
     current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
-    claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
+    approved = ctx.get(head.approved_cas, CasVersion)
+    claims = {ctx.get(digest, Claim).id for digest in approved.claims}
     gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
     priors = _prior_rows(ctx)
     prior_sentences = {item.sentence for item in priors.values()}
@@ -475,6 +514,14 @@ def build_draft(ctx: "Context") -> Report:
                 ),
             )
         )
+    suspected = _suspected(
+        approved.held,
+        [
+            (ctx.get(digest, Obligation), row)
+            for digest, row in zip(fas.obligations, rows, strict=True)
+        ],
+        [ctx.get(name, Gap) for name in gaps],
+    )
     for ref, (digest, names) in replaced.items():
         # The report shows a replaced obligation's findings as stale rather than dropping them.
         obligation = ctx.get(digest, Obligation)
@@ -556,6 +603,7 @@ def build_draft(ctx: "Context") -> Report:
         findings=findings,
         rejected=rejected,
         gaps=gaps,
+        suspected=suspected,
         native=native[0] if native else None,
         unattributed=unattributed,
         state=ReportState.DRAFT,

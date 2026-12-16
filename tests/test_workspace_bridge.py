@@ -495,6 +495,7 @@ def test_offline_export_summarizes_outcomes_and_escapes_evidence():
         findings=[],
         rejected=[],
         gaps=["gap"],
+        suspected=[],
         unattributed=Cost(),
         results=[row("o1@1", "bug", True, ["a" * 64]), row("o2@1", "gap", False)],
     )
