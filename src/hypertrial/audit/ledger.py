@@ -16,7 +16,6 @@ from .records import (
     BEHAVIORAL_KINDS,
     Check,
     CheckKind,
-    Construct,
     Finding,
     FindingState,
     Gap,
@@ -91,13 +90,12 @@ def agreeing(run: RunRecord, check: Check) -> set[str]:
 
 
 def built_object(item: Observed, check: Check) -> bool:
-    """Whether a trace's construct step returned an object JSON cannot carry. Only its summary is known, so all it shows is
-    that construction succeeded."""
+    """Whether a trace's step returned an object JSON cannot carry. Only its summary is known, so all it shows is that the
+    step returned. A call has such an observation only where it had to raise."""
     return (
         isinstance(check.body, TraceBody)
         and isinstance(item.observed, Returns)
         and item.sha256 is None
-        and any(step.id == item.step and isinstance(step, Construct) for step in check.body.steps)
     )
 
 

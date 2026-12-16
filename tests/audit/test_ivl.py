@@ -4701,10 +4701,14 @@ def test_a_constructor_that_refuses_as_required_establishes_its_obligation(repo,
 
 
 class ChangingRepr(FakeRunner):
-    """A constructor that accepts what it must refuse, whose object describes itself differently in every run."""
+    """A step that accepts what it must refuse and returns an object that describes itself differently in every run."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
 
     def run_trace(self, repo, revision, image, check, *, timeout):
-        self.defects = {"bad": _shown(f"Queue {len(self.trace_runs)}")}
+        self.defects = {self.step: _shown(f"Queue {len(self.trace_runs)}")}
         return super().run_trace(repo, revision, image, check, timeout=timeout)
 
 
@@ -4712,7 +4716,14 @@ def test_a_constructor_bug_is_reproduced_although_the_object_describes_itself_di
     repo, tmp_path
 ):
     backend = Answering(script(**{"checks.propose": [proposal(REFUSES, BACKLOG_CHECK, Z3, TIE)]}))
-    store, _ = _short_drive(repo, tmp_path, ChangingRepr(), backend)
+    store, _ = _short_drive(repo, tmp_path, ChangingRepr("bad"), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_call_that_returns_an_object_where_it_must_raise_is_a_bug(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(SHORT, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, ChangingRepr("d"), backend)
 
     assert rows(store)[REJECTS].result is ResultKind.BUG
 
