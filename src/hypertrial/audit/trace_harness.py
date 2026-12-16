@@ -16,7 +16,8 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
              "outcome": {"kind": "returns", "value": <json>}
                                              | {"kind": "raises", "exception": <class name>}}
 A returned value JSON cannot carry is not comparable: a construct step still matches on its summary, but a call step
-with an expected value is left unattempted rather than judged.
+with an expected value is left unattempted rather than judged. So is a step the harness cannot carry out: a construct
+whose target is not a class or function, or a call that gives arguments to an attribute that is not callable.
 A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error;
 an exception raised by the target's own code is an observation.
 Output: one JSON document on stdout, with no trailing newline:
@@ -61,6 +62,10 @@ _OPS = ("construct", "call")
 class RefusedTrace(Exception):
     """A refusal by the harness itself, never a target's exception: the trace is refused before any step runs, or a step
     reaches outside the allowed packages. The whole run is an error, so a refusal can never be read as an observation."""
+
+
+class _CannotAttempt(Exception):
+    """A step the harness cannot carry out. The target did nothing, so the step is unattempted, never an observation."""
 
 
 class _StepTimeout(BaseException):
@@ -265,7 +270,7 @@ def _resolve(target: str, allowed: set[str]):
         if inspect.ismodule(obj) and not _inside(obj.__name__, allowed):
             raise RefusedTrace(f"{target} is outside the allowed packages")
     if not (inspect.isclass(obj) or inspect.isfunction(obj)):
-        raise TypeError(f"{target} is not a class or function")
+        raise _CannotAttempt(f"{target} is not a class or function")
     if not _inside(obj.__module__, allowed):
         raise RefusedTrace(f"{target} is outside the allowed packages")
     return obj
@@ -283,7 +288,7 @@ def _call(obj, method: str, args: list, allowed: set[str]):
             raise RefusedTrace(f"{method} is defined outside the allowed packages")
         return attribute(*args)
     if args:
-        raise TypeError(f"{method} is an attribute, not a method, and takes no arguments")
+        raise _CannotAttempt(f"{method} is an attribute, not a method, and takes no arguments")
     return attribute
 
 
@@ -306,7 +311,7 @@ def _attempt(action) -> tuple[dict, object, bool]:
     try:
         value = action()
         return returned(value), value, True
-    except RefusedTrace:
+    except (RefusedTrace, _CannotAttempt):
         raise
     except _StepTimeout:
         return (
@@ -326,23 +331,27 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
     observations: list[dict] = []
     unattempted: list[dict] = []
     for step in steps:
-        if step["op"] == "construct":
-            observed, value, ok = _attempt(
-                lambda step=step: _resolve(step["target"], allowed)(*step["args"])
-            )
-            if ok:
-                bound[step["id"]] = value
-        elif step["receiver"] not in bound:
+        if step["op"] == "call" and step["receiver"] not in bound:
             unattempted.append(
                 {"step": step["id"], "reason": f"receiver {step['receiver']} was not constructed"}
             )
             continue
-        else:
-            observed, _, _ = _attempt(
-                lambda step=step: _call(
-                    bound[step["receiver"]], step["method"], step["args"], allowed
+        try:
+            if step["op"] == "construct":
+                observed, value, ok = _attempt(
+                    lambda step=step: _resolve(step["target"], allowed)(*step["args"])
                 )
-            )
+                if ok:
+                    bound[step["id"]] = value
+            else:
+                observed, _, _ = _attempt(
+                    lambda step=step: _call(
+                        bound[step["receiver"]], step["method"], step["args"], allowed
+                    )
+                )
+        except _CannotAttempt as exc:
+            unattempted.append({"step": step["id"], "reason": str(exc)})
+            continue
         expect = step["expect"]
         if (
             step["op"] == "call"

@@ -30,6 +30,10 @@ class WaitingQueue:
         self._capacity = capacity
         self._items = []
 
+    @property
+    def capacity(self):
+        return self._capacity
+
     def enqueue(self, item):
         if len(self._items) >= self._capacity:
             raise QueueFull(f"queue is full (capacity {self._capacity})")
@@ -449,17 +453,48 @@ def test_target_output_cannot_corrupt_the_document(packages):
     assert output["outcome"] == "passed"
 
 
-def test_a_construct_of_a_non_callable_is_an_observed_failure(packages):
+@pytest.mark.parametrize("expected", ["TypeError", "ValueError"])
+def test_a_construct_of_a_non_callable_is_unattempted(packages, expected):
+    # The harness's own error is not the target's, so it neither matches nor mismatches.
     doc = {
         "allow": ["harness_limits"],
-        "steps": [_construct("mk", "harness_limits.CONSTANT", _raises("TypeError"))],
+        "steps": [_construct("mk", "harness_limits.CONSTANT", _raises(expected))],
     }
     output = run_in_process(doc)
-    assert output["outcome"] == "passed"
-    assert observed_by_step(output)["mk"]["observed"] == {
-        "raised": "TypeError",
-        "message": "harness_limits.CONSTANT is not a class or function",
-    }
+    assert output["outcome"] == "stopped" and output["observations"] == []
+    assert output["unattempted"] == [
+        {"step": "mk", "reason": "harness_limits.CONSTANT is not a class or function"}
+    ]
+
+
+@pytest.mark.parametrize("expected", ["AttributeError", "TypeError"])
+def test_a_call_that_gives_arguments_to_an_attribute_is_unattempted(packages, expected):
+    # A check that writes `queue.capacity = 5` as a call is the check's mistake, never the target's behaviour.
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [
+        doc["steps"][0],
+        _call("before", "mk", "capacity", _returns(3)),
+        _call("assign", "mk", "capacity", _raises(expected), args=[5]),
+        _call("after", "mk", "capacity", _returns(3)),
+    ]
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped"
+    assert output["unattempted"] == [
+        {
+            "step": "assign",
+            "reason": "capacity is an attribute, not a method, and takes no arguments",
+        }
+    ]
+    steps = observed_by_step(output)
+    assert set(steps) == {"mk", "before", "after"}
+    assert all(item["matched"] for item in steps.values())
+
+
+def test_a_type_error_from_the_target_is_still_an_observation(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [doc["steps"][0], _call("a", "mk", "enqueue", _raises("TypeError"))]
+    output = run_in_process(doc)
+    assert output["outcome"] == "passed" and output["unattempted"] == []
 
 
 def test_matching_is_strict_about_json_types():
