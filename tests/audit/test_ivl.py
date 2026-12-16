@@ -4841,6 +4841,10 @@ def test_a_relation_between_the_same_calls_written_out_and_repeated_is_refused()
     with pytest.raises(ValueError, match="these are identical"):
         ivl._body(relation(2))
     assert ivl._body(relation(3)).right[1].repeat == 3
+    # Counted, never written out: the cap on calls refuses this one later.
+    huge = ivl._body(relation(10**12))
+    problem = ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    assert problem == "the trace runs more than 10000 calls"
 
 
 def test_a_trace_step_that_names_an_execution_is_refused():

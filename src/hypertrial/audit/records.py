@@ -619,18 +619,21 @@ class Pair(Record):
     right: Ident  # the ID of a call observation on the right side
 
 
-def _behaviour(steps: list[Step]) -> list[dict[str, object]]:
-    """An execution's steps as they run: IDs and expectations left out, a call's receiver as its construct's position among
-    the constructs, and a repeated call written out, so the same calls compare equal however they are written."""
+def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
+    """An execution's steps as they run, each with how often it runs in a row: IDs and expectations left out, and a call's
+    receiver as its construct's position among the constructs. The same calls compare equal whether repeated or written out."""
     built = [step.id for step in steps if isinstance(step, Construct)]
-    return [
-        {
-            **step.model_dump(exclude={"id", "expect", "repeat"}),
-            **({"receiver": built.index(step.receiver)} if isinstance(step, Call) else {}),
-        }
-        for step in steps
-        for _ in range(step.repeat if isinstance(step, Call) else 1)
-    ]
+    runs: list[tuple[dict[str, object], int]] = []
+    for step in steps:
+        entry: dict[str, object] = step.model_dump(exclude={"id", "expect", "repeat"})
+        times = 1
+        if isinstance(step, Call):
+            entry["receiver"] = built.index(step.receiver)
+            times = step.repeat
+        if runs and runs[-1][0] == entry:
+            times += runs.pop()[1]
+        runs.append((entry, times))
+    return runs
 
 
 class RelationBody(Record):
