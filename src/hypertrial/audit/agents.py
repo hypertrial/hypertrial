@@ -279,8 +279,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
         'and method "", and a trace has no source. Each step that assesses an obligation names the refs it tests in expect, '
         "each listed in the check's obligations, and every listed obligation is assessed by some step. A construct step assesses "
-        "only an obligation about construction itself, such as WaitingQueue(capacity=[]) raises ValueError: it is judged on whether it raises and on the exception "
-        "class, and an object it returns shows only that construction succeeded, so read that object's state with a call step. "
+        "only an obligation about construction itself, such as WaitingQueue(capacity=[]) raises ValueError: it is judged on whether it raises, on the exception "
+        "class and on a returned JSON value, while an object it returns shows only that construction succeeded, so read that object's state with a call step. "
         "A construct step expected to raise builds nothing, so no call step names it as receiver. Setup steps name no "
         "refs, since setup can neither establish nor contradict an obligation: any other construct step is setup, and so is a call "
         "that only prepares the starting conditions, such as enqueueing A or reading len(queue). controls is one JSON object written as text, "
@@ -312,7 +312,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "if-then-else and forall; the operators = != < > <= >= + * ++ && || and the conjunction and product signs, and no "
         "others: write List.cons x xs or [x] ++ xs, never x :: xs, and no or, not, iff, exists or subtraction. The solution "
         "repeats those declarations with the proof in place of sorry and may use tactics. Use only the public API of the listed packages. An obligation whose evidence is proof needs a z3 check or a lean check, "
-        "and a proof also needs a trace that constructs the model's target and calls its operation. Use lean for a property over every list or sequence of a list "
+        "and a proof also needs a trace that constructs the model's target and calls its operation, and that tests the obligation in a call step. Use lean for a property over every list or sequence of a list "
         "model (for example an inductive step about order), and z3 for a bound over integers. A z3 check proves one property it states: a base case or one "
         "inductive step, never a universal claim over every sequence of operations, which needs its base case and its step "
         "as separate obligations. assumptions lists the premises the proof rests on in plain words: for z3 the asserts besides "
@@ -329,7 +329,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "observations test the obligations they name, that its controls are meaningful, that a trace uses only the public "
         "API, and that the check applies to the obligation as written. The harness reads a public attribute with a call step whose "
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
-        "step tests only an obligation about construction itself, on whether it raises and on the exception class: an object it returns shows only that construction succeeded. "
+        "step tests only an obligation about construction itself, on whether it raises, on the exception class and on a returned JSON value: an object it returns shows only that construction succeeded. "
         "Any other construct step is setup, and so is a call step that only prepares the starting conditions: such a step "
         "names no refs, and a step that names none is not a reason to reject it. Reject a step tagged to an obligation "
         "it does not exercise. forbidden lists, for each claim, the results it rules out. When an obligation governs the case "
@@ -360,7 +360,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "plain statement. Each observation shows its step_id and observation_id, the outcome that step expected, and what "
         "it observed. Observations are listed in the order they ran: those with tests_obligation true test this "
         "obligation, and the others are context that shows the state the trace had reached. Cite only observations "
-        "with tests_obligation true. A construct step with tests_obligation true is judged on whether it raised and on the exception class: an object it returned shows only that construction succeeded. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
+        "with tests_obligation true. A construct step with tests_obligation true is judged on whether it raised, on the exception class and on a returned JSON value: an object it returned shows only that construction succeeded. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
         "in the id fields.",
     ),
     "findings.assess": (
@@ -368,7 +368,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Assess this obligation on your own, from its runs and the sources. No one else's conclusion is given to you. Each "
         "observation shows its step_id and observation_id, the outcome its step expected, and what it observed. Observations "
         "with tests_obligation true test this obligation; the others are context that shows the state the trace had reached. "
-        "A construct step that tests it is judged on whether it raised and on the exception class: an object it returned shows only that construction succeeded. "
+        "A construct step that tests it is judged on whether it raised, on the exception class and on a returned JSON value: an object it returned shows only that construction succeeded. "
         "An errored run, or a run that did not reach a tested step, is not evidence either way. Answer supports when the runs "
         "that reached the obligation passed it (a proof validated), the matched steps that test it exercise its statement, and no run contradicts "
         "it. Then answer exercised yes or no, and name those matched steps by their bare step_id values (e.g. s2). Answer "
@@ -382,7 +382,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Critique this contradiction from its observations, each with the outcome its step expected, and the sources. "
         "Observations with tests_obligation false are context: read them to judge whether the state the obligation "
         "needs was reached before the mismatch. The mismatch itself must be an observation with tests_obligation true. "
-        "It may be a construct step's, when the obligation is about construction: raising against not raising, or the exception class. "
+        "It may be a construct step's, when the obligation is about construction: raising against not raising, the exception class, or a returned JSON value. "
         "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "

@@ -61,7 +61,7 @@ from hypertrial.audit.records import (
     ToolIdentity,
     Verdict,
 )
-from hypertrial.audit.report import REPLACED, build_draft
+from hypertrial.audit.report import CONSTRUCTED, REPLACED, build_draft
 from hypertrial.audit.store import REPLAY, Store
 
 BUDGET = {"dollars": 5.0, "wall_clock_seconds": 3600, "scl_rounds": 3, "ivl_rounds": 5}
@@ -547,7 +547,11 @@ def trace_run(revision, check, defects, stop):
                 observation=step.expect.observation,
                 expected=step.expect.outcome,
                 observed=observed,
-                sha256=trace_harness.digest(seen["value"]) if seen["kind"] == "returns" else None,
+                # An object JSON cannot carry is shown by its summary and has no digest.
+                sha256=trace_harness.digest(seen["value"])
+                if seen["kind"] == "returns"
+                and not (isinstance(seen["value"], dict) and "repr" in seen["value"])
+                else None,
                 matched=trace_harness.matches(expected, comparable),
             )
         )
@@ -4631,6 +4635,51 @@ def test_a_constructor_that_refuses_as_required_establishes_its_obligation(repo,
     store, _ = _short_drive(repo, tmp_path, FakeRunner(), backend)
 
     assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+
+
+class ChangingRepr(FakeRunner):
+    """A constructor that accepts what it must refuse, whose object describes itself differently in every run."""
+
+    def run_trace(self, repo, revision, image, check, *, timeout):
+        self.defects = {"bad": _shown(f"Queue {len(self.trace_runs)}")}
+        return super().run_trace(repo, revision, image, check, timeout=timeout)
+
+
+def test_a_constructor_bug_is_reproduced_although_the_object_describes_itself_differently(
+    repo, tmp_path
+):
+    backend = Answering(script(**{"checks.propose": [proposal(REFUSES, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, ChangingRepr(), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+ACCEPTS = _trace(
+    "queue-accepts", [REJECTS], [_construct("ok", [REJECTS])], "one construct", [{"ok": REJECTED}]
+)
+
+
+def test_a_result_that_rests_only_on_a_constructed_object_says_so_as_a_limit(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(ACCEPTS, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(), backend)
+
+    results = rows(store)
+    assert results[REJECTS].result is ResultKind.ESTABLISHED
+    assert CONSTRUCTED in results[REJECTS].limits
+    assert CONSTRUCTED not in results[BACKLOG].limits and CONSTRUCTED not in results[BOUND].limits
+
+
+def test_a_constructed_object_described_differently_is_a_gap_and_never_a_bug(repo, tmp_path):
+    check = proposal(ACCEPTS, BACKLOG_CHECK, Z3, TIE)
+    backend = Answering(script(**{"checks.propose": [check, proposal(ACCEPTS)]}))
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(defects={"ok": _shown("other")}), backend)
+
+    assert rows(store)[REJECTS].result is ResultKind.GAP
+    # The Generator proposes the contradiction, and the engine refuses it before any reviewer.
+    made = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    assert made and all(f.state is FindingState.REJECTED for f in made)
+    (gap,) = [gap for gap in gaps_of(store) if gap.ref == REJECTS]
+    assert "its own test settled nothing: step ok did not match" in gap.reason
 
 
 def test_a_known_bad_control_must_first_differ_at_the_construct_step_it_tests():
