@@ -1095,6 +1095,7 @@ class Bridge:
             "cas": report.cas,
             "fas": report.fas,
             "summary": report.summary,
+            "suspected": [item.model_dump(mode="json") for item in report.suspected],
             "native": report.native,
             "unattributed": report.unattributed.model_dump(mode="json"),
             "state": report.state,

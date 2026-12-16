@@ -308,6 +308,7 @@ test('a report with a supported bug shows the replay, and review is completed in
   await page.goto(auditPath);
   await expect(page.getByText('The draft report is ready for your review.', { exact: true })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Supported Bugs', exact: true })).toBeVisible();
+  await expect(page.locator('details.rw-suspected summary')).toHaveText('Suspected Defect, Not Reproduced · 1');
   await expect(page.getByText('Dequeue returns the oldest entry.', { exact: true })).toBeVisible();
   await expect(page.getByText('The second entry comes back as the last one.', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Replay', exact: true }).click();

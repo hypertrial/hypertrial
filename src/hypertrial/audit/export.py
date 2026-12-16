@@ -29,6 +29,7 @@ from .records import (
     Replay,
     Report,
     RunRecord,
+    Source,
     TraceBody,
     same_outcome,
     uncompared,
@@ -241,6 +242,15 @@ def _rejected(store: Store, name: str, replays: dict[str, list[tuple[str, Replay
     )
 
 
+def _place(source: Source) -> str:
+    """A source as its path, with its line range when it has one."""
+    return (
+        source.path
+        if source.lines is None
+        else f"{source.path}:{source.lines[0]}-{source.lines[1]}"
+    )
+
+
 def _number(value: float) -> str:
     """A count or a number of seconds in plain words: whole numbers without a trailing zero, shared counts to two places."""
     return f"{value:.2f}".rstrip("0").rstrip(".")
@@ -369,6 +379,15 @@ def page(store: Store, report: Report, digest: str) -> str:
     rejected = (
         "".join(_rejected(store, name, replays) for name in report.rejected) or "<p>None.</p>"
     )
+    suspected = (
+        "".join(
+            f"<li><strong>{_text(item.question)}</strong>"
+            f"<p>Sources: {', '.join(f'<code>{_text(_place(source))}</code>' for source in item.sources)}</p>"
+            f"<p>Not reproduced because: {_text('; '.join(item.reasons))}</p></li>"
+            for item in report.suspected
+        )
+        or "<li>None recorded.</li>"
+    )
     scope = ", ".join(report.scope.paths) or "the whole revision"
     # The server permits static inline CSS; the document remains readable without it.
     style = """<style>
@@ -416,6 +435,8 @@ summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
         f"<p>Audit {_text(report.audit)} at revision <code>{_text(report.revision)}</code>; "
         f"scope: {_text(scope)}.</p>"
         f"<h2>Current outcomes</h2>{rows(current)}"
+        f"<h2>Suspected defect, not reproduced</h2><p>The code and a document disagree here, and no run settled it. "
+        f"These are questions for a person, not bugs.</p><ul>{suspected}</ul>"
         f"<h2>Separate gap records</h2><ul>{gap_items}</ul>"
         f"<h2>Historical and stale results</h2><p>These results are retained as context; "
         f"they do not establish the current implementation.</p>{rows(historical)}"

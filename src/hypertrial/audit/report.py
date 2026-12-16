@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ..canonical import decode_json
 from .cas import reached
+from .inventory import classify
 from .ledger import (
     CONFLICT,
     Ledger,
@@ -39,6 +40,9 @@ from .records import (
     Gap,
     GapLabel,
     Handoff,
+    HeldIntent,
+    HeldKind,
+    InventoryKind,
     ModelLink,
     NativeOutcome,
     NativeRun,
@@ -50,6 +54,7 @@ from .records import (
     ResultKind,
     ResultRow,
     RunRecord,
+    SuspectedDefect,
     TraceBody,
     Verdict,
 )
@@ -60,7 +65,65 @@ if TYPE_CHECKING:
 
 REPLACED = "the CAS amendment replaced this obligation, so its finding is stale"
 UNEXERCISED = "the modelled operation was not exercised in the target: no passing trace calls it on the class the model names"
+UNCLAIMED = "it names no claim, so no obligation tests it"
+UNSETTLED = "no run of the code established what its claims require"
 CONSTRUCTED = "only construction was observed: the object returned shows that it succeeded, nothing of its state"
+
+
+def _reasons(gaps: list[Gap], rows: list[ResultRow], unexplained: set[str]) -> dict[str, list[str]]:
+    """Why each obligation or claim is not settled, by its ref: its gap reasons, or else its result's limits, without the
+    sentences that do not say why."""
+    found: dict[str, list[str]] = {}
+    for gap in gaps:
+        if gap.reason not in unexplained:
+            found.setdefault(gap.ref, []).append(gap.reason)
+    for row in rows:
+        found.setdefault(row.obligation, [line for line in row.limits if line not in unexplained])
+    return found
+
+
+def _suspected(
+    held: list[HeldIntent],
+    results: list[tuple[Obligation, ResultRow]],
+    reasons: dict[str, list[str]],
+    bug_claims: set[str],
+) -> list[SuspectedDefect]:
+    """The unresolved disagreements between code and a document whose claims have no bug and are not all established. The
+    reasons are those of _reasons."""
+    found = []
+    for item in held:
+        kinds = {classify(source.path) for source in item.sources}
+        if (
+            item.kind is not HeldKind.DISAGREEMENT
+            or item.resolution is not None
+            or not {InventoryKind.CODE, InventoryKind.DOC} <= kinds
+            or bug_claims & set(item.affected_claim_ids)
+        ):
+            continue
+        settled = True
+        why: list[str] = []
+        for claim in item.affected_claim_ids:
+            rows = [row for obligation, row in results if claim in obligation.claim_ids]
+            if not rows:
+                settled = False
+                why += reasons.get(claim, [])
+            for row in rows:
+                if row.result is not ResultKind.ESTABLISHED:
+                    settled = False
+                    why += reasons.get(row.obligation, [])
+        if not item.affected_claim_ids:
+            why = [UNCLAIMED]
+        elif settled:
+            continue
+        found.append(
+            SuspectedDefect(
+                question=item.question,
+                claims=item.affected_claim_ids,
+                sources=item.sources,
+                reasons=list(dict.fromkeys(why)) or [UNSETTLED],
+            )
+        )
+    return found
 
 
 def _gap_digests(ctx: "Context") -> list[str]:
@@ -320,7 +383,8 @@ def build_draft(ctx: "Context") -> Report:
     findings: list[str] = []
     rejected: list[str] = []
     current = {ref_of(ctx.get(digest, Obligation)) for digest in fas.obligations}
-    claims = {ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims}
+    approved = ctx.get(head.approved_cas, CasVersion)
+    claims = {ctx.get(digest, Claim).id for digest in approved.claims}
     gaps = [gap for gap in _gap_digests(ctx) if ctx.get(gap, Gap).ref in current | claims]
     priors = _prior_rows(ctx)
     prior_sentences = {item.sentence for item in priors.values()}
@@ -475,6 +539,29 @@ def build_draft(ctx: "Context") -> Report:
                 ),
             )
         )
+    # A bug counts even when its inputs are stale or its obligation was replaced: it was reproduced on this revision.
+    bug_claims: set[str] = set()
+    for digest in [*fas.obligations, *(digest for digest, _ in replaced.values())]:
+        obligation = ctx.get(digest, Obligation)
+        ref = ref_of(obligation)
+        if any(
+            finding.state is FindingState.CORROBORATED
+            and finding.verdict is Verdict.CONTRADICTS
+            and ledger.is_bug(finding, ref)
+            for _, finding in ledger.findings(digest, ref)
+        ):
+            bug_claims.update(obligation.claim_ids)
+    # What the prior audit said, and a held question itself, do not say why this audit settled nothing.
+    unexplained = prior_sentences | {item.question for item in approved.held}
+    suspected = _suspected(
+        approved.held,
+        [
+            (ctx.get(digest, Obligation), row)
+            for digest, row in zip(fas.obligations, rows, strict=True)
+        ],
+        _reasons([ctx.get(name, Gap) for name in gaps], rows, unexplained),
+        bug_claims,
+    )
     for ref, (digest, names) in replaced.items():
         # The report shows a replaced obligation's findings as stale rather than dropping them.
         obligation = ctx.get(digest, Obligation)
@@ -556,6 +643,7 @@ def build_draft(ctx: "Context") -> Report:
         findings=findings,
         rejected=rejected,
         gaps=gaps,
+        suspected=suspected,
         native=native[0] if native else None,
         unattributed=unattributed,
         state=ReportState.DRAFT,

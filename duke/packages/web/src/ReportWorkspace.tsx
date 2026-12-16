@@ -5,6 +5,7 @@ import type { AuditDetail, NativeEvidence, ReportEvidence } from '@hypertrial/co
 import { getCas, getReportPage } from './api';
 import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
+import SuspectedDefects from './SuspectedDefects';
 import { EvidenceView, evidenceQuery, Reference, References, type ReportLinks } from './Evidence';
 import { projectHref } from './ProjectPanel';
 import { methodLabel, obligationsOfClaim, observedOnly, outcomeCounts, refOf, type Guidance, type Obligation, type Result } from './report-workspace-model';
@@ -244,6 +245,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           )}
         </div>
       )}
+      <SuspectedDefects items={first?.suspected ?? []} />
       <details className="rw-rejected">
         <summary>Rejected Findings · {rejected.length}</summary>
         {rejected.map((item) => (

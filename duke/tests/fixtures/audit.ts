@@ -130,7 +130,9 @@ export function reportRecords({ bug = true }: { bug?: boolean } = {}): Map<strin
       { obligation: 'o1@1', cornerstone: true, result: bug ? 'bug' : 'established', evidence: 'behavioral', formal_coverage: 'none', concrete_coverage: 'src/queue.py', limits: [], applicability: 'implementation', fresh: true, replay: [bug ? digest('d') : digest('g')], conflicts: bug ? [digest('g'), digest('n')] : [], guidance: bug ? [digest('h')] : [], cost: { dollars: 0.12, model_calls: 5, checker_runs: 3, seconds: 41 } },
       { obligation: 'o2@1', cornerstone: false, result: 'model_result_with_gap', evidence: 'proof', formal_coverage: 'src/model.py', concrete_coverage: 'none', limits: ['Model only.'], applicability: 'model', fresh: false, replay: [], conflicts: [], guidance: [], cost: { dollars: 0.04, model_calls: 2, checker_runs: 0, seconds: 9 } },
     ],
-    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('p'), digest('f')], unattributed: { dollars: 0.03, model_calls: 1, checker_runs: 1, seconds: 12 }, state: 'draft', frozen_digest: null,
+    findings: bug ? [digest('e')] : [], rejected: [digest('0')], gaps: [digest('p'), digest('f')],
+    suspected: [{ question: 'The README says a full queue raises an error, while enqueue returns None.', claims: ['c2'], sources: [{ path: 'README.md', lines: [12, 14] }, { path: 'src/queue.py', lines: null }], reasons: ['No check could show it.'] }],
+    unattributed: { dollars: 0.03, model_calls: 1, checker_runs: 1, seconds: 12 }, state: 'draft', frozen_digest: null,
     // The proposed fix for the supported bug: a proposal, shown as one, that rests on its finding, requirement and witness run.
     guidance: bug ? [{ digest: digest('h'), finding: digest('e'), obligation: digest('b'), witness: digest('d'), proposal: 'Raise QueueFull when the queue is full instead of returning None.' }] : [],
     depends: [],

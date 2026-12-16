@@ -6,6 +6,7 @@ import { statusSentence } from './audit-model';
 import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
 import { buildReportView, gapLabels, proofLabels, readReplay, type BugLine, type FasRecord, type FindingRecord, type GapRecord, type ObligationRecord, type ReportRecord, type ResultLine, type RunRecord } from './report-model';
+import SuspectedDefects from './SuspectedDefects';
 import { ErrorNotice } from './ui';
 
 // A record the audit does not hold reads as undefined, which is missing material. Any other failure is an error and propagates.
@@ -62,6 +63,7 @@ export default function ReportView({ audit, published }: { audit: AuditDetail; p
       <ResultList auditId={audit.id} rows={view.established}/>
       <h3>Model Results with Gaps</h3>
       <ResultList auditId={audit.id} rows={view.modelGaps}/>
+      <SuspectedDefects items={view.suspected}/>
       <h3>Gaps</h3>
       {/* shortcut: the classic view lists gaps in report order with no cornerstone or affected claims, which the review workspace ranks from report-view; upgrade when classic reads report-view or is retired. */}
       {view.gaps.length === 0 && <p className="claim-meta">None.</p>}

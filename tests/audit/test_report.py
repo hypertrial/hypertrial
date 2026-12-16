@@ -1,9 +1,17 @@
 """The draft report's rows: the fresh evidence a result keeps as conflicts."""
 
 import pytest
+from builders import obligation
 
 from hypertrial.audit import report
-from hypertrial.audit.records import NativeOutcome, NativeRun, ResultKind
+from hypertrial.audit.records import (
+    Gap,
+    HeldIntent,
+    NativeOutcome,
+    NativeRun,
+    ResultKind,
+    ResultRow,
+)
 
 
 def test_a_supported_bug_lists_only_passing_runs_it_does_not_replay_as_conflicts(monkeypatch):
@@ -34,3 +42,79 @@ def test_the_native_run_conflicts_only_while_fresh_and_against_the_result(
     run = NativeRun.model_construct(outcome=outcome)
 
     assert report._conflicts({}, "q@1", kind, [], frozenset(stale), ("native", run)) == found
+
+
+CODE = {"path": "src/queue.py", "lines": [1, 2]}
+DOC = {"path": "docs/adr/0001-order.md"}
+GAP, BUG, ESTABLISHED = ResultKind.GAP, ResultKind.BUG, ResultKind.ESTABLISHED
+MODEL = ResultKind.MODEL_RESULT_WITH_GAP
+
+
+def disagreement(*sources, **changes):
+    fields = {
+        "kind": "disagreement",
+        "question": "Which order is right?",
+        "consequence": "One side is wrong.",
+        "material": True,
+        "affected_claim_ids": ["c1"],
+        "sources": sources,
+    }
+    return HeldIntent.model_validate(fields | changes)
+
+
+@pytest.mark.parametrize(
+    ("item", "results", "reasons"),
+    [
+        (disagreement(CODE, DOC), {"o1": ("c1", GAP)}, ["o1 has a gap"]),
+        # One obligation established is not enough while another on the claim is open.
+        (disagreement(CODE, DOC), {"o1": ("c1", ESTABLISHED), "o2": ("c1", GAP)}, ["o2 has a gap"]),
+        # Nor is one claim established while nothing tests the other.
+        (
+            disagreement(CODE, DOC, affected_claim_ids=["c1", "c3"]),
+            {"o1": ("c1", ESTABLISHED)},
+            ["nothing tests c3"],
+        ),
+        (disagreement(CODE, DOC), {"o1": ("c1", MODEL)}, ["o1 has a gap"]),
+        (disagreement(CODE, DOC), {"o1": ("c2", BUG)}, [report.UNSETTLED]),
+        (disagreement(CODE, DOC, affected_claim_ids=[]), {"o1": ("c1", BUG)}, [report.UNCLAIMED]),
+        (disagreement(CODE, DOC), {"o1": ("c1", ESTABLISHED)}, None),
+        (disagreement(CODE, DOC), {"o1": ("c1", BUG), "o2": ("c1", GAP)}, None),
+        (disagreement({"path": "README.md"}, DOC), {"o1": ("c1", GAP)}, None),
+        (disagreement(CODE, {"path": "src/other.py"}), {"o1": ("c1", GAP)}, None),
+        (disagreement(CODE, {"path": "tests/test_queue.py"}), {"o1": ("c1", GAP)}, None),
+        (disagreement(CODE, DOC, resolution="The document is right."), {"o1": ("c1", GAP)}, None),
+        (disagreement(CODE, DOC, kind="question"), {"o1": ("c1", GAP)}, None),
+    ],
+)
+def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspected_defect(
+    item, results, reasons
+):
+    rows = [
+        (
+            obligation(id=name, claim_ids=[claim]),
+            ResultRow.model_construct(obligation=f"{name}@1", result=kind),
+        )
+        for name, (claim, kind) in results.items()
+    ]
+    known = {"o1@1": ["o1 has a gap"], "o2@1": ["o2 has a gap"], "c3": ["nothing tests c3"]}
+    bugs = {claim for claim, kind in results.values() if kind is BUG}
+
+    found = report._suspected([item], rows, known, bugs)
+
+    assert [entry.reasons for entry in found] == ([] if reasons is None else [reasons])
+
+
+def test_a_reason_is_the_gaps_or_else_the_limits_and_never_a_prior_result_or_a_held_question():
+    def gap(ref, reason):
+        return Gap.model_construct(ref=ref, reason=reason)
+
+    def row(ref, *limits):
+        return ResultRow.model_construct(obligation=ref, limits=list(limits))
+
+    found = report._reasons(
+        [gap("o1@1", "no check"), gap("o2@1", "the prior result"), gap("c1", "a held question")],
+        [row("o1@1", "a limit"), row("o2@1", "needs a validated proof", "the prior result")],
+        {"the prior result", "a held question"},
+    )
+
+    assert found == {"o1@1": ["no check"], "o2@1": ["needs a validated proof"]}

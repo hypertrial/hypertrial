@@ -1102,6 +1102,15 @@ class ResultRow(Record):
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
 
 
+class SuspectedDefect(Record):
+    """A disagreement between the code and a document that no result settled: listed for a person, never counted as a bug."""
+
+    question: Text  # the held disagreement, as the specification review states it
+    claims: list[Ident]  # the claims it affects
+    sources: list[Source]  # the places that disagree
+    reasons: list[Text]  # why its claims are not settled, one gap reason each
+
+
 class Report(Record):
     audit: Ident
     revision: ObjectId
@@ -1114,6 +1123,8 @@ class Report(Record):
     # the audit's rejected findings on the FAS's obligations, kept with their reasons and evidence
     rejected: list[Digest]
     gaps: list[Digest]
+    # "Suspected defect, not reproduced": shown, and no part of any result or count
+    suspected: list[SuspectedDefect] = []
     native: Digest | None = (
         None  # the target's own test run of this audit, when a command was given
     )
