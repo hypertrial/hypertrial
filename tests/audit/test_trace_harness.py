@@ -80,6 +80,10 @@ class Sleeper:
     def pair(self):
         return (1, "two")
 
+    def mark(self, item):
+        item["seen"] = item.get("seen", 0) + 1
+        return item["seen"]
+
     def huge(self):
         return 2**20000
 
@@ -394,6 +398,17 @@ def test_a_repeated_step_records_its_first_mismatch_and_stops_there(packages):
     steps = observed_by_step(run_in_process(doc))
     assert steps["drain"]["observed"]["returned"] == "B" and steps["drain"]["matched"] is False
     assert steps["left"]["matched"] is True
+
+
+def test_each_run_of_a_repeated_step_gets_its_own_copy_of_the_arguments(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Sleeper", _returns(None)),
+            {**_call("mark", "mk", "mark", _returns(1), args=[{}]), "repeat": 3},
+        ],
+    }
+    assert observed_by_step(run_in_process(doc))["mark"]["matched"] is True
 
 
 @pytest.mark.parametrize("repeat", [0, -1, True, 1.5, "3", None])

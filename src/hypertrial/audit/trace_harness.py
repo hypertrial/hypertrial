@@ -35,6 +35,7 @@ trace was refused or the harness failed; no step then counts as attempted.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import importlib
 import inspect
@@ -358,9 +359,11 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                     bound[step["id"]] = value
             else:
                 for _ in range(step.get("repeat", 1)):
+                    # Each run gets its own copy, as separate steps would: the target may change or keep an argument.
+                    args = copy.deepcopy(step["args"])
                     observed, _, _ = _attempt(
-                        lambda step=step: _call(
-                            bound[step["receiver"]], step["method"], step["args"], allowed
+                        lambda step=step, args=args: _call(
+                            bound[step["receiver"]], step["method"], args, allowed
                         )
                     )
                     if not matches(expect["outcome"], observed):

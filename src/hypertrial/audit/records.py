@@ -620,14 +620,16 @@ class Pair(Record):
 
 
 def _behaviour(steps: list[Step]) -> list[dict[str, object]]:
-    """An execution's steps as they run: IDs and expectations left out, and a call's receiver as its construct's position."""
-    position = {step.id: index for index, step in enumerate(steps)}
+    """An execution's steps as they run: IDs and expectations left out, a call's receiver as its construct's position among
+    the constructs, and a repeated call written out, so the same calls compare equal however they are written."""
+    built = [step.id for step in steps if isinstance(step, Construct)]
     return [
         {
-            **step.model_dump(exclude={"id", "expect"}),
-            **({"receiver": position[step.receiver]} if isinstance(step, Call) else {}),
+            **step.model_dump(exclude={"id", "expect", "repeat"}),
+            **({"receiver": built.index(step.receiver)} if isinstance(step, Call) else {}),
         }
         for step in steps
+        for _ in range(step.repeat if isinstance(step, Call) else 1)
     ]
 
 

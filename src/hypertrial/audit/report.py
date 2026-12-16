@@ -439,7 +439,8 @@ def build_draft(ctx: "Context") -> Report:
             for item in runs[run][0].observations
             if item.step in expecting_steps(runs[run][1], ref)
         ]
-        constructed = [CONSTRUCTED] if supports and not bugs and not proven and all(shown) else []
+        only_built = supports and not bugs and not proven and shown and all(shown)
+        constructed = [CONSTRUCTED] if only_built else []
         limits = list(dict.fromkeys([*run_limits, *assumed, *unexercised_limits, *constructed]))
         conflicts = _conflicts(runs, ref, kind, replay, stale, native)
         if conflicts and kind is not ResultKind.BUG:  # a bug is already put to a person

@@ -4818,6 +4818,31 @@ def test_a_trace_that_tests_the_obligation_only_by_constructing_ties_no_model(re
     assert rows(store)[BOUND].result is ResultKind.MODEL_RESULT_WITH_GAP
 
 
+def test_a_relation_between_the_same_calls_written_out_and_repeated_is_refused():
+    def execution(prefix, fills):
+        mk = f"{prefix}mk"
+        spare = _construct(f"{prefix}spare")
+        last = _call(f"{prefix}deq1", mk, "dequeue", _returns("A"), [BACKLOG])
+        return [_construct(mk), *fills(prefix, mk), spare, last]
+
+    def repeated(times):
+        return lambda prefix, mk: [
+            {**_call(f"{prefix}fill", mk, "enqueue", NONE, [], ["A"]), "repeat": times}
+        ]
+
+    def written(prefix, mk):
+        return [_call(f"{prefix}{n}", mk, "enqueue", NONE, [], ["A"]) for n in "xy"]
+
+    def relation(times):
+        left = _tagged(execution("", written), "left")
+        right = _tagged(execution("r", repeated(times)), "right")
+        return ivl.CheckOut.model_validate(_relation(steps=[*left, *right]))
+
+    with pytest.raises(ValueError, match="these are identical"):
+        ivl._body(relation(2))
+    assert ivl._body(relation(3)).right[1].repeat == 3
+
+
 def test_a_trace_step_that_names_an_execution_is_refused():
     steps = [{**WORKED_STEPS[0], "execution": "left"}, *WORKED_STEPS[1:]]
     with pytest.raises(ValueError, match="names an execution"):
