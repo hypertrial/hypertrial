@@ -268,7 +268,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "steps, in order. Starting conditions must be trace steps, never free text: setup calls and observations such as reading "
         "len(queue) come first. A step has op 'construct' or 'call'. A construct step binds an "
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
-        'the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute\'s name with no parentheses (the step returns its value, it does not call it). method is a plain public name: it starts with a letter and holds only letters, digits and underscores, except that len(x) is a call step with method "__len__" and args []. '
+        'the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute\'s name with no parentheses (the step returns its value, it does not call it). No step can assign to an attribute or delete one, so never write an assignment as a call with the new value in args. method is a plain public name: it starts with a letter and holds only letters, digits and underscores, except that len(x) is a call step with method "__len__" and args []. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
