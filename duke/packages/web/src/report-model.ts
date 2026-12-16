@@ -1,5 +1,7 @@
 // Report records as Hypertrial writes them: snake_case, the field names of the records module. The mapping here is the one
 // place that reads them; the screens take the view it returns.
+import type { SuspectedDefect } from '@hypertrial/contracts';
+
 export type Outcome = { kind: 'returns'; value: unknown } | { kind: 'raises'; exception: string };
 
 export interface ResultRecord {
@@ -25,6 +27,7 @@ export interface ReportRecord {
   findings: string[];
   rejected: string[];
   gaps: string[];
+  suspected?: SuspectedDefect[]; // a report made before the list existed has none
   state: 'draft' | 'published';
   frozen_digest: string | null;
 }
@@ -78,6 +81,7 @@ export interface ReportView {
   bugs: BugLine[];
   established: ResultLine[];
   modelGaps: ResultLine[];
+  suspected: SuspectedDefect[];
   gaps: GapLine[];
 }
 export interface ReplayStep { step: string; observation: string; obligations: string[]; expected: string; observed: string | null; matched: boolean | null }
@@ -116,6 +120,7 @@ export function buildReportView(report: ReportRecord, data: { obligations: Recor
       .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),
+    suspected: report.suspected ?? [],
     gaps: data.gaps.map(gap => ({ digest: gap.digest, ref: gap.ref, label: gap.label, reason: gap.reason, outOfDate: stale.has(gap.ref) })),
   };
 }

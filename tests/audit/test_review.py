@@ -422,30 +422,53 @@ def test_a_rejected_finding_is_kept_in_the_draft_and_survives_publication(repo, 
     assert all(item["critiques"] for item in view["rejected"])
 
 
-def test_a_disagreement_no_run_settled_is_listed_in_the_report_its_export_and_the_view(
-    repo, tmp_path
-):
-    root, _ = repo
+QUESTION = "The README says a full queue rejects an entry, while enqueue drops it."
+
+
+def disagreeing(root):
+    """The repository with a README that differs from the code, and the answers that hold the difference as a disagreement."""
     (root / "README.md").write_text("A full queue rejects an entry with QueueFull.\n")
-    revision = commit(root)
-    question = "The README says a full queue rejects an entry, while enqueue drops it."
     disagreement = {
-        "statement": question,
+        "statement": QUESTION,
         "sources": [{"path": "README.md", "lines": [1, 1]}, {"path": QUEUE_PATH, "lines": [6, 8]}],
         "claimIds": ["c1"],
         "consequence": "Either the code or the README is wrong.",
     }
     coverage = [*DRAFT["coverage"], {"path": "README.md", "claimIds": ["c1"]}]
-    answers = {
+    return commit(root), {
         "cas.draft": {**DRAFT, "coverage": coverage},
         "cas.qualify": {**CAS_QUALIFIED, "disagreements": [disagreement]},
     }
+
+
+def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspected_defect(
+    repo, tmp_path
+):
+    root, _ = repo
+    revision, answers = disagreeing(root)
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    assert ResultKind.BUG in {row.result for row in draft.results}
+    assert draft.suspected == []
+    # The bug was reproduced on this revision, so it still counts once an amendment replaces its obligation.
+    amended = replace_obligation(store, "queue.rejects-when-full")
+    assert ResultKind.BUG not in {row.result for row in amended.results}
+    assert amended.suspected == []
+
+
+def test_a_disagreement_no_run_settled_is_listed_in_the_report_its_export_and_the_view(
+    repo, tmp_path
+):
+    root, _ = repo
+    revision, answers = disagreeing(root)
     store = rejected_store(tmp_path, root, revision, **answers)
     state = state_of(store)
     draft = store.get(store.head().report, Report)
 
     (item,) = draft.suspected
-    assert (item.question, item.claims) == (question, ["c1"])
+    assert (item.question, item.claims) == (QUESTION, ["c1"])
     assert [(source.path, source.lines) for source in item.sources] == [
         ("README.md", (1, 1)),
         (QUEUE_PATH, (6, 8)),
@@ -454,14 +477,14 @@ def test_a_disagreement_no_run_settled_is_listed_in_the_report_its_export_and_th
     assert item.reasons == [gap.reason for gap in gaps if gap.ref == REJECTS]
     # It is no bug, and its question stays a gap on the claim.
     assert all(row.result is not ResultKind.BUG for row in draft.results)
-    assert ("c1", question) in [(gap.ref, gap.reason) for gap in gaps]
+    assert ("c1", QUESTION) in [(gap.ref, gap.reason) for gap in gaps]
 
     token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
     audit_id = human.commit_decision(state, token, "review-1")
     published = store.head().report
     folder = state / "reports" / audit_id
     expected = {
-        "question": question,
+        "question": QUESTION,
         "claims": ["c1"],
         "sources": [
             {"path": "README.md", "lines": [1, 1]},

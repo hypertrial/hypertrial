@@ -312,6 +312,7 @@ export const evidenceQuerySchema = z.object({ digest: sha256Schema, run: sha256S
 export const sourceQuerySchema = z.object({ digest: sha256Schema, path: z.string().min(1).max(4096), first: z.coerce.number().int().positive(), last: z.coerce.number().int().positive() }).strict().refine(v => v.last >= v.first && v.last - v.first < 200, 'Provide a range of at most 200 lines.');
 export const reviewProgressQuerySchema = z.object({ kind: z.enum(['cas', 'report']), digest: sha256Schema }).strict();
 export const reviewProgressPatchSchema = z.object({ selected: z.string().min(1).max(512).nullable().optional(), item: z.string().min(1).max(512).optional(), reviewed: z.boolean().optional() }).strict().refine(v => (v.item === undefined) === (v.reviewed === undefined) && (v.selected !== undefined || v.item !== undefined), 'Provide selected and/or item with reviewed.');
+export type SuspectedDefect = z.infer<typeof suspectedDefectSchema>;
 export type ReportPage = z.infer<typeof reportPageSchema>;
 export type ReportEvidence = z.infer<typeof runEvidenceSchema>;
 export type NativeEvidence = z.infer<typeof nativeEvidenceSchema>;

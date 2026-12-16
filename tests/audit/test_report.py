@@ -5,8 +5,6 @@ from builders import obligation
 
 from hypertrial.audit import report
 from hypertrial.audit.records import (
-    Gap,
-    GapLabel,
     HeldIntent,
     NativeOutcome,
     NativeRun,
@@ -48,6 +46,7 @@ def test_the_native_run_conflicts_only_while_fresh_and_against_the_result(
 CODE = {"path": "src/queue.py", "lines": [1, 2]}
 DOC = {"path": "docs/adr/0001-order.md"}
 GAP, BUG, ESTABLISHED = ResultKind.GAP, ResultKind.BUG, ResultKind.ESTABLISHED
+MODEL = ResultKind.MODEL_RESULT_WITH_GAP
 
 
 def disagreement(*sources, **changes):
@@ -68,14 +67,16 @@ def disagreement(*sources, **changes):
         (disagreement(CODE, DOC), {"o1": ("c1", GAP)}, ["o1 has a gap"]),
         # One obligation established is not enough while another on the claim is open.
         (disagreement(CODE, DOC), {"o1": ("c1", ESTABLISHED), "o2": ("c1", GAP)}, ["o2 has a gap"]),
+        # Nor is one claim established while nothing tests the other.
         (
-            disagreement(CODE, DOC),
-            {"o1": ("c1", ResultKind.MODEL_RESULT_WITH_GAP)},
-            ["o1 has a gap"],
+            disagreement(CODE, DOC, affected_claim_ids=["c1", "c3"]),
+            {"o1": ("c1", ESTABLISHED)},
+            ["nothing tests c3"],
         ),
-        # Nothing tests the claim, or the disagreement names none.
+        # With no gap record, the result's own limits say why.
+        (disagreement(CODE, DOC), {"model": ("c1", MODEL)}, ["model only"]),
         (disagreement(CODE, DOC), {"o1": ("c2", BUG)}, [report.UNSETTLED]),
-        (disagreement(CODE, DOC, affected_claim_ids=[]), {"o1": ("c1", BUG)}, [report.UNSETTLED]),
+        (disagreement(CODE, DOC, affected_claim_ids=[]), {"o1": ("c1", BUG)}, [report.UNCLAIMED]),
         (disagreement(CODE, DOC), {"o1": ("c1", ESTABLISHED)}, None),
         (disagreement(CODE, DOC), {"o1": ("c1", BUG), "o2": ("c1", GAP)}, None),
         (disagreement({"path": "README.md"}, DOC), {"o1": ("c1", GAP)}, None),
@@ -91,17 +92,13 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     rows = [
         (
             obligation(id=name, claim_ids=[claim]),
-            ResultRow.model_construct(obligation=f"{name}@1", result=kind),
+            ResultRow.model_construct(obligation=f"{name}@1", result=kind, limits=["model only"]),
         )
         for name, (claim, kind) in results.items()
     ]
-    gaps = [
-        Gap.model_construct(
-            ref=f"{name}@1", label=GapLabel.INCONCLUSIVE, reason=f"{name} has a gap"
-        )
-        for name in results
-    ]
+    known = {"o1@1": ["o1 has a gap"], "o2@1": ["o2 has a gap"], "c3": ["nothing tests c3"]}
+    bugs = {claim for claim, kind in results.values() if kind is BUG}
 
-    found = report._suspected([item], rows, gaps)
+    found = report._suspected([item], rows, known, bugs)
 
     assert [entry.reasons for entry in found] == ([] if reasons is None else [reasons])

@@ -5,6 +5,7 @@ import type { AuditDetail, NativeEvidence, ReportEvidence } from '@hypertrial/co
 import { getCas, getReportPage } from './api';
 import DecisionDialog from './DecisionDialog';
 import ReportFile from './ReportFile';
+import SuspectedDefects from './SuspectedDefects';
 import { EvidenceView, evidenceQuery, Reference, References, type ReportLinks } from './Evidence';
 import { projectHref } from './ProjectPanel';
 import { methodLabel, obligationsOfClaim, observedOnly, outcomeCounts, refOf, type Guidance, type Obligation, type Result } from './report-workspace-model';
@@ -244,34 +245,7 @@ export default function ReportWorkspace({ audit, published }: { audit: AuditDeta
           )}
         </div>
       )}
-      {!!first?.suspected.length && (
-        <details className="rw-suspected" open>
-          <summary>Suspected Defect, Not Reproduced · {first.suspected.length}</summary>
-          <p>The code and a document disagree here, and no run settled it. These are questions for you, not bugs.</p>
-          {first.suspected.map((item) => (
-            <div key={item.question} className="rw-finding">
-              <p>{item.question}</p>
-              <dl className="rw-facts">
-                <div>
-                  <dt>Sources</dt>
-                  <dd>
-                    {item.sources.map((source) => (
-                      <code key={`${source.path}:${source.lines}`}>
-                        {source.path}
-                        {source.lines && `:${source.lines[0]}-${source.lines[1]}`}{' '}
-                      </code>
-                    ))}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Not Reproduced Because</dt>
-                  <dd>{item.reasons.join('; ')}</dd>
-                </div>
-              </dl>
-            </div>
-          ))}
-        </details>
-      )}
+      <SuspectedDefects items={first?.suspected ?? []} />
       <details className="rw-rejected">
         <summary>Rejected Findings · {rejected.length}</summary>
         {rejected.map((item) => (
