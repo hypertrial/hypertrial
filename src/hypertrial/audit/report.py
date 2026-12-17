@@ -129,7 +129,12 @@ def _suspected(
 
 
 def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
-    """The unresolved material disagreements that name one of the obligation's claims."""
+    """The unresolved material disagreements that name one of the obligation's claims and cite two or more distinct
+    files that are not code: two requirement sources that differ, not the bug's own code against one document.
+
+    A source does not record which side it takes, so two requirement sources that agree with each other against the
+    code still mark the bug.
+    """
     return [
         Disputed(question=item.question, claims=item.affected_claim_ids, sources=item.sources)
         for item in held
@@ -137,6 +142,14 @@ def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
         and item.material
         and item.resolution is None
         and set(item.affected_claim_ids) & set(obligation.claim_ids)
+        and len(
+            {
+                source.path
+                for source in item.sources
+                if classify(source.path) is not InventoryKind.CODE
+            }
+        )
+        >= 2
     ]
 
 

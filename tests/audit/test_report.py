@@ -46,6 +46,8 @@ def test_the_native_run_conflicts_only_while_fresh_and_against_the_result(
 
 CODE = {"path": "src/queue.py", "lines": [1, 2]}
 DOC = {"path": "docs/adr/0001-order.md"}
+README = {"path": "README.md"}
+TEST = {"path": "tests/test_queue.py"}
 GAP, BUG, ESTABLISHED = ResultKind.GAP, ResultKind.BUG, ResultKind.ESTABLISHED
 MODEL = ResultKind.MODEL_RESULT_WITH_GAP
 
@@ -107,18 +109,18 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
 @pytest.mark.parametrize(
     ("item", "disputed"),
     [
-        (disagreement(CODE, DOC), True),
-        (
-            disagreement(CODE, {"path": "tests/test_queue.py"}),
-            True,
-        ),  # any two sources, not only code and a document
-        (disagreement(CODE, DOC, resolution="The document is right."), False),
-        (disagreement(CODE, DOC, affected_claim_ids=["c9"]), False),
-        (disagreement(CODE, DOC, material=False), False),
-        (disagreement(CODE, DOC, kind="question"), False),
+        (disagreement(DOC, README), True),
+        (disagreement(DOC, TEST, CODE), True),
+        # Code against one document is the bug itself, however many line ranges of the document are cited.
+        (disagreement(CODE, DOC), False),
+        (disagreement(CODE, {**DOC, "lines": [1, 2]}, {**DOC, "lines": [5, 6]}), False),
+        (disagreement(DOC, README, resolution="The document is right."), False),
+        (disagreement(DOC, README, affected_claim_ids=["c9"]), False),
+        (disagreement(DOC, README, material=False), False),
+        (disagreement(DOC, README, kind="question"), False),
     ],
 )
-def test_a_bug_is_disputed_only_by_an_open_material_disagreement_naming_one_of_its_claims(
+def test_a_bug_is_disputed_only_by_an_open_material_disagreement_naming_one_of_its_claims_between_two_non_code_files(
     item, disputed
 ):
     found = report._disputed([item], obligation(id="o1", claim_ids=["c0", "c1"]))
