@@ -58,7 +58,8 @@ OPERATIONS_TEXT = (
     'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
     '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
     "attribute name. An object that yields more than 10000 items, to list(x) or to v in x without its own __contains__, "
-    "leaves the step unattempted. "
+    "leaves the step unattempted. An operation's object and arguments must be the package's own objects or plain values: "
+    "one on an object of another library refuses the whole trace. "
 )
 CODE_DIFFERS = (
     " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "

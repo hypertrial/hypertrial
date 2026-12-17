@@ -668,7 +668,14 @@ def test_a_built_object_of_the_target_may_be_assigned_by_ref(packages):
     ]
 
 
-@pytest.mark.parametrize("arg", [[{"$ref": "one"}], {"key": {"$ref": "one"}}, [[{"$ref": "x"}]]])
+DEEP: list = [{"$ref": "one"}]
+for _ in range(5000):
+    DEEP = [DEEP]
+
+
+@pytest.mark.parametrize(
+    "arg", [[{"$ref": "one"}], {"key": {"$ref": "one"}}, [[{"$ref": "x"}]], DEEP]
+)
 def test_a_nested_ref_refuses_the_trace(packages, arg):
     doc = {
         "allow": ["harness_limits"],

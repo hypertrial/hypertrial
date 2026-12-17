@@ -211,8 +211,21 @@ def is_ref(arg) -> bool:
 
 def nested_ref(value) -> bool:
     """Whether a value holds a {"$ref": ...} inside a list or dict: a ref is a top-level argument only."""
-    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
-    return any(is_ref(item) or nested_ref(item) for item in items)
+    stack = [value]  # a stack, not recursion: an argument may nest deeper than the recursion limit
+    while stack:
+        current = stack.pop()
+        items = (
+            current.values()
+            if isinstance(current, dict)
+            else current
+            if isinstance(current, list)
+            else ()
+        )
+        for item in items:
+            if is_ref(item):
+                return True
+            stack.append(item)
+    return False
 
 
 def built_ref(arg) -> object:
