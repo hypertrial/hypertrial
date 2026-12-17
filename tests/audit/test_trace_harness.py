@@ -68,6 +68,7 @@ QUEUE_SETTABLE = QUEUE.replace(
     def enqueue(self, item):""",
 )
 LIMITS = """
+import enum
 import itertools
 import time
 
@@ -157,6 +158,26 @@ class Endless:
 
 class Plain:
     pass
+
+
+class Indexed:
+    def __getitem__(self, index):
+        return [7, 8][index]
+
+
+class Sealed:
+    __iter__ = None
+
+    def __getitem__(self, index):
+        return [7, 8][index]
+
+
+class Colour(enum.Enum):
+    RED = 1
+
+
+def red():
+    return Colour.RED
 
 
 def pair():
@@ -526,6 +547,92 @@ def test_an_endless_iterator_leaves_the_step_unattempted(packages):
     assert output["outcome"] == "stopped"
     assert output["unattempted"] == [
         {"step": "all", "reason": f"it yields more than {trace_harness.MAX_CALLS} items"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "needs"),
+    [
+        ("__len__", [], "__len__"),
+        ("__iter__", [], "__iter__ or __getitem__"),
+        ("__contains__", [1], "__contains__ or __iter__ or __getitem__"),
+    ],
+)
+def test_an_operation_the_class_does_not_define_is_unattempted_not_a_mismatch(
+    packages, method, args, needs
+):
+    # The check read state by a means the class does not offer: the interpreter's TypeError is no observation of it.
+    plain = _returns({"repr": "<harness_limits.Plain object>", "type": "Plain"})
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Plain", plain),
+            _call("op", "mk", method, _returns([]), args=args),
+            _call("after", "mk", "__bool__", _returns(True)),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped"
+    assert output["unattempted"] == [
+        {
+            "step": "op",
+            "reason": f"its class Plain defines no {needs}, so {method} runs none of its code",
+        }
+    ]
+    assert [row["step"] for row in output["observations"]] == ["mk", "after"]
+
+
+def test_what_decides_is_the_class_not_its_metaclass_and_none_switches_an_operation_off(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            # Iteration falls back to __getitem__, so this one runs the target and is judged.
+            _construct("ix", "harness_limits.Indexed", _returns(None)),
+            _call("indexed", "ix", "__iter__", _returns([7, 8])),
+            _call("has", "ix", "__contains__", _returns(True), args=[8]),
+            # __iter__ = None stops the fallback, and EnumMeta's __iter__ and __len__ are not a member's.
+            _construct("sl", "harness_limits.Sealed", _returns(None)),
+            _call("sealed", "sl", "__iter__", _returns([7, 8])),
+            _construct("rd", "harness_limits.red", _returns(None)),
+            _call("member", "rd", "__iter__", _returns([])),
+            _call("size", "rd", "__len__", _returns(1)),
+        ],
+    }
+    output = run_in_process(doc)
+    steps = observed_by_step(output)
+    assert steps["indexed"]["matched"] is True and steps["has"]["matched"] is True
+    assert [item["step"] for item in output["unattempted"]] == ["sealed", "member", "size"]
+
+
+def test_an_undefined_operation_expected_to_raise_is_applied_and_judged(packages):
+    plain = _returns({"repr": "<harness_limits.Plain object>", "type": "Plain"})
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Plain", plain),
+            _call("right", "mk", "__iter__", _raises("TypeError")),
+            _call("wrong", "mk", "__len__", _raises("ValueError")),
+        ],
+    }
+    steps = observed_by_step(run_in_process(doc))
+    assert steps["right"]["matched"] is True and steps["wrong"]["matched"] is False
+
+
+def test_an_undefined_operation_in_a_loop_leaves_the_loop_unattempted(packages):
+    plain = _returns({"repr": "<harness_limits.Plain object>", "type": "Plain"})
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Plain", plain),
+            _loop("lp", 2, [_call("all", "mk", "__iter__", _returns([]))]),
+        ],
+    }
+    assert run_in_process(doc)["unattempted"] == [
+        {
+            "step": "lp",
+            "reason": "iteration 0, step all: its class Plain defines no __iter__ or __getitem__, "
+            "so __iter__ runs none of its code",
+        }
     ]
 
 
