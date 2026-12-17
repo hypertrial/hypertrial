@@ -46,6 +46,7 @@ from hypertrial.audit.records import (
     Guidance,
     HoldAction,
     InventoryKind,
+    Loop,
     NativeOutcome,
     NativeRun,
     Obligation,
@@ -4858,6 +4859,51 @@ def test_a_relation_between_the_same_calls_written_out_and_repeated_is_refused()
     assert problem == "the trace runs more than 10000 calls"
 
 
+def test_a_relation_between_a_loop_and_the_same_calls_written_out_or_repeated_is_refused():
+    def execution(prefix, fills):
+        mk = f"{prefix}mk"
+        last = _call(f"{prefix}deq1", mk, "dequeue", _returns(0), [BACKLOG])
+        return [_construct(mk), *fills(prefix, mk), last]
+
+    def looped(times, arg):
+        def fills(prefix, mk):
+            loop = {
+                **_step(f"{prefix}l", "loop", NONE, [], args=[json.dumps(f"{prefix}e")]),
+                "repeat": times,
+            }
+            return [loop, _call(f"{prefix}e", mk, "enqueue", NONE, [], [arg])]
+
+        return fills
+
+    def relation(left, right):
+        steps = [*_tagged(execution("", left), "left"), *_tagged(execution("r", right), "right")]
+        return ivl.CheckOut.model_validate(_relation(steps=steps))
+
+    def written(*args):
+        return lambda prefix, mk: [
+            _call(f"{prefix}{n}", mk, "enqueue", NONE, [], [a]) for n, a in enumerate(args)
+        ]
+
+    def repeated(prefix, mk):
+        return [{**_call(f"{prefix}f", mk, "enqueue", NONE, [], ["A"]), "repeat": 2}]
+
+    for same in [
+        (written("A", "A"), looped(2, "A")),
+        (repeated, looped(2, "A")),
+        (written(3, 4), looped(2, {"$i": 3})),
+    ]:
+        with pytest.raises(ValueError, match="these are identical"):
+            ivl._body(relation(*same))
+    assert isinstance(ivl._body(relation(written(3, 5), looped(2, {"$i": 3}))).right[1], Loop)
+    # Over the call cap, an execution's loops are never expanded: the cap refuses it later.
+    huge = ivl._body(relation(written("A"), looped(10**12, "A")))
+    assert ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    many = [step for n in range(3) for step in looped(4000, {"$i": n})(f"r{n}", "rmk")]
+    huge = ivl._body(relation(written("A"), lambda prefix, mk: many))
+    problem = ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    assert problem == "the trace runs more than 10000 calls"
+
+
 def test_a_trace_step_that_names_an_execution_is_refused():
     steps = [{**WORKED_STEPS[0], "execution": "left"}, *WORKED_STEPS[1:]]
     with pytest.raises(ValueError, match="names an execution"):
@@ -5320,7 +5366,7 @@ def test_refs_to_differently_named_constructs_are_the_same_call_in_a_relation():
         ({"$ref": "fill"}, "which no earlier construct step built"),
         ({"$ref": "nowhere"}, "which no earlier construct step built"),
         ({"$ref": None}, "which no earlier construct step built"),
-        ([{"$ref": "mk"}], "a ref is a top-level argument only"),
+        ([{"$ref": "mk"}], "each is a whole value only"),
     ],
 )
 def test_a_ref_to_anything_but_an_earlier_construct_is_refused_by_the_engine(arg, reason):
@@ -5354,3 +5400,107 @@ def test_a_reduction_keeps_a_construct_that_a_kept_step_passes(repo, tmp_path):
     (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
     _, reduced = _reduced_check(store, finding)
     assert [step.id for step in reduced.body.steps] == ["mk", "spare", "fill", "d"]
+
+
+def _flat_loop(times=257, **changes):
+    """As the model writes it: a loop step that names its call steps in args, followed directly by them."""
+    loop = {
+        **_step("rounds", "loop", NONE, [], args=[json.dumps("enq"), json.dumps("deq")]),
+        "repeat": times,
+    }
+    enq = _call("enq", "mk", "enqueue", NONE, [], [{"$i": 0}])
+    deq = _call("deq", "mk", "dequeue", _returns({"$i": 0}), [])
+    steps = [_construct("mk"), loop, enq, deq, _call("d", "mk", "enqueue", NONE, [REJECTS], ["X"])]
+    for index, change in changes.items():
+        steps[int(index[1:])] = {**steps[int(index[1:])], **change}
+    return steps
+
+
+LOOPED = _trace(
+    "queue-looped", [REJECTS], _flat_loop(), "257 rounds, then one more", [{"d": REJECTED}]
+)
+
+
+def test_a_flat_loop_becomes_one_loop_step_with_its_calls_and_one_control_entry(repo, tmp_path):
+    backend = Answering(script(**{"checks.propose": [proposal(LOOPED, BACKLOG_CHECK, Z3, TIE)]}))
+    store, _ = _short_drive(repo, tmp_path, FakeRunner(), backend)
+
+    (check,) = [c for c in stored(store, Check) if c.id == "queue-looped"]
+    mk, loop, d = check.body.steps
+    assert (
+        isinstance(loop, Loop)
+        and loop.times == 257
+        and [s.id for s in loop.steps] == ["enq", "deq"]
+    )
+    assert loop.steps[0].args == [{"$i": 0}] and loop.steps[1].expect.outcome == Returns(
+        value={"$i": 0}
+    )
+    assert [[entry.step for entry in row] for row in check.controls.known_good] == [
+        ["mk", "rounds", "d"]
+    ]
+    assert rows(store)[REJECTS].result is ResultKind.ESTABLISHED
+    shown = material(backend.tasks("findings.propose")[0].prompt)["artifact"]["runs"][0][
+        "observations"
+    ]
+    assert shown[1]["op"] == "loop" and shown[1]["steps"][1]["expected"] == {
+        "kind": "returns",
+        "value": {"$i": 0},
+    }
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        (
+            {"s1": {"args": [json.dumps("deq"), json.dumps("enq")]}},
+            "which follow it directly in that order",
+        ),
+        ({"s1": {"args": []}}, "which follow it directly in that order"),
+        (
+            {"s2": {**_construct("enq"), "receiver": "", "method": ""}},
+            "a loop runs only call steps",
+        ),
+        (
+            {"s2": {"expect": {**_call("enq", "mk", "enqueue", NONE, [REJECTS])["expect"]}}},
+            "tests no obligation",
+        ),
+        ({"s4": {"args": [json.dumps({"$i": 0})]}}, "which only a loop's steps may"),
+    ],
+)
+def test_a_malformed_flat_loop_is_refused(changes, reason):
+    out = ivl.BodyOut.model_validate({**LOOPED["body"], "steps": _flat_loop(**changes)})
+    with pytest.raises(ValueError, match=reason):
+        ivl._trace_body(out)
+
+
+def test_a_loops_calls_count_toward_the_limit_before_it_runs():
+    fits = ivl._trace_body(
+        ivl.BodyOut.model_validate({**LOOPED["body"], "steps": _flat_loop(4999)})
+    )
+    over = ivl._trace_body(
+        ivl.BodyOut.model_validate({**LOOPED["body"], "steps": _flat_loop(5000)})
+    )
+    assert ivl._trace_problem(fits, [REJECTS], {"waiting_queue"}) is None
+    assert (
+        ivl._trace_problem(over, [REJECTS], {"waiting_queue"})
+        == "the trace runs more than 10000 calls"
+    )
+
+
+def test_a_relation_between_the_same_loop_under_other_names_is_refused():
+    def side(prefix, times):
+        loop = {
+            **_step(f"{prefix}l", "loop", NONE, [], args=[json.dumps(f"{prefix}e")]),
+            "repeat": times,
+        }
+        enq = _call(f"{prefix}e", f"{prefix}mk", "enqueue", NONE, [], [{"$i": 0}])
+        last = _call(f"{prefix}deq1", f"{prefix}mk", "dequeue", _returns(0), [BACKLOG])
+        return [_construct(f"{prefix}mk"), loop, enq, last]
+
+    def relation(times):
+        steps = [*_tagged(side("", 3), "left"), *_tagged(side("r", times), "right")]
+        return ivl.CheckOut.model_validate(_relation(steps=steps))
+
+    with pytest.raises(ValueError, match="these are identical"):
+        ivl._body(relation(3))
+    assert isinstance(ivl._body(relation(4)).right[1], Loop)

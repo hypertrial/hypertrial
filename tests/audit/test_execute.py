@@ -7,7 +7,7 @@ import pytest
 
 from hypertrial import image, proof_checker
 from hypertrial.audit import execute, trace_harness
-from hypertrial.audit.records import Check, NativeOutcome, RunOutcome, RunRecord, TraceBody
+from hypertrial.audit.records import Check, NativeOutcome, Returns, RunOutcome, RunRecord, TraceBody
 
 DIGEST = "a" * 64
 REVISION = "1" * 40
@@ -748,3 +748,77 @@ def test_run_native_maps_a_command_that_cannot_complete_to_error_with_its_reason
     result = execute.run_native(tmp_path, REVISION, "sha256:" + "d" * 64, NATIVE, timeout=300)
     assert result["outcome"] is NativeOutcome.ERROR and result["returncode"] is None
     assert result["output"] == "execution timed out"
+
+
+def loop_body() -> TraceBody:
+    """A construct, then 5 rounds of enqueue i then dequeue expected to return i + 1."""
+
+    def call(sid, method, outcome, args=()):
+        expect = {"observation": f"{sid}.o", "outcome": outcome}
+        return {
+            "op": "call",
+            "id": sid,
+            "receiver": "mk",
+            "method": method,
+            "args": list(args),
+            "expect": expect,
+        }
+
+    mk = {
+        "op": "construct",
+        "id": "mk",
+        "target": f"{PACKAGE}.WaitingQueue",
+        "args": [1],
+        "expect": {"observation": "mk.o", "outcome": _outcome("returns", None)},
+    }
+    loop = {
+        "op": "loop",
+        "id": "l",
+        "times": 5,
+        "steps": [
+            call("enq", "enqueue", _outcome("returns", None), [{"$i": 0}]),
+            call("deq", "dequeue", _outcome("returns", {"$i": 1})),
+        ],
+        "expect": {"observation": "l.o", "outcome": _outcome("returns", None)},
+    }
+    return TraceBody.model_validate({"entry_point": f"{PACKAGE}.WaitingQueue", "steps": [mk, loop]})
+
+
+def _at(value, matched, iteration, inner):
+    return {
+        **observation("l", {"returned": value}, matched),
+        "iteration": iteration,
+        "inner": inner,
+    }
+
+
+def test_a_loop_observation_is_held_to_its_inner_step_counted_for_its_iteration():
+    stopped = execute.parse_output(
+        document([OK_MK, _at(2, False, 2, "deq")], outcome="failed"), loop_body()
+    )
+    (_, loop) = stopped["observations"]
+    assert (loop.expected, loop.matched, loop.iteration, loop.inner) == (
+        Returns(value=3),
+        False,
+        2,
+        "deq",
+    )
+
+    ended = execute.parse_output(document([OK_MK, _at(5, True, 4, "deq")]), loop_body())
+    assert ended["observations"][1].expected == Returns(value=5)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        _at(3, True, 2, "deq"),  # a match before the last call
+        _at(5, False, 4, "deq"),  # a flag the trusted comparator does not agree with
+        _at(None, True, 5, "deq"),  # no such iteration
+        _at(None, True, 4, "ghost"),  # no such step in the loop
+        _at(None, True, True, "enq"),
+        observation("l", {"returned": 5}, True),  # no iteration or step named
+    ],
+)
+def test_a_loop_observation_the_trusted_side_cannot_confirm_is_refused(item):
+    with pytest.raises(ValueError):
+        execute.parse_output(document([OK_MK, item], outcome="passed"), loop_body())

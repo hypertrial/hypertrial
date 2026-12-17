@@ -25,6 +25,7 @@ from .records import (
     CheckKind,
     Construct,
     Controls,
+    Loop,
     NativeOutcome,
     Observation,
     Observed,
@@ -121,6 +122,19 @@ def _observed(value: object) -> tuple[Returns | Raises, dict]:
     raise ValueError("observed outcome is neither returned nor raised")
 
 
+def _loop_expected(loop: Loop, item: dict) -> tuple[Returns | Raises, dict]:
+    """The outcome a loop's observation was held to: its inner step's expectation, with $i counted for its iteration, and
+    where in the loop it was. ValueError when the harness names no iteration or step of the loop."""
+    iteration, inner = item["iteration"], item["inner"]
+    step = next((call for call in loop.steps if call.id == inner), None)
+    if type(iteration) is not int or not 0 <= iteration < loop.times or step is None:
+        raise ValueError(f"loop {loop.id} reports no iteration or step of its own")
+    outcome = step.expect.outcome
+    if isinstance(outcome, Returns):
+        outcome = Returns(value=trace_harness.counted(outcome.value, iteration))
+    return outcome, {"iteration": iteration, "inner": inner}
+
+
 def _no_constant(name: str):
     raise ValueError(f"output contains {name}, which is not JSON")
 
@@ -157,41 +171,54 @@ def parse_output(text: str, body: TraceBody) -> dict:
     observations: list[Observed] = []
     matched_all = True
     for item in _list(doc["observations"], "observations"):
-        if not isinstance(item, dict) or set(item) != {
-            "step",
-            "observation",
-            "observed",
-            "matched",
-        }:
+        base = {"step", "observation", "observed", "matched"}
+        named = item.get("step") if isinstance(item, dict) else None
+        step = steps.get(named) if isinstance(named, str) else None
+        if not isinstance(item, dict) or set(item) != base | (
+            {"iteration", "inner"} if isinstance(step, Loop) else set()
+        ):
             raise ValueError("an observation has unexpected fields")
-        step = steps.get(item["step"]) if isinstance(item["step"], str) else None
         if step is None or any(o.step == item["step"] for o in observations):
             raise ValueError("an observation names no step of the trace, or names one twice")
         if item["observation"] != step.expect.observation or not isinstance(item["matched"], bool):
             raise ValueError(f"observation for step {step.id} disagrees with its expectation")
+        expected, where = (
+            _loop_expected(step, item) if isinstance(step, Loop) else (step.expect.outcome, {})
+        )
         observed, comparable = _observed(item["observed"])
         if (
             isinstance(observed, Returns)
             and comparable["sha256"] is None
             and not isinstance(step, Construct)
-            and isinstance(step.expect.outcome, Returns)
+            and isinstance(expected, Returns)
         ):
             raise ValueError(
                 f"step {step.id} returned a value with no digest, which is not comparable"
             )
         # The trusted comparator decides the match; the harness's own flag must agree with it.
-        matched = trace_harness.matches(_expected(step.expect.outcome), comparable)
+        matched = trace_harness.matches(_expected(expected), comparable)
         if item["matched"] != matched:
             raise ValueError(f"step {step.id} reports a match the trusted comparator does not")
+        if (
+            isinstance(step, Loop)
+            and matched
+            and where
+            != {
+                "iteration": step.times - 1,
+                "inner": step.steps[-1].id,
+            }
+        ):
+            raise ValueError(f"loop {step.id} reports a match before its last call")
         matched_all = matched_all and matched
         observations.append(
             Observed(
                 step=step.id,
                 observation=step.expect.observation,
-                expected=step.expect.outcome,
+                expected=expected,
                 observed=observed,
                 sha256=comparable.get("sha256"),
                 matched=matched,
+                **where,
             )
         )
     unattempted: list[str] = []

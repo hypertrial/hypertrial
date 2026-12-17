@@ -13,8 +13,10 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
     {"allow": ["<top-level package>", ...], "steps": [<step>, ...]}
     step: {"op": "construct", "id", "target", "args", "expect"}
           {"op": "call", "id", "receiver", "method", "args", "expect"}, and optionally "repeat": <int of at least 1>
+          {"op": "loop", "id", "times": <int of at least 1>, "steps": [<call step with no repeat>, ...], "expect"}
     an argument {"$ref": <id of an earlier construct step>} is the object that step built; a step whose built object is
-    missing is unattempted
+    missing is unattempted. In a loop's steps, an argument or an expected returned value {"$i": <int k>} is the
+    iteration number, from 0, plus k.
     expect: {"observation": <id>, "obligations": [<ref>, ...] (ignored here),
              "outcome": {"kind": "returns", "value": <json>}
                                              | {"kind": "raises", "exception": <class name>}}
@@ -22,11 +24,14 @@ A returned value JSON cannot carry is not comparable: a construct step still mat
 with an expected value is left unattempted rather than judged. So is a step the harness cannot carry out: a construct
 whose target is not a class or function, or a call that gives arguments to an attribute that is not callable.
 A setup call, one that names no obligation, may repeat: it runs that many times with the same arguments and gives one
-observation, the first run that does not match, after which it stops, or else the last run.
+observation, the first run that does not match, after which it stops, or else the last run. A loop is setup too: its
+steps run in order `times` times, and it gives one observation the same way, which also names the iteration and the
+inner step; its own expectation is always to return null and names no obligation.
 A refusal by the harness itself (an allow-list, source-tree or foreign-callable refusal) ends the whole run as an error;
 an exception raised by the target's own code is an observation.
 Output: one JSON document on stdout, with no trailing newline:
-    {"observations": [{"step", "observation", "observed", "matched"}], "unattempted": [{"step", "reason"}],
+    {"observations": [{"step", "observation", "observed", "matched"}, plus "iteration" and "inner" for a loop],
+     "unattempted": [{"step", "reason"}],
      "outcome": "passed" | "failed" | "stopped" | "error", "interpreter": <version>}, plus "reason" when the outcome
      is "error".
     observed: {"returned": <json, or the summary of a large value>, "sha256": <digest of the full canonical value, or
@@ -64,7 +69,11 @@ STEP_SECONDS = 10  # wall-clock limit for one construct or call
 _NAME = re.compile(
     r"[A-Za-z][A-Za-z0-9_]*\Z"
 )  # a path part, method or attribute name: no leading underscore, so no dunders (OPERATIONS names the allowed ones)
-_OPS = ("construct", "call")
+_OPS = ("construct", "call", "loop")
+LOOP_OUTCOME = {
+    "kind": "returns",
+    "value": None,
+}  # a loop's own expectation; its steps carry the real ones
 _ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")  # memory addresses differ between runs
 
 
@@ -209,8 +218,19 @@ def is_ref(arg) -> bool:
     return isinstance(arg, dict) and set(arg) == {"$ref"}
 
 
-def nested_ref(value) -> bool:
-    """Whether a value holds a {"$ref": ...} inside a list or dict: a ref is a top-level argument only."""
+def is_counter(value) -> bool:
+    """Whether a value is {"$i": ...}: in a loop, the iteration number plus an int. So a literal dict with the single key
+    $i cannot be passed or expected."""
+    return isinstance(value, dict) and set(value) == {"$i"}
+
+
+def counted(value, iteration: int):
+    """A loop argument or expected value for one iteration: {"$i": k} is the iteration plus k; any other value is itself."""
+    return iteration + value["$i"] if is_counter(value) else value
+
+
+def nested_marker(value) -> bool:
+    """Whether a value holds a {"$ref": ...} or {"$i": ...} inside a list or dict: each is a whole value only."""
     stack = [value]  # a stack, not recursion: an argument may nest deeper than the recursion limit
     while stack:
         current = stack.pop()
@@ -222,7 +242,7 @@ def nested_ref(value) -> bool:
             else ()
         )
         for item in items:
-            if is_ref(item):
+            if is_ref(item) or is_counter(item):
                 return True
             stack.append(item)
     return False
@@ -266,11 +286,11 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
     ids: set[str] = set()
     observations: set[str] = set()
     calls = 0
-    for step in steps:
-        if not isinstance(step, dict) or step.get("op") not in _OPS:
-            raise RefusedTrace("every step is a construct or call object")
-        if not isinstance(step.get("id"), str) or not isinstance(step.get("args"), list):
-            raise RefusedTrace("every step has an id and a list of args")
+
+    def checked(step, in_loop: bool) -> dict:
+        """The step's expectation, once its shape, IDs, arguments and markers are checked."""
+        if not isinstance(step, dict) or not isinstance(step.get("id"), str):
+            raise RefusedTrace("every step is an object with an id")
         expect = step.get("expect")
         if (
             not isinstance(expect, dict)
@@ -284,17 +304,54 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
             raise RefusedTrace(f"step {step['id']} repeats an id")
         ids.add(step["id"])
         observations.add(expect["observation"])
-        if any(nested_ref(arg) for arg in step["args"]):
+        if in_loop and expect.get("obligations"):
             raise RefusedTrace(
-                f"step {step['id']} nests a $ref: a ref is a top-level argument only"
+                f"step {step['id']} is in a loop, which is setup, so it tests nothing"
             )
-        for arg in filter(is_ref, step["args"]):
+        args = step.get("args", [])
+        if not isinstance(args, list):
+            raise RefusedTrace(f"step {step['id']} has no list of args")
+        value = expect["outcome"].get("value")
+        if any(map(nested_marker, [*args, value])):
+            raise RefusedTrace(f"step {step['id']} nests a $ref or $i: each is a whole value only")
+        for item in [*args, value]:
+            if is_counter(item) and not (in_loop and type(item["$i"]) is int):
+                raise RefusedTrace(
+                    f"step {step['id']} counts with $i, which only a loop's steps may, with an int"
+                )
+        for arg in filter(is_ref, args):
             ref = arg["$ref"]
             if not (isinstance(ref, str) and ref in built):
                 raise RefusedTrace(
                     f"step {step['id']} passes {ref!r}, which no earlier construct step built"
                 )
-        if step["op"] == "construct":
+        return expect
+
+    def call(step) -> None:
+        if set(step) - {"repeat"} != {
+            "op",
+            "id",
+            "receiver",
+            "method",
+            "args",
+            "expect",
+        }:
+            raise RefusedTrace(f"step {step['id']} is malformed")
+        method, args = step["method"], step["args"]
+        if not isinstance(method, str):
+            raise RefusedTrace(f"step {step['id']} is malformed")
+        problem = method_problem(method, args)
+        if problem:
+            raise RefusedTrace(problem)
+        if not isinstance(step["receiver"], str) or step["receiver"] not in built:
+            raise RefusedTrace(f"step {step['id']} calls an object no earlier step built")
+
+    for step in steps:
+        op = step.get("op") if isinstance(step, dict) else None
+        if op not in _OPS:
+            raise RefusedTrace("every step is a construct, call or loop object")
+        expect = checked(step, in_loop=False)
+        if op == "construct":
             if set(step) != {"op", "id", "target", "args", "expect"} or not isinstance(
                 step["target"], str
             ):
@@ -303,25 +360,40 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
             if parts[0] not in allowed or not all(_NAME.match(part) for part in parts):
                 raise RefusedTrace(f"{step['target']} is outside the allowed packages")
             built.add(step["id"])
-        else:
-            if set(step) - {"repeat"} != {"op", "id", "receiver", "method", "args", "expect"}:
-                raise RefusedTrace(f"step {step['id']} is malformed")
+        elif op == "call":
             repeat = step.get("repeat", 1)
             if type(repeat) is not int or repeat < 1:
                 raise RefusedTrace(f"step {step['id']} repeats a number of times below 1")
             if repeat > 1 and expect.get("obligations"):
                 raise RefusedTrace(f"step {step['id']} tests an obligation, so it may not repeat")
+            call(step)
             calls += repeat
-            if calls > MAX_CALLS:
-                raise RefusedTrace(f"a trace runs at most {MAX_CALLS} calls")
-            method, args = step["method"], step["args"]
-            if not isinstance(method, str):
-                raise RefusedTrace(f"step {step['id']} is malformed")
-            problem = method_problem(method, args)
-            if problem:
-                raise RefusedTrace(problem)
-            if not isinstance(step["receiver"], str) or step["receiver"] not in built:
-                raise RefusedTrace(f"step {step['id']} calls an object no earlier step built")
+        else:
+            times, inner = step.get("times"), step.get("steps")
+            if (
+                set(step) != {"op", "id", "times", "steps", "expect"}
+                or type(times) is not int
+                or times < 1
+                or not isinstance(inner, list)
+                or not inner
+            ):
+                raise RefusedTrace(f"loop {step['id']} is malformed")
+            if expect.get("obligations") or expect["outcome"] != LOOP_OUTCOME:
+                raise RefusedTrace(f"loop {step['id']} is setup: it tests nothing and expects null")
+            for item in inner:
+                if (
+                    not isinstance(item, dict)
+                    or item.get("op") != "call"
+                    or (type(item.get("repeat", 1)) is not int or item.get("repeat", 1) != 1)
+                ):
+                    raise RefusedTrace(
+                        f"loop {step['id']} holds only call steps that do not repeat"
+                    )
+                checked(item, in_loop=True)
+                call(item)
+            calls += times * len(inner)
+        if calls > MAX_CALLS:
+            raise RefusedTrace(f"a trace runs at most {MAX_CALLS} calls")
     return allowed, steps
 
 
@@ -458,25 +530,61 @@ def _arguments(args: list, bound: dict) -> list:
     ]
 
 
+def _missing(step: dict, bound: dict) -> str | None:
+    """Why a step cannot run because an object it uses was never built: a receiver or a $ref argument, of the step or of
+    any step in its loop. None when everything it uses was built."""
+    for item in step["steps"] if step["op"] == "loop" else [step]:
+        if item["op"] == "call" and item["receiver"] not in bound:
+            return f"receiver {item['receiver']} was not constructed"
+        for ref in map(built_ref, item["args"]):
+            if ref is not None and ref not in bound:
+                return f"argument {ref} was not constructed"
+    return None
+
+
+def _counted_outcome(outcome: dict, iteration: int) -> dict:
+    if outcome["kind"] != "returns":
+        return outcome
+    return {"kind": "returns", "value": counted(outcome["value"], iteration)}
+
+
+def _not_comparable(expected: dict, observed: dict) -> bool:
+    """A call expected to return gave a value JSON cannot carry, so it is left unattempted rather than judged."""
+    return expected["kind"] == "returns" and "returned" in observed and observed["sha256"] is None
+
+
+def _loop(step: dict, bound: dict, allowed: set[str]) -> tuple[dict, dict, dict]:
+    """Run a loop's calls in order, `times` times, each with $i counted for its iteration. Returns the first call that does
+    not match, after which the loop stops, or else the last call: what it observed, what it expected, and where it was."""
+    for iteration in range(step["times"]):
+        for inner in step["steps"]:
+            expected = _counted_outcome(inner["expect"]["outcome"], iteration)
+            args = _arguments([counted(arg, iteration) for arg in inner["args"]], bound)
+            where = {"iteration": iteration, "inner": inner["id"]}
+            try:
+                observed, _, _ = _attempt(
+                    lambda inner=inner, args=args: _call(
+                        bound[inner["receiver"]], inner["method"], args, allowed
+                    )
+                )
+            except _CannotAttempt as exc:
+                raise _CannotAttempt(f"iteration {iteration}, step {inner['id']}: {exc}") from exc
+            if not matches(expected, observed) or _not_comparable(expected, observed):
+                return observed, expected, where
+    return observed, expected, where
+
+
 def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
     bound: dict[str, object] = {}
     observations: list[dict] = []
     unattempted: list[dict] = []
     for step in steps:
-        expect = step["expect"]
-        if step["op"] == "call" and step["receiver"] not in bound:
-            unattempted.append(
-                {"step": step["id"], "reason": f"receiver {step['receiver']} was not constructed"}
-            )
+        expected = step["expect"]["outcome"]
+        reason = _missing(step, bound)
+        if reason:
+            unattempted.append({"step": step["id"], "reason": reason})
             continue
-        missing = [
-            ref for ref in map(built_ref, step["args"]) if ref is not None and ref not in bound
-        ]
-        if missing:
-            unattempted.append(
-                {"step": step["id"], "reason": f"argument {missing[0]} was not constructed"}
-            )
-            continue
+        where: dict = {}
         try:
             if step["op"] == "construct":
                 args = _arguments(step["args"], bound)
@@ -485,7 +593,7 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                 )
                 if ok:
                     bound[step["id"]] = value
-            else:
+            elif step["op"] == "call":
                 for _ in range(step.get("repeat", 1)):
                     args = _arguments(step["args"], bound)
                     observed, _, _ = _attempt(
@@ -493,30 +601,29 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                             bound[step["receiver"]], step["method"], args, allowed
                         )
                     )
-                    if not matches(expect["outcome"], observed):
+                    if not matches(expected, observed):
                         break
+            else:
+                observed, expected, where = _loop(step, bound, allowed)
         except _CannotAttempt as exc:
             unattempted.append({"step": step["id"], "reason": str(exc)})
             continue
-        if (
-            step["op"] == "call"
-            and expect["outcome"]["kind"] == "returns"
-            and "returned" in observed
-            and observed["sha256"] is None
-        ):
+        if step["op"] != "construct" and _not_comparable(expected, observed):
+            at = f"iteration {where['iteration']}, step {where['inner']}: " if where else ""
             unattempted.append(
                 {
                     "step": step["id"],
-                    "reason": "its returned value is not JSON, so it is not comparable",
+                    "reason": at + "its returned value is not JSON, so it is not comparable",
                 }
             )
             continue
         observations.append(
             {
                 "step": step["id"],
-                "observation": expect["observation"],
+                "observation": step["expect"]["observation"],
                 "observed": observed,
-                "matched": matches(expect["outcome"], observed),
+                "matched": matches(expected, observed),
+                **where,
             }
         )
     return observations, unattempted

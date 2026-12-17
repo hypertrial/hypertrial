@@ -50,7 +50,7 @@ export interface CritiqueRecord {
   assessed: 'supports' | 'contradicts' | 'open' | null;
 }
 export interface GapRecord { ref: string; label: 'inconclusive' | 'unsupported' | 'unattempted'; reason: string }
-type CheckStep = { op: 'construct' | 'call'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } };
+type CheckStep = { op: 'construct' | 'call' | 'loop'; id: string; expect: { observation: string; obligations: string[]; outcome: Outcome } };
 export interface CheckRecord {
   id: string;
   kind: 'trace' | 'relation' | 'z3' | 'lean';
@@ -67,7 +67,8 @@ export type ProofStatus = 'validated' | 'refuted' | 'unknown' | 'rejected' | 'in
 export interface RunRecord {
   check: string;
   outcome: 'passed' | 'failed' | 'error' | 'stopped';
-  observations: { step: string; observation: string; observed: Outcome; matched: boolean; sha256?: string | null }[];
+  // A loop's observation also holds what it was held to and where in the loop it was.
+  observations: { step: string; observation: string; observed: Outcome; matched: boolean; sha256?: string | null; expected?: Outcome; iteration?: number | null; inner?: string | null }[];
   unattempted: string[];
   pairs?: { left: string; right: string }[];
   proof: { status: ProofStatus; detail: string } | null;
@@ -132,9 +133,11 @@ function observedBy(run: RunRecord) {
 function stepRows(steps: CheckStep[], observed: ReturnType<typeof observedBy>): ReplayStep[] {
   return steps.map(step => {
     const seen = observed.get(step.id);
+    const where = seen?.inner != null ? `Iteration ${seen.iteration}, step ${seen.inner}: ` : '';
+    const expected = step.op === 'loop' ? (seen?.expected ? where + describeOutcome(seen.expected) : 'Every call as expected') : describeOutcome(step.expect.outcome);
     return {
       step: step.id, observation: step.expect.observation, obligations: step.expect.obligations,
-      expected: describeOutcome(step.expect.outcome), observed: seen ? describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null,
+      expected, observed: seen ? where + describeOutcome(seen.observed) : null, matched: seen ? seen.matched : null,
     };
   });
 }

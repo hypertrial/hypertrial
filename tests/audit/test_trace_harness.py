@@ -1441,3 +1441,152 @@ def test_an_exception_the_target_itself_raises_is_an_observation(packages):
     output = run_in_process(doc)
     assert output["outcome"] == "passed"
     assert observed_by_step(output)["d"]["observed"]["raised"] == "PermissionError"
+
+
+def _loop(sid, times, steps, outcome=None, **fields):
+    expect = {"observation": f"{sid}.o", "outcome": outcome or _returns(None), **fields}
+    return {"op": "loop", "id": sid, "times": times, "steps": steps, "expect": expect}
+
+
+def _drained(times):
+    """A capacity-1 queue through `times` rounds of enqueue i then dequeue, then the next call, which tests an obligation."""
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [
+        {**doc["steps"][0], "args": [1]},
+        _loop(
+            "rounds",
+            times,
+            [
+                _call("enq", "mk", "enqueue", _returns(None), args=[{"$i": 0}]),
+                _call("deq", "mk", "dequeue", _returns({"$i": 0})),
+            ],
+        ),
+        {
+            **_call("next", "mk", "enqueue", _returns(None), args=["x"]),
+            "expect": {"observation": "next.o", "obligations": ["q@1"], "outcome": _returns(None)},
+        },
+        _call("full", "mk", "enqueue", _raises("harness_queue_ok.QueueFull"), args=["y"]),
+    ]
+    return doc
+
+
+def test_a_loop_drains_a_capacity_one_queue_257_times_and_then_tests_the_next_call(packages):
+    output = run_in_process(_drained(257))
+    assert output["outcome"] == "passed"
+    rounds = observed_by_step(output)["rounds"]
+    assert rounds == {
+        "step": "rounds",
+        "observation": "rounds.o",
+        "observed": {"returned": 256, "sha256": trace_harness.digest(256)},
+        "matched": True,
+        "iteration": 256,
+        "inner": "deq",
+    }
+
+
+def test_a_loop_stops_at_its_first_mismatch_and_names_the_iteration_and_step(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [
+        doc["steps"][0],
+        _loop("fill", 5, [_call("enq", "mk", "enqueue", _returns(None), args=[{"$i": 10}])]),
+        _call("size", "mk", "__len__", _returns(3)),
+        _call("first", "mk", "dequeue", _returns(10)),
+    ]
+    output = run_in_process(doc)
+    steps = observed_by_step(output)
+    assert steps["fill"]["matched"] is False
+    assert (steps["fill"]["iteration"], steps["fill"]["inner"]) == (3, "enq")
+    assert steps["fill"]["observed"]["raised"] == "harness_queue_ok.QueueFull"
+    # The loop stopped at iteration 3, so the fourth enqueue never ran a second time and the queue holds 10, 11, 12.
+    assert steps["size"]["matched"] and steps["first"]["matched"]
+
+
+def test_a_ref_in_a_loop_passes_the_same_object_every_iteration(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("bag", 1, 2),
+            _construct("p", "harness_limits.Pairer", PAIRER),
+            _loop("grow", 3, [_call("g", "p", "grow", _returns(None), args=[{"$ref": "bag"}])]),
+            _call("n", "bag", "__len__", _returns(5)),
+        ],
+    }
+    assert run_in_process(doc)["outcome"] == "passed"
+
+
+def test_a_loop_whose_call_cannot_be_judged_or_whose_object_was_never_built_is_unattempted(
+    packages,
+):
+    doc = {
+        "allow": ["harness_limits", "harness_queue_ok"],
+        "steps": [
+            _construct("s", "harness_limits.Sleeper", _returns(None)),
+            _construct(
+                "bad", "harness_queue_ok.WaitingQueue", _raises("TypeError"), args=[1, 2, 3]
+            ),
+            _loop(
+                "l", 2, [_call("v", "s", "value", _returns(7)), _call("me", "s", "me", _returns(1))]
+            ),
+            _loop(
+                "m",
+                2,
+                [_call("v2", "s", "value", _returns(7)), _call("q", "bad", "__len__", _returns(0))],
+            ),
+        ],
+    }
+    assert run_in_process(doc)["unattempted"] == [
+        {
+            "step": "l",
+            "reason": "iteration 0, step me: its returned value is not JSON, so it is not comparable",
+        },
+        {"step": "m", "reason": "receiver bad was not constructed"},
+    ]
+
+
+def test_the_calls_of_a_loop_count_toward_the_limit(packages, monkeypatch):
+    monkeypatch.setattr(trace_harness, "MAX_CALLS", 2 * 257 + 2)
+    assert run_in_process(_drained(257))["outcome"] == "passed"
+    over = run_in_process(_drained(258))
+    assert (
+        over["outcome"] == "error" and over["reason"] == f"a trace runs at most {2 * 257 + 2} calls"
+    )
+
+
+def _with(change):
+    doc = _drained(3)
+    change(doc["steps"][1])
+    return doc
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda loop: loop["steps"][0]["expect"].update(obligations=["q@1"]),
+        lambda loop: loop["expect"].update(obligations=["q@1"]),
+        lambda loop: loop["expect"].update(outcome=_returns(0)),
+        lambda loop: loop["steps"].append(
+            _loop("inner", 2, [_call("z", "mk", "__len__", _returns(0))])
+        ),
+        lambda loop: loop["steps"][0].update(repeat=2),
+        lambda loop: loop.update(times=0),
+        lambda loop: loop.update(times=True),
+        lambda loop: loop.update(steps=[]),
+        lambda loop: loop["steps"][0].update(args=[{"$i": "0"}]),
+        lambda loop: loop["steps"][0].update(args=[[{"$i": 0}]]),
+        lambda loop: loop["steps"][1]["expect"].update(outcome=_returns([{"$i": 0}])),
+        lambda loop: loop["steps"][0].update(id="mk"),
+        lambda loop: loop["steps"][0].update(receiver="rounds"),
+    ],
+)
+def test_a_malformed_loop_refuses_the_trace(packages, change):
+    output = run_in_process(_with(change))
+    assert output["outcome"] == "error" and output["observations"] == []
+
+
+def test_a_counter_outside_a_loop_refuses_the_trace(packages):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][1]["args"] = [{"$i": 0}]
+    assert run_in_process(doc)["outcome"] == "error"
+    doc = worked_example("harness_queue_ok")
+    doc["steps"][5]["expect"]["outcome"] = _returns({"$i": 0})
+    assert run_in_process(doc)["outcome"] == "error"

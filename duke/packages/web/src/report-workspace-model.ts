@@ -63,11 +63,19 @@ export function evidenceFields(evidence: ReportEvidence) {
 }
 
 type TraceStep = Extract<ReportEvidence['check'], { kind: 'trace' }>['body']['steps'][number];
-export function operationLabel(step: TraceStep) {
+export function operationLabel(step: TraceStep): string {
+  if (step.op === 'loop') return 'loop × ' + step.times + ': ' + step.steps.map(operationLabel).join('; ');
   const operation = step.op === 'construct' ? step.target : step.receiver + '.' + step.method;
-  // A {"$ref": id} argument is the object that construct step built, shown by its step ID.
-  const shown = (arg: unknown) =>
-    arg && typeof arg === 'object' && !Array.isArray(arg) && Object.keys(arg).length === 1 && '$ref' in arg ? String(arg.$ref) : JSON.stringify(arg);
+  // A {"$ref": id} argument is the object that construct step built, shown by its step ID; a loop's {"$i": k} is i + k.
+  const only = (arg: unknown, key: string) => !!arg && typeof arg === 'object' && !Array.isArray(arg) && Object.keys(arg).length === 1 && key in arg;
+  const shown = (arg: unknown): string => {
+    if (only(arg, '$ref')) return String((arg as { $ref: unknown }).$ref);
+    if (only(arg, '$i')) {
+      const k = Number((arg as { $i: unknown }).$i);
+      return k === 0 ? 'i' : k > 0 ? 'i + ' + k : 'i - ' + -k;
+    }
+    return JSON.stringify(arg);
+  };
   return operation + '(' + step.args.map(shown).join(', ') + ')' + (step.op === 'call' && (step.repeat ?? 1) > 1 ? ' × ' + step.repeat : '');
 }
 

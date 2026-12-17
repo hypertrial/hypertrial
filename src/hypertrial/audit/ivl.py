@@ -71,6 +71,7 @@ from .records import (
     HoldAction,
     Inventory,
     InventoryKind,
+    Loop,
     ModelLink,
     NativeRun,
     Obligation,
@@ -197,8 +198,8 @@ EXPECT = _object(
 STEP = _object(
     {
         "op": {
-            **_choice("construct", "call"),
-            "description": "construct binds an object; call invokes on one",
+            **_choice("construct", "call", "loop"),
+            "description": "construct binds an object; call invokes on one; loop repeats calls",
         },
         "id": {**STRING, "description": "an ID unique in the trace"},
         "execution": {
@@ -220,7 +221,7 @@ STEP = _object(
         "args": ARGS,
         "repeat": {
             "type": "integer",
-            "description": "a setup call only: how many times it runs with these arguments; 1 for any other step",
+            "description": "a setup call or loop: how many times it runs; else 1",
         },
         "expect": EXPECT,
     }
@@ -470,14 +471,14 @@ class ExpectOut(Wire):
 
 
 class StepOut(Wire):
-    op: Literal["construct", "call"]
+    op: Literal["construct", "call", "loop"]
     id: str
     execution: Literal["", "left", "right"] = ""  # relation only: the execution the step belongs to
     target: str = ""  # construct
     receiver: str = ""  # call
     method: str = ""  # call
     args: list[str] = []  # each a JSON text
-    repeat: int = 1  # call
+    repeat: int = 1  # a call's repeats, or a loop's times
     expect: ExpectOut
 
 
@@ -646,10 +647,24 @@ def _check_wire(check: Check) -> dict[str, Any]:
 CONTEXT_ROWS = 40  # context observations shown per run
 
 
-def _step_wire(step: Construct | Call) -> dict[str, Any]:
-    """A step as the agents read it: its operation, what it names, and its arguments."""
+def _step_wire(step: Construct | Call | Loop) -> dict[str, Any]:
+    """A step as the agents read it: its operation, what it names, and its arguments; a loop's steps each with its ID and
+    expected outcome."""
     if isinstance(step, Construct):
         return {"op": "construct", "target": step.target, "args": step.args}
+    if isinstance(step, Loop):
+        return {
+            "op": "loop",
+            "times": step.times,
+            "steps": [
+                {
+                    "id": item.id,
+                    **_step_wire(item),
+                    "expected": item.expect.outcome.model_dump(mode="json"),
+                }
+                for item in step.steps
+            ],
+        }
     return {
         "op": "call",
         "receiver": step.receiver,
@@ -697,6 +712,11 @@ def _run_wire(digest: str, run: RunRecord, check: Check, ref: str) -> dict[str, 
                     }
                 ),
                 "observed": item.observed.model_dump(mode="json"),
+                **(
+                    {"iteration": item.iteration, "inner": item.inner}
+                    if item.inner is not None
+                    else {}
+                ),
                 "tests_obligation": item.step in steps,
             }
             for i, item in enumerate(shown)
@@ -861,6 +881,13 @@ def _notes(ledger: Ledger, batch: Sequence[tuple[str, Obligation]]) -> str | Non
     return "\n".join(dict.fromkeys(latest)) or None
 
 
+def calls(step: Construct | Call | Loop) -> int:
+    """How many calls a step runs: a call's repeats, a loop's times its steps, none for a construct."""
+    if isinstance(step, Loop):
+        return step.times * len(step.steps)
+    return step.repeat if isinstance(step, Call) else 0
+
+
 def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str | None:
     top = body.entry_point.partition(".")[0]
     if top not in packages:
@@ -870,10 +897,11 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     for step in body.steps:
         if isinstance(step, Construct) and step.target.partition(".")[0] != top:
             return f"step {step.id} builds {step.target}, outside the entry point's package {top}"
-        if isinstance(step, Call) and (
-            problem := trace_harness.method_problem(step.method, step.args)
-        ):
-            return f"step {step.id}: {problem}"
+        for item in step.steps if isinstance(step, Loop) else [step]:
+            if isinstance(item, Call) and (
+                problem := trace_harness.method_problem(item.method, item.args)
+            ):
+                return f"step {item.id}: {problem}"
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"
@@ -881,7 +909,7 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
         return f"no step tests {', '.join(sorted(set(refs) - expected))}"
     if len(body.steps) > trace_harness.MAX_STEPS:
         return f"the trace has more than {trace_harness.MAX_STEPS} steps"
-    if sum(step.repeat for step in body.steps if isinstance(step, Call)) > trace_harness.MAX_CALLS:
+    if sum(calls(step) for step in body.steps) > trace_harness.MAX_CALLS:
         return f"the trace runs more than {trace_harness.MAX_CALLS} calls"
     if len(json_bytes(body.model_dump(mode="json"))) > execute.MAX_TRACE_ARGUMENT:
         return "the trace is too large to run"
@@ -1020,13 +1048,52 @@ def _built_step(out: StepOut) -> Construct | Call:
     raise ValueError(f"step {out.id} names the fields of the other operation")
 
 
+def _records(steps: list[StepOut]) -> list[Construct | Call | Loop]:
+    """The steps as records. A loop step lists in args the IDs of the call steps it runs, which follow it directly in that
+    order and become its steps; its own outcome is always to return null, whatever was written."""
+    records: list[Construct | Call | Loop] = []
+    index = 0
+    while index < len(steps):
+        step = steps[index]
+        if step.op != "loop":
+            records.append(_step_record(step))
+            index += 1
+            continue
+        try:
+            names = [_json(arg) for arg in step.args]
+            inner = steps[index + 1 : index + 1 + len(names)]
+            if not names or [item.id for item in inner] != names:
+                raise ValueError(
+                    "a loop lists in args the IDs of the call steps it runs, which follow it directly in that order"
+                )
+            calls = [_step_record(item) for item in inner]
+            if not all(isinstance(call, Call) for call in calls):
+                raise ValueError("a loop runs only call steps")
+            records.append(
+                Loop(
+                    id=step.id,
+                    times=step.repeat,
+                    steps=[call for call in calls if isinstance(call, Call)],
+                    expect=Expected(
+                        observation=step.expect.observation,
+                        obligations=step.expect.obligations,
+                        outcome=Returns(value=None),
+                    ),
+                )
+            )
+        except ValueError as exc:
+            raise ValueError(f"step {step.id}: {reason(exc)}") from exc
+        index += 1 + len(names)
+    return records
+
+
 def _trace_body(out: BodyOut) -> TraceBody:
     if any(step.execution for step in out.steps):
         raise ValueError("a trace step names an execution, which only a relation's steps take")
     return TraceBody(
         entry_point=out.entry_point,
         initial_state=_json(out.initial_state),
-        steps=[_step_record(step) for step in out.steps],
+        steps=_records(out.steps),
     )
 
 
@@ -1070,8 +1137,8 @@ def _relation_body(out: BodyOut) -> RelationBody:
             Place.model_validate({**item.model_dump(), "lines": item.lines or None})
             for item in out.premise_sources
         ],
-        left=[_step_record(step) for step in out.steps if step.execution == "left"],
-        right=[_step_record(step) for step in out.steps if step.execution == "right"],
+        left=_records([step for step in out.steps if step.execution == "left"]),
+        right=_records([step for step in out.steps if step.execution == "right"]),
         equal=[Pair(left=pair.left, right=pair.right) for pair in out.equal],
     )
 
@@ -1118,6 +1185,18 @@ def _controls(out: ControlsOut) -> Controls:
     return Controls(known_good=sequences(out.known_good), known_bad=sequences(out.known_bad))
 
 
+def _outside_loops(controls: Controls, body: TraceBody | RelationBody | ProofBody) -> Controls:
+    """The controls with no entry for a step inside a loop: a loop has one entry, as one observation."""
+    if not isinstance(body, TraceBody):
+        return controls
+    inner = {item.id for step in body.steps if isinstance(step, Loop) for item in step.steps}
+
+    def kept(rows: list[list[Observation]]) -> list[list[Observation]]:
+        return [[entry for entry in row if entry.step not in inner] for row in rows]
+
+    return Controls(known_good=kept(controls.known_good), known_bad=kept(controls.known_bad))
+
+
 def _check(
     ctx: Context, row: CheckOut, digests: dict[str, str], packages: set[str], runner: Runner
 ) -> Check | str:
@@ -1131,6 +1210,7 @@ def _check(
         read = _listed(_controls_json(row.controls), refs)
         controls = _controls(ControlsOut.model_validate(read))
         body = _body(row)
+        controls = _outside_loops(controls, body)
         if isinstance(body, TraceBody):
             problem = _trace_problem(body, refs, packages)
             if problem is not None:
@@ -1819,7 +1899,7 @@ def _shrink(
     if cut is None or not unmatched(run, check, ref):
         return None
     packages = _packages(_inventory(ctx))
-    steps: list[Construct | Call] = list(body.steps)
+    steps: list[Construct | Call | Loop] = list(body.steps)
     controls = check.controls
     kept: tuple[Check, RunRecord] | None = None
     runs_left = REDUCE_RUNS
@@ -1827,7 +1907,12 @@ def _shrink(
         seconds = ctx.seconds_left()
         if runs_left == 0 or seconds < 1:
             break
-        needed = {item.receiver for item in steps if isinstance(item, Call)}
+        needed = {
+            call.receiver
+            for item in steps
+            for call in (item.steps if isinstance(item, Loop) else [item])
+            if isinstance(call, Call)
+        }
         if step.id == cut or (isinstance(step, Construct) and step.id in needed):
             continue
         left = [item for item in steps if item.id != step.id]

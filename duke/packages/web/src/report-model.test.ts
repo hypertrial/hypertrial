@@ -77,6 +77,21 @@ describe('replaySteps', () => {
       { step: 's3', observation: 'e3', obligations: ['o1@1'], expected: 'Returns "c"', observed: null, matched: null },
     ]);
   });
+  it('shows where a loop stopped and what that call was held to', () => {
+    const none = { kind: 'returns' as const, value: null };
+    const loop: CheckRecord = { id: 'k3', kind: 'trace', body: { steps: [
+      { op: 'loop', id: 'l', expect: { observation: 'lo', obligations: [], outcome: none } },
+      { op: 'loop', id: 'm', expect: { observation: 'mo', obligations: [], outcome: none } },
+    ] } };
+    const stopped: RunRecord = {
+      check: 'k3', outcome: 'failed', unattempted: ['m'], proof: null,
+      observations: [{ step: 'l', observation: 'lo', expected: { kind: 'returns', value: 4 }, observed: { kind: 'returns', value: null }, matched: false, iteration: 4, inner: 'deq' }],
+    };
+    expect(replaySteps(loop, stopped)).toEqual([
+      { step: 'l', observation: 'lo', obligations: [], expected: 'Iteration 4, step deq: Returns 4', observed: 'Iteration 4, step deq: Returns null', matched: false },
+      { step: 'm', observation: 'mo', obligations: [], expected: 'Every call as expected', observed: null, matched: null },
+    ]);
+  });
   it('gives one trace different obligations for different steps', () => {
     expect(replaySteps(check, run).map(step => step.obligations)).toEqual([['o1@1'], ['o1@1', 'o2@1'], ['o1@1']]);
   });
