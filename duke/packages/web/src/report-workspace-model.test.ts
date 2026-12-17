@@ -245,4 +245,9 @@ it('says how many times a repeated setup call runs', () => {
   expect(operationLabel({ ...call, method: '__eq__', args: [{ $ref: 'other' }, { $ref: 'x', y: 1 }] })).toBe(
     'q.__eq__(other, {"$ref":"x","y":1})'
   );
+  const enqueue = { ...call, args: [{ $i: 0 }] };
+  const dequeue = { ...call, id: 'd', method: 'dequeue', args: [{ $i: -1 }, { $i: 2 }] };
+  expect(operationLabel({ op: 'loop', id: 'l', times: 257, steps: [enqueue, dequeue], expect: expect_ })).toBe(
+    'loop × 257: q.enqueue(i); q.dequeue(i - 1, i + 2)'
+  );
 });

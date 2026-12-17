@@ -243,9 +243,13 @@ const traceStep = z.object({
   id: z.string(), args: z.array(z.unknown()),
   expect: z.object({ observation: z.string(), obligations: stringList, outcome: outcomeSchema }),
 }).passthrough();
+const callStep = traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string(), repeat: z.number().int().positive().optional() });
+// A loop is setup: its call steps run in order `times` times, and it gives one observation.
+const loopStep = z.object({ op: z.literal('loop'), id: z.string(), times: z.number().int().positive(), steps: z.array(callStep).min(1), expect: traceStep.shape.expect }).passthrough();
 const executionStep = z.discriminatedUnion('op', [
   traceStep.extend({ op: z.literal('construct'), target: z.string() }),
-  traceStep.extend({ op: z.literal('call'), receiver: z.string(), method: z.string(), repeat: z.number().int().positive().optional() }),
+  callStep,
+  loopStep,
 ]);
 const traceBody = z.object({
   entry_point: z.string(), initial_state: z.record(z.string(), z.unknown()),

@@ -296,7 +296,13 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "refs, since setup can neither establish nor contradict an obligation: any other construct step is setup, and so is a call "
         "that only prepares the starting conditions, such as enqueueing A or reading len(queue). "
         "A setup call step with repeat n runs n times with the same arguments, and every run must give its expected outcome: to fill a queue with 300 items, "
-        "use one enqueue step with repeat 300, never a smaller case because the setup is long. It has one entry in each control sequence. Every other step has repeat 1, and a "
+        "use one enqueue step with repeat 300, never a smaller case because the setup is long. It has one entry in each control sequence. "
+        'A loop step (op \'loop\') is setup that runs a group of call steps in order repeat times: its args list those steps\' IDs, each as JSON text such as "\\"enq\\"", '
+        'which follow it directly in that order, and in them an argument or an expected returned value {"$i": k}, written as the JSON text '
+        '"{\\"$i\\": 0}" for k 0, is the iteration number from 0 plus k. For 257 rounds of enqueue i then dequeue, use one loop step '
+        'with repeat 257 over an enqueue with args [{"$i": 0}] and a dequeue expected to return {"$i": 0}. A loop and its steps name no refs, '
+        "its steps have repeat 1, loops do not nest, and its own outcome is kind 'returns' with value null; each control sequence has one "
+        "entry for the loop, with that outcome, and none for its steps. Every other step has repeat 1, and a "
         "trace runs at most 10000 calls. controls is one JSON object written as text, "
         "holding known_good, sequences the trace must accept, and known_bad, "
         "sequences that differ from the expectations in some step and must be rejected; each sequence has one {step, "

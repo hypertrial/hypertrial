@@ -23,7 +23,13 @@ from pydantic import (
     model_validator,
 )
 
-from hypertrial.audit.trace_harness import OPERATIONS, built_ref, is_ref, nested_ref
+from hypertrial.audit.trace_harness import (
+    OPERATIONS,
+    built_ref,
+    is_counter,
+    is_ref,
+    nested_marker,
+)
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -595,34 +601,79 @@ class Call(Record):
         return self
 
 
-Step = Annotated[Construct | Call, Field(discriminator="op")]
+class Loop(Record):
+    """A setup group of call steps that run in order `times` times. In its steps, an argument or an expected returned value
+    {"$i": k} is the iteration number, from 0, plus k. It gives one observation: the first call that did not match, with
+    its iteration and inner step, after which the loop stops, or else the last call. Its own expectation is to return
+    null and names no obligation; its steps name none and do not repeat, and loops do not nest."""
+
+    op: Literal["loop"] = "loop"
+    id: Ident
+    times: int = Field(ge=1)
+    steps: list[Call] = Field(min_length=1)
+    expect: Expected
+
+    @model_validator(mode="after")
+    def _setup(self) -> Self:
+        if self.expect.obligations or self.expect.outcome != Returns(value=None):
+            raise ValueError(f"loop {self.id} is setup: it tests no obligation and expects null")
+        for step in self.steps:
+            if step.repeat != 1 or step.expect.obligations:
+                raise ValueError(
+                    f"step {step.id} is in loop {self.id}, so it tests no obligation and does not repeat"
+                )
+        return self
+
+
+Step = Annotated[Construct | Call | Loop, Field(discriminator="op")]
+
+
+def _calls(step: Step) -> list[Construct | Call]:
+    """The steps that run: a loop's call steps, or the step itself."""
+    return list(step.steps) if isinstance(step, Loop) else [step]
 
 
 def refs(step: Step) -> list:
-    """The construct step IDs a step passes as {"$ref": <id>} arguments."""
-    return [arg["$ref"] for arg in step.args if isinstance(arg, dict) and is_ref(arg)]
+    """The construct step IDs a step, or a loop's steps, pass as {"$ref": <id>} arguments."""
+    return [
+        arg["$ref"]
+        for item in _calls(step)
+        for arg in item.args
+        if isinstance(arg, dict) and is_ref(arg)
+    ]
 
 
 def _sequence(steps: list[Step]) -> None:
-    """The rules a sequence of steps keeps, for a trace and for each side of a relation: unique IDs, and every call on an
-    object, and every {"$ref": <id>} argument naming one, that an earlier construct step built."""
-    _unique((step.id for step in steps), "step ID")
-    _unique((step.expect.observation for step in steps), "observation ID")
+    """The rules a sequence of steps keeps, for a trace and for each side of a relation: unique IDs, a {"$ref": <id>} or
+    {"$i": k} only as a whole value, $i only in a loop's steps, and every call on an object, and every $ref argument
+    naming one, that an earlier construct step built."""
+    every = [*steps, *(item for step in steps if isinstance(step, Loop) for item in step.steps)]
+    _unique((step.id for step in every), "step ID")
+    _unique((step.expect.observation for step in every), "observation ID")
     built: set[str] = set()
     for step in steps:
-        if any(nested_ref(arg) for arg in step.args):
-            raise ValueError(f"step {step.id} nests a $ref: a ref is a top-level argument only")
-        for ref in refs(step):
-            if not isinstance(ref, str) or ref not in built:
+        for item in _calls(step):
+            value = item.expect.outcome.value if isinstance(item.expect.outcome, Returns) else None
+            if any(map(nested_marker, [*item.args, value])):
+                raise ValueError(f"step {item.id} nests a $ref or $i: each is a whole value only")
+            for counter in [
+                v for v in [*item.args, value] if isinstance(v, dict) and is_counter(v)
+            ]:
+                if not isinstance(step, Loop) or type(counter["$i"]) is not int:
+                    raise ValueError(
+                        f"step {item.id} counts with $i, which only a loop's steps may, with an int"
+                    )
+            for ref in refs(item):
+                if not isinstance(ref, str) or ref not in built:
+                    raise ValueError(
+                        f"step {item.id} passes {ref!r}, which no earlier construct step built"
+                    )
+            if isinstance(item, Call) and item.receiver not in built:
                 raise ValueError(
-                    f"step {step.id} passes {ref!r}, which no earlier construct step built"
+                    f"call {item.id} has no earlier construct for receiver {item.receiver}"
                 )
         if isinstance(step, Construct):
             built.add(step.id)
-        elif step.receiver not in built:
-            raise ValueError(
-                f"call {step.id} has no earlier construct for receiver {step.receiver}"
-            )
 
 
 class TraceBody(Record):
@@ -646,17 +697,29 @@ def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
     receiver and {"$ref": <id>} arguments as their construct's position among the constructs. The same calls compare equal
     whether repeated or written out."""
     built = [step.id for step in steps if isinstance(step, Construct)]
-    runs: list[tuple[dict[str, object], int]] = []
-    for step in steps:
+
+    def plain(step: Construct | Call) -> dict[str, object]:
         entry: dict[str, object] = step.model_dump(exclude={"id", "expect", "repeat"})
-        times = 1
         entry["args"] = [
             {"$ref": built.index(ref)} if isinstance(ref := built_ref(arg), str) else arg
             for arg in step.args
         ]
         if isinstance(step, Call):
             entry["receiver"] = built.index(step.receiver)
-            times = step.repeat
+        return entry
+
+    runs: list[tuple[dict[str, object], int]] = []
+    for step in steps:
+        times = 1
+        if isinstance(step, Loop):
+            entry: dict[str, object] = {
+                "op": "loop",
+                "times": step.times,
+                "steps": [plain(item) for item in step.steps],
+            }
+        else:
+            entry = plain(step)
+            times = step.repeat if isinstance(step, Call) else 1
         if runs and runs[-1][0] == entry:
             times += runs.pop()[1]
         runs.append((entry, times))
@@ -782,6 +845,10 @@ class Observed(Record):
         None  # the digest of the full canonical returned value, when JSON carries it
     )
     matched: bool
+    iteration: int | None = (
+        None  # a loop's observation: the iteration it stopped at or ended on, from 0
+    )
+    inner: Ident | None = None  # a loop's observation: the step in the loop that gave it
 
 
 def same_outcome(left: Observed, right: Observed) -> bool:
