@@ -71,10 +71,10 @@ from .records import (
     Qualification,
     QualStatus,
     Ref,
+    SidedSource,
     ToolIdentity,
 )
 from .records import AuditStatus as Status
-from .records import Source as Place
 
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
@@ -111,6 +111,15 @@ LINES = {
     "description": "[first, last], 1-based and inclusive; null cites the whole file",
 }
 CITATION = _object({"path": STRING, "lines": LINES})
+SIDED_CITATION = _object(
+    {
+        **CITATION["properties"],
+        "side": {
+            **_choice("a", "b"),
+            "description": "a or b: the sources that say the same thing share a letter, and each side has at least one source",
+        },
+    }
+)
 SOURCE = _object(
     {
         "path": STRING,
@@ -221,7 +230,7 @@ DISAGREEMENT_SCHEMA = _object(
     {
         "statement": {**STRING, "description": "the contradiction, in one sentence"},
         "sources": {
-            **_array(CITATION),
+            **_array(SIDED_CITATION),
             "description": "at least two places, each stating one side of the contradiction",
         },
         "claimIds": {**STRINGS, "description": "the claims the contradiction affects"},
@@ -357,9 +366,13 @@ class Citation(Wire):
     lines: list[int] | None = None
 
 
+class SidedCitation(Citation):
+    side: Literal["a", "b"]
+
+
 class Disagreement(Wire):
     statement: str
-    sources: list[Citation] = []
+    sources: list[SidedCitation] = []
     claim_ids: list[str] = []
     consequence: str = Field(min_length=1)
 
@@ -607,7 +620,7 @@ def _unqualifiable(content: Content) -> list[str]:
     return ["the CAS maps no in-scope item to a claim, so it cannot qualify"]
 
 
-def _dedupe[S: (Source, Place)](sources: list[S]) -> list[S]:
+def _dedupe[S: (Source, SidedSource)](sources: list[S]) -> list[S]:
     """Each distinct citation once: the same path and lines is the same text."""
     return list({(source.path, source.lines): source for source in sources}.values())
 
@@ -1026,12 +1039,14 @@ def _disputed_claims(content: Content, keys: list[str]) -> list[str]:
     ]
 
 
-def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
-    """The disagreement's sources the specification can cite at this revision: each in scope, readable, with its lines."""
-    places: list[Place] = []
+def _citable_sources(rows: list[SidedCitation], citable: Citable) -> list[SidedSource]:
+    """The disagreement's sources the specification can cite at this revision: each in scope, readable, with its lines and side."""
+    places: list[SidedSource] = []
     for row in rows:
         try:
-            place = Place.model_validate({"path": row.path, "lines": row.lines})
+            place = SidedSource.model_validate(
+                {"path": row.path, "lines": row.lines, "side": row.side}
+            )
         except ValidationError:
             continue
         if source_problem(place, citable) is None:

@@ -35,7 +35,7 @@ from hypertrial.audit.records import (
     HeldIntent,
     HeldKind,
     Qualification,
-    Source,
+    SidedSource,
 )
 from hypertrial.audit.scl import MAX_NEW_QUESTIONS
 from hypertrial.audit.store import Store
@@ -65,8 +65,8 @@ TWO_CHANGED = {**TWO_CLAIMS, "claims": [TIGHTER["claims"][0], C2_CHANGED]}
 DISAGREEMENT = {
     "statement": "Dequeue returns arrival order in the code but priority order in the comments.",
     "sources": [
-        {"path": "src/queue.py", "lines": [1, 1]},
-        {"path": "src/queue.py", "lines": [1, 2]},
+        {"path": "src/queue.py", "lines": [1, 1], "side": "a"},
+        {"path": "src/queue.py", "lines": [1, 2], "side": "b"},
     ],
     "claimIds": ["c1"],
     "consequence": "Every dequeue would change order.",
@@ -359,6 +359,9 @@ def test_a_disagreement_with_two_sources_is_held_unjudged_and_shown_with_them(re
         {"path": "src/queue.py", "lines": [1, 1]},
         {"path": "src/queue.py", "lines": [1, 2]},
     ]
+    # The side is not in the CAS view, but it is in the stored record.
+    [kept] = store.get(store.head().cas, CasVersion).held
+    assert [source.side for source in kept.sources] == ["a", "b"]
 
 
 def test_a_disagreement_with_fewer_than_two_citable_sources_is_dropped_with_a_note(repo, tmp_path):
@@ -367,8 +370,8 @@ def test_a_disagreement_with_fewer_than_two_citable_sources_is_dropped_with_a_no
     one_source = {
         **DISAGREEMENT,
         "sources": [
-            {"path": "src/queue.py", "lines": [1, 2]},
-            {"path": "src/missing.py", "lines": None},  # not in the pinned inventory
+            {"path": "src/queue.py", "lines": [1, 2], "side": "a"},
+            {"path": "src/missing.py", "lines": None, "side": "b"},  # not in the pinned inventory
         ],
     }
     backend = FakeBackend(
@@ -512,12 +515,13 @@ def test_a_disagreement_needs_two_sources_each_stating_one_side():
         "material": True,
     }
     with pytest.raises(ValidationError, match="at least two distinct sources"):
-        HeldIntent(**kwargs, sources=[Source(path="src/queue.py")])
-    same_place = Source(path="src/queue.py", lines=(1, 2))
+        HeldIntent(**kwargs, sources=[SidedSource(path="src/queue.py")])
+    same_place = SidedSource(path="src/queue.py", lines=(1, 2))
     with pytest.raises(ValidationError, match="at least two distinct sources"):
         HeldIntent(**kwargs, sources=[same_place, same_place])
     assert HeldIntent(
-        **kwargs, sources=[Source(path="src/queue.py"), Source(path="src/queue.py", lines=(1, 2))]
+        **kwargs,
+        sources=[SidedSource(path="src/queue.py"), SidedSource(path="src/queue.py", lines=(1, 2))],
     ).sources
 
 
@@ -598,8 +602,8 @@ def test_a_disagreement_citing_one_place_twice_is_dropped_with_a_note(repo, tmp_
     one_place = {
         **DISAGREEMENT,
         "sources": [
-            {"path": "src/queue.py", "lines": [1, 1]},
-            {"path": "src/queue.py", "lines": [1, 1]},
+            {"path": "src/queue.py", "lines": [1, 1], "side": "a"},
+            {"path": "src/queue.py", "lines": [1, 1], "side": "b"},
         ],
     }
     backend = FakeBackend(

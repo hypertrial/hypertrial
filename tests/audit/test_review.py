@@ -428,18 +428,22 @@ QUESTION = "The README says a full queue rejects an entry, while enqueue drops i
 ADR = "docs/decisions/0001-full-queue.md"
 
 
-def disagreeing(root, *, adr=False):
+def disagreeing(root, *, adr=None, code="b"):
     """The repository with a README that differs from the code, and the answers that hold the difference as a disagreement.
 
-    With `adr`, a decision record that also states the requirement is a third source of the disagreement.
+    The README takes side a and the code takes side `code`. With `adr`, a decision record that also states the requirement
+    is a third source of the disagreement, on side `adr`.
     """
     (root / "README.md").write_text("A full queue rejects an entry with QueueFull.\n")
-    sources = [{"path": "README.md", "lines": [1, 1]}, {"path": QUEUE_PATH, "lines": [6, 8]}]
+    sources = [
+        {"path": "README.md", "lines": [1, 1], "side": "a"},
+        {"path": QUEUE_PATH, "lines": [6, 8], "side": code},
+    ]
     coverage = [*DRAFT["coverage"], {"path": "README.md", "claimIds": ["c1"]}]
-    if adr:
+    if adr is not None:
         (root / ADR).parent.mkdir(parents=True, exist_ok=True)
         (root / ADR).write_text("A full queue drops the oldest entry.\n")
-        sources.append({"path": ADR, "lines": [1, 1]})
+        sources.append({"path": ADR, "lines": [1, 1], "side": adr})
         coverage.append({"path": ADR, "claimIds": ["c1"]})
     disagreement = {
         "statement": QUESTION,
@@ -453,9 +457,12 @@ def disagreeing(root, *, adr=False):
     }
 
 
-def test_code_against_one_document_is_the_bug_itself_and_does_not_mark_it_disputed(repo, tmp_path):
+@pytest.mark.parametrize("adr", [None, "a"], ids=["one-document", "documents-agree"])
+def test_code_against_documents_that_agree_is_the_bug_itself_and_does_not_mark_it_disputed(
+    repo, tmp_path, adr
+):
     root, _ = repo
-    revision, answers = disagreeing(root)
+    revision, answers = disagreeing(root, adr=adr)
     store = new_store(tmp_path, root, revision)
     drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
 
@@ -465,11 +472,45 @@ def test_code_against_one_document_is_the_bug_itself_and_does_not_mark_it_disput
     assert "Sources disagree" not in draft.summary
 
 
+@pytest.mark.parametrize("code", ["a", "b"])
+def test_documents_on_different_sides_mark_the_bug_whichever_side_the_code_takes(
+    repo, tmp_path, code
+):
+    root, _ = repo
+    revision, answers = disagreeing(root, adr="b", code=code)
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    (bug,) = [row for row in draft.results if row.result is ResultKind.BUG]
+    assert [(item.question, item.claims) for item in bug.disputed] == [(QUESTION, ["c1"])]
+
+
+def test_two_places_in_one_document_on_different_sides_mark_the_bug(repo, tmp_path):
+    root, _ = repo
+    _, answers = disagreeing(root)
+    (root / "README.md").write_text(
+        "A full queue rejects an entry with QueueFull.\nA full queue drops the oldest entry.\n"
+    )
+    revision = commit(root)
+    [disagreement] = answers["cas.qualify"]["disagreements"]
+    disagreement["sources"] = [
+        {"path": "README.md", "lines": [1, 1], "side": "a"},
+        {"path": "README.md", "lines": [2, 2], "side": "b"},
+    ]
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    (bug,) = [row for row in draft.results if row.result is ResultKind.BUG]
+    assert [(item.question, item.claims) for item in bug.disputed] == [(QUESTION, ["c1"])]
+
+
 def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspected_defect(
     repo, tmp_path
 ):
     root, _ = repo
-    revision, answers = disagreeing(root, adr=True)
+    revision, answers = disagreeing(root, adr="b")
     store = new_store(tmp_path, root, revision)
     drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
 
@@ -496,13 +537,18 @@ def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspect
             "question": QUESTION,
             "claims": ["c1"],
             "sources": [
-                {"path": "README.md", "lines": [1, 1]},
-                {"path": QUEUE_PATH, "lines": [6, 8]},
-                {"path": ADR, "lines": [1, 1]},
+                {"path": "README.md", "lines": [1, 1], "side": "a"},
+                {"path": QUEUE_PATH, "lines": [6, 8], "side": "b"},
+                {"path": ADR, "lines": [1, 1], "side": "b"},
             ],
         }
     ]
-    assert "<h4>Requirement disputed</h4>" in (folder / "report.html").read_text()
+    page = (folder / "report.html").read_text()
+    assert "<h4>Requirement disputed</h4>" in page
+    assert (
+        "<p>One side: <code>README.md:1-1</code></p>"
+        f"<p>The other: <code>{QUEUE_PATH}:6-8</code>, <code>{ADR}:1-1</code></p>"
+    ) in page
     view = Bridge(state).call("report.view", {"auditId": audit_id, "digest": published})
     shown = [item for item in view["results"] if item["result"] == "bug"]
     assert shown and shown[0]["disputed"] == row["disputed"]

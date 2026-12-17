@@ -1972,8 +1972,8 @@ def test_code_that_differs_from_a_requirement_is_held_and_still_reported_as_a_bu
     disagreement = {
         "statement": statement,
         "sources": [
-            {"path": QUEUE_PATH, "lines": [6, 8]},
-            {"path": QUEUE_PATH, "lines": [10, 13]},
+            {"path": QUEUE_PATH, "lines": [6, 8], "side": "a"},
+            {"path": QUEUE_PATH, "lines": [10, 13], "side": "b"},
         ],
         "claimIds": ["c1"],
         "consequence": "Either the code or the rule is wrong.",

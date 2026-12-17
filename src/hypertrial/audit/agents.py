@@ -172,8 +172,10 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "For each, say what would change in the audit depending on the answer (consequence), whether that answer changes "
         "what behaviour the audit accepts or forbids (material), and a concrete example when one helps. List a "
         "disagreement only when two places in the documentation, tests, code or earlier decisions contradict each other "
-        "about the behaviour: as its statement, the sources that each state one side (at least two, each with its path "
-        "and line range), the claim IDs it affects (at least one) and its consequence. Code that differs from a requirement is always such a "
+        "about the behaviour: as its statement, the sources (at least two, each with its path, its line range and its side, "
+        "a or b: the sources that say the same thing share a letter, and each side has at least one source), the claim IDs "
+        "it affects (at least one) and its consequence. Cite every document, test and code place that states a side, not "
+        "just one per side. Code that differs from a requirement is always such a "
         "disagreement, on the requirement's claim, and never an unclear intent. A disagreement is never a blocking defect "
         "by itself, so it never makes the verdict refine, and you do not settle it; a claim that hides it is the defect.",
     ),

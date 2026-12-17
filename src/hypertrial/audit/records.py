@@ -338,6 +338,11 @@ class Source(Record):
         return self
 
 
+class SidedSource(Source):
+    # The side a disagreement's source takes. None when none was recorded, which never marks a bug (records stored before sides).
+    side: Literal["a", "b"] | None = None
+
+
 class ClaimSource(Source):
     basis: Basis
 
@@ -440,7 +445,7 @@ class HeldIntent(Record):
     affected_claim_ids: list[Ident] = []
     resolution: Text | None = None  # None while the item is still held
     assumptions: list[Text] = []  # what the resolution rests on
-    sources: list[Source] = []  # a disagreement's sources, each a place that states one side
+    sources: list[SidedSource] = []  # a disagreement's sources, each with the side it states
 
     @model_validator(mode="after")
     def _disagreement(self) -> Self:
@@ -1189,12 +1194,12 @@ class Cost(Record):
 
 
 class Disputed(Record):
-    """An open question about a requirement a bug rests on: a material disagreement no person has resolved, between at
-    least two files that are not code."""
+    """An open question about a requirement a bug rests on: a material disagreement no person has resolved, whose sources that
+    are not code take both sides."""
 
     question: Text  # the held disagreement, as the specification review states it
     claims: list[Ident]  # the claims it affects
-    sources: list[Source]  # the places that disagree
+    sources: list[SidedSource]  # the places that disagree, each with its side
 
 
 class ResultRow(Record):
@@ -1220,8 +1225,8 @@ class ResultRow(Record):
         Digest
     ] = []  # this row's obligation, checks and runs that the prior result did not rest on
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
-    # a bug's open questions: unresolved material disagreements naming one of its claims and citing two or more
-    # non-code files; shown, and the bug stays a bug
+    # a bug's open questions: unresolved material disagreements naming one of its claims whose non-code sources take both
+    # sides; shown, and the bug stays a bug
     disputed: list[Disputed] = []
 
 
