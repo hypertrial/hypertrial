@@ -453,6 +453,18 @@ def disagreeing(root, *, adr=False):
     }
 
 
+def test_code_against_one_document_is_the_bug_itself_and_does_not_mark_it_disputed(repo, tmp_path):
+    root, _ = repo
+    revision, answers = disagreeing(root)
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    assert ResultKind.BUG in {row.result for row in draft.results}
+    assert all(not row.disputed for row in draft.results)
+    assert "Sources disagree" not in draft.summary
+
+
 def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspected_defect(
     repo, tmp_path
 ):
