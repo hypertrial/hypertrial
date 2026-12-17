@@ -58,7 +58,10 @@ OPERATIONS_TEXT = (
     'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
     '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
     "attribute name. An object that yields more than 10000 items, to list(x) or to v in x without its own __contains__, "
-    "leaves the step unattempted. An operation's object and arguments must be the package's own objects or plain values: "
+    "leaves the step unattempted. So does len(x), list(x) or v in x expected to return on an object whose class does not "
+    "define it (no __len__; no __iter__ or __getitem__; none of those or __contains__): that shows nothing about the "
+    "object's state, so read state only through what the class defines. "
+    "An operation's object and arguments must be the package's own objects or plain values: "
     "one on an object of another library refuses the whole trace. "
 )
 # For prompts that judge a trace someone else wrote: loops and object arguments are valid, and a loop is one step.

@@ -22,7 +22,8 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
                                              | {"kind": "raises", "exception": <class name>}}
 A returned value JSON cannot carry is not comparable: a construct step still matches on its summary, but a call step
 with an expected value is left unattempted rather than judged. So is a step the harness cannot carry out: a construct
-whose target is not a class or function, or a call that gives arguments to an attribute that is not callable.
+whose target is not a class or function, a call that gives arguments to an attribute that is not callable, or len,
+iteration or `in`, expected to return, on an object whose class defines none of the methods the built-in uses.
 A setup call, one that names no obligation, may repeat: it runs that many times with the same arguments and gives one
 observation, the first run that does not match, after which it stops, or else the last run. A loop is setup too: its
 steps run in order `times` times, and it gives one observation the same way, which also names the iteration and the
@@ -100,6 +101,13 @@ OPERATIONS = {
     "__eq__": (1, lambda obj, value: obj == value),
     "__setattr__": (2, setattr),
     "__delattr__": (1, delattr),
+}
+# What a class must define, one of, for the built-in to run any of its code. Without one the interpreter raises TypeError
+# itself. Every other operation has a default on object.
+_DEFINED_BY = {
+    "__len__": ("__len__",),
+    "__iter__": ("__iter__", "__getitem__"),
+    "__contains__": ("__contains__", "__iter__", "__getitem__"),
 }
 
 
@@ -464,15 +472,22 @@ def _own(obj, allowed: set[str]) -> bool:
     return owner == "builtins" or _inside(owner, allowed)
 
 
-def _call(obj, method: str, args: list, allowed: set[str]):
+def _call(obj, method: str, args: list, allowed: set[str], returns: bool):
     """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
-    allowed packages, is refused; a plain value is read as it is."""
+    allowed packages, is refused; a plain value is read as it is. An operation expected to return (`returns`) that the
+    object's class does not define cannot be attempted: the interpreter's TypeError would say nothing about the state
+    the step meant to read. Where a raise is expected, it is applied and judged as usual."""
     if method in OPERATIONS:
         # An operation runs the methods of its object and its operands (== may dispatch to either), so each must be the
         # target's own or a builtin value. A JSON argument always is; a built object passed by $ref may not be.
         if not all(_own(value, allowed) for value in (obj, *args)):
             raise RefusedTrace(
                 f"{method} applies to an object defined outside the allowed packages"
+            )
+        needs = _DEFINED_BY.get(method, ())
+        if returns and needs and not any(hasattr(type(obj), name) for name in needs):
+            raise _CannotAttempt(
+                f"{type(obj).__name__} defines no {' or '.join(needs)}, so {method} runs none of its code"
             )
         return OPERATIONS[method][1](obj, *args)
     attribute = getattr(obj, method)
@@ -563,8 +578,8 @@ def _loop(step: dict, bound: dict, allowed: set[str]) -> tuple[dict, dict, dict]
             where = {"iteration": iteration, "inner": inner["id"]}
             try:
                 observed, _, _ = _attempt(
-                    lambda inner=inner, args=args: _call(
-                        bound[inner["receiver"]], inner["method"], args, allowed
+                    lambda inner=inner, args=args, returns=expected["kind"] == "returns": _call(
+                        bound[inner["receiver"]], inner["method"], args, allowed, returns
                     )
                 )
             except _CannotAttempt as exc:
@@ -597,8 +612,8 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                 for _ in range(step.get("repeat", 1)):
                     args = _arguments(step["args"], bound)
                     observed, _, _ = _attempt(
-                        lambda step=step, args=args: _call(
-                            bound[step["receiver"]], step["method"], args, allowed
+                        lambda step=step, args=args, returns=expected["kind"] == "returns": _call(
+                            bound[step["receiver"]], step["method"], args, allowed, returns
                         )
                     )
                     if not matches(expected, observed):
