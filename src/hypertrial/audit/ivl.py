@@ -109,6 +109,8 @@ REPLAY_SECONDS = 8
 # that a smaller one would drop; raise it when reproductions are still long after reduction.
 REDUCE_RUNS = 8
 PROPOSAL_CHARS = 2000  # the longest fix proposal the engine stores; a longer one gets no guidance
+AMENDMENT_REFUSED = "amendment-refused"  # an event: a check review's amendment did not qualify
+REFUSED_REASON = "A check review found the approved specification wrong, and the amendment it prompted was refused: "
 IMAGE_GONE = "The runner image for this revision is no longer built: run the audit again or rebuild it in Settings"
 PROOF_LIMIT = "a proof establishes only its stated model property, within its assumptions"
 STATEMENT_LIMIT = "whether the stated property states the obligation is judged by a Discriminator, not checked by the engine"
@@ -1370,6 +1372,66 @@ def _reached(run: RunRecord, check: Check, ref: str) -> bool:
 def _gap(ctx: Context, digest: str, ref: str, label: GapLabel, text: str) -> None:
     gap = ctx.put(Gap(ref=ref, label=label, reason=text, depends=[digest]))
     ctx.event("gap", gap, text)
+
+
+def _refusals(ctx: Context) -> dict[str, str]:
+    """Why an amendment for each claim was refused in this audit, by claim ID: the reasons of every refusal naming it."""
+    found: dict[str, list[str]] = {}
+    for event in ctx.events():
+        if event.kind == AMENDMENT_REFUSED:
+            refusal = decode_json(event.note.encode())
+            for claim in refusal["claims"]:
+                found.setdefault(claim, []).append(refusal["reason"])
+    return {claim: "; ".join(dict.fromkeys(reasons)) for claim, reasons in found.items()}
+
+
+def _amend(
+    ctx: Context, approved: dict[str, str], raised: list[tuple["_Batch", IssueOut]]
+) -> Status | None:
+    """Take up the round's cas_issues. Those naming a claim no amendment was refused for are drafted into one amendment and
+    judged; a ready amendment re-enters drafting. A refused one leaves the approved CAS in force: it is journaled at once
+    in one event, each claim it names gets an inconclusive gap, and every cas_issue whose claims all have a refused
+    amendment is treated as a revision with the reason as its batch's note, so the round goes on and no claim is amended
+    twice. A round that resumes finds the event and makes the same notes, gaps and calls (none) as the first attempt."""
+    refused = _refusals(ctx)
+    fresh = [issue for _, issue in raised if not set(issue.claim_ids) <= set(refused)]
+    if fresh:
+        amended = scl.amend(
+            ctx,
+            [
+                scl.DeficiencyOut(
+                    claim_ids=issue.claim_ids, reason=issue.reason or "see the sources"
+                )
+                for issue in fresh
+            ],
+        )
+        if not isinstance(amended, scl.Refused):
+            return amended
+        claims = sorted({claim for issue in fresh for claim in issue.claim_ids})
+        ctx.event(
+            AMENDMENT_REFUSED,
+            note=json_bytes({"claims": claims, "reason": amended.reason}).decode(),
+        )
+        refused = _refusals(ctx)
+    recorded = {event.record for event in ctx.events() if event.kind == "gap"}
+    for claim in sorted({claim for _, issue in raised for claim in issue.claim_ids}):
+        # Written after the event and only when missing, so a stop between them is repaired on resume.
+        gap = Gap(
+            ref=claim,
+            label=GapLabel.INCONCLUSIVE,
+            reason=f"{REFUSED_REASON}{refused[claim]}",
+            depends=[approved[claim]],
+        )
+        digest = ctx.put(gap)
+        if digest not in recorded:
+            ctx.event("gap", digest, gap.reason)
+    for batch, issue in raised:
+        why = "; ".join(dict.fromkeys(refused[claim] for claim in issue.claim_ids))
+        batch.notes.append(
+            f"A cas_issue on {', '.join(issue.claim_ids)} was treated as a revision: the approved specification stays "
+            f"in force, since the amendment for those claims was refused: {why}"
+        )
+    return None
 
 
 def _proposal(
@@ -2712,27 +2774,22 @@ def verify(ctx: Context, runner: Runner = DOCKER) -> Status | Hold:
     judging = [batch for batch in batches if batch.checks]
     judged = ctx.ask_all([_qualifying(ctx, pending, batch.checks) for batch in judging])
     approved = {
-        ctx.get(digest, Claim).id for digest in ctx.get(head.approved_cas, CasVersion).claims
+        ctx.get(digest, Claim).id: digest
+        for digest in ctx.get(head.approved_cas, CasVersion).claims
     }
-    amending: list[IssueOut] = []
+    raised: list[tuple[_Batch, IssueOut]] = []
     for batch, out in zip(judging, judged, strict=True):
         cas_issues = [issue for issue in out.issues if issue.kind == "cas_issue"]
-        if all(issue.claim_ids and set(issue.claim_ids) <= approved for issue in cas_issues):
-            amending += cas_issues
+        if all(issue.claim_ids and set(issue.claim_ids) <= set(approved) for issue in cas_issues):
+            raised += [(batch, issue) for issue in cas_issues]
         else:
             batch.notes.append(
                 "A cas_issue must name the approved claims it concerns; it was treated as a revision."
             )
-    if amending:
-        return scl.amend(
-            ctx,
-            [
-                scl.DeficiencyOut(
-                    claim_ids=issue.claim_ids, reason=issue.reason or "see the sources"
-                )
-                for issue in amending
-            ],
-        )
+    if raised:
+        amended = _amend(ctx, approved, raised)
+        if amended is not None:
+            return amended
 
     for batch, out in zip(judging, judged, strict=True):
         _judge(batch, out)

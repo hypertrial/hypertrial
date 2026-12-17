@@ -36,16 +36,18 @@ from test_ivl import (
 from test_ivl_rounds import gapped, notes_of, returns_of
 
 from hypertrial.audit import engine, ivl
-from hypertrial.audit.agents import Settled
+from hypertrial.audit.agents import AgentStop, Settled
 from hypertrial.audit.records import (
     AuditStatus,
     Budget,
     Check,
     Finding,
     FindingState,
+    Gap,
     GapLabel,
     HoldAction,
     Proposal,
+    Report,
     ResultKind,
 )
 
@@ -335,6 +337,106 @@ def test_a_specification_issue_of_any_batch_replaces_the_round(store, monkeypatc
     assert returned[0] is AuditStatus.DRAFTING_CAS
     assert [[row.reason for row in rows_] for rows_ in amended][0] == ["wrong"]
     assert stored(store, Proposal) == []  # the amendment replaces the round
+
+
+UNCHANGED = {
+    "claims": [],
+    "justification": "nothing to change",
+}  # refused by the engine: it changes no claim
+
+
+def raising_on(ref, revise_first=False):
+    """A check reviewer that raises a cas_issue on the claim of `ref`'s batch each time it is asked, and asks for a
+    revision the first time when `revise_first`, so the obligation comes back in a later round."""
+    asked_before = []
+
+    def judge(asked):
+        if refs_of(asked) != [ref]:
+            return qualify_all()(asked)
+        first = not asked_before
+        asked_before.append(True)
+        answer = qualify_all("revise" if revise_first and first else "qualified")(asked)
+        claim = asked["artifact"]["obligations"][0]["claimIds"][0]
+        issue = {"kind": "cas_issue", "obligations": [], "claimIds": [claim], "reason": "wrong"}
+        return {**answer, "issues": [issue]}
+
+    return judge
+
+
+def refusals(store):
+    return [event for event in store.events() if event.kind == ivl.AMENDMENT_REFUSED]
+
+
+def test_a_refused_amendment_leaves_the_specification_in_force_and_the_round_goes_on(store):
+    backend = Overlapping(
+        script(
+            **{
+                "checks.propose": proposing(CHECKS),
+                "checks.qualify": raising_on(REJECTS, revise_first=True),
+                "cas.amend": UNCHANGED,
+            }
+        )
+    )
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    # Amended once: the second round's cas_issue names the same claim, so it is a revision without another amendment.
+    assert len(backend.tasks("cas.amend")) == 1 and backend.tasks("cas.amendment.judge") == []
+    assert len(refusals(store)) == 1
+    reason = f"{ivl.REFUSED_REASON}it changes no claim"
+    (gap,) = gapped(store, "c1")
+    assert (gap.label, gap.reason) == (GapLabel.INCONCLUSIVE, reason)
+    report = store.get(store.head().report, Report)
+    assert reason in [store.get(name, Gap).reason for name in report.gaps]
+    note = "A cas_issue on c1 was treated as a revision: the approved specification stays in force, since the amendment for those claims was refused: it changes no claim"
+    assert sorted(item.round for item in stored(store, Proposal) if note in item.notes) == [1, 2]
+    assert rows(store)[REJECTS].result is ResultKind.BUG
+
+
+def test_a_round_that_stops_after_a_refused_amendment_resumes_to_the_same_decision(
+    store, monkeypatch
+):
+    taken = []
+    real = ivl._amend
+
+    def stopping(*args):
+        result = real(*args)
+        taken.append(result)
+        if (
+            len(taken) == 1
+        ):  # the step stops once the refusal is journaled, before the round stores anything
+            raise AgentStop("stopped after the refusal")
+        return result
+
+    monkeypatch.setattr(ivl, "_amend", stopping)
+    answers = script(
+        **{
+            "checks.propose": proposing(CHECKS),
+            "checks.qualify": raising_on(REJECTS),
+            "cas.amend": UNCHANGED,
+        }
+    )
+    backend = Overlapping(answers)
+
+    held = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+    assert held.status is AuditStatus.HELD and held.hold_reason == "stopped after the refusal"
+    assert stored(store, Proposal) == []
+
+    audit = run_engine(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    # The round ran again from its journaled answers and took the issue up again, drafting no second amendment.
+    assert len(taken) == 2
+    assert len(backend.tasks("checks.qualify")) == 3
+    assert len(backend.tasks("cas.amend")) == 1 and len(refusals(store)) == 1
+    assert len(gapped(store, "c1")) == 1
+    # One round's proposals, each with the refusal note, as the first attempt would have stored them.
+    proposals = stored(store, Proposal)
+    assert len(proposals) == 3 and len({item.round for item in proposals}) == 1
+    assert (
+        sum("the amendment for those claims was refused" in item.notes for item in proposals) == 1
+    )
 
 
 def test_an_issue_that_names_no_obligation_returns_only_what_its_reviewer_was_shown(
