@@ -1,6 +1,6 @@
 # Hypertrial
 
-Hypertrial audits existing software. Agents draft a specification of what the code should do, a human approves it in Duke, and the agents then check the pinned code against it and report supported bugs and gaps. The design is in [`docs/v1-design.md`](docs/v1-design.md).
+Hypertrial audits existing software. Agents draft a specification of what the code should do, a human approves it in Duke, and the agents then check the pinned code against it and report supported bugs and gaps. The design is in [`docs/design.md`](docs/design.md).
 
 Run `make dev` to open the local [Hypertrial app](duke/README.md) on macOS. Add a Git repository, choose a commit and scope, and check the spending, time and round limits before starting. Starting an audit or approving its specification can run tools and use model credit.
 
