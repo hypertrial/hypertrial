@@ -355,6 +355,17 @@ def page(store: Store, report: Report, digest: str) -> str:
                 _evidence(store, name, row.obligation, replays) for name in row.conflicts
             )
             conflict_html = f"<h4>Conflicting evidence</h4>{conflicting}" if conflicting else ""
+            disputed = "".join(
+                f"<li><strong>{_text(item.question)}</strong>"
+                f"<p>Sources: {', '.join(f'<code>{_text(_place(source))}</code>' for source in item.sources)}</p></li>"
+                for item in row.disputed
+            )
+            disputed_html = (
+                f"<h4>Requirement disputed</h4><p>A document disputes a requirement this bug rests on, "
+                f"and no person has settled it. It is still a bug.</p><ul>{disputed}</ul>"
+                if disputed
+                else ""
+            )
             cards.append(
                 f"<article><h3>{_text(row.obligation)}</h3>"
                 f"<p><strong>{_text(row.result)}</strong> · {_text(row.applicability)} · "
@@ -363,7 +374,7 @@ def page(store: Store, report: Report, digest: str) -> str:
                 f"<dt>Proof coverage</dt><dd>{_text(row.formal_coverage)}</dd>"
                 f"<dt>Run coverage</dt><dd>{_text(row.concrete_coverage)}</dd>"
                 f"<dt>Limits</dt><dd><ul>{limits or '<li>none</li>'}</ul></dd></dl>"
-                f"{finding_html}{conflict_html}<h4>Technical evidence</h4>{evidence}</article>"
+                f"{disputed_html}{finding_html}{conflict_html}<h4>Technical evidence</h4>{evidence}</article>"
             )
         return "".join(cards) or "<p>None recorded.</p>"
 

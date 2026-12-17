@@ -104,6 +104,25 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     assert [entry.reasons for entry in found] == ([] if reasons is None else [reasons])
 
 
+@pytest.mark.parametrize(
+    ("item", "disputed"),
+    [
+        (disagreement(CODE, DOC), True),
+        (disagreement(CODE, DOC, resolution="The document is right."), False),
+        (disagreement(CODE, DOC, affected_claim_ids=["c9"]), False),
+        (disagreement(CODE, DOC, material=False), False),
+        (disagreement(CODE, DOC, kind="question"), False),
+    ],
+)
+def test_a_bug_is_disputed_only_by_an_open_material_disagreement_naming_one_of_its_claims(
+    item, disputed
+):
+    found = report._disputed([item], obligation(id="o1", claim_ids=["c0", "c1"]))
+    assert [(entry.question, entry.claims) for entry in found] == (
+        [("Which order is right?", ["c1"])] if disputed else []
+    )
+
+
 def test_a_reason_is_the_gaps_or_else_the_limits_and_never_a_prior_result_or_a_held_question():
     def gap(ref, reason):
         return Gap.model_construct(ref=ref, reason=reason)
