@@ -1075,7 +1075,9 @@
               "value": null
             },
             "sha256": null,
-            "matched": true
+            "matched": true,
+            "iteration": null,
+            "inner": null
           }
         ],
         "pairs": [],
