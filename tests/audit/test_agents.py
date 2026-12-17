@@ -234,7 +234,13 @@ def test_ref_means_only_an_obligation_ref_and_loops_and_object_arguments_are_val
     assert (
         "name no obligation refs" in propose and "no obligation refs on a construct step" in propose
     )
-    assert "in any construct, call or loop step" in propose
+    assert (
+        "in any construct or call step, the call steps of a loop and either execution of a relation included"
+        in propose
+    )
+    assert (
+        'that does not apply is "" or []' not in propose
+    )  # controls is "{}" when it does not apply
     assert "a loop's steps tagged with the loop's execution" in propose
     assert "assign a value the code would otherwise accept and expect the exception" in propose
     for task in (
@@ -243,6 +249,9 @@ def test_ref_means_only_an_obligation_ref_and_loops_and_object_arguments_are_val
         "findings.assess",
         "findings.corroborate",
         "findings.confirm",
+        "guidance.propose",
     ):
         assert agents.LOOPS_AND_OBJECTS in agents.TASKS[task][1], task
-    assert "is a reason to revise" in agents.TASKS["checks.qualify"][1]
+    qualify = agents.TASKS["checks.qualify"][1]
+    assert "nor is a loop's one control entry with none for its steps" in qualify
+    assert "names no obligation refs" in qualify

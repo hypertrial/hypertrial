@@ -64,7 +64,8 @@ OPERATIONS_TEXT = (
 # For prompts that judge a trace someone else wrote: loops and object arguments are valid, and a loop is one step.
 LOOPS_AND_OBJECTS = (
     "A loop step is setup that runs a group of call steps in order a number of times; it has one entry in each control "
-    "sequence and one observation, at the first call that did not match or else its last, named by iteration and inner step, and its "
+    "sequence and one observation, at the first call that did not match or else its last, named by iteration and inner step "
+    "(none when a call returns a value JSON cannot carry, which leaves the loop unattempted), and its "
     'steps have neither. An object argument {"$ref": id} is the object that the earlier construct step id built. Both are '
     "valid public use. "
 )
@@ -286,19 +287,18 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
         "the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute's name with no parentheses (the step returns its value, it does not call it). method is a plain public name, which starts with a letter and holds only letters, digits and underscores, or an operation. "
         + OPERATIONS_TEXT
-        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. To test that an attribute cannot be changed, assign a value the code would otherwise accept and expect the exception; a value it refuses anyway shows nothing. An object argument {"$ref": "q2"}, written as the JSON text "{\\"$ref\\": \\"q2\\"}", is the object that the earlier construct step q2 built, the same object on every run and every loop iteration, in any construct, call or loop step: use it to pass one built object to another or to compare two with __eq__. It is a whole argument, never inside a list or object, and names an earlier construct step, or the trace is refused; a step whose object was never built is not run. '
+        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. To test that an attribute cannot be changed, assign a value the code would otherwise accept and expect the exception; a value it refuses anyway shows nothing. An object argument {"$ref": "q2"}, written as the JSON text "{\\"$ref\\": \\"q2\\"}", is the object that the earlier construct step q2 built, the same object on every run and every loop iteration, in any construct or call step, the call steps of a loop and either execution of a relation included: use it to pass one built object to another or to compare two with __eq__. It is a whole argument, never inside a list or object, and names an earlier construct step, or the trace is refused; a step whose object was never built is not run. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
         "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), and for a package class "
         "the dotted path of the module that defines it, which can be longer than the package re-export (a class defined in "
         "pkg.module and re-exported by pkg is pkg.module.Class, as the harness reports it). A construct step that returns an object JSON cannot carry expects its repr "
-        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. A field '
-        'that does not apply is "" or []. Every listed obligation is assessed by some step. A construct step assesses '
+        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every listed obligation is assessed by some step. A construct step assesses '
         "only an obligation about construction itself, such as WaitingQueue(capacity=[]) raises ValueError: it is judged on whether it raises, on the exception "
         "class and on a returned JSON value, while an object it returns shows only that construction succeeded, so read that object's state with a call step. "
         "A construct step expected to raise builds nothing, so no call step names it as receiver. Setup steps name no "
-        "refs, since setup can neither establish nor contradict an obligation: any other construct step is setup, and so is a call "
+        "obligation refs, since setup can neither establish nor contradict an obligation: any other construct step is setup, and so is a call "
         "that only prepares the starting conditions, such as enqueueing A or reading len(queue). "
         "A setup call step with repeat n runs n times with the same arguments, and every run must give its expected outcome: to fill a queue with 300 items, "
         "use one enqueue step with repeat 300, never a smaller case because the setup is long. It has one entry in each control sequence. "
@@ -356,14 +356,14 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "method is the attribute name and whose args are [], so such a step is valid and is not a method invocation. A construct "
         "step tests only an obligation about construction itself, on whether it raises, on the exception class and on a returned JSON value: an object it returns shows only that construction succeeded. "
         "Any other construct step is setup, and so is a call step that only prepares the starting conditions: such a step "
-        "names no refs, and a step that names none is not a reason to reject it. Reject a step tagged to an obligation "
+        "names no obligation refs, and a step that names none is not a reason to reject it. Reject a step tagged to an obligation "
         "it does not exercise. forbidden lists, for each claim, the results it rules out. When an obligation governs the case "
         "of a forbidden example that calls to the public API can reach, and no check given takes that action from that starting "
         "condition, or one that tells the two results apart in the same way, the checks do not test the obligation: leave its ref out of "
         "obligations, or answer revise when the check has no other, and name the missing case in notes. Such a case is never a gap, a relation check reaches it only when the forbidden result is a difference between its two executions, and a case that another obligation of the same claim governs is not missing. "
         + OPERATIONS_TEXT
         + LOOPS_AND_OBJECTS
-        + "Neither, nor a loop's single control entry, is a reason to revise. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean "
+        + "Neither is a reason to revise, nor is a loop's one control entry with none for its steps. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean "
         "statement or the z3 assertion) says what the obligation says. notWeaker is true only when it is not a weaker or "
         "unrelated property: a proof of n >= 0 implies n + 1 >= 1 does not establish that a queue never exceeds its capacity. "
         "assumptionsAcceptable is true only when its premises are ones the approved claims allow. A proof is qualified only "
@@ -429,7 +429,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Propose the smallest change to the target that would make this obligation hold, in plain words: what to change, "
         "where, and why, citing the witness run and the steps and observations that show the mismatch. Do not restate the "
         "finding. Write no patch and no code, and say nothing about applying the change. Name the obligation ref and the "
-        "witness digest exactly as given.",
+        "witness digest exactly as given. " + LOOPS_AND_OBJECTS,
     ),
 }
 
