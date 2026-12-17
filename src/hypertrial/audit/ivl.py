@@ -215,7 +215,7 @@ STEP = _object(
         },
         "method": {
             **STRING,
-            "description": 'call only: a public method or attribute name, or an operation such as __setattr__; "" for construct',
+            "description": 'call only: a public method or attribute name; "" for construct',
         },
         "args": ARGS,
         "repeat": {
@@ -254,7 +254,7 @@ MODEL_OF = _array(
             },
             "operation": {
                 **STRING,
-                "description": "the method the model's transition stands for, a public name as a call step names it",
+                "description": "the method the model's transition stands for, as a call step names it, never a write",
             },
             "transitions": {
                 **STRING,

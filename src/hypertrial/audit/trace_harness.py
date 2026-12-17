@@ -75,13 +75,17 @@ def _listed(obj) -> list:
 
 # The operations a call step may name as its method, each with its number of arguments. The harness applies each with
 # the built-in, so Python's own fallbacks hold (bool falls back to len, `in` to iteration). __setattr__ and __delattr__
-# take a public attribute name first.
+# take a public attribute name first. The object must be the target's own or a builtin value, never a foreign one.
 OPERATIONS = {
     "__len__": (0, len),
     "__bool__": (0, bool),
     "__iter__": (0, _listed),
     "__repr__": (0, lambda obj: _ADDRESS.sub("", repr(obj))),
-    "__contains__": (1, lambda obj, value: value in obj),
+    "__contains__": (
+        1,
+        # Without its own __contains__, `in` iterates, so it is bounded as __iter__ is.
+        lambda obj, value: value in (obj if hasattr(type(obj), "__contains__") else _listed(obj)),
+    ),
     "__eq__": (1, lambda obj, value: obj == value),
     "__setattr__": (2, setattr),
     "__delattr__": (1, delattr),
@@ -337,6 +341,12 @@ def _call(obj, method: str, args: list, allowed: set[str]):
     """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
     allowed packages, is refused; a plain value is read as it is."""
     if method in OPERATIONS:
+        # An operation runs the object's own methods, so the object must be the target's or a builtin value it returned.
+        owner = obj.__name__ if inspect.ismodule(obj) else getattr(type(obj), "__module__", None)
+        if owner != "builtins" and not _inside(owner, allowed):
+            raise RefusedTrace(
+                f"{method} applies to an object defined outside the allowed packages"
+            )
         return OPERATIONS[method][1](obj, *args)
     attribute = getattr(obj, method)
     if inspect.ismodule(attribute):

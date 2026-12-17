@@ -54,7 +54,7 @@ REQUIREMENTS = (
 # The same principle for the tasks after approval, which judge obligations, checks and runs.
 OPERATIONS_TEXT = (
     "A call step whose method is an operation applies it with Python's built-in and is valid public behaviour: "
-    '"__len__" with args [] is len(x), "__bool__" with [] is bool(x), "__iter__" with [] is list(x), "__repr__" with [] '
+    '"__len__" with args [] is len(x), "__bool__" with [] is bool(x), "__iter__" with [] is list(x) (more than 10000 items leaves the step unattempted), "__repr__" with [] '
     'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
     '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
     "attribute name. "

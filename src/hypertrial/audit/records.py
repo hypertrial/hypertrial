@@ -334,9 +334,17 @@ class ClaimSource(Source):
     basis: Basis
 
 
+def _not_a_write(operation: str) -> str:
+    if operation in ("__setattr__", "__delattr__"):
+        raise ValueError("a model link stands for a method, never an attribute write")
+    return operation
+
+
 class ModelLink(Source):
     target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
-    operation: MethodName  # the method the model's transition stands for
+    # The method the model's transition stands for. Not an attribute write: a link names no attribute, so any write
+    # would tie it.
+    operation: Annotated[MethodName, AfterValidator(_not_a_write)]
     transitions: Text  # the state changes the model captures, in words
 
 

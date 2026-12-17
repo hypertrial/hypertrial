@@ -158,6 +158,10 @@ class Plain:
     pass
 
 
+def pair():
+    return [1, 2]
+
+
 CONSTANT = 5
 """
 ESCAPE = {
@@ -178,6 +182,14 @@ class Holder:
 
 def make():
     return sub.Inner()
+
+
+def clock():
+    return os
+
+
+def ordered():
+    return OrderedDict()
 """,
     "sub.py": """
 import importlib
@@ -488,6 +500,47 @@ def test_an_endless_iterator_leaves_the_step_unattempted(packages):
     assert output["unattempted"] == [
         {"step": "all", "reason": f"it yields more than {trace_harness.MAX_CALLS} items"}
     ]
+
+
+def test_in_on_an_endless_iterator_without_contains_leaves_the_step_unattempted(packages):
+    endless = _returns({"repr": "<harness_limits.Endless object>", "type": "Endless"})
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Endless", endless),
+            _call("has", "mk", "__contains__", _returns(False), args=["x"]),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped" and output["unattempted"][0]["step"] == "has"
+
+
+@pytest.mark.parametrize(
+    ("target", "method", "args"),
+    [
+        ("harness_escape.clock", "__delattr__", ["system"]),
+        ("harness_escape.clock", "__setattr__", ["sep", "x"]),
+        ("harness_escape.ordered", "__repr__", []),
+    ],
+)
+def test_an_operation_on_a_foreign_object_the_target_returned_is_refused(
+    packages, target, method, args
+):
+    output = run_in_process(_escape_doc(target, call=(method, args)))
+    assert output["outcome"] == "error" and "outside the allowed packages" in output["reason"]
+    assert os.sep == "/" and hasattr(os, "system")
+
+
+def test_an_operation_on_a_builtin_value_the_target_returned_runs(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.pair", _returns([1, 2])),
+            _call("n", "mk", "__len__", _returns(2)),
+            _call("has", "mk", "__contains__", _returns(True), args=[2]),
+        ],
+    }
+    assert run_in_process(doc)["outcome"] == "passed"
 
 
 def _set_capacity(package: str) -> dict:

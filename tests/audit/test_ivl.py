@@ -5266,6 +5266,14 @@ def test_a_resumed_audit_replays_the_stored_guidance_answer_instead_of_calling_a
     assert len(rows(store)[REJECTS].guidance) == 1
 
 
+def test_an_assignment_step_is_accepted_by_the_trace_problem():
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[3] = {**steps[3], "method": "__setattr__", "args": ['"capacity"', "2"]}
+    body = ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
+
+    assert ivl._trace_problem(body, [REJECTS], {"waiting_queue"}) is None
+
+
 @pytest.mark.parametrize(
     ("method", "args", "reason"),
     [
