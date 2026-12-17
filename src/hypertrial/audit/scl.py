@@ -1648,7 +1648,13 @@ def derive_fas(ctx: Context) -> Status | Hold:
         for row in qualified.deficiencies
     )
     if qualified.verdict == "cas_deficiency" and deficient:
-        return _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
+        amended = _amend(ctx, pinned, content, approved, cited, qualified.deficiencies)
+        if isinstance(amended, Refused):
+            return Hold(
+                f"The proposed specification amendment did not qualify: {amended.reason}. {EDIT_NEXT}",
+                HoldAction.EDIT_SPECIFICATION,
+            )
+        return amended
 
     known_ids = {obligation.id for obligation in records}
     named_ids = known_ids | set(
@@ -1816,13 +1822,21 @@ EDIT_NEXT = (
 )
 
 
-def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Hold:
+@dataclass(frozen=True)
+class Refused:
+    """An amendment that did not qualify: the engine's problems with it or the Discriminator's notes."""
+
+    reason: str
+
+
+def amend(ctx: Context, deficiencies: list[DeficiencyOut]) -> Status | Refused:
     """The amendment entry for a CAS deficiency found outside SCL, such as by a verification check: the approved CAS is
-    amended exactly as a deficiency found while deriving the FAS, and the same judgment applies."""
+    amended exactly as a deficiency found while deriving the FAS, and the same judgment applies. The caller decides what
+    a refusal means."""
     pinned = _pinned(ctx)
     approved_digest = ctx.head().approved_cas
     if approved_digest is None:
-        return Hold("The specification is not approved, so it cannot be amended")
+        raise ValueError("the specification is not approved, so it cannot be amended")
     approved = ctx.get(approved_digest, CasVersion)
     content = load(ctx, approved)
     return _amend(ctx, pinned, content, approved, _cited(ctx, content.claims), deficiencies)
@@ -1835,7 +1849,7 @@ def _amend(
     approved: CasVersion,
     cited: list[Source],
     deficiencies: list[DeficiencyOut],
-) -> Status | Hold:
+) -> Status | Refused:
     """A CAS deficiency: draft an amendment of the approved CAS and judge it. A ready amendment is stored unqualified and
     becomes the head last, so a crash leaves the head as it was. The approved CAS stays in force until it is approved
     again; the approval then marks the claims the amendment dropped as stale."""
@@ -1896,10 +1910,7 @@ def _amend(
         )
     ]
     if problems:
-        return Hold(
-            f"The proposed specification amendment did not qualify: {'; '.join(problems)}. {EDIT_NEXT}",
-            HoldAction.EDIT_SPECIFICATION,
-        )
+        return Refused("; ".join(problems))
     ids = ids_of(assumptions)
     judged = ctx.ask(
         "discriminator",
@@ -1920,11 +1931,7 @@ def _amend(
         parse=AmendJudgeOut.model_validate,
     )
     if judged.verdict != "ready":
-        reason_text = judged.notes.strip() or "the Discriminator found it unjustified"
-        return Hold(
-            f"The proposed specification amendment did not qualify: {reason_text}. {EDIT_NEXT}",
-            HoldAction.EDIT_SPECIFICATION,
-        )
+        return Refused(judged.notes.strip() or "the Discriminator found it unjustified")
 
     digest = save(ctx.put, amended, version=approved.version + 1, qualification=Qualification())
     ctx.set_cas(digest)  # the head moves last, so a crash before it re-runs the amendment cleanly
