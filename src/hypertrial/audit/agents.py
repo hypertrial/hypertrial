@@ -52,6 +52,14 @@ REQUIREMENTS = (
     "between the code and the documents, not an open question of intent, even when no document names the case. "
 )
 # The same principle for the tasks after approval, which judge obligations, checks and runs.
+OPERATIONS_TEXT = (
+    "A call step whose method is an operation applies it with Python's built-in and is valid public behaviour: "
+    '"__len__" with args [] is len(x), "__bool__" with [] is bool(x), "__iter__" with [] is list(x), "__repr__" with [] '
+    'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
+    '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
+    "attribute name. An object that yields more than 10000 items, to list(x) or to v in x without its own __contains__, "
+    "leaves the step unattempted. "
+)
 CODE_DIFFERS = (
     " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "
     "is there to show, whether or not the code does it on purpose."
@@ -268,7 +276,9 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "steps, in order. Starting conditions must be trace steps, never free text: setup calls and observations such as reading "
         "len(queue) come first. A step has op 'construct' or 'call'. A construct step binds an "
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
-        'the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute\'s name with no parentheses (the step returns its value, it does not call it). No step can assign to an attribute or delete one, so never write an assignment as a call with the new value in args. method is a plain public name: it starts with a letter and holds only letters, digits and underscores, except that len(x) is a call step with method "__len__" and args []. '
+        "the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute's name with no parentheses (the step returns its value, it does not call it). method is a plain public name, which starts with a letter and holds only letters, digits and underscores, or an operation. "
+        + OPERATIONS_TEXT
+        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
@@ -322,7 +332,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the negated property, for lean the theorem's hypotheses. model_of lists the operation the model stands for as {path, "
         "lines, target, operation, transitions}: lines is [first, last] or [] for the whole file; target is the dotted path of "
         "the class, as a construct step names it, and it must be exactly the dotted path that the trace's construct step uses, "
-        "since a re-exported path will not tie; operation is the method that the model's transition stands for; transitions "
+        "since a re-exported path will not tie; operation is the method that the model's transition stands for, never __setattr__ or __delattr__; transitions "
         "lists the state changes the model captures, in words. model_of is [] when no code is stood for. Never write code "
         "to be executed." + CODE_DIFFERS,
     ),
@@ -339,7 +349,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "of a forbidden example that calls to the public API can reach, and no check given takes that action from that starting "
         "condition, or one that tells the two results apart in the same way, the checks do not test the obligation: leave its ref out of "
         "obligations, or answer revise when the check has no other, and name the missing case in notes. Such a case is never a gap, a relation check reaches it only when the forbidden result is a difference between its two executions, and a case that another obligation of the same claim governs is not missing. "
-        'A call step with method "__len__" and args [] is len(x) and is valid public API. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean '
+        + OPERATIONS_TEXT
+        + "For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean "
         "statement or the z3 assertion) says what the obligation says. notWeaker is true only when it is not a weaker or "
         "unrelated property: a proof of n >= 0 implies n + 1 >= 1 does not establish that a queue never exceeds its capacity. "
         "assumptionsAcceptable is true only when its premises are ones the approved claims allow. A proof is qualified only "
@@ -364,7 +375,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "it observed. Observations are listed in the order they ran: those with tests_obligation true test this "
         "obligation, and the others are context that shows the state the trace had reached. Cite only observations "
         "with tests_obligation true. A construct step with tests_obligation true is judged on whether it raised, on the exception class and on a returned JSON value: an object it returned shows only that construction succeeded. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
-        "in the id fields.",
+        "in the id fields. " + OPERATIONS_TEXT,
     ),
     "findings.assess": (
         "discriminator",
@@ -378,7 +389,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "contradicts when a run reached the obligation and a tested observation did not match, a pair of a relation run differs, "
         "or a proof was refuted. Answer open when the "
         "runs do not settle the obligation. Set the fields that do not apply to your verdict to false or to an "
-        "empty list. Give your notes in plain words.",
+        "empty list. Give your notes in plain words. " + OPERATIONS_TEXT,
     ),
     "findings.corroborate": (
         "discriminator",
@@ -389,7 +400,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
-        "claims, or rejected when it is not." + CODE_DIFFERS,
+        "claims, or rejected when it is not. " + OPERATIONS_TEXT + CODE_DIFFERS,
     ),
     "findings.confirm": (
         "discriminator",
@@ -398,7 +409,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
         "(e.g. s2) of the matched steps that test it. Observations are listed in the order they ran: name only steps with "
         "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A construct step exercises only a statement about construction itself. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
-        "and is exercised, else rejected with the reason.",
+        "and is exercised, else rejected with the reason. " + OPERATIONS_TEXT,
     ),
     "guidance.propose": (
         "generator",

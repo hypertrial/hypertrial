@@ -254,7 +254,7 @@ MODEL_OF = _array(
             },
             "operation": {
                 **STRING,
-                "description": "the method the model's transition stands for, a public name as a call step names it",
+                "description": "the method the model's transition stands for, as a call step names it, never a write",
             },
             "transitions": {
                 **STRING,
@@ -870,6 +870,10 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     for step in body.steps:
         if isinstance(step, Construct) and step.target.partition(".")[0] != top:
             return f"step {step.id} builds {step.target}, outside the entry point's package {top}"
+        if isinstance(step, Call) and (
+            problem := trace_harness.method_problem(step.method, step.args)
+        ):
+            return f"step {step.id}: {problem}"
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"

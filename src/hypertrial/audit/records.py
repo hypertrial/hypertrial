@@ -23,12 +23,14 @@ from pydantic import (
     model_validator,
 )
 
+from hypertrial.audit.trace_harness import OPERATIONS
+
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 Ident = Annotated[str, StringConstraints(pattern=rf"^{ID.pattern}$")]
 MethodName = Annotated[
-    str, StringConstraints(pattern=rf"^(__len__|{ID.pattern})$")
-]  # the one dunder a trace may call
+    str, StringConstraints(pattern=rf"^({'|'.join(OPERATIONS)}|{ID.pattern})$")
+]  # a public name, or an operation the trace harness applies with the built-in
 Ref = Annotated[
     str, StringConstraints(pattern=rf"^{ID.pattern}@[1-9][0-9]*$")
 ]  # obligation ID@version
@@ -332,9 +334,17 @@ class ClaimSource(Source):
     basis: Basis
 
 
+def _not_a_write(operation: str) -> str:
+    if operation in ("__setattr__", "__delattr__"):
+        raise ValueError("a model link stands for a method, never an attribute write")
+    return operation
+
+
 class ModelLink(Source):
     target: Text  # the dotted path of the class the model stands for, as a trace's construct step names it
-    operation: MethodName  # the method the model's transition stands for
+    # The method the model's transition stands for. Not an attribute write: a link names no attribute, so any write
+    # would tie it.
+    operation: Annotated[MethodName, AfterValidator(_not_a_write)]
     transitions: Text  # the state changes the model captures, in words
 
 

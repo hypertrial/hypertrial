@@ -34,6 +34,7 @@ from hypertrial.audit.records import (
     Guidance,
     Head,
     InventoryItem,
+    ModelLink,
     Replay,
     Report,
     Returns,
@@ -452,7 +453,7 @@ def _expect():
     )
 
 
-@pytest.mark.parametrize("method", ["__len__", "dequeue", "items_2"])
+@pytest.mark.parametrize("method", ["__len__", "__setattr__", "__iter__", "dequeue", "items_2"])
 def test_a_call_step_may_name_len_or_a_public_method(method):
     assert Call(id="n", receiver="mk", method=method, expect=_expect()).method == method
 
@@ -503,3 +504,11 @@ def test_a_relation_run_outcome_follows_from_its_pairs(fields):
 def test_a_relation_run_whose_pairs_agree_or_differ_as_its_outcome_says_is_valid():
     run(**_relation_run("passed", differ=False))
     run(**_relation_run("failed", differ=True))
+
+
+@pytest.mark.parametrize("operation", ["__setattr__", "__delattr__", "_items"])
+def test_a_model_link_never_stands_for_an_attribute_write(operation):
+    link = {"path": "q.py", "lines": None, "target": "q.Queue", "transitions": "t"}
+    assert ModelLink(**link, operation="__len__").operation == "__len__"
+    with pytest.raises(ValidationError):
+        ModelLink(**link, operation=operation)

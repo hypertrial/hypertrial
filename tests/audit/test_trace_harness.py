@@ -3,6 +3,7 @@ normalisation, the controls comparator, and the two ways the container runs it. 
 or as a subprocess against small fixture packages written to tmp_path."""
 
 import ast
+import builtins
 import json
 import os
 import subprocess
@@ -55,7 +56,19 @@ QUEUE_DROPS = QUEUE.replace(
 QUEUE_LARGE = QUEUE.replace(
     "len(self._items) >= self._capacity", "len(self._items) is self._capacity"
 )
+# The missed v12b-06 shape: a capacity documented read-only whose setter accepts an int from 1 up to the capacity.
+QUEUE_SETTABLE = QUEUE.replace(
+    "    def enqueue(self, item):",
+    """    @capacity.setter
+    def capacity(self, value):
+        if not 1 <= value <= self._capacity:
+            raise ValueError("capacity out of range")
+        self._capacity = value
+
+    def enqueue(self, item):""",
+)
 LIMITS = """
+import itertools
 import time
 
 
@@ -119,6 +132,37 @@ class Stubborn:
                 pass
 
 
+class Bag:
+    def __init__(self, *items):
+        self.items = list(items)
+        self.label = "bag"
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __eq__(self, other):
+        return other == self.items
+
+    def __repr__(self):
+        return f"Bag({self.items!r})"
+
+
+class Endless:
+    def __iter__(self):
+        return itertools.count()
+
+
+class Plain:
+    pass
+
+
+def pair():
+    return [1, 2]
+
+
 CONSTANT = 5
 """
 ESCAPE = {
@@ -139,6 +183,26 @@ class Holder:
 
 def make():
     return sub.Inner()
+
+
+def clock():
+    return os
+
+
+def ordered():
+    return OrderedDict()
+
+
+def ordered_class():
+    return OrderedDict
+
+
+def runner():
+    return os.getcwd
+
+
+def builtin_module():
+    return importlib.import_module("builtins")
 """,
     "sub.py": """
 import importlib
@@ -177,6 +241,7 @@ def packages(tmp_path_factory):
     _write(root, "harness_queue_ok", QUEUE)
     _write(root, "harness_queue_drops", QUEUE_DROPS)
     _write(root, "harness_queue_large", QUEUE_LARGE)
+    _write(root, "harness_queue_settable", QUEUE_SETTABLE)
     _write(root, "harness_limits", LIMITS)
     escape = root / "harness_escape"
     escape.mkdir()
@@ -354,6 +419,182 @@ def test_len_is_the_one_dunder_a_call_step_may_name(packages):
     output = run_in_process(doc)
     assert output["outcome"] == "passed"
     assert observed_by_step(output)["n"]["matched"] is True
+
+
+BAG = _returns({"repr": "Bag([1, 2])", "type": "Bag"})
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "right", "wrong"),
+    [
+        ("__len__", [], _returns(2), _returns(3)),
+        ("__bool__", [], _returns(True), _returns(False)),
+        ("__iter__", [], _returns([1, 2]), _returns([2, 1])),
+        ("__repr__", [], _returns("Bag([1, 2])"), _returns("Bag([])")),
+        ("__contains__", [2], _returns(True), _returns(False)),
+        ("__eq__", [[1, 2]], _returns(True), _returns(False)),
+        ("__setattr__", ["label", "box"], _returns(None), _raises("AttributeError")),
+        ("__delattr__", ["label"], _returns(None), _raises("AttributeError")),
+    ],
+)
+def test_each_operation_is_applied_with_the_builtin_and_matches_or_mismatches(
+    packages, method, args, right, wrong
+):
+    for outcome, matched in ((right, True), (wrong, False)):
+        doc = {
+            "allow": ["harness_limits"],
+            "steps": [
+                _construct("mk", "harness_limits.Bag", BAG, args=[1, 2]),
+                _call("op", "mk", method, outcome, args=args),
+            ],
+        }
+        assert observed_by_step(run_in_process(doc))["op"]["matched"] is matched
+
+
+def test_set_and_delete_change_the_object_and_fallbacks_hold(packages):
+    doc = {
+        "allow": ["harness_limits", "harness_queue_ok"],
+        "steps": [
+            _construct("mk", "harness_limits.Bag", BAG, args=[1, 2]),
+            _call("set", "mk", "__setattr__", _returns(None), args=["label", "box"]),
+            _call("read", "mk", "label", _returns("box")),
+            _call("del", "mk", "__delattr__", _returns(None), args=["label"]),
+            _call("gone", "mk", "label", _raises("AttributeError")),
+            # bool falls back to len, and a default repr loses its memory address.
+            _construct("q", "harness_queue_ok.WaitingQueue", _returns(None)),
+            _call("empty", "q", "__bool__", _returns(False)),
+            _construct("p", "harness_limits.Plain", _returns(None)),
+            _call("plain", "p", "__repr__", _returns("<harness_limits.Plain object>")),
+            _call("same", "p", "__eq__", _returns(False), args=[{}]),
+        ],
+    }
+    steps = observed_by_step(run_in_process(doc))
+    assert all(
+        steps[sid]["matched"] for sid in ("set", "read", "del", "gone", "empty", "plain", "same")
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("__setattr__", ["_items", 1]),
+        ("__setattr__", ["__class__", 1]),
+        ("__delattr__", ["_capacity"]),
+        ("__setattr__", [3, 1]),
+        ("__setattr__", ["capacity"]),
+        ("__len__", [1]),
+        ("__contains__", []),
+        ("__getattr__", ["capacity"]),
+    ],
+)
+def test_an_operation_on_a_private_name_or_with_the_wrong_arguments_refuses_the_trace(
+    packages, method, args
+):
+    doc = worked_example("harness_queue_ok")
+    doc["steps"] = [doc["steps"][0], _call("op", "mk", method, _returns(None), args=args)]
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+
+
+def test_an_endless_iterator_leaves_the_step_unattempted(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct(
+                "mk",
+                "harness_limits.Endless",
+                _returns({"repr": "<harness_limits.Endless object>", "type": "Endless"}),
+            ),
+            _call("all", "mk", "__iter__", _returns([])),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped"
+    assert output["unattempted"] == [
+        {"step": "all", "reason": f"it yields more than {trace_harness.MAX_CALLS} items"}
+    ]
+
+
+def test_in_on_an_endless_iterator_without_contains_leaves_the_step_unattempted(packages):
+    endless = _returns({"repr": "<harness_limits.Endless object>", "type": "Endless"})
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.Endless", endless),
+            _call("has", "mk", "__contains__", _returns(False), args=["x"]),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "stopped" and output["unattempted"][0]["step"] == "has"
+
+
+@pytest.mark.parametrize(
+    ("target", "method", "args"),
+    [
+        ("harness_escape.clock", "__delattr__", ["system"]),
+        ("harness_escape.clock", "__setattr__", ["sep", "x"]),
+        ("harness_escape.ordered", "__repr__", []),
+        ("harness_escape.ordered_class", "__delattr__", ["fromkeys"]),
+        ("harness_escape.runner", "__setattr__", ["flag", 1]),
+        ("harness_escape.builtin_module", "__delattr__", ["print"]),
+    ],
+)
+def test_an_operation_on_a_foreign_object_the_target_returned_is_refused(
+    packages, target, method, args
+):
+    output = run_in_process(_escape_doc(target, call=(method, args)))
+    assert output["outcome"] == "error" and "outside the allowed packages" in output["reason"]
+    assert os.sep == "/" and hasattr(os, "system") and hasattr(builtins, "print")
+
+
+def test_an_operation_on_a_builtin_value_the_target_returned_runs(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("mk", "harness_limits.pair", _returns([1, 2])),
+            _call("n", "mk", "__len__", _returns(2)),
+            _call("has", "mk", "__contains__", _returns(True), args=[2]),
+        ],
+    }
+    assert run_in_process(doc)["outcome"] == "passed"
+
+
+def _set_capacity(package: str) -> dict:
+    """q.capacity = 2 on a queue whose capacity is documented read-only: assigning it must raise AttributeError."""
+    doc = worked_example(package)
+    doc["steps"] = [
+        doc["steps"][0],
+        {
+            **_call("set", "mk", "__setattr__", _raises("AttributeError"), args=["capacity", 2]),
+            "expect": {
+                "observation": "set.o",
+                "obligations": ["queue.capacity-read-only@1"],
+                "outcome": _raises("AttributeError"),
+            },
+        },
+    ]
+    return doc
+
+
+def test_a_read_only_capacity_whose_setter_accepts_a_value_is_caught(packages):
+    assert run_in_process(_set_capacity("harness_queue_ok"))["outcome"] == "passed"
+    caught = observed_by_step(run_in_process(_set_capacity("harness_queue_settable")))["set"]
+    assert caught["matched"] is False and caught["observed"]["returned"] is None
+
+    # A known-bad control that expects the assignment to return is rejected by the comparator.
+    body = TraceBody.model_validate(
+        {
+            "entry_point": "harness_queue_ok.WaitingQueue",
+            "steps": _set_capacity("harness_queue_ok")["steps"],
+        }
+    )
+    controls = Controls.model_validate(
+        {
+            "known_good": [_sequence(body, {})],
+            "known_bad": [_sequence(body, {"set": _returns(None)})],
+        }
+    )
+    assert execute.controls_ok(body, controls, ["queue.capacity-read-only@1"]) == (True, [])
 
 
 def _filled(package, capacity, repeat):
