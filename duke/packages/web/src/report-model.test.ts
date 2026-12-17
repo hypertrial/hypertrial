@@ -16,7 +16,12 @@ describe('buildReportView', () => {
   it('lists a corroborated contradiction as a supported bug, and nothing else', () => {
     const buggy = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, result: 'bug' as const } : row) };
     const view = buildReportView(buggy, { obligations, findings: [bug, { ...bug, id: 'f2', state: 'candidate' }], gaps: [] });
-    expect(view.bugs).toEqual([{ id: 'f1', obligation: 'Dequeue returns the oldest entry.', finding: 'The oldest entry is skipped.', runs: ['r'.repeat(64)] }]);
+    expect(view.bugs).toEqual([{ id: 'f1', obligation: 'Dequeue returns the oldest entry.', finding: 'The oldest entry is skipped.', runs: ['r'.repeat(64)], disputed: [] }]);
+  });
+  it('carries the open questions on the requirement a bug rests on, and keeps it a bug', () => {
+    const question = { question: 'The README says dequeue returns the newest entry.', claims: ['c1'], sources: [] };
+    const buggy = { ...report, results: report.results.map(row => row.obligation === 'o1@1' ? { ...row, result: 'bug' as const, disputed: [question] } : row) };
+    expect(buildReportView(buggy, { obligations, findings: [bug], gaps: [] }).bugs[0].disputed).toEqual([question.question]);
   });
   it('does not list a corroborated contradiction as a bug when its result is not a bug', () => {
     expect(buildReportView(report, { obligations, findings: [bug], gaps: [] }).bugs).toEqual([]);

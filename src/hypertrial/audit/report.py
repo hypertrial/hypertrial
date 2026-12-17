@@ -33,6 +33,7 @@ from .records import (
     Claim,
     Construct,
     Cost,
+    Disputed,
     Evidence,
     FasVersion,
     Finding,
@@ -125,6 +126,18 @@ def _suspected(
             )
         )
     return found
+
+
+def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
+    """The unresolved material disagreements that name one of the obligation's claims."""
+    return [
+        Disputed(question=item.question, claims=item.affected_claim_ids, sources=item.sources)
+        for item in held
+        if item.kind is HeldKind.DISAGREEMENT
+        and item.material
+        and item.resolution is None
+        and set(item.affected_claim_ids) & set(obligation.claim_ids)
+    ]
 
 
 def _gap_digests(ctx: "Context") -> list[str]:
@@ -563,6 +576,13 @@ def build_draft(ctx: "Context") -> Report:
         _reasons([ctx.get(name, Gap) for name in gaps], rows, unexplained),
         bug_claims,
     )
+    # Only a current obligation's row can be a bug; one whose requirement is questioned says so, and stays a bug.
+    rows = [
+        row.model_copy(update={"disputed": _disputed(approved.held, ctx.get(digest, Obligation))})
+        if row.result is ResultKind.BUG
+        else row
+        for digest, row in zip(fas.obligations, rows, strict=True)
+    ]
     for ref, (digest, names) in replaced.items():
         # The report shows a replaced obligation's findings as stale rather than dropping them.
         obligation = ctx.get(digest, Obligation)
@@ -608,6 +628,11 @@ def build_draft(ctx: "Context") -> Report:
             f"{len(bugs_found)} supported bug(s), each corroborated by a reproduction and two separate "
             f"Discriminators: {', '.join(bugs_found)}. {tally}"
         )
+        if disputed := sum(1 for row in rows if row.disputed):
+            summary += (
+                f" Sources disagree, unsettled, about a requirement of {disputed} supported bug(s), "
+                "an open question for a person; each is still a bug."
+            )
     else:
         summary = (
             "No supported bugs: no obligation has a corroborated mismatch against the approved specification. "

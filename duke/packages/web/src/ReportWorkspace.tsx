@@ -653,6 +653,23 @@ function ResultFacts({
           <dt>Verdict</dt>
           <dd>{result.result === 'bug' ? 'Supported bug' : result.result.replaceAll('_', ' ')}</dd>
         </div>
+        {(result.disputed ?? []).length > 0 && (
+          <div className="rw-disputed">
+            <dt>Requirement Disputed</dt>
+            <dd>
+              <small>Its sources disagree about a requirement this bug rests on, and no one has settled it. It is still a bug.</small>
+              <ul>
+                {(result.disputed ?? []).map((item) => (
+                  <li key={item.question}>
+                    {item.question}
+                    <br />
+                    <small>{item.sources.map((source) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '')).join(', ')}</small>
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </div>
+        )}
         <div>
           <dt>Evidence Standard</dt>
           <dd>{evidenceStandard[result.evidence]}</dd>

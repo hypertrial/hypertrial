@@ -452,6 +452,35 @@ def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspect
     draft = store.get(store.head().report, Report)
     assert ResultKind.BUG in {row.result for row in draft.results}
     assert draft.suspected == []
+    # Its requirement is still questioned, so the bug says so and stays a bug; no other row is marked.
+    (bug,) = [row for row in draft.results if row.result is ResultKind.BUG]
+    assert [(item.question, item.claims) for item in bug.disputed] == [(QUESTION, ["c1"])]
+    assert all(not row.disputed for row in draft.results if row is not bug)
+    assert "Sources disagree, unsettled, about a requirement of 1 supported bug(s)" in draft.summary
+
+    state = state_of(store)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
+    audit_id = human.commit_decision(state, token, "review-1")
+    published = store.head().report
+    folder = state / "reports" / audit_id
+    document = json.loads((folder / "report.json").read_text())
+    (row,) = [
+        row for row in document["records"][published]["record"]["results"] if row["result"] == "bug"
+    ]
+    assert row["disputed"] == [
+        {
+            "question": QUESTION,
+            "claims": ["c1"],
+            "sources": [
+                {"path": "README.md", "lines": [1, 1]},
+                {"path": QUEUE_PATH, "lines": [6, 8]},
+            ],
+        }
+    ]
+    assert "<h4>Requirement disputed</h4>" in (folder / "report.html").read_text()
+    view = Bridge(state).call("report.view", {"auditId": audit_id, "digest": published})
+    shown = [item for item in view["results"] if item["result"] == "bug"]
+    assert shown and shown[0]["disputed"] == row["disputed"]
     # The bug was reproduced on this revision, so it still counts once an amendment replaces its obligation.
     amended = replace_obligation(store, "queue.rejects-when-full")
     assert ResultKind.BUG not in {row.result for row in amended.results}

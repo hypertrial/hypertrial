@@ -12,6 +12,7 @@ export interface ResultRecord {
   formal_coverage: string;
   concrete_coverage: string;
   limits: string[];
+  disputed?: { question: string }[]; // a bug's open questions on its requirement; missing reads as none
   applicability: string;
   fresh: boolean;
   replay: string[];
@@ -75,7 +76,7 @@ export interface RunRecord {
 }
 
 export interface ResultLine { obligation: string; statement: string; fresh: boolean; limits: string[]; replay: string[] }
-export interface BugLine { id: string; obligation: string; finding: string; runs: string[] }
+export interface BugLine { id: string; obligation: string; finding: string; runs: string[]; disputed: string[] }  // disputed: the open questions on the requirement it rests on
 export interface GapLine { digest: string; ref: string; label: GapRecord['label']; reason: string; outOfDate: boolean }
 export interface ReportView {
   summary: string;
@@ -112,13 +113,13 @@ export function describeOutcome(outcome: Outcome): string {
 export function buildReportView(report: ReportRecord, data: { obligations: Record<string, string>; findings: FindingRecord[]; gaps: (GapRecord & { digest: string })[] }): ReportView {
   const statement = (ref: string) => data.obligations[ref] ?? ref;
   const stale = new Set(report.results.filter(row => !row.fresh).map(row => row.obligation));
-  const bugs = new Set(report.results.filter(row => row.result === 'bug').map(row => row.obligation));
+  const bugs = new Map(report.results.filter(row => row.result === 'bug').map(row => [row.obligation, row.disputed?.map(item => item.question) ?? []]));
   const line = (row: ResultRecord): ResultLine => ({ obligation: row.obligation, statement: statement(row.obligation), fresh: row.fresh, limits: row.limits, replay: row.replay });
   return {
     summary: report.summary,
     bugs: data.findings
       .filter(finding => finding.verdict === 'contradicts' && finding.state === 'corroborated' && bugs.has(finding.obligation) && !stale.has(finding.obligation))
-      .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs })),
+      .map(finding => ({ id: finding.id, obligation: statement(finding.obligation), finding: finding.statement, runs: finding.runs, disputed: bugs.get(finding.obligation) ?? [] })),
     established: report.results.filter(row => row.result === 'established').map(line),
     modelGaps: report.results.filter(row => row.result === 'model_result_with_gap').map(line),
     suspected: report.suspected ?? [],
