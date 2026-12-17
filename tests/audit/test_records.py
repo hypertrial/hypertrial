@@ -452,7 +452,7 @@ def _expect():
     )
 
 
-@pytest.mark.parametrize("method", ["__len__", "dequeue", "items_2"])
+@pytest.mark.parametrize("method", ["__len__", "__setattr__", "__iter__", "dequeue", "items_2"])
 def test_a_call_step_may_name_len_or_a_public_method(method):
     assert Call(id="n", receiver="mk", method=method, expect=_expect()).method == method
 

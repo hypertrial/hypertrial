@@ -215,7 +215,7 @@ STEP = _object(
         },
         "method": {
             **STRING,
-            "description": 'call only: a public method or attribute name; "" for construct',
+            "description": 'call only: a public method or attribute name, or an operation such as __setattr__; "" for construct',
         },
         "args": ARGS,
         "repeat": {
@@ -870,6 +870,10 @@ def _trace_problem(body: TraceBody, refs: list[str], packages: set[str]) -> str 
     for step in body.steps:
         if isinstance(step, Construct) and step.target.partition(".")[0] != top:
             return f"step {step.id} builds {step.target}, outside the entry point's package {top}"
+        if isinstance(step, Call) and (
+            problem := trace_harness.method_problem(step.method, step.args)
+        ):
+            return f"step {step.id}: {problem}"
     expected = {ref for step in body.steps for ref in step.expect.obligations}
     if expected - set(refs):
         return f"steps expect obligations the check does not name: {', '.join(sorted(expected - set(refs)))}"

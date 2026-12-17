@@ -3,7 +3,8 @@
 Stdlib only, one file. execute.py copies this file into the sandbox and runs it with the target's own interpreter,
 so it must not import hypertrial and must parse on every version the target may use (the test parses it as 3.10). The trace is data: `construct` binds an object from a
 dotted path under an allow-listed package, and `call` invokes a public method or reads a public attribute on a bound
-object. Each step's expectation is compared with what it returned or raised, and every step runs unless it depends on
+object, or applies one of OPERATIONS to it (len, bool, iteration, repr, `in`, ==, setting or deleting a public
+attribute) with the built-in. Each step's expectation is compared with what it returned or raised, and every step runs unless it depends on
 an object that never got built.
 
 The audited code runs in this process: a target that deliberately forges its results is out of scope for v1.
@@ -39,6 +40,7 @@ import copy
 import hashlib
 import importlib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -59,8 +61,31 @@ MAX_MESSAGE = 512
 STEP_SECONDS = 10  # wall-clock limit for one construct or call
 _NAME = re.compile(
     r"[A-Za-z][A-Za-z0-9_]*\Z"
-)  # a path part or method: no leading underscore, so no dunders (len is the one allowed, see call)
+)  # a path part, method or attribute name: no leading underscore, so no dunders (OPERATIONS names the allowed ones)
 _OPS = ("construct", "call")
+_ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")  # memory addresses differ between runs
+
+
+def _listed(obj) -> list:
+    items = list(itertools.islice(iter(obj), MAX_CALLS + 1))
+    if len(items) > MAX_CALLS:
+        raise _CannotAttempt(f"it yields more than {MAX_CALLS} items")
+    return items
+
+
+# The operations a call step may name as its method, each with its number of arguments. The harness applies each with
+# the built-in, so Python's own fallbacks hold (bool falls back to len, `in` to iteration). __setattr__ and __delattr__
+# take a public attribute name first.
+OPERATIONS = {
+    "__len__": (0, len),
+    "__bool__": (0, bool),
+    "__iter__": (0, _listed),
+    "__repr__": (0, lambda obj: _ADDRESS.sub("", repr(obj))),
+    "__contains__": (1, lambda obj, value: value in obj),
+    "__eq__": (1, lambda obj, value: obj == value),
+    "__setattr__": (2, setattr),
+    "__delattr__": (1, delattr),
+}
 
 
 class RefusedTrace(Exception):
@@ -123,7 +148,7 @@ def _plain(value):
 def _repr(value) -> str:
     try:
         # Memory addresses differ between runs, so they are dropped: the same object always has the same summary.
-        return re.sub(r" at 0x[0-9A-Fa-f]+", "", repr(value))
+        return _ADDRESS.sub("", repr(value))
     except Exception:  # a target's __repr__ may fail; the observation still records the type
         return "<unrepresentable>"
 
@@ -170,6 +195,21 @@ def _is_outcome(value) -> bool:
     if value["kind"] == "returns":
         return set(value) == {"kind", "value"}
     return set(value) == {"kind", "exception"} and isinstance(value["exception"], str)
+
+
+def method_problem(method: str, args: list) -> str | None:
+    """Why a call step's method and args are refused: a name that is not public, or an operation given the wrong
+    arguments. None when they are fine."""
+    if method not in OPERATIONS:
+        return None if _NAME.match(method) else f"method {method!r} is not a public name"
+    count = OPERATIONS[method][0]
+    if len(args) != count:
+        return f"{method} takes {count} arguments"
+    if method in ("__setattr__", "__delattr__") and not (
+        isinstance(args[0], str) and _NAME.match(args[0])
+    ):
+        return f"{method} needs a public attribute name"
+    return None
 
 
 def _validate(doc) -> tuple[set[str], list[dict]]:
@@ -228,8 +268,12 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
             calls += repeat
             if calls > MAX_CALLS:
                 raise RefusedTrace(f"a trace runs at most {MAX_CALLS} calls")
-            if step["method"] != "__len__" and not _NAME.match(str(step["method"])):
-                raise RefusedTrace(f"method {step['method']!r} is not a public name")
+            method, args = step["method"], step["args"]
+            if not isinstance(method, str):
+                raise RefusedTrace(f"step {step['id']} is malformed")
+            problem = method_problem(method, args)
+            if problem:
+                raise RefusedTrace(problem)
             if not isinstance(step["receiver"], str) or step["receiver"] not in built:
                 raise RefusedTrace(f"step {step['id']} calls an object no earlier step built")
     return allowed, steps
@@ -290,8 +334,10 @@ def _resolve(target: str, allowed: set[str]):
 
 
 def _call(obj, method: str, args: list, allowed: set[str]):
-    """Invoke or read a public name on a bound object. A module, or a callable defined outside the allowed packages, is
-    refused; a plain value is read as it is."""
+    """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
+    allowed packages, is refused; a plain value is read as it is."""
+    if method in OPERATIONS:
+        return OPERATIONS[method][1](obj, *args)
     attribute = getattr(obj, method)
     if inspect.ismodule(attribute):
         raise RefusedTrace(f"{method} is a module, outside the allowed packages")

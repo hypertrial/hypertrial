@@ -5264,3 +5264,19 @@ def test_a_resumed_audit_replays_the_stored_guidance_answer_instead_of_calling_a
     assert audit.status is AuditStatus.AWAITING_REVIEW
     assert len(backend.tasks("guidance.propose")) == 1
     assert len(rows(store)[REJECTS].guidance) == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "reason"),
+    [
+        ("__setattr__", ['"capacity"'], "step d: __setattr__ takes 2 arguments"),
+        ("__setattr__", ['"_items"', "1"], "step d: __setattr__ needs a public attribute name"),
+        ("__delattr__", ["3"], "step d: __delattr__ needs a public attribute name"),
+    ],
+)
+def test_an_operation_step_with_the_wrong_arguments_is_refused_before_it_runs(method, args, reason):
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[3] = {**steps[3], "method": method, "args": args}
+    body = ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
+
+    assert ivl._trace_problem(body, [REJECTS], {"waiting_queue"}) == reason
