@@ -5288,3 +5288,69 @@ def test_an_operation_step_with_the_wrong_arguments_is_refused_before_it_runs(me
     body = ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
 
     assert ivl._trace_problem(body, [REJECTS], {"waiting_queue"}) == reason
+
+
+def test_refs_to_differently_named_constructs_are_the_same_call_in_a_relation():
+    def execution(prefix, other):
+        mk, spare = f"{prefix}mk", f"{prefix}spare"
+        put = _call(f"{prefix}put", mk, "enqueue", NONE, [], [{"$ref": f"{prefix}{other}"}])
+        last = _call(f"{prefix}deq1", mk, "dequeue", _returns("A"), [BACKLOG])
+        return [_construct(mk), _construct(spare), put, last]
+
+    def relation(other):
+        left = _tagged(execution("", "spare"), "left")
+        right = _tagged(execution("r", other), "right")
+        return ivl.CheckOut.model_validate(_relation(steps=[*left, *right]))
+
+    with pytest.raises(ValueError, match="these are identical"):
+        ivl._body(relation("spare"))
+    assert ivl._body(relation("mk")).right[2].args == [{"$ref": "rmk"}]
+    # Each execution runs in fresh state, so a ref never reaches the other side's objects.
+    left = _tagged(execution("", "spare"), "left")
+    right = _tagged(execution("r", "spare"), "right")
+    right[2] = {**right[2], "args": [json.dumps({"$ref": "spare"})]}
+    with pytest.raises(ValueError, match="which no earlier construct step built"):
+        ivl._body(ivl.CheckOut.model_validate(_relation(steps=[*left, *right])))
+
+
+@pytest.mark.parametrize(
+    ("arg", "reason"),
+    [
+        ({"$ref": "d"}, "which no earlier construct step built"),
+        ({"$ref": "fill"}, "which no earlier construct step built"),
+        ({"$ref": "nowhere"}, "which no earlier construct step built"),
+        ({"$ref": None}, "which no earlier construct step built"),
+        ([{"$ref": "mk"}], "a ref is a top-level argument only"),
+    ],
+)
+def test_a_ref_to_anything_but_an_earlier_construct_is_refused_by_the_engine(arg, reason):
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[3] = {**steps[3], "args": [json.dumps(arg)]}
+    with pytest.raises(ValueError, match=reason):
+        ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
+
+
+PASSES_SPARE = _trace(
+    "queue-passes-spare",
+    [REJECTS],
+    [
+        _construct("mk"),
+        _construct("spare"),
+        _construct("unused"),
+        {**_call("fill", "mk", "enqueue", NONE, [], ["A"]), "repeat": 300},
+        _call("d", "mk", "enqueue", REJECTED, [REJECTS], [{"$ref": "spare"}]),
+    ],
+    "fill 300, reject a built queue",
+    [{"d": DROPPED}],
+)
+
+
+def test_a_reduction_keeps_a_construct_that_a_kept_step_passes(repo, tmp_path):
+    backend = Answering(
+        script(**{"checks.propose": [proposal(PASSES_SPARE, BACKLOG_CHECK, Z3, TIE)]})
+    )
+    store, _ = _short_drive(repo, tmp_path, NeedsTheFill(), backend)
+
+    (finding,) = [f for f in stored(store, Finding) if f.verdict is Verdict.CONTRADICTS]
+    _, reduced = _reduced_check(store, finding)
+    assert [step.id for step in reduced.body.steps] == ["mk", "spare", "fill", "d"]

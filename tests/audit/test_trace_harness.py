@@ -163,6 +163,20 @@ def pair():
     return [1, 2]
 
 
+def stamp():
+    import datetime
+
+    return datetime.date(2020, 1, 1)
+
+
+class Pairer:
+    def sizes(self, left, right):
+        return [len(left), len(right)]
+
+    def grow(self, bag):
+        bag.items.append(0)
+
+
 CONSTANT = 5
 """
 ESCAPE = {
@@ -557,6 +571,133 @@ def test_an_operation_on_a_builtin_value_the_target_returned_runs(packages):
         ],
     }
     assert run_in_process(doc)["outcome"] == "passed"
+
+
+def _bag(sid, *items):
+    summary = {"repr": f"Bag({list(items)!r})", "type": "Bag"}
+    return _construct(sid, "harness_limits.Bag", _returns(summary), args=list(items))
+
+
+PAIRER = _returns({"repr": "<harness_limits.Pairer object>", "type": "Pairer"})
+
+
+def test_two_built_objects_are_passed_to_one_call_and_compared(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("one", 1, 2),
+            _bag("two", 3),
+            _bag("same", 1, 2),
+            _construct("p", "harness_limits.Pairer", PAIRER),
+            _call("sizes", "p", "sizes", _returns([2, 1]), args=[{"$ref": "one"}, {"$ref": "two"}]),
+            _call("equal", "one", "__eq__", _returns(True), args=[{"$ref": "same"}]),
+            _call("differ", "one", "__eq__", _returns(False), args=[{"$ref": "two"}]),
+            _construct("wrap", "harness_limits.Bag", _returns(None), args=[{"$ref": "two"}]),
+            _call("held", "wrap", "__repr__", _returns("Bag([Bag([3])])")),
+        ],
+    }
+    output = run_in_process(doc)
+    steps = observed_by_step(output)
+    # A construct step may take a built object too: the new bag holds the object two built.
+    assert all(steps[sid]["matched"] for sid in ("sizes", "equal", "differ", "held"))
+
+
+def test_a_repeated_step_passes_the_same_built_object_every_run(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("bag", 1, 2),
+            _construct("p", "harness_limits.Pairer", PAIRER),
+            {**_call("grow", "p", "grow", _returns(None), args=[{"$ref": "bag"}]), "repeat": 3},
+            _call("n", "bag", "__len__", _returns(5)),
+        ],
+    }
+    assert run_in_process(doc)["outcome"] == "passed"
+
+
+@pytest.mark.parametrize("ref", ["later", "ghost", "first", "c", 3, None, ["one"]])
+def test_a_ref_to_anything_but_an_earlier_construct_refuses_the_trace(packages, ref):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("one", 1),
+            _construct("p", "harness_limits.Pairer", PAIRER),
+            _call("first", "one", "__len__", _returns(1)),
+            _call("c", "p", "sizes", _returns(None), args=[{"$ref": "one"}, {"$ref": ref}]),
+            _bag("later", 2),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and output["observations"] == []
+
+
+@pytest.mark.parametrize(
+    ("receiver", "method"), [("n", "__eq__"), ("items", "__contains__"), ("bag", "__setattr__")]
+)
+def test_an_operation_on_a_foreign_object_passed_by_ref_is_refused(packages, receiver, method):
+    args = [{"$ref": "dt"}] if method != "__setattr__" else ["label", {"$ref": "dt"}]
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("n", "harness_limits.pair", _returns([1, 2])),
+            _construct("items", "harness_limits.pair", _returns([1, 2])),
+            _bag("bag", 1),
+            _construct("dt", "harness_limits.stamp", _returns(None)),
+            _call("op", receiver, method, _returns(False), args=args),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and "outside the allowed packages" in output["reason"]
+
+
+def test_a_built_object_of_the_target_may_be_assigned_by_ref(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("bag", 1),
+            _bag("inner", 2),
+            _call("set", "bag", "__setattr__", _returns(None), args=["label", {"$ref": "inner"}]),
+            _call("read", "bag", "label", _returns({"repr": "Bag([2])", "type": "Bag"})),
+        ],
+    }
+    output = run_in_process(doc)
+    assert observed_by_step(output)["set"]["matched"] is True
+    # The attribute now holds the built Bag itself, which JSON cannot carry, so reading it is not comparable.
+    assert output["unattempted"] == [
+        {"step": "read", "reason": "its returned value is not JSON, so it is not comparable"}
+    ]
+
+
+DEEP: list = [{"$ref": "one"}]
+for _ in range(5000):
+    DEEP = [DEEP]
+
+
+@pytest.mark.parametrize(
+    "arg", [[{"$ref": "one"}], {"key": {"$ref": "one"}}, [[{"$ref": "x"}]], DEEP]
+)
+def test_a_nested_ref_refuses_the_trace(packages, arg):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [_bag("one", 1), _call("c", "one", "__eq__", _returns(False), args=[arg])],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and "nests a $ref" in output["reason"]
+
+
+def test_a_ref_to_an_object_that_was_never_built_leaves_the_step_unattempted(packages):
+    doc = {
+        "allow": ["harness_limits", "harness_queue_ok"],
+        "steps": [
+            _construct(
+                "bad", "harness_queue_ok.WaitingQueue", _raises("TypeError"), args=[1, 2, 3]
+            ),
+            _construct("p", "harness_limits.Pairer", PAIRER),
+            _call("c", "p", "sizes", _returns([0, 0]), args=[{"$ref": "bad"}, {"$ref": "bad"}]),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["unattempted"] == [{"step": "c", "reason": "argument bad was not constructed"}]
 
 
 def _set_capacity(package: str) -> dict:

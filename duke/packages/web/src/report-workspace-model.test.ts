@@ -242,4 +242,7 @@ it('says how many times a repeated setup call runs', () => {
   expect(operationLabel({ ...call, repeat: 300 })).toBe('q.enqueue("A") × 300');
   expect(operationLabel({ ...call, repeat: 1 })).toBe('q.enqueue("A")');
   expect(operationLabel(call)).toBe('q.enqueue("A")');
+  expect(operationLabel({ ...call, method: '__eq__', args: [{ $ref: 'other' }, { $ref: 'x', y: 1 }] })).toBe(
+    'q.__eq__(other, {"$ref":"x","y":1})'
+  );
 });

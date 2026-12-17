@@ -58,7 +58,8 @@ OPERATIONS_TEXT = (
     'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
     '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
     "attribute name. An object that yields more than 10000 items, to list(x) or to v in x without its own __contains__, "
-    "leaves the step unattempted. "
+    "leaves the step unattempted. An operation's object and arguments must be the package's own objects or plain values: "
+    "one on an object of another library refuses the whole trace. "
 )
 CODE_DIFFERS = (
     " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "
@@ -278,7 +279,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
         "the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute's name with no parentheses (the step returns its value, it does not call it). method is a plain public name, which starts with a letter and holds only letters, digits and underscores, or an operation. "
         + OPERATIONS_TEXT
-        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. '
+        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. An argument {"$ref": "q2"}, written as the JSON text "{\\"$ref\\": \\"q2\\"}", is the object that the earlier construct step q2 built, the same object on every run, in a construct or a call step: use it to pass one built object to another or to compare two with __eq__. A ref is a whole argument, never inside a list or object, and names an earlier construct step, or the trace is refused; a step whose referenced object was never built is not run. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "

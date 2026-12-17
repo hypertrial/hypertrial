@@ -13,6 +13,8 @@ Input: one JSON document, on stdin or as the single argument when run with `-c`:
     {"allow": ["<top-level package>", ...], "steps": [<step>, ...]}
     step: {"op": "construct", "id", "target", "args", "expect"}
           {"op": "call", "id", "receiver", "method", "args", "expect"}, and optionally "repeat": <int of at least 1>
+    an argument {"$ref": <id of an earlier construct step>} is the object that step built; a step whose built object is
+    missing is unattempted
     expect: {"observation": <id>, "obligations": [<ref>, ...] (ignored here),
              "outcome": {"kind": "returns", "value": <json>}
                                              | {"kind": "raises", "exception": <class name>}}
@@ -201,6 +203,36 @@ def _is_outcome(value) -> bool:
     return set(value) == {"kind", "exception"} and isinstance(value["exception"], str)
 
 
+def is_ref(arg) -> bool:
+    """Whether a top-level argument is {"$ref": ...}, which names a built object. So a literal dict with the single key
+    $ref cannot be passed."""
+    return isinstance(arg, dict) and set(arg) == {"$ref"}
+
+
+def nested_ref(value) -> bool:
+    """Whether a value holds a {"$ref": ...} inside a list or dict: a ref is a top-level argument only."""
+    stack = [value]  # a stack, not recursion: an argument may nest deeper than the recursion limit
+    while stack:
+        current = stack.pop()
+        items = (
+            current.values()
+            if isinstance(current, dict)
+            else current
+            if isinstance(current, list)
+            else ()
+        )
+        for item in items:
+            if is_ref(item):
+                return True
+            stack.append(item)
+    return False
+
+
+def built_ref(arg) -> object:
+    """The step id a top-level argument {"$ref": <id>} names, or None when the argument is a plain value."""
+    return arg["$ref"] if is_ref(arg) else None
+
+
 def method_problem(method: str, args: list) -> str | None:
     """Why a call step's method and args are refused: a name that is not public, or an operation given the wrong
     arguments. None when they are fine."""
@@ -252,6 +284,16 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
             raise RefusedTrace(f"step {step['id']} repeats an id")
         ids.add(step["id"])
         observations.add(expect["observation"])
+        if any(nested_ref(arg) for arg in step["args"]):
+            raise RefusedTrace(
+                f"step {step['id']} nests a $ref: a ref is a top-level argument only"
+            )
+        for arg in filter(is_ref, step["args"]):
+            ref = arg["$ref"]
+            if not (isinstance(ref, str) and ref in built):
+                raise RefusedTrace(
+                    f"step {step['id']} passes {ref!r}, which no earlier construct step built"
+                )
         if step["op"] == "construct":
             if set(step) != {"op", "id", "target", "args", "expect"} or not isinstance(
                 step["target"], str
@@ -337,21 +379,26 @@ def _resolve(target: str, allowed: set[str]):
     return obj
 
 
+def _own(obj, allowed: set[str]) -> bool:
+    """Whether an object is the target's own or a builtin value: a module of the allowed packages, a class or function
+    defined in them, or an instance of one of their classes or of a builtin type."""
+    if inspect.ismodule(obj):
+        return _inside(obj.__name__, allowed)  # never the builtins module
+    if inspect.isclass(obj) or inspect.isroutine(obj):
+        # Where it is defined, not its type's module; a bound builtin method has none, so its object's type decides.
+        owner = getattr(obj, "__module__", None) or type(getattr(obj, "__self__", obj)).__module__
+    else:
+        owner = getattr(type(obj), "__module__", None)
+    return owner == "builtins" or _inside(owner, allowed)
+
+
 def _call(obj, method: str, args: list, allowed: set[str]):
     """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
     allowed packages, is refused; a plain value is read as it is."""
     if method in OPERATIONS:
-        # An operation runs the object's own methods, so the object must be the target's or a builtin value it returned.
-        if inspect.ismodule(obj):
-            owner = obj.__name__  # a module of the allowed packages, never builtins
-        elif inspect.isclass(obj) or inspect.isroutine(obj):
-            # Where it is defined, not its type's module; a bound builtin method has none, so its object's type decides.
-            owner = (
-                getattr(obj, "__module__", None) or type(getattr(obj, "__self__", obj)).__module__
-            )
-        else:
-            owner = getattr(type(obj), "__module__", None)
-        if not _inside(owner, allowed) and (owner != "builtins" or inspect.ismodule(obj)):
+        # An operation runs the methods of its object and its operands (== may dispatch to either), so each must be the
+        # target's own or a builtin value. A JSON argument always is; a built object passed by $ref may not be.
+        if not all(_own(value, allowed) for value in (obj, *args)):
             raise RefusedTrace(
                 f"{method} applies to an object defined outside the allowed packages"
             )
@@ -403,6 +450,14 @@ def _attempt(action) -> tuple[dict, object, bool]:
         signal.signal(signal.SIGALRM, previous)
 
 
+def _arguments(args: list, bound: dict) -> list:
+    """A step's arguments for one run: a {"$ref": <id>} is the object that construct step built, the same object every
+    run; any other value is a fresh copy, as separate steps would get, since the target may change or keep it."""
+    return [
+        bound[ref] if (ref := built_ref(arg)) is not None else copy.deepcopy(arg) for arg in args
+    ]
+
+
 def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
     bound: dict[str, object] = {}
     observations: list[dict] = []
@@ -414,17 +469,25 @@ def _run(steps: list[dict], allowed: set[str]) -> tuple[list[dict], list[dict]]:
                 {"step": step["id"], "reason": f"receiver {step['receiver']} was not constructed"}
             )
             continue
+        missing = [
+            ref for ref in map(built_ref, step["args"]) if ref is not None and ref not in bound
+        ]
+        if missing:
+            unattempted.append(
+                {"step": step["id"], "reason": f"argument {missing[0]} was not constructed"}
+            )
+            continue
         try:
             if step["op"] == "construct":
+                args = _arguments(step["args"], bound)
                 observed, value, ok = _attempt(
-                    lambda step=step: _resolve(step["target"], allowed)(*step["args"])
+                    lambda step=step, args=args: _resolve(step["target"], allowed)(*args)
                 )
                 if ok:
                     bound[step["id"]] = value
             else:
                 for _ in range(step.get("repeat", 1)):
-                    # Each run gets its own copy, as separate steps would: the target may change or keep an argument.
-                    args = copy.deepcopy(step["args"])
+                    args = _arguments(step["args"], bound)
                     observed, _, _ = _attempt(
                         lambda step=step, args=args: _call(
                             bound[step["receiver"]], step["method"], args, allowed

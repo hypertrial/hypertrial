@@ -1805,8 +1805,8 @@ def _shrink(
     ctx: Context, runner: Runner, image: str, run: RunRecord, check: Check, ref: str
 ) -> tuple[Check, RunRecord] | None:
     """Shorten a corroborated trace contradiction to the steps its mismatch needs. One pass, from the last step to the
-    first: the cut step is kept, and so is a construct step that a kept call names as its receiver (a call's only reference
-    to an earlier step; its arguments are literal values). Each other step is removed with its observations, and the
+    first: the cut step is kept, and so is a construct step that a kept call names as its receiver. A construct step that a
+    kept step passes as a {"$ref": <id>} argument stays too, since the trace without it is refused. Each other step is removed with its observations, and the
     shorter trace must pass the structural checks a proposed check passes. It is run once on the same revision and image,
     each run within the wall-clock budget left, and the removal is kept when the run shows the same mismatch. No model is
     called. Returns the shortest check kept and its run, or None."""

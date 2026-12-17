@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from hypertrial.audit.trace_harness import OPERATIONS
+from hypertrial.audit.trace_harness import OPERATIONS, built_ref, is_ref, nested_ref
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -598,13 +598,25 @@ class Call(Record):
 Step = Annotated[Construct | Call, Field(discriminator="op")]
 
 
+def refs(step: Step) -> list:
+    """The construct step IDs a step passes as {"$ref": <id>} arguments."""
+    return [arg["$ref"] for arg in step.args if isinstance(arg, dict) and is_ref(arg)]
+
+
 def _sequence(steps: list[Step]) -> None:
     """The rules a sequence of steps keeps, for a trace and for each side of a relation: unique IDs, and every call on an
-    object an earlier construct step built."""
+    object, and every {"$ref": <id>} argument naming one, that an earlier construct step built."""
     _unique((step.id for step in steps), "step ID")
     _unique((step.expect.observation for step in steps), "observation ID")
     built: set[str] = set()
     for step in steps:
+        if any(nested_ref(arg) for arg in step.args):
+            raise ValueError(f"step {step.id} nests a $ref: a ref is a top-level argument only")
+        for ref in refs(step):
+            if not isinstance(ref, str) or ref not in built:
+                raise ValueError(
+                    f"step {step.id} passes {ref!r}, which no earlier construct step built"
+                )
         if isinstance(step, Construct):
             built.add(step.id)
         elif step.receiver not in built:
@@ -631,12 +643,17 @@ class Pair(Record):
 
 def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
     """An execution's steps as they run, each with how often it runs in a row: IDs and expectations left out, and a call's
-    receiver as its construct's position among the constructs. The same calls compare equal whether repeated or written out."""
+    receiver and {"$ref": <id>} arguments as their construct's position among the constructs. The same calls compare equal
+    whether repeated or written out."""
     built = [step.id for step in steps if isinstance(step, Construct)]
     runs: list[tuple[dict[str, object], int]] = []
     for step in steps:
         entry: dict[str, object] = step.model_dump(exclude={"id", "expect", "repeat"})
         times = 1
+        entry["args"] = [
+            {"$ref": built.index(ref)} if isinstance(ref := built_ref(arg), str) else arg
+            for arg in step.args
+        ]
         if isinstance(step, Call):
             entry["receiver"] = built.index(step.receiver)
             times = step.repeat
