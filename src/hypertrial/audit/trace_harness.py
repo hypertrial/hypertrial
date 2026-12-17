@@ -209,6 +209,12 @@ def is_ref(arg) -> bool:
     return isinstance(arg, dict) and set(arg) == {"$ref"}
 
 
+def nested_ref(value) -> bool:
+    """Whether a value holds a {"$ref": ...} inside a list or dict: a ref is a top-level argument only."""
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return any(is_ref(item) or nested_ref(item) for item in items)
+
+
 def built_ref(arg) -> object:
     """The step id a top-level argument {"$ref": <id>} names, or None when the argument is a plain value."""
     return arg["$ref"] if is_ref(arg) else None
@@ -265,6 +271,10 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
             raise RefusedTrace(f"step {step['id']} repeats an id")
         ids.add(step["id"])
         observations.add(expect["observation"])
+        if any(nested_ref(arg) for arg in step["args"]):
+            raise RefusedTrace(
+                f"step {step['id']} nests a $ref: a ref is a top-level argument only"
+            )
         for arg in filter(is_ref, step["args"]):
             ref = arg["$ref"]
             if not (isinstance(ref, str) and ref in built):
@@ -356,21 +366,26 @@ def _resolve(target: str, allowed: set[str]):
     return obj
 
 
+def _own(obj, allowed: set[str]) -> bool:
+    """Whether an object is the target's own or a builtin value: a module of the allowed packages, a class or function
+    defined in them, or an instance of one of their classes or of a builtin type."""
+    if inspect.ismodule(obj):
+        return _inside(obj.__name__, allowed)  # never the builtins module
+    if inspect.isclass(obj) or inspect.isroutine(obj):
+        # Where it is defined, not its type's module; a bound builtin method has none, so its object's type decides.
+        owner = getattr(obj, "__module__", None) or type(getattr(obj, "__self__", obj)).__module__
+    else:
+        owner = getattr(type(obj), "__module__", None)
+    return owner == "builtins" or _inside(owner, allowed)
+
+
 def _call(obj, method: str, args: list, allowed: set[str]):
     """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
     allowed packages, is refused; a plain value is read as it is."""
     if method in OPERATIONS:
-        # An operation runs the object's own methods, so the object must be the target's or a builtin value it returned.
-        if inspect.ismodule(obj):
-            owner = obj.__name__  # a module of the allowed packages, never builtins
-        elif inspect.isclass(obj) or inspect.isroutine(obj):
-            # Where it is defined, not its type's module; a bound builtin method has none, so its object's type decides.
-            owner = (
-                getattr(obj, "__module__", None) or type(getattr(obj, "__self__", obj)).__module__
-            )
-        else:
-            owner = getattr(type(obj), "__module__", None)
-        if not _inside(owner, allowed) and (owner != "builtins" or inspect.ismodule(obj)):
+        # An operation runs the methods of its object and its operands (== may dispatch to either), so each must be the
+        # target's own or a builtin value. A JSON argument always is; a built object passed by $ref may not be.
+        if not all(_own(value, allowed) for value in (obj, *args)):
             raise RefusedTrace(
                 f"{method} applies to an object defined outside the allowed packages"
             )

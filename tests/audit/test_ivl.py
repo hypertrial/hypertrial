@@ -5305,13 +5305,28 @@ def test_refs_to_differently_named_constructs_are_the_same_call_in_a_relation():
     with pytest.raises(ValueError, match="these are identical"):
         ivl._body(relation("spare"))
     assert ivl._body(relation("mk")).right[2].args == [{"$ref": "rmk"}]
-
-
-@pytest.mark.parametrize("ref", ["d", "nowhere", None])
-def test_a_ref_to_anything_but_an_earlier_construct_is_refused_by_the_engine(ref):
-    steps = [dict(step) for step in FILLED["body"]["steps"]]
-    steps[2] = {**steps[2], "args": [json.dumps({"$ref": ref})]}
+    # Each execution runs in fresh state, so a ref never reaches the other side's objects.
+    left = _tagged(execution("", "spare"), "left")
+    right = _tagged(execution("r", "spare"), "right")
+    right[2] = {**right[2], "args": [json.dumps({"$ref": "spare"})]}
     with pytest.raises(ValueError, match="which no earlier construct step built"):
+        ivl._body(ivl.CheckOut.model_validate(_relation(steps=[*left, *right])))
+
+
+@pytest.mark.parametrize(
+    ("arg", "reason"),
+    [
+        ({"$ref": "d"}, "which no earlier construct step built"),
+        ({"$ref": "fill"}, "which no earlier construct step built"),
+        ({"$ref": "nowhere"}, "which no earlier construct step built"),
+        ({"$ref": None}, "which no earlier construct step built"),
+        ([{"$ref": "mk"}], "a ref is a top-level argument only"),
+    ],
+)
+def test_a_ref_to_anything_but_an_earlier_construct_is_refused_by_the_engine(arg, reason):
+    steps = [dict(step) for step in FILLED["body"]["steps"]]
+    steps[3] = {**steps[3], "args": [json.dumps(arg)]}
+    with pytest.raises(ValueError, match=reason):
         ivl._trace_body(ivl.BodyOut.model_validate({**FILLED["body"], "steps": steps}))
 
 

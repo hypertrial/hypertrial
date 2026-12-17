@@ -163,6 +163,12 @@ def pair():
     return [1, 2]
 
 
+def stamp():
+    import datetime
+
+    return datetime.date(2020, 1, 1)
+
+
 class Pairer:
     def sizes(self, left, right):
         return [len(left), len(right)]
@@ -623,6 +629,53 @@ def test_a_ref_to_anything_but_an_earlier_construct_refuses_the_trace(packages, 
     }
     output = run_in_process(doc)
     assert output["outcome"] == "error" and output["observations"] == []
+
+
+@pytest.mark.parametrize(
+    ("receiver", "method"), [("n", "__eq__"), ("items", "__contains__"), ("bag", "__setattr__")]
+)
+def test_an_operation_on_a_foreign_object_passed_by_ref_is_refused(packages, receiver, method):
+    args = [{"$ref": "dt"}] if method != "__setattr__" else ["label", {"$ref": "dt"}]
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _construct("n", "harness_limits.pair", _returns([1, 2])),
+            _construct("items", "harness_limits.pair", _returns([1, 2])),
+            _bag("bag", 1),
+            _construct("dt", "harness_limits.stamp", _returns(None)),
+            _call("op", receiver, method, _returns(False), args=args),
+        ],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and "outside the allowed packages" in output["reason"]
+
+
+def test_a_built_object_of_the_target_may_be_assigned_by_ref(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            _bag("bag", 1),
+            _bag("inner", 2),
+            _call("set", "bag", "__setattr__", _returns(None), args=["label", {"$ref": "inner"}]),
+            _call("read", "bag", "label", _returns({"repr": "Bag([2])", "type": "Bag"})),
+        ],
+    }
+    output = run_in_process(doc)
+    assert observed_by_step(output)["set"]["matched"] is True
+    # The attribute now holds the built Bag itself, which JSON cannot carry, so reading it is not comparable.
+    assert output["unattempted"] == [
+        {"step": "read", "reason": "its returned value is not JSON, so it is not comparable"}
+    ]
+
+
+@pytest.mark.parametrize("arg", [[{"$ref": "one"}], {"key": {"$ref": "one"}}, [[{"$ref": "x"}]]])
+def test_a_nested_ref_refuses_the_trace(packages, arg):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [_bag("one", 1), _call("c", "one", "__eq__", _returns(False), args=[arg])],
+    }
+    output = run_in_process(doc)
+    assert output["outcome"] == "error" and "nests a $ref" in output["reason"]
 
 
 def test_a_ref_to_an_object_that_was_never_built_leaves_the_step_unattempted(packages):

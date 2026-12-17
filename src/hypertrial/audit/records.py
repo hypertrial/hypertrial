@@ -23,7 +23,7 @@ from pydantic import (
     model_validator,
 )
 
-from hypertrial.audit.trace_harness import OPERATIONS, built_ref, is_ref
+from hypertrial.audit.trace_harness import OPERATIONS, built_ref, is_ref, nested_ref
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -610,6 +610,8 @@ def _sequence(steps: list[Step]) -> None:
     _unique((step.expect.observation for step in steps), "observation ID")
     built: set[str] = set()
     for step in steps:
+        if any(nested_ref(arg) for arg in step.args):
+            raise ValueError(f"step {step.id} nests a $ref: a ref is a top-level argument only")
         for ref in refs(step):
             if not isinstance(ref, str) or ref not in built:
                 raise ValueError(
