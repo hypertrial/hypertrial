@@ -95,7 +95,7 @@ function BugItem({ auditId, bug }: { auditId: string; bug: BugLine }) {
   return <article className="report-item">
     <p><strong>{bug.obligation}</strong></p>
     <p>{bug.finding}</p>
-    {bug.disputed.length > 0 && <div className="notice"><p><strong>Requirement disputed.</strong> Its sources disagree about a requirement this bug rests on, and no one has settled it. It is still a bug.</p><ul>{bug.disputed.map(question => <li key={question}>{question}</li>)}</ul></div>}
+    {bug.disputed.length > 0 && <div className="notice"><p><strong>Requirement Disputed.</strong> Its sources disagree about a requirement this bug rests on, and no one has settled it. It is still a bug.</p><ul>{bug.disputed.map(question => <li key={question}>{question}</li>)}</ul></div>}
     <ReplayControl auditId={auditId} name={bug.obligation} runs={bug.runs}/>
   </article>;
 }

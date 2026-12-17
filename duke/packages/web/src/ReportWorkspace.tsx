@@ -655,7 +655,7 @@ function ResultFacts({
         </div>
         {(result.disputed ?? []).length > 0 && (
           <div className="rw-disputed">
-            <dt>Requirement disputed</dt>
+            <dt>Requirement Disputed</dt>
             <dd>
               <small>Its sources disagree about a requirement this bug rests on, and no one has settled it. It is still a bug.</small>
               <ul>
