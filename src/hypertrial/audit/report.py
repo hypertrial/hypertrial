@@ -130,7 +130,7 @@ def _suspected(
 
 def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
     """The unresolved material disagreements that name one of the obligation's claims and cite two or more distinct
-    files that are not code: two requirement sources that differ, not the bug's own code against one document.
+    files that are not code, so that the bug's own code against one document does not mark it.
 
     A source does not record which side it takes, so any two non-code sources mark the bug even when they agree with
     each other, or one (a test or other file) sides with the code. A code file whose suffix inventory.classify does
