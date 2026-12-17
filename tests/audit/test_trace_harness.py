@@ -190,6 +190,18 @@ def clock():
 
 def ordered():
     return OrderedDict()
+
+
+def ordered_class():
+    return OrderedDict
+
+
+def runner():
+    return os.getcwd
+
+
+def builtin_module():
+    return importlib.import_module("builtins")
 """,
     "sub.py": """
 import importlib
@@ -521,6 +533,9 @@ def test_in_on_an_endless_iterator_without_contains_leaves_the_step_unattempted(
         ("harness_escape.clock", "__delattr__", ["system"]),
         ("harness_escape.clock", "__setattr__", ["sep", "x"]),
         ("harness_escape.ordered", "__repr__", []),
+        ("harness_escape.ordered_class", "__delattr__", ["fromkeys"]),
+        ("harness_escape.runner", "__setattr__", ["flag", 1]),
+        ("harness_escape.builtin_module", "__delattr__", ["print"]),
     ],
 )
 def test_an_operation_on_a_foreign_object_the_target_returned_is_refused(

@@ -54,10 +54,11 @@ REQUIREMENTS = (
 # The same principle for the tasks after approval, which judge obligations, checks and runs.
 OPERATIONS_TEXT = (
     "A call step whose method is an operation applies it with Python's built-in and is valid public behaviour: "
-    '"__len__" with args [] is len(x), "__bool__" with [] is bool(x), "__iter__" with [] is list(x) (more than 10000 items leaves the step unattempted), "__repr__" with [] '
+    '"__len__" with args [] is len(x), "__bool__" with [] is bool(x), "__iter__" with [] is list(x), "__repr__" with [] '
     'is repr(x) with memory addresses removed, "__contains__" with [v] is v in x, "__eq__" with [v] is x == v, '
     '"__setattr__" with [name, v] is x.name = v, and "__delattr__" with [name] is del x.name, where name is a public '
-    "attribute name. "
+    "attribute name. An object that yields more than 10000 items, to list(x) or to v in x without its own __contains__, "
+    "leaves the step unattempted. "
 )
 CODE_DIFFERS = (
     " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "
@@ -331,7 +332,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the negated property, for lean the theorem's hypotheses. model_of lists the operation the model stands for as {path, "
         "lines, target, operation, transitions}: lines is [first, last] or [] for the whole file; target is the dotted path of "
         "the class, as a construct step names it, and it must be exactly the dotted path that the trace's construct step uses, "
-        "since a re-exported path will not tie; operation is the method that the model's transition stands for; transitions "
+        "since a re-exported path will not tie; operation is the method that the model's transition stands for, never __setattr__ or __delattr__; transitions "
         "lists the state changes the model captures, in words. model_of is [] when no code is stood for. Never write code "
         "to be executed." + CODE_DIFFERS,
     ),

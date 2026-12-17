@@ -342,8 +342,13 @@ def _call(obj, method: str, args: list, allowed: set[str]):
     allowed packages, is refused; a plain value is read as it is."""
     if method in OPERATIONS:
         # An operation runs the object's own methods, so the object must be the target's or a builtin value it returned.
-        owner = obj.__name__ if inspect.ismodule(obj) else getattr(type(obj), "__module__", None)
-        if owner != "builtins" and not _inside(owner, allowed):
+        if inspect.ismodule(obj):
+            owner = obj.__name__  # a module of the allowed packages, never builtins
+        elif inspect.isclass(obj) or inspect.isroutine(obj):
+            owner = getattr(obj, "__module__", None)  # where it is defined, not its type's module
+        else:
+            owner = getattr(type(obj), "__module__", None)
+        if not _inside(owner, allowed) and (owner != "builtins" or inspect.ismodule(obj)):
             raise RefusedTrace(
                 f"{method} applies to an object defined outside the allowed packages"
             )
