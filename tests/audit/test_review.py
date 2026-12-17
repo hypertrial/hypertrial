@@ -425,27 +425,51 @@ def test_a_rejected_finding_is_kept_in_the_draft_and_survives_publication(repo, 
 QUESTION = "The README says a full queue rejects an entry, while enqueue drops it."
 
 
-def disagreeing(root):
-    """The repository with a README that differs from the code, and the answers that hold the difference as a disagreement."""
+ADR = "docs/decisions/0001-full-queue.md"
+
+
+def disagreeing(root, *, adr=False):
+    """The repository with a README that differs from the code, and the answers that hold the difference as a disagreement.
+
+    With `adr`, a decision record that also states the requirement is a third source of the disagreement.
+    """
     (root / "README.md").write_text("A full queue rejects an entry with QueueFull.\n")
+    sources = [{"path": "README.md", "lines": [1, 1]}, {"path": QUEUE_PATH, "lines": [6, 8]}]
+    coverage = [*DRAFT["coverage"], {"path": "README.md", "claimIds": ["c1"]}]
+    if adr:
+        (root / ADR).parent.mkdir(parents=True, exist_ok=True)
+        (root / ADR).write_text("A full queue drops the oldest entry.\n")
+        sources.append({"path": ADR, "lines": [1, 1]})
+        coverage.append({"path": ADR, "claimIds": ["c1"]})
     disagreement = {
         "statement": QUESTION,
-        "sources": [{"path": "README.md", "lines": [1, 1]}, {"path": QUEUE_PATH, "lines": [6, 8]}],
+        "sources": sources,
         "claimIds": ["c1"],
         "consequence": "Either the code or the README is wrong.",
     }
-    coverage = [*DRAFT["coverage"], {"path": "README.md", "claimIds": ["c1"]}]
     return commit(root), {
         "cas.draft": {**DRAFT, "coverage": coverage},
         "cas.qualify": {**CAS_QUALIFIED, "disagreements": [disagreement]},
     }
 
 
+def test_code_against_one_document_is_the_bug_itself_and_does_not_mark_it_disputed(repo, tmp_path):
+    root, _ = repo
+    revision, answers = disagreeing(root)
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    assert ResultKind.BUG in {row.result for row in draft.results}
+    assert all(not row.disputed for row in draft.results)
+    assert "Sources disagree" not in draft.summary
+
+
 def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspected_defect(
     repo, tmp_path
 ):
     root, _ = repo
-    revision, answers = disagreeing(root)
+    revision, answers = disagreeing(root, adr=True)
     store = new_store(tmp_path, root, revision)
     drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
 
@@ -474,6 +498,7 @@ def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspect
             "sources": [
                 {"path": "README.md", "lines": [1, 1]},
                 {"path": QUEUE_PATH, "lines": [6, 8]},
+                {"path": ADR, "lines": [1, 1]},
             ],
         }
     ]

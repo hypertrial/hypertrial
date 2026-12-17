@@ -1189,7 +1189,8 @@ class Cost(Record):
 
 
 class Disputed(Record):
-    """An open question about a requirement a bug rests on: a material disagreement no person has resolved."""
+    """An open question about a requirement a bug rests on: a material disagreement no person has resolved, between at
+    least two files that are not code."""
 
     question: Text  # the held disagreement, as the specification review states it
     claims: list[Ident]  # the claims it affects
@@ -1219,7 +1220,8 @@ class ResultRow(Record):
         Digest
     ] = []  # this row's obligation, checks and runs that the prior result did not rest on
     cost: Cost  # what the calls and runs made for this obligation cost, failed attempts included
-    # a bug's open questions: unresolved material disagreements naming one of its claims; shown, and the bug stays a bug
+    # a bug's open questions: unresolved material disagreements naming one of its claims and citing two or more
+    # non-code files; shown, and the bug stays a bug
     disputed: list[Disputed] = []
 
 

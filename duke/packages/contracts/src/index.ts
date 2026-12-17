@@ -229,7 +229,7 @@ export const casQuerySchema = z.object({ digest: sha256Schema.optional() }).stri
 
 const stringList = z.array(z.string());
 const costSchema = z.object({ dollars: z.number().nonnegative(), model_calls: z.number().nonnegative(), checker_runs: z.number().nonnegative(), seconds: z.number().nonnegative() }).strict();
-// A bug's open questions: material disagreements no person has resolved that name one of its claims.
+// A bug's open questions: material disagreements no person has resolved that name one of its claims and cite two or more non-code files.
 const disputedSchema = z.object({ question: z.string(), claims: stringList, sources: z.array(z.object({ path: z.string(), lines: z.tuple([z.number().int(), z.number().int()]).nullable() })) }).strict();
 const resultRecordSchema = z.object({ obligation: z.string().min(1), cornerstone: z.boolean(), result: z.enum(['established', 'bug', 'model_result_with_gap', 'gap']), evidence: z.enum(['behavioral', 'proof']), formal_coverage: z.string(), concrete_coverage: z.string(), limits: stringList, applicability: z.string(), fresh: z.boolean(), replay: z.array(sha256Schema), conflicts: z.array(sha256Schema), guidance: z.array(sha256Schema), prior_note: z.string().nullish(), changed: z.array(sha256Schema).optional(), disputed: z.array(disputedSchema).optional(), cost: costSchema }).passthrough();
 const obligationRecordSchema = z.object({ digest: sha256Schema, id: z.string().min(1), version: z.number().int().positive(), statement: z.string(), assumptions: stringList, evidence: z.enum(['behavioral', 'proof']), claim_ids: stringList, cornerstone: z.boolean() }).passthrough();
