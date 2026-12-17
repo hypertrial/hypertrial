@@ -596,6 +596,44 @@ def test_a_supported_verdict_with_a_blank_intent_is_held_unresolved_and_the_audi
     assert item["resolution"] is None and item["assumptions"] == []
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_place_cited_on_both_sides_states_neither_whichever_order_it_is_cited_in(
+    repo_with_doc, tmp_path, reverse
+):
+    root, revision = repo_with_doc
+    store = new_audit(tmp_path, root, revision)
+    cited = [
+        {"path": "src/queue.py", "lines": [1, 1], "side": "a"},
+        {"path": "src/queue.py", "lines": [1, 2], "side": "a"},
+        {"path": "src/queue.py", "lines": [1, 2], "side": "b"},
+        {"path": "docs/queue.md", "lines": [1, 1], "side": "b"},
+    ]
+    if reverse:
+        cited.reverse()
+    backend = FakeBackend(
+        {
+            "cas.draft": {
+                **DRAFT,
+                "coverage": [*DRAFT["coverage"], {"path": "docs/queue.md", "claimIds": ["c1"]}],
+            },
+            "cas.challenge": NO_HITS,
+            "cas.qualify": {
+                "verdict": "qualified",
+                "disagreements": [{**DISAGREEMENT, "sources": cited}],
+                "blockingDefects": [],
+            },
+        }
+    )
+
+    run(store, backend)
+
+    [kept] = store.get(store.head().cas, CasVersion).held
+    assert sorted((source.path, source.lines, source.side) for source in kept.sources) == [
+        ("docs/queue.md", (1, 1), "b"),
+        ("src/queue.py", (1, 1), "a"),
+    ]
+
+
 def test_a_disagreement_citing_one_place_twice_is_dropped_with_a_note(repo, tmp_path):
     root, revision = repo
     store = new_audit(tmp_path, root, revision)

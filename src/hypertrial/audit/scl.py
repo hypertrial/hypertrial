@@ -367,7 +367,8 @@ class Citation(Wire):
 
 
 class SidedCitation(Citation):
-    side: Literal["a", "b"]
+    # Required in the schema; a missing side is accepted and held, and never marks a bug.
+    side: Literal["a", "b"] | None = None
 
 
 class Disagreement(Wire):
@@ -625,6 +626,15 @@ def _dedupe[S: (Source, SidedSource)](sources: list[S]) -> list[S]:
     return list({(source.path, source.lines): source for source in sources}.values())
 
 
+def _without_both_sides(sources: list[SidedSource]) -> list[SidedSource]:
+    """The sources except every place cited on both sides: a place that states both sides states neither, in any order."""
+    sides: dict[tuple[str, tuple[int, int] | None], set[str | None]] = {}
+    for source in sources:
+        sides.setdefault((source.path, source.lines), set()).add(source.side)
+    both = {place for place, seen in sides.items() if {"a", "b"} <= seen}
+    return [source for source in sources if (source.path, source.lines) not in both]
+
+
 def _cas_artifact(content: Content, version: int) -> dict[str, Any]:
     return {
         "version": version,
@@ -862,7 +872,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
         if not statement or statement in open_questions:
             continue
         open_questions.add(statement)
-        cited = _dedupe(_citable_sources(row.sources, citable))
+        cited = _dedupe(_without_both_sides(_citable_sources(row.sources, citable)))
         if len(cited) < 2:
             dropped.append(
                 "A disagreement was dropped: fewer than two distinct sources can be cited. "

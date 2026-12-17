@@ -40,9 +40,11 @@ from hypertrial.audit.human import Refused
 from hypertrial.audit.records import (
     Audit,
     AuditStatus,
+    CasVersion,
     Finding,
     FindingState,
     Gap,
+    HeldKind,
     Report,
     ReportState,
     ResultKind,
@@ -556,6 +558,41 @@ def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspect
     amended = replace_obligation(store, "queue.rejects-when-full")
     assert ResultKind.BUG not in {row.result for row in amended.results}
     assert amended.suspected == []
+
+
+def test_a_source_with_no_side_is_held_and_does_not_mark_the_bug(repo, tmp_path):
+    root, _ = repo
+    revision, answers = disagreeing(root, adr="b")
+    [disagreement] = answers["cas.qualify"]["disagreements"]
+    del disagreement["sources"][0]["side"]  # the README takes no side
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+
+    draft = store.get(store.head().report, Report)
+    (bug,) = [row for row in draft.results if row.result is ResultKind.BUG]
+    assert bug.disputed == []
+    [held] = [
+        item
+        for item in store.get(store.head().cas, CasVersion).held
+        if item.kind is HeldKind.DISAGREEMENT
+    ]
+    assert [source.side for source in held.sources] == [None, "b", "b"]
+
+
+def test_a_disputed_source_with_no_side_is_still_shown_in_the_export(repo, tmp_path):
+    root, _ = repo
+    revision, answers = disagreeing(root, adr="b")
+    [disagreement] = answers["cas.qualify"]["disagreements"]
+    del disagreement["sources"][1]["side"]  # the code takes no recorded side
+    store = new_store(tmp_path, root, revision)
+    drive(store, Answering(script(**answers)), FakeRunner(defects={"d": DROPPED}))
+    state = state_of(store)
+    token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)
+    audit_id = human.commit_decision(state, token, "review-1")
+
+    page = (state / "reports" / audit_id / "report.html").read_text()
+    assert "<p>One side: <code>README.md:1-1</code></p>" in page
+    assert f"<p>Side not recorded: <code>{QUEUE_PATH}:6-8</code></p>" in page
 
 
 def test_a_disagreement_no_run_settled_is_listed_in_the_report_its_export_and_the_view(
