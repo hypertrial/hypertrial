@@ -630,7 +630,7 @@ def build_draft(ctx: "Context") -> Report:
         )
         if disputed := sum(1 for row in rows if row.disputed):
             summary += (
-                f" {disputed} of the supported bugs rest on a requirement a document disputes, "
+                f" Sources disagree, unsettled, about a requirement of {disputed} supported bug(s), "
                 "an open question for a person; each is still a bug."
             )
     else:

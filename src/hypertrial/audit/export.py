@@ -361,8 +361,8 @@ def page(store: Store, report: Report, digest: str) -> str:
                 for item in row.disputed
             )
             disputed_html = (
-                f"<h4>Requirement disputed</h4><p>A document disputes a requirement this bug rests on, "
-                f"and no person has settled it. It is still a bug.</p><ul>{disputed}</ul>"
+                f"<h4>Requirement disputed</h4><p>Its sources disagree about a requirement this bug rests on, "
+                f"and no one has settled it. It is still a bug.</p><ul>{disputed}</ul>"
                 if disputed
                 else ""
             )

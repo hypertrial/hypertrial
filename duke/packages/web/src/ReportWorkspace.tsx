@@ -657,7 +657,7 @@ function ResultFacts({
           <div className="rw-disputed">
             <dt>Requirement disputed</dt>
             <dd>
-              <small>A document disputes a requirement this bug rests on, and no one has settled it. It is still a bug.</small>
+              <small>Its sources disagree about a requirement this bug rests on, and no one has settled it. It is still a bug.</small>
               <ul>
                 {(result.disputed ?? []).map((item) => (
                   <li key={item.question}>

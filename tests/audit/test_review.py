@@ -456,7 +456,7 @@ def test_a_disagreement_whose_defect_was_reproduced_is_a_bug_and_never_a_suspect
     (bug,) = [row for row in draft.results if row.result is ResultKind.BUG]
     assert [(item.question, item.claims) for item in bug.disputed] == [(QUESTION, ["c1"])]
     assert all(not row.disputed for row in draft.results if row is not bug)
-    assert "1 of the supported bugs rest on a requirement a document disputes" in draft.summary
+    assert "Sources disagree, unsettled, about a requirement of 1 supported bug(s)" in draft.summary
 
     state = state_of(store)
     token, _, _ = human.prepare_decision(state, store, "review.complete", store.head().report)

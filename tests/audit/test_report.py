@@ -108,6 +108,10 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     ("item", "disputed"),
     [
         (disagreement(CODE, DOC), True),
+        (
+            disagreement(CODE, {"path": "tests/test_queue.py"}),
+            True,
+        ),  # any two sources, not only code and a document
         (disagreement(CODE, DOC, resolution="The document is right."), False),
         (disagreement(CODE, DOC, affected_claim_ids=["c9"]), False),
         (disagreement(CODE, DOC, material=False), False),
