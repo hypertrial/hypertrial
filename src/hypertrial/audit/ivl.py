@@ -1375,24 +1375,26 @@ def _gap(ctx: Context, digest: str, ref: str, label: GapLabel, text: str) -> Non
 
 
 def _refusals(ctx: Context) -> dict[str, str]:
-    """Why an amendment for each claim was refused in this audit, by claim ID: the reasons of every refusal naming it."""
-    found: dict[str, list[str]] = {}
+    """Why an amendment for each claim was refused in this audit, by claim ID: the first refusal naming it, so its gap
+    and notes never change once written."""
+    found: dict[str, str] = {}
     for event in ctx.events():
         if event.kind == AMENDMENT_REFUSED:
-            refusal = decode_json(event.note.encode())
+            refusal = decode_json(event.note)
             for claim in refusal["claims"]:
-                found.setdefault(claim, []).append(refusal["reason"])
-    return {claim: "; ".join(dict.fromkeys(reasons)) for claim, reasons in found.items()}
+                found.setdefault(claim, refusal["reason"])
+    return found
 
 
 def _amend(
     ctx: Context, approved: dict[str, str], raised: list[tuple["_Batch", IssueOut]]
 ) -> Status | None:
-    """Take up the round's cas_issues. Those naming a claim no amendment was refused for are drafted into one amendment and
-    judged; a ready amendment re-enters drafting. A refused one leaves the approved CAS in force: it is journaled at once
-    in one event, each claim it names gets an inconclusive gap, and every cas_issue whose claims all have a refused
-    amendment is treated as a revision with the reason as its batch's note, so the round goes on and no claim is amended
-    twice. A round that resumes finds the event and makes the same notes, gaps and calls (none) as the first attempt."""
+    """Take up the round's cas_issues. Those naming a claim no amendment was refused for in this audit are drafted, with
+    all their claims, into one amendment and judged; a ready amendment re-enters drafting. A refused one leaves the
+    approved CAS in force: it is journaled at once in one event, each claim gets one inconclusive gap with its first
+    refusal's reason, and every cas_issue is then treated as a revision with the reasons as its batch's note, so the
+    round goes on and no cas_issue whose claims were all refused is amended again. A round that resumes finds the event
+    and makes the same notes and gaps as the first attempt, and sends no call again."""
     refused = _refusals(ctx)
     fresh = [issue for _, issue in raised if not set(issue.claim_ids) <= set(refused)]
     if fresh:

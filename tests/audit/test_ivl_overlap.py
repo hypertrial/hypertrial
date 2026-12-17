@@ -439,6 +439,78 @@ def test_a_round_that_stops_after_a_refused_amendment_resumes_to_the_same_decisi
     )
 
 
+def test_an_issue_naming_a_refused_claim_and_a_new_one_is_amended_and_the_refused_claim_keeps_its_gap(
+    store, monkeypatch
+):
+    judge_notes = iter(["A: a gap in coverage", "B: does not match the claim"])
+    drafted = []
+
+    def amend(ctx, rows_):
+        drafted.append([row.claim_ids for row in rows_])
+        return ivl.scl.Refused(
+            next(judge_notes)
+        )  # the Discriminator's verdict, as scl.amend returns it
+
+    monkeypatch.setattr(ivl.scl, "amend", amend)
+    asked_before = []
+
+    def judge(asked):
+        if refs_of(asked) != [REJECTS]:
+            return qualify_all()(asked)
+        first = not asked_before
+        asked_before.append(True)
+        claims = ["c1"] if first else ["c1", "c2"]
+        issue = {"kind": "cas_issue", "obligations": [], "claimIds": claims, "reason": "wrong"}
+        return {**qualify_all("revise" if first else "qualified")(asked), "issues": [issue]}
+
+    backend = Overlapping(script(**{"checks.propose": proposing(CHECKS), "checks.qualify": judge}))
+
+    audit = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert drafted == [[["c1"]], [["c1", "c2"]]]
+    assert [gap.reason for gap in gapped(store, "c1")] == [
+        f"{ivl.REFUSED_REASON}A: a gap in coverage"
+    ]
+    assert [gap.reason for gap in gapped(store, "c2")] == [
+        f"{ivl.REFUSED_REASON}B: does not match the claim"
+    ]
+    assert "was refused: A: a gap in coverage; B: does not match the claim" in notes_of(store)
+
+
+def test_a_stop_between_the_refusal_and_its_gaps_is_repaired_on_resume(store, monkeypatch):
+    real = engine.Context.event
+    stopped = []
+
+    def event(ctx, kind, record_digest="", note=""):
+        if kind == "gap" and not stopped and refusals(store):
+            stopped.append(True)
+            raise AgentStop("stopped before the gap")
+        return real(ctx, kind, record_digest, note)
+
+    monkeypatch.setattr(engine.Context, "event", event)
+    answers = script(
+        **{
+            "checks.propose": proposing(CHECKS),
+            "checks.qualify": raising_on(REJECTS),
+            "cas.amend": UNCHANGED,
+        }
+    )
+    backend = Overlapping(answers)
+
+    held = drive(store, backend, FakeRunner(defects={"d": DROPPED}))
+    assert held.status is AuditStatus.HELD and gapped(store, "c1") == []
+
+    audit = run_engine(store, backend, FakeRunner(defects={"d": DROPPED}))
+
+    assert audit.status is AuditStatus.AWAITING_REVIEW
+    assert len(backend.tasks("cas.amend")) == 1 and len(refusals(store)) == 1
+    assert [gap.reason for gap in gapped(store, "c1")] == [
+        f"{ivl.REFUSED_REASON}it changes no claim"
+    ]
+    assert "the amendment for those claims was refused: it changes no claim" in notes_of(store)
+
+
 def test_an_issue_that_names_no_obligation_returns_only_what_its_reviewer_was_shown(
     store, monkeypatch
 ):
