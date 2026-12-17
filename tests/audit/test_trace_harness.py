@@ -68,6 +68,7 @@ QUEUE_SETTABLE = QUEUE.replace(
     def enqueue(self, item):""",
 )
 LIMITS = """
+import enum
 import itertools
 import time
 
@@ -157,6 +158,26 @@ class Endless:
 
 class Plain:
     pass
+
+
+class Indexed:
+    def __getitem__(self, index):
+        return [7, 8][index]
+
+
+class Sealed:
+    __iter__ = None
+
+    def __getitem__(self, index):
+        return [7, 8][index]
+
+
+class Colour(enum.Enum):
+    RED = 1
+
+
+def red():
+    return Colour.RED
 
 
 def pair():
@@ -553,9 +574,34 @@ def test_an_operation_the_class_does_not_define_is_unattempted_not_a_mismatch(
     output = run_in_process(doc)
     assert output["outcome"] == "stopped"
     assert output["unattempted"] == [
-        {"step": "op", "reason": f"Plain defines no {needs}, so {method} runs none of its code"}
+        {
+            "step": "op",
+            "reason": f"its class Plain defines no {needs}, so {method} runs none of its code",
+        }
     ]
     assert [row["step"] for row in output["observations"]] == ["mk", "after"]
+
+
+def test_what_decides_is_the_class_not_its_metaclass_and_none_switches_an_operation_off(packages):
+    doc = {
+        "allow": ["harness_limits"],
+        "steps": [
+            # Iteration falls back to __getitem__, so this one runs the target and is judged.
+            _construct("ix", "harness_limits.Indexed", _returns(None)),
+            _call("indexed", "ix", "__iter__", _returns([7, 8])),
+            _call("has", "ix", "__contains__", _returns(True), args=[8]),
+            # __iter__ = None stops the fallback, and EnumMeta's __iter__ and __len__ are not a member's.
+            _construct("sl", "harness_limits.Sealed", _returns(None)),
+            _call("sealed", "sl", "__iter__", _returns([7, 8])),
+            _construct("rd", "harness_limits.red", _returns(None)),
+            _call("member", "rd", "__iter__", _returns([])),
+            _call("size", "rd", "__len__", _returns(1)),
+        ],
+    }
+    output = run_in_process(doc)
+    steps = observed_by_step(output)
+    assert steps["indexed"]["matched"] is True and steps["has"]["matched"] is True
+    assert [item["step"] for item in output["unattempted"]] == ["sealed", "member", "size"]
 
 
 def test_an_undefined_operation_expected_to_raise_is_applied_and_judged(packages):
@@ -584,7 +630,7 @@ def test_an_undefined_operation_in_a_loop_leaves_the_loop_unattempted(packages):
     assert run_in_process(doc)["unattempted"] == [
         {
             "step": "lp",
-            "reason": "iteration 0, step all: Plain defines no __iter__ or __getitem__, "
+            "reason": "iteration 0, step all: its class Plain defines no __iter__ or __getitem__, "
             "so __iter__ runs none of its code",
         }
     ]

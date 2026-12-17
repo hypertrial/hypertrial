@@ -78,6 +78,15 @@ LOOP_OUTCOME = {
 _ADDRESS = re.compile(r" at 0x[0-9A-Fa-f]+")  # memory addresses differ between runs
 
 
+_ABSENT = object()
+
+
+def _special(obj, name: str):
+    """A special method as the interpreter finds it: on the object's class and its bases, never on its metaclass or the
+    object itself. _ABSENT when no class in the line defines the name."""
+    return next((vars(cls)[name] for cls in type(obj).__mro__ if name in vars(cls)), _ABSENT)
+
+
 def _listed(obj) -> list:
     items = list(itertools.islice(iter(obj), MAX_CALLS + 1))
     if len(items) > MAX_CALLS:
@@ -96,14 +105,17 @@ OPERATIONS = {
     "__contains__": (
         1,
         # Without its own __contains__, `in` iterates, so it is bounded as __iter__ is.
-        lambda obj, value: value in (obj if hasattr(type(obj), "__contains__") else _listed(obj)),
+        lambda obj, value: (
+            value in (obj if _special(obj, "__contains__") is not _ABSENT else _listed(obj))
+        ),
     ),
     "__eq__": (1, lambda obj, value: obj == value),
     "__setattr__": (2, setattr),
     "__delattr__": (1, delattr),
 }
-# What a class must define, one of, for the built-in to run any of its code. Without one the interpreter raises TypeError
-# itself. Every other operation has a default on object.
+# The methods the built-in looks for on the object's class, in its order. The first one a class in the line defines
+# decides: None switches the operation off, as does defining none, and the interpreter then raises TypeError itself.
+# No other operation needs a method of the class.
 _DEFINED_BY = {
     "__len__": ("__len__",),
     "__iter__": ("__iter__", "__getitem__"),
@@ -475,7 +487,7 @@ def _own(obj, allowed: set[str]) -> bool:
 def _call(obj, method: str, args: list, allowed: set[str], returns: bool):
     """Apply an operation, or invoke or read a public name, on a bound object. A module, or a callable defined outside the
     allowed packages, is refused; a plain value is read as it is. An operation expected to return (`returns`) that the
-    object's class does not define cannot be attempted: the interpreter's TypeError would say nothing about the state
+    object's class does not define, or sets to None, cannot be attempted: the interpreter's TypeError would say nothing about the state
     the step meant to read. Where a raise is expected, it is applied and judged as usual."""
     if method in OPERATIONS:
         # An operation runs the methods of its object and its operands (== may dispatch to either), so each must be the
@@ -485,9 +497,11 @@ def _call(obj, method: str, args: list, allowed: set[str], returns: bool):
                 f"{method} applies to an object defined outside the allowed packages"
             )
         needs = _DEFINED_BY.get(method, ())
-        if returns and needs and not any(hasattr(type(obj), name) for name in needs):
+        found = next((m for name in needs if (m := _special(obj, name)) is not _ABSENT), None)
+        if returns and needs and found is None:
             raise _CannotAttempt(
-                f"{type(obj).__name__} defines no {' or '.join(needs)}, so {method} runs none of its code"
+                f"its class {type(obj).__name__} defines no {' or '.join(needs)}, "
+                f"so {method} runs none of its code"
             )
         return OPERATIONS[method][1](obj, *args)
     attribute = getattr(obj, method)
