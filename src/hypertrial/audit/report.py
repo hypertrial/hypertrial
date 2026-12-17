@@ -43,6 +43,7 @@ from .records import (
     HeldIntent,
     HeldKind,
     InventoryKind,
+    Loop,
     ModelLink,
     NativeOutcome,
     NativeRun,
@@ -722,10 +723,11 @@ def _exercises(body: TraceBody, cut: str | None, link: ModelLink) -> bool:
             return False
         if isinstance(step, Construct):
             built[step.id] = step.target
-        elif (
-            isinstance(step, Call)
-            and built.get(step.receiver) == link.target
-            and step.method == link.operation
+        elif any(
+            isinstance(call, Call)
+            and built.get(call.receiver) == link.target
+            and call.method == link.operation
+            for call in (step.steps if isinstance(step, Loop) else [step])
         ):
             return True
     return False

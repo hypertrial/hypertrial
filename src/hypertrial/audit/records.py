@@ -7,7 +7,7 @@ not a field: store.py keeps it in an index, so a record's digest never changes.
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal, Self
@@ -24,8 +24,10 @@ from pydantic import (
 )
 
 from hypertrial.audit.trace_harness import (
+    MAX_CALLS,
     OPERATIONS,
     built_ref,
+    counted,
     is_counter,
     is_ref,
     nested_marker,
@@ -695,31 +697,34 @@ class Pair(Record):
 def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
     """An execution's steps as they run, each with how often it runs in a row: IDs and expectations left out, and a call's
     receiver and {"$ref": <id>} arguments as their construct's position among the constructs. The same calls compare equal
-    whether repeated or written out."""
+    whether repeated, looped or written out: a loop counts as its calls, each with $i counted for its iteration."""
     built = [step.id for step in steps if isinstance(step, Construct)]
 
-    def plain(step: Construct | Call) -> dict[str, object]:
+    def plain(step: Construct | Call, iteration: int = 0) -> dict[str, object]:
         entry: dict[str, object] = step.model_dump(exclude={"id", "expect", "repeat"})
         entry["args"] = [
-            {"$ref": built.index(ref)} if isinstance(ref := built_ref(arg), str) else arg
+            {"$ref": built.index(ref)}
+            if isinstance(ref := built_ref(arg), str)
+            else counted(arg, iteration)
             for arg in step.args
         ]
         if isinstance(step, Call):
             entry["receiver"] = built.index(step.receiver)
         return entry
 
+    def run() -> Iterator[tuple[dict[str, object], int]]:
+        for step in steps:
+            if isinstance(step, Loop) and step.times * len(step.steps) > MAX_CALLS:
+                # Over the call cap, which refuses the trace later: compared as written, never expanded.
+                yield step.model_dump(exclude={"id", "expect"}), 1
+            elif isinstance(step, Loop):
+                for iteration in range(step.times):
+                    yield from ((plain(item, iteration), 1) for item in step.steps)
+            else:
+                yield plain(step), step.repeat if isinstance(step, Call) else 1
+
     runs: list[tuple[dict[str, object], int]] = []
-    for step in steps:
-        times = 1
-        if isinstance(step, Loop):
-            entry: dict[str, object] = {
-                "op": "loop",
-                "times": step.times,
-                "steps": [plain(item) for item in step.steps],
-            }
-        else:
-            entry = plain(step)
-            times = step.repeat if isinstance(step, Call) else 1
+    for entry, times in run():
         if runs and runs[-1][0] == entry:
             times += runs.pop()[1]
         runs.append((entry, times))
@@ -754,9 +759,13 @@ class RelationBody(Record):
             raise ValueError(
                 "a relation compares two different executions, and these are identical"
             )
-        _unique((step.id for step in self.steps), "step ID across both executions")
+        every = [
+            *self.steps,
+            *(item for step in self.steps if isinstance(step, Loop) for item in step.steps),
+        ]
+        _unique((step.id for step in every), "step ID across both executions")
         _unique(
-            (step.expect.observation for step in self.steps),
+            (step.expect.observation for step in every),
             "observation ID across both executions",
         )
         _unique(((pair.left, pair.right) for pair in self.equal), "pair")

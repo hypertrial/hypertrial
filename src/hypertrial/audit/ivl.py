@@ -1907,7 +1907,12 @@ def _shrink(
         seconds = ctx.seconds_left()
         if runs_left == 0 or seconds < 1:
             break
-        needed = {item.receiver for item in steps if isinstance(item, Call)}
+        needed = {
+            call.receiver
+            for item in steps
+            for call in (item.steps if isinstance(item, Loop) else [item])
+            if isinstance(call, Call)
+        }
         if step.id == cut or (isinstance(step, Construct) and step.id in needed):
             continue
         left = [item for item in steps if item.id != step.id]

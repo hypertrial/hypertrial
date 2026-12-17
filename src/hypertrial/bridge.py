@@ -496,7 +496,13 @@ def _differences(recorded, replayed):
     for step in dict.fromkeys([*before, *after]):
         old, new = before.get(step), after.get(step)
         if old is not None and new is not None:
-            if (old.observed, old.sha256, old.matched) == (new.observed, new.sha256, new.matched):
+            if (old.observed, old.sha256, old.matched, old.iteration, old.inner) == (
+                new.observed,
+                new.sha256,
+                new.matched,
+                new.iteration,
+                new.inner,
+            ):
                 continue
         rows.append(
             {

@@ -384,7 +384,7 @@ def _validate(doc) -> tuple[set[str], list[dict]]:
                 if (
                     not isinstance(item, dict)
                     or item.get("op") != "call"
-                    or item.get("repeat", 1) != 1
+                    or (type(item.get("repeat", 1)) is not int or item.get("repeat", 1) != 1)
                 ):
                     raise RefusedTrace(
                         f"loop {step['id']} holds only call steps that do not repeat"

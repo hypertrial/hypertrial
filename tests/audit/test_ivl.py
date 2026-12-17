@@ -4859,6 +4859,48 @@ def test_a_relation_between_the_same_calls_written_out_and_repeated_is_refused()
     assert problem == "the trace runs more than 10000 calls"
 
 
+def test_a_relation_between_a_loop_and_the_same_calls_written_out_or_repeated_is_refused():
+    def execution(prefix, fills):
+        mk = f"{prefix}mk"
+        last = _call(f"{prefix}deq1", mk, "dequeue", _returns(0), [BACKLOG])
+        return [_construct(mk), *fills(prefix, mk), last]
+
+    def looped(times, arg):
+        def fills(prefix, mk):
+            loop = {
+                **_step(f"{prefix}l", "loop", NONE, [], args=[json.dumps(f"{prefix}e")]),
+                "repeat": times,
+            }
+            return [loop, _call(f"{prefix}e", mk, "enqueue", NONE, [], [arg])]
+
+        return fills
+
+    def relation(left, right):
+        steps = [*_tagged(execution("", left), "left"), *_tagged(execution("r", right), "right")]
+        return ivl.CheckOut.model_validate(_relation(steps=steps))
+
+    def written(*args):
+        return lambda prefix, mk: [
+            _call(f"{prefix}{n}", mk, "enqueue", NONE, [], [a]) for n, a in enumerate(args)
+        ]
+
+    def repeated(prefix, mk):
+        return [{**_call(f"{prefix}f", mk, "enqueue", NONE, [], ["A"]), "repeat": 2}]
+
+    for same in [
+        (written("A", "A"), looped(2, "A")),
+        (repeated, looped(2, "A")),
+        (written(3, 4), looped(2, {"$i": 3})),
+    ]:
+        with pytest.raises(ValueError, match="these are identical"):
+            ivl._body(relation(*same))
+    assert isinstance(ivl._body(relation(written(3, 5), looped(2, {"$i": 3}))).right[1], Loop)
+    # Over the call cap, a loop is never expanded: the cap refuses it later.
+    huge = ivl._body(relation(written("A"), looped(10**12, "A")))
+    problem = ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    assert problem == "the trace runs more than 10000 calls"
+
+
 def test_a_trace_step_that_names_an_execution_is_refused():
     steps = [{**WORKED_STEPS[0], "execution": "left"}, *WORKED_STEPS[1:]]
     with pytest.raises(ValueError, match="names an execution"):
