@@ -4895,8 +4895,11 @@ def test_a_relation_between_a_loop_and_the_same_calls_written_out_or_repeated_is
         with pytest.raises(ValueError, match="these are identical"):
             ivl._body(relation(*same))
     assert isinstance(ivl._body(relation(written(3, 5), looped(2, {"$i": 3}))).right[1], Loop)
-    # Over the call cap, a loop is never expanded: the cap refuses it later.
+    # Over the call cap, an execution's loops are never expanded: the cap refuses it later.
     huge = ivl._body(relation(written("A"), looped(10**12, "A")))
+    assert ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
+    many = [step for n in range(3) for step in looped(4000, {"$i": n})(f"r{n}", "rmk")]
+    huge = ivl._body(relation(written("A"), lambda prefix, mk: many))
     problem = ivl._relation_problem(huge, [BACKLOG], {"waiting_queue"}, {(QUEUE_PATH, (15, 16))})
     assert problem == "the trace runs more than 10000 calls"
 

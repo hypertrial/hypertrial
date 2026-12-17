@@ -694,6 +694,14 @@ class Pair(Record):
     right: Ident  # the ID of a call observation on the right side
 
 
+def _count(steps: list[Step]) -> int:
+    """How many calls an execution runs: each call's repeats, and each loop's times its steps."""
+    return sum(
+        step.times * len(step.steps) if isinstance(step, Loop) else getattr(step, "repeat", 0)
+        for step in steps
+    )
+
+
 def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
     """An execution's steps as they run, each with how often it runs in a row: IDs and expectations left out, and a call's
     receiver and {"$ref": <id>} arguments as their construct's position among the constructs. The same calls compare equal
@@ -714,10 +722,7 @@ def _behaviour(steps: list[Step]) -> list[tuple[dict[str, object], int]]:
 
     def run() -> Iterator[tuple[dict[str, object], int]]:
         for step in steps:
-            if isinstance(step, Loop) and step.times * len(step.steps) > MAX_CALLS:
-                # Over the call cap, which refuses the trace later: compared as written, never expanded.
-                yield step.model_dump(exclude={"id", "expect"}), 1
-            elif isinstance(step, Loop):
+            if isinstance(step, Loop):
                 for iteration in range(step.times):
                     yield from ((plain(item, iteration), 1) for item in step.steps)
             else:
@@ -755,7 +760,10 @@ class RelationBody(Record):
             raise ValueError("a relation's premise is blank")
         _sequence(self.left)
         _sequence(self.right)
-        if _behaviour(self.left) == _behaviour(self.right):
+        # A side over the call cap is refused later; its loops are never expanded to compare it.
+        if max(_count(self.left), _count(self.right)) <= MAX_CALLS and _behaviour(
+            self.left
+        ) == _behaviour(self.right):
             raise ValueError(
                 "a relation compares two different executions, and these are identical"
             )
