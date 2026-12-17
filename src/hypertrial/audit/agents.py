@@ -65,7 +65,7 @@ OPERATIONS_TEXT = (
 LOOPS_AND_OBJECTS = (
     "A loop step is setup that runs a group of call steps in order a number of times; it has one entry in each control "
     "sequence and one observation, at the first call that did not match or else its last, named by iteration and inner step "
-    "(none when a call returns a value JSON cannot carry, which leaves the loop unattempted), and its "
+    "(no observation when a call expected to return returns a value JSON cannot carry, which leaves the loop unattempted), and its "
     'steps have neither. An object argument {"$ref": id} is the object that the earlier construct step id built. Both are '
     "valid public use. "
 )
