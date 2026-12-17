@@ -3,6 +3,7 @@ normalisation, the controls comparator, and the two ways the container runs it. 
 or as a subprocess against small fixture packages written to tmp_path."""
 
 import ast
+import builtins
 import json
 import os
 import subprocess
@@ -543,7 +544,7 @@ def test_an_operation_on_a_foreign_object_the_target_returned_is_refused(
 ):
     output = run_in_process(_escape_doc(target, call=(method, args)))
     assert output["outcome"] == "error" and "outside the allowed packages" in output["reason"]
-    assert os.sep == "/" and hasattr(os, "system")
+    assert os.sep == "/" and hasattr(os, "system") and hasattr(builtins, "print")
 
 
 def test_an_operation_on_a_builtin_value_the_target_returned_runs(packages):

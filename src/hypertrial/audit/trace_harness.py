@@ -345,7 +345,10 @@ def _call(obj, method: str, args: list, allowed: set[str]):
         if inspect.ismodule(obj):
             owner = obj.__name__  # a module of the allowed packages, never builtins
         elif inspect.isclass(obj) or inspect.isroutine(obj):
-            owner = getattr(obj, "__module__", None)  # where it is defined, not its type's module
+            # Where it is defined, not its type's module; a bound builtin method has none, so its object's type decides.
+            owner = (
+                getattr(obj, "__module__", None) or type(getattr(obj, "__self__", obj)).__module__
+            )
         else:
             owner = getattr(type(obj), "__module__", None)
         if not _inside(owner, allowed) and (owner != "builtins" or inspect.ismodule(obj)):
