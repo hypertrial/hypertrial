@@ -61,6 +61,13 @@ OPERATIONS_TEXT = (
     "leaves the step unattempted. An operation's object and arguments must be the package's own objects or plain values: "
     "one on an object of another library refuses the whole trace. "
 )
+# For prompts that judge a trace someone else wrote: loops and object arguments are valid, and a loop is one step.
+LOOPS_AND_OBJECTS = (
+    "A loop step is setup that runs a group of call steps in order a number of times; it has one entry in each control "
+    "sequence and one observation, at the first call that did not match or else its last, named by iteration and inner step, and its "
+    'steps have neither. An object argument {"$ref": id} is the object that the earlier construct step id built. Both are '
+    "valid public use. "
+)
 CODE_DIFFERS = (
     " Code that does not do what an approved claim requires makes no claim, obligation or check wrong: it is what the check "
     "is there to show, whether or not the code does it on purpose."
@@ -279,17 +286,15 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "object by the dotted path in target, called with its args. A call step invokes a public method, named in method, on "
         "the object that the earlier construct step with the id in receiver bound; a public attribute is read the same way, as a call step with args [] and the attribute's name with no parentheses (the step returns its value, it does not call it). method is a plain public name, which starts with a letter and holds only letters, digits and underscores, or an operation. "
         + OPERATIONS_TEXT
-        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. An argument {"$ref": "q2"}, written as the JSON text "{\\"$ref\\": \\"q2\\"}", is the object that the earlier construct step q2 built, the same object on every run, in a construct or a call step: use it to pass one built object to another or to compare two with __eq__. A ref is a whole argument, never inside a list or object, and names an earlier construct step, or the trace is refused; a step whose referenced object was never built is not run. '
+        + 'q.capacity = 2 is a call step with method __setattr__ and args ["capacity", 2], written as the JSON texts "\\"capacity\\"" and "2"; it returns null, or raises. To test that an attribute cannot be changed, assign a value the code would otherwise accept and expect the exception; a value it refuses anyway shows nothing. An object argument {"$ref": "q2"}, written as the JSON text "{\\"$ref\\": \\"q2\\"}", is the object that the earlier construct step q2 built, the same object on every run and every loop iteration, in any construct, call or loop step: use it to pass one built object to another or to compare two with __eq__. It is a whole argument, never inside a list or object, and names an earlier construct step, or the trace is refused; a step whose object was never built is not run. '
         'Each entry of args is one positional argument, as a string holding its JSON text: the number 3 is "3", the string A '
         'is "\\"A\\"", and the list [1, 2] is "[1, 2]". expect holds observation (an id unique in the trace), obligations (the '
         "refs the step tests, each listed in the check's obligations) and outcome. An outcome is kind 'returns' with value as "
         "JSON text, or kind 'raises' with exception as the class name: bare for a builtin (ValueError), and for a package class "
         "the dotted path of the module that defines it, which can be longer than the package re-export (a class defined in "
         "pkg.module and re-exported by pkg is pkg.module.Class, as the harness reports it). A construct step that returns an object JSON cannot carry expects its repr "
-        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. Every field '
-        'is always present: a field that does not apply is "" for text or [] for a list, so a construct step has receiver '
-        'and method "", and a trace has no source. Each step that assesses an obligation names the refs it tests in expect, '
-        "each listed in the check's obligations, and every listed obligation is assessed by some step. A construct step assesses "
+        'with memory addresses removed, as the JSON text of {"repr": "<module.Class object>", "type": "Class"}, where module is the defining module as in the exception rule. A field '
+        'that does not apply is "" or []. Every listed obligation is assessed by some step. A construct step assesses '
         "only an obligation about construction itself, such as WaitingQueue(capacity=[]) raises ValueError: it is judged on whether it raises, on the exception "
         "class and on a returned JSON value, while an object it returns shows only that construction succeeded, so read that object's state with a call step. "
         "A construct step expected to raise builds nothing, so no call step names it as receiver. Setup steps name no "
@@ -300,7 +305,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         'A loop step (op \'loop\') is setup that runs a group of call steps in order repeat times: its args list those steps\' IDs, each as JSON text such as "\\"enq\\"", '
         'which follow it directly in that order, and in them an argument or an expected returned value {"$i": k}, written as the JSON text '
         '"{\\"$i\\": 0}" for k 0, is the iteration number from 0 plus k. For 257 rounds of enqueue i then dequeue, use one loop step '
-        'with repeat 257 over an enqueue with args [{"$i": 0}] and a dequeue expected to return {"$i": 0}. A loop and its steps name no refs, '
+        'with repeat 257 over an enqueue with args [{"$i": 0}] and a dequeue expected to return {"$i": 0}. A loop and its steps name no obligation refs, '
         "its steps have repeat 1, loops do not nest, and its own outcome is kind 'returns' with value null; each control sequence has one "
         "entry for the loop, with that outcome, and none for its steps. Every other step has repeat 1, and a "
         "trace runs at most 10000 calls. controls is one JSON object written as text, "
@@ -315,7 +320,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "derives, where two executions of the entry point must still hold the same values: a relation fills premise (in "
         "words, why the two executions must agree), premise_sources (the sources of the obligation's claims that state that "
         "premise, copied as listed), steps (both executions' steps in one list, each tagged with execution 'left' or 'right', "
-        "written as a trace's steps are, with IDs distinct across both and no refs on a construct step; a trace's steps are tagged '') and equal (pairs {left, right} of call observation IDs, one on each side, each tagged with the "
+        "written as a trace's steps are, with IDs distinct across both, no obligation refs on a construct step, and a loop's steps tagged with the loop's execution; a trace's steps are tagged '') and equal (pairs {left, right} of call observation IDs, one on each side, each tagged with the "
         "obligation, whose returned values must be equal; pair only calls that return a value, since a call that raises or "
         "a pair of nulls compares nothing and makes the run an error). Every step outside the pairs sets the "
         "starting condition, so it must match its expected outcome or the run is an error; a paired call's expected outcome is not compared, so give a best guess. A relation "
@@ -357,7 +362,8 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "condition, or one that tells the two results apart in the same way, the checks do not test the obligation: leave its ref out of "
         "obligations, or answer revise when the check has no other, and name the missing case in notes. Such a case is never a gap, a relation check reaches it only when the forbidden result is a difference between its two executions, and a case that another obligation of the same claim governs is not missing. "
         + OPERATIONS_TEXT
-        + "For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean "
+        + LOOPS_AND_OBJECTS
+        + "Neither, nor a loop's single control entry, is a reason to revise. For a z3 or lean check, answer three booleans. statesObligation is true only when the stated property (the lean "
         "statement or the z3 assertion) says what the obligation says. notWeaker is true only when it is not a weaker or "
         "unrelated property: a proof of n >= 0 implies n + 1 >= 1 does not establish that a queue never exceeds its capacity. "
         "assumptionsAcceptable is true only when its premises are ones the approved claims allow. A proof is qualified only "
@@ -382,7 +388,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "it observed. Observations are listed in the order they ran: those with tests_obligation true test this "
         "obligation, and the others are context that shows the state the trace had reached. Cite only observations "
         "with tests_obligation true. A construct step with tests_obligation true is judged on whether it raised, on the exception class and on a returned JSON value: an object it returned shows only that construction succeeded. Cite by those bare ids exactly as shown (for example step s2, observation o2), with no description "
-        "in the id fields. " + OPERATIONS_TEXT,
+        "in the id fields. " + OPERATIONS_TEXT + LOOPS_AND_OBJECTS,
     ),
     "findings.assess": (
         "discriminator",
@@ -396,7 +402,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "contradicts when a run reached the obligation and a tested observation did not match, a pair of a relation run differs, "
         "or a proof was refuted. Answer open when the "
         "runs do not settle the obligation. Set the fields that do not apply to your verdict to false or to an "
-        "empty list. Give your notes in plain words. " + OPERATIONS_TEXT,
+        "empty list. Give your notes in plain words. " + OPERATIONS_TEXT + LOOPS_AND_OBJECTS,
     ),
     "findings.corroborate": (
         "discriminator",
@@ -407,7 +413,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "Answer "
         "reproduced when the observations show the "
         "same mismatch in a fresh run, witness_confirmed when the concrete witness is a genuine mismatch with the approved "
-        "claims, or rejected when it is not. " + OPERATIONS_TEXT + CODE_DIFFERS,
+        "claims, or rejected when it is not. " + OPERATIONS_TEXT + LOOPS_AND_OBJECTS + CODE_DIFFERS,
     ),
     "findings.confirm": (
         "discriminator",
@@ -416,7 +422,7 @@ TASKS: Mapping[str, tuple[Role, str]] = {
         "the observed steps exercise the obligation's statement: answer exercised yes or no, and name the bare step_id values "
         "(e.g. s2) of the matched steps that test it. Observations are listed in the order they ran: name only steps with "
         "tests_obligation true, and read the others as context for whether the state the statement needs was reached. A construct step exercises only a statement about construction itself. A validated proof exercises its statement. Answer confirmed only when the finding meets the standard "
-        "and is exercised, else rejected with the reason. " + OPERATIONS_TEXT,
+        "and is exercised, else rejected with the reason. " + OPERATIONS_TEXT + LOOPS_AND_OBJECTS,
     ),
     "guidance.propose": (
         "generator",

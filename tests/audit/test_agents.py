@@ -225,3 +225,24 @@ def test_a_whole_draft_may_write_up_to_the_models_limit_and_its_reservation_cove
         backend.send("generator", task, "system", "prompt", {}, 900)
         assert backend.reservation(task, "system", "prompt", {}) == limit
     assert cap.limits == list(limits.values())
+
+
+def test_ref_means_only_an_obligation_ref_and_loops_and_object_arguments_are_valid_everywhere_a_trace_is_judged():
+    propose = agents.TASKS["checks.propose"][1]
+    # A {"$ref": ...} argument is an object argument; "ref" alone never names it.
+    assert "An object argument {" in propose and "A ref is" not in propose
+    assert (
+        "name no obligation refs" in propose and "no obligation refs on a construct step" in propose
+    )
+    assert "in any construct, call or loop step" in propose
+    assert "a loop's steps tagged with the loop's execution" in propose
+    assert "assign a value the code would otherwise accept and expect the exception" in propose
+    for task in (
+        "checks.qualify",
+        "findings.propose",
+        "findings.assess",
+        "findings.corroborate",
+        "findings.confirm",
+    ):
+        assert agents.LOOPS_AND_OBJECTS in agents.TASKS[task][1], task
+    assert "is a reason to revise" in agents.TASKS["checks.qualify"][1]
