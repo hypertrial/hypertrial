@@ -28,11 +28,13 @@ from hypertrial.audit.records import (
     Check,
     Claim,
     Coverage,
+    Disputed,
     Expected,
     FasVersion,
     Finding,
     Guidance,
     Head,
+    HeldIntent,
     InventoryItem,
     ModelLink,
     Replay,
@@ -141,6 +143,24 @@ def test_round_trip_preserves_the_record(record):
     again = type(record).model_validate_json(_wire(record))
     assert again == record
     assert _wire(again) == _wire(record)
+
+
+def test_a_stored_disagreement_without_sides_still_loads_with_no_side():
+    # Records stored before sides were recorded have no side on their sources.
+    held = HeldIntent.model_validate(
+        {
+            "kind": "disagreement",
+            "question": "Which order?",
+            "consequence": "Order changes.",
+            "material": True,
+            "sources": [{"path": "README.md"}, {"path": "src/queue.py", "lines": [1, 2]}],
+        }
+    )
+    disputed = Disputed.model_validate(
+        {"question": "Which order?", "claims": ["c1"], "sources": [{"path": "README.md"}]}
+    )
+    assert [source.side for source in held.sources] == [None, None]
+    assert [source.side for source in disputed.sources] == [None]
 
 
 def test_equal_content_has_equal_wire_bytes_whatever_the_input_order():

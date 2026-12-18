@@ -106,21 +106,49 @@ def test_only_an_unsettled_disagreement_between_code_and_a_document_is_a_suspect
     assert [entry.reasons for entry in found] == ([] if reasons is None else [reasons])
 
 
+def sided(source, side):
+    return {**source, "side": side}
+
+
 @pytest.mark.parametrize(
     ("item", "disputed"),
     [
-        (disagreement(DOC, README), True),
-        (disagreement(DOC, TEST, CODE), True),
-        # Code against one document is the bug itself, however many line ranges of the document are cited.
-        (disagreement(CODE, DOC), False),
-        (disagreement(CODE, {**DOC, "lines": [1, 2]}, {**DOC, "lines": [5, 6]}), False),
-        (disagreement(DOC, README, resolution="The document is right."), False),
-        (disagreement(DOC, README, affected_claim_ids=["c9"]), False),
-        (disagreement(DOC, README, material=False), False),
-        (disagreement(DOC, README, kind="question"), False),
+        (disagreement(sided(DOC, "a"), sided(README, "b")), True),
+        # A test that sides with the code against a document marks the bug.
+        (disagreement(sided(DOC, "a"), sided(TEST, "b"), sided(CODE, "b")), True),
+        # Two places in one document on different sides mark the bug.
+        (
+            disagreement(
+                sided({**DOC, "lines": [1, 1]}, "a"), sided({**DOC, "lines": [5, 6]}, "b")
+            ),
+            True,
+        ),
+        # Code against documents that agree is the bug itself, however many line ranges of them are cited.
+        (disagreement(sided(CODE, "b"), sided(DOC, "a")), False),
+        (disagreement(sided(CODE, "b"), sided(DOC, "a"), sided(README, "a")), False),
+        (
+            disagreement(
+                sided(CODE, "b"),
+                sided({**DOC, "lines": [1, 2]}, "a"),
+                sided({**DOC, "lines": [5, 6]}, "a"),
+            ),
+            False,
+        ),
+        # Code on either side of one document is not a dispute: the code is not a non-code source.
+        (disagreement(sided(CODE, "a"), sided(DOC, "b")), False),
+        # A source with no recorded side never marks.
+        (disagreement(DOC, sided(README, "b")), False),
+        (disagreement(sided(DOC, "a"), README), False),
+        (
+            disagreement(sided(DOC, "a"), sided(README, "b"), resolution="The document is right."),
+            False,
+        ),
+        (disagreement(sided(DOC, "a"), sided(README, "b"), affected_claim_ids=["c9"]), False),
+        (disagreement(sided(DOC, "a"), sided(README, "b"), material=False), False),
+        (disagreement(sided(DOC, "a"), sided(README, "b"), kind="question"), False),
     ],
 )
-def test_a_bug_is_disputed_only_by_an_open_material_disagreement_naming_one_of_its_claims_between_two_non_code_files(
+def test_a_bug_is_disputed_only_by_an_open_material_disagreement_naming_one_of_its_claims_whose_non_code_sources_take_both_sides(
     item, disputed
 ):
     found = report._disputed([item], obligation(id="o1", claim_ids=["c0", "c1"]))

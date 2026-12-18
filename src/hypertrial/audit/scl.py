@@ -71,10 +71,10 @@ from .records import (
     Qualification,
     QualStatus,
     Ref,
+    SidedSource,
     ToolIdentity,
 )
 from .records import AuditStatus as Status
-from .records import Source as Place
 
 MATERIAL_LIMIT = 400_000  # bytes of in-scope text one round reads
 # New intent questions one round infers. The rest are not inferred now, so a round's cost is bounded.
@@ -111,6 +111,15 @@ LINES = {
     "description": "[first, last], 1-based and inclusive; null cites the whole file",
 }
 CITATION = _object({"path": STRING, "lines": LINES})
+SIDED_CITATION = _object(
+    {
+        **CITATION["properties"],
+        "side": {
+            **_choice("a", "b"),
+            "description": "a or b: the sources that say the same thing share a letter, and each side has at least one source",
+        },
+    }
+)
 SOURCE = _object(
     {
         "path": STRING,
@@ -221,7 +230,7 @@ DISAGREEMENT_SCHEMA = _object(
     {
         "statement": {**STRING, "description": "the contradiction, in one sentence"},
         "sources": {
-            **_array(CITATION),
+            **_array(SIDED_CITATION),
             "description": "at least two places, each stating one side of the contradiction",
         },
         "claimIds": {**STRINGS, "description": "the claims the contradiction affects"},
@@ -357,9 +366,14 @@ class Citation(Wire):
     lines: list[int] | None = None
 
 
+class SidedCitation(Citation):
+    # Required in the schema; a missing side is accepted and held, and never marks a bug.
+    side: Literal["a", "b"] | None = None
+
+
 class Disagreement(Wire):
     statement: str
-    sources: list[Citation] = []
+    sources: list[SidedCitation] = []
     claim_ids: list[str] = []
     consequence: str = Field(min_length=1)
 
@@ -607,9 +621,18 @@ def _unqualifiable(content: Content) -> list[str]:
     return ["the CAS maps no in-scope item to a claim, so it cannot qualify"]
 
 
-def _dedupe[S: (Source, Place)](sources: list[S]) -> list[S]:
+def _dedupe[S: (Source, SidedSource)](sources: list[S]) -> list[S]:
     """Each distinct citation once: the same path and lines is the same text."""
     return list({(source.path, source.lines): source for source in sources}.values())
+
+
+def _without_both_sides(sources: list[SidedSource]) -> list[SidedSource]:
+    """The sources except every place cited on both sides: a place that states both sides states neither, in any order."""
+    sides: dict[tuple[str, tuple[int, int] | None], set[str | None]] = {}
+    for source in sources:
+        sides.setdefault((source.path, source.lines), set()).add(source.side)
+    both = {place for place, seen in sides.items() if {"a", "b"} <= seen}
+    return [source for source in sources if (source.path, source.lines) not in both]
 
 
 def _cas_artifact(content: Content, version: int) -> dict[str, Any]:
@@ -849,7 +872,7 @@ def draft_cas(ctx: Context) -> Status | Hold:
         if not statement or statement in open_questions:
             continue
         open_questions.add(statement)
-        cited = _dedupe(_citable_sources(row.sources, citable))
+        cited = _dedupe(_without_both_sides(_citable_sources(row.sources, citable)))
         if len(cited) < 2:
             dropped.append(
                 "A disagreement was dropped: fewer than two distinct sources can be cited. "
@@ -1026,12 +1049,14 @@ def _disputed_claims(content: Content, keys: list[str]) -> list[str]:
     ]
 
 
-def _citable_sources(rows: list[Citation], citable: Citable) -> list[Place]:
-    """The disagreement's sources the specification can cite at this revision: each in scope, readable, with its lines."""
-    places: list[Place] = []
+def _citable_sources(rows: list[SidedCitation], citable: Citable) -> list[SidedSource]:
+    """The disagreement's sources the specification can cite at this revision: each in scope, readable, with its lines and side."""
+    places: list[SidedSource] = []
     for row in rows:
         try:
-            place = Place.model_validate({"path": row.path, "lines": row.lines})
+            place = SidedSource.model_validate(
+                {"path": row.path, "lines": row.lines, "side": row.side}
+            )
         except ValidationError:
             continue
         if source_problem(place, citable) is None:

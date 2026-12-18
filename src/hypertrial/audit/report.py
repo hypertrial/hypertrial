@@ -56,6 +56,7 @@ from .records import (
     ResultKind,
     ResultRow,
     RunRecord,
+    Source,
     SuspectedDefect,
     TraceBody,
     Verdict,
@@ -121,7 +122,7 @@ def _suspected(
             SuspectedDefect(
                 question=item.question,
                 claims=item.affected_claim_ids,
-                sources=item.sources,
+                sources=[Source(path=source.path, lines=source.lines) for source in item.sources],
                 reasons=list(dict.fromkeys(why)) or [UNSETTLED],
             )
         )
@@ -129,12 +130,9 @@ def _suspected(
 
 
 def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
-    """The unresolved material disagreements that name one of the obligation's claims and cite two or more distinct
-    files that are not code, so that the bug's own code against one document does not mark it.
-
-    A source does not record which side it takes, so any two non-code sources mark the bug even when they agree with
-    each other, or one (a test or other file) sides with the code. A code file whose suffix inventory.classify does
-    not know counts as not code.
+    """The unresolved material disagreements that name one of the obligation's claims and whose sources that are not code
+    take both sides. Code against documents that agree with each other takes one side, so it is the bug itself and does not
+    mark it. A source with no recorded side never marks.
     """
     return [
         Disputed(question=item.question, claims=item.affected_claim_ids, sources=item.sources)
@@ -145,12 +143,12 @@ def _disputed(held: list[HeldIntent], obligation: Obligation) -> list[Disputed]:
         and set(item.affected_claim_ids) & set(obligation.claim_ids)
         and len(
             {
-                source.path
+                source.side
                 for source in item.sources
-                if classify(source.path) is not InventoryKind.CODE
+                if source.side is not None and classify(source.path) is not InventoryKind.CODE
             }
         )
-        >= 2
+        == 2
     ]
 
 

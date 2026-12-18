@@ -662,8 +662,13 @@ function ResultFacts({
                 {(result.disputed ?? []).map((item) => (
                   <li key={item.question}>
                     {item.question}
-                    <br />
-                    <small>{item.sources.map((source) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '')).join(', ')}</small>
+                    {(['a', 'b', null] as const).map((side) => item.sources.some((source) => (source.side ?? null) === side) && (
+                      <div key={side ?? 'none'}>
+                        <small>
+                          {side === 'a' ? 'One side' : side === 'b' ? 'The other' : 'Side not recorded'}: {item.sources.filter((source) => (source.side ?? null) === side).map((source) => source.path + (source.lines ? `:${source.lines[0]}-${source.lines[1]}` : '')).join(', ')}
+                        </small>
+                      </div>
+                    ))}
                   </li>
                 ))}
               </ul>

@@ -29,6 +29,7 @@ from .records import (
     Replay,
     Report,
     RunRecord,
+    SidedSource,
     Source,
     TraceBody,
     same_outcome,
@@ -251,6 +252,18 @@ def _place(source: Source) -> str:
     )
 
 
+def _sides(sources: list[SidedSource]) -> str:
+    """A disputed question's sources grouped by side: side a, then side b, then the sources whose side was not recorded,
+    so a report published before sides were recorded still shows its sources."""
+    lines = []
+    for side, label in (("a", "One side"), ("b", "The other"), (None, "Side not recorded")):
+        places = [source for source in sources if source.side == side]
+        if places:
+            names = ", ".join(f"<code>{_text(_place(source))}</code>" for source in places)
+            lines.append(f"<p>{label}: {names}</p>")
+    return "".join(lines)
+
+
 def _number(value: float) -> str:
     """A count or a number of seconds in plain words: whole numbers without a trailing zero, shared counts to two places."""
     return f"{value:.2f}".rstrip("0").rstrip(".")
@@ -356,8 +369,7 @@ def page(store: Store, report: Report, digest: str) -> str:
             )
             conflict_html = f"<h4>Conflicting evidence</h4>{conflicting}" if conflicting else ""
             disputed = "".join(
-                f"<li><strong>{_text(item.question)}</strong>"
-                f"<p>Sources: {', '.join(f'<code>{_text(_place(source))}</code>' for source in item.sources)}</p></li>"
+                f"<li><strong>{_text(item.question)}</strong>{_sides(item.sources)}</li>"
                 for item in row.disputed
             )
             disputed_html = (
