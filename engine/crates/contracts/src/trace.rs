@@ -66,6 +66,10 @@ pub struct Observation {
 }
 
 /// A JSON scalar: null, a boolean, an integer, or a string. Traces hold no floats and no containers.
+///
+/// Strings here are data for a harness to compare, not sentences for a person to read, so they may hold control
+/// characters that [`crate::Text`] refuses. The canonical form escapes them, so they round-trip exactly, and refusing
+/// them would limit what a trace can express.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Scalar {

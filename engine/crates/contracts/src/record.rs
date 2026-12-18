@@ -128,6 +128,10 @@ impl Record {
     }
 
     /// The RFC 8785 canonical JSON bytes of the record.
+    ///
+    /// Returns `Err` only if the canonicalizer's serializer fails. Every record type serializes to strings, booleans,
+    /// nulls, safe integers and objects with string keys, which the canonicalizer always accepts, so no valid record
+    /// fails. The error type is kept rather than hidden, because the dependency's contract is wider than this use.
     pub fn canonical_bytes(&self) -> serde_json::Result<Vec<u8>> {
         serde_json_canonicalizer::to_vec(self)
     }

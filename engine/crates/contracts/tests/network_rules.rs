@@ -18,10 +18,11 @@ fn network(values: &[Value]) -> Result<Network, NetworkError> {
     Network::new(records)
 }
 
-/// A node of `kind` with identifier `id`, taken from the fixture's record of that kind.
+/// A node of `kind` with identifier `id`, taken from the fixture's record of that kind. The claim template has the
+/// subject of the obligation template, so a `derives` edge between them is valid.
 fn node(kind: &str, id: &str) -> Value {
     let template = match kind {
-        "claim" => "claim-size-bounded",
+        "claim" => "claim-full-rejects",
         "assumption" => "assumption-single-thread",
         "source" => "source-spec-capacity",
         "obligation" => "obligation-size-unchanged",
@@ -37,16 +38,23 @@ fn node(kind: &str, id: &str) -> Value {
     value
 }
 
-/// A `depends_on` edge, which is the edge used when an endpoint must itself be an edge record.
+/// An edge of `kind` from `from` to `to`. A `succeeds` edge gets the carry-over fields, with a previous revision
+/// that differs from REV.
 fn edge(kind: &str, id: &str, from: &str, to: &str) -> Value {
-    json!({
+    let mut value = json!({
         "type": kind,
         "id": id,
         "revision": REV,
         "provenance": "engine",
         "from": from,
         "to": to,
-    })
+    });
+    if kind == "succeeds" {
+        value["to_revision"] = json!("3c1a0b0c5d2e4f6a7b8c9d0e1f2a3b4c5d6e7f80");
+        value["to_digest"] = json!("0".repeat(64));
+        value["match"] = json!("same_subject");
+    }
+    value
 }
 
 /// The records that stand for an endpoint of kind `kind` (a node kind, or `edge`) with identifier `id`.
@@ -79,7 +87,9 @@ fn only_the_pairs_the_edge_table_names_are_accepted_for_every_edge_kind() {
                 records.extend(endpoint(to_kind, "y"));
                 records.push(edge(edge_kind, "e", "x", "y"));
                 let result = network(&records);
-                let allowed = *from_kind == want_from && *to_kind == want_to;
+                // A succeeds edge's `to` is a claim of an earlier revision, so it is never checked.
+                let to_checked = edge_kind != "succeeds";
+                let allowed = *from_kind == want_from && (!to_checked || *to_kind == want_to);
                 if allowed {
                     assert!(
                         result.is_ok(),
@@ -131,6 +141,10 @@ fn only_the_pairs_the_edge_table_names_are_accepted_for_every_edge_kind() {
 fn an_edge_to_a_missing_record_names_the_missing_endpoint() {
     for (edge_kind, want_from, want_to) in EDGE_TABLE {
         for missing_side in ["from", "to"] {
+            if edge_kind == "succeeds" && missing_side == "to" {
+                // The previous revision's claim is not in this network, so a missing `to` is expected.
+                continue;
+            }
             let mut records = claims_pq();
             records.extend(endpoint(want_from, "x"));
             records.extend(endpoint(want_to, "y"));
@@ -197,17 +211,23 @@ fn the_same_identifier_twice_is_refused_whatever_the_records_hold() {
 }
 
 #[test]
-fn an_edge_from_a_record_to_itself_is_refused_for_depends_on_and_succeeds() {
-    for kind in ["depends_on", "succeeds"] {
-        let records = vec![node("claim", "c"), edge(kind, "loop", "c", "c")];
-        match network(&records) {
-            Err(NetworkError::SelfEdge { edge, kind: found }) => {
-                assert_eq!(edge.as_str(), "loop");
-                assert_eq!(found.wire(), kind);
-            }
-            other => panic!("a {kind} self-loop must be refused: {other:?}"),
+fn a_depends_on_edge_from_a_claim_to_itself_is_refused() {
+    let records = vec![node("claim", "c"), edge("depends_on", "loop", "c", "c")];
+    match network(&records) {
+        Err(NetworkError::SelfEdge { edge, kind }) => {
+            assert_eq!(edge.as_str(), "loop");
+            assert_eq!(kind.wire(), "depends_on");
         }
+        other => panic!("a depends_on self-loop must be refused: {other:?}"),
     }
+}
+
+#[test]
+fn a_succeeds_edge_from_a_claim_to_its_own_id_is_the_carry_over_of_that_claim() {
+    // A carried-over claim keeps its id: the new record is `c` at this revision, and the edge's `to` is `c` at the
+    // previous revision, which is not in the network.
+    let records = vec![node("claim", "c"), edge("succeeds", "carry", "c", "c")];
+    assert!(network(&records).is_ok());
 }
 
 #[test]
@@ -273,7 +293,9 @@ proptest! {
         }
         for i in 0..n - 1 {
             records.push(edge("depends_on", &format!("d-{i}"), &format!("c-{i}"), &format!("c-{}", i + 1)));
-            records.push(edge("succeeds", &format!("s-{i}"), &format!("c-{i}"), &format!("c-{}", i + 1)));
+        }
+        for i in 0..n {
+            records.push(edge("succeeds", &format!("s-{i}"), &format!("c-{i}"), &format!("old-{i}")));
         }
         prop_assert!(network(&records).is_ok());
     }
@@ -319,4 +341,70 @@ fn fixture_record(id: &str) -> Value {
         .into_iter()
         .find(|value| value["id"] == id)
         .expect("the fixture has the record")
+}
+
+#[test]
+fn records_of_two_revisions_are_refused_as_one_network() {
+    // Every record in a network is at one revision. A record at another revision is refused by name.
+    let mut values = fixture_values();
+    let claim = values
+        .iter_mut()
+        .find(|value| value["id"] == "claim-size-bounded")
+        .expect("the fixture has the claim");
+    claim["revision"] = json!("0".repeat(40));
+    assert!(matches!(
+        network(&values),
+        Err(NetworkError::MixedRevisions { record, .. }) if record.as_str() == "claim-size-bounded"
+    ));
+}
+
+#[test]
+fn a_result_whose_method_differs_from_its_check_is_refused() {
+    // The fixture's result and check are both `trace`. A result that claims another method than its check is refused.
+    let mut values = fixture_values();
+    let result = values
+        .iter_mut()
+        .find(|value| value["id"] == "result-full-enqueue-r1")
+        .expect("the fixture has the result");
+    result["method"] = json!("test");
+    assert!(matches!(
+        network(&values),
+        Err(NetworkError::MethodMismatch { result, check, .. })
+            if result.as_str() == "result-full-enqueue-r1" && check.as_str() == "check-full-enqueue"
+    ));
+}
+
+#[test]
+fn a_derives_edge_between_claim_and_obligation_of_different_subjects_is_refused() {
+    // `claim-size-bounded` is about the queue as a whole; `obligation-size-unchanged` is about `enqueue`.
+    let mut claim = fixture_values()
+        .into_iter()
+        .find(|value| value["id"] == "claim-size-bounded")
+        .expect("the fixture has the claim");
+    claim["id"] = json!("c");
+    let values = vec![
+        claim,
+        node("obligation", "o"),
+        edge("derives", "d", "c", "o"),
+    ];
+    assert!(matches!(
+        network(&values),
+        Err(NetworkError::SubjectMismatch { claim, obligation, .. })
+            if claim.as_str() == "c" && obligation.as_str() == "o"
+    ));
+}
+
+#[test]
+fn a_longer_cycle_is_named_without_saying_a_claim_depends_on_itself() {
+    let mut records = Vec::new();
+    for id in ["a", "b", "c"] {
+        records.push(node("claim", id));
+    }
+    records.push(edge("depends_on", "ab", "a", "b"));
+    records.push(edge("depends_on", "bc", "b", "c"));
+    records.push(edge("depends_on", "ca", "c", "a"));
+    let error = network(&records).expect_err("a three-claim ring is a cycle");
+    let message = error.to_string();
+    assert!(message.contains("lies on a cycle"), "{message}");
+    assert!(!message.contains("itself"), "{message}");
 }

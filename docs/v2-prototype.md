@@ -49,16 +49,16 @@ Out of scope: proofs and the shared model (V2-009, V2-011), a second model famil
 
 RFC 8785 canonical JSON, one record per file, addressed by the digest of its canonical bytes. v1's canonical bytes (`src/hypertrial/canonical.py`) are not reused, so v1 and v2 digests are not comparable.
 
-Every record: `type`, `id`, `revision` (the target commit it was made at), `provenance` (`model`, `prompt_version`, `cost_usd`, or `engine` for records no model wrote).
+Every record: `type`, `id`, `revision` (the target commit it was made at), `provenance` (`model`, `prompt_version`, `call`, `cost_usd`, or `engine` for records no model wrote). `call` names the model call that wrote the record and `cost_usd` is that call's cost, so a call that writes ten records is counted once.
 
 | Node | Fields beyond the common ones |
 | --- | --- |
-| `claim` | `subject` (qualified symbol, such as `waiting_queue.WaitingQueue.enqueue`), `basis` (`stated` or `inferred`), `status` (`observed` or `corroborated`), `statement` (structured: subject, condition, guarantee), `sentence` |
+| `claim` | `subject` (qualified symbol, such as `waiting_queue.WaitingQueue.enqueue`), `basis` (`stated` or `inferred`), `status` (`proposed`, `observed` or `corroborated`), `statement` (structured: subject, condition, guarantee), `sentence` |
 | `assumption` | `statement`, `sentence`, `invalidated_when` |
 | `source` | `path`, `lines`, `role` (`code`, `doc`, `test`), `content_digest` |
 | `obligation` | `statement`, `sentence` |
 | `check` | `method`, `body` (a structured trace: steps and expected observations, as data), `failing_control`, `witness` |
-| `result` | `outcome`, `artifact`, `method`, `coverage`, `correspondence`, `freshness`, `log_digest` |
+| `result` | `outcome`, `control_outcome`, `witness_reached`, `artifact`, `method`, `coverage` (`degree`, `reached`, `gaps`), `correspondence`, `log_digest` |
 
 | Edge | From → to | Meaning |
 | --- | --- | --- |
@@ -68,11 +68,23 @@ Every record: `type`, `id`, `revision` (the target commit it was made at), `prov
 | `derives` | claim → obligation | The obligation is part of what the claim requires |
 | `discharges` | check → obligation | The check tests the obligation |
 | `evidences` | result → check | One run of the check at one revision |
-| `succeeds` | claim → claim | The same claim at the previous revision |
+| `succeeds` | claim → claim at the previous revision | The same claim at the previous revision |
 
 A model writes a check's `body` as data only. A reviewed, pinned harness in the target language runs it inside the Docker runner, as v1's trace harness does. No model-written code executes.
 
 An edge is a record with the common fields plus `from` and `to`, each a record `id`.
+
+A network is the set of records at one revision: ids are unique in it and every edge but `succeeds` joins two of its records. `succeeds` is the one edge that leaves the network. Its `to` is the `id` of the claim in the previous revision's network, and it also carries `to_revision`, `to_digest` (the digest of that claim record) and `match` (`same_subject`, or `proposed` for a model's proposed match of an orphan).
+
+The vocabularies are the design's. `artifact`: `model`, `source`, `mir`, `executable` (the prototype produces `source` only). `method`: `test`, `trace`, `model_check`, `proof`, `ruling` (the prototype produces `trace` only, and a check's `method` must equal its results'). `coverage.degree`: `none`, `sampled`, `bounded`, `universal`, with `reached` and `gaps` listing symbols for V2-012. `correspondence`: `unknown`, `assumed`, `tested`, `proved`.
+
+A result records what the run observed: `control_outcome` is the failing control's outcome and `witness_reached` says whether the witness reached the case. A result counts as evidence only when the control failed and the witness reached it (V2-010). That rule belongs to the decision code, and the record keeps the facts.
+
+Records are immutable, so freshness is not stored. It is derived for every result from its `revision` and the staleness rule below, and shown with the other four dimensions. A claim's `status` is stored, and a change of status is a new record with the same `id` and a new digest.
+
+A claim with status `proposed` is one the search for useless implementations put forward (V2-007). It has no result yet.
+
+Only claims, assumptions and obligations carry a generated sentence. For the other records the machine-readable record is the whole of it, which narrows V2-001's "every node and edge" for the prototype.
 
 Staleness follows `depends_on`, `rests_on` and `cites`. In v1 a claim goes stale only through its assumption digests (`Claim.depends` in `src/hypertrial/audit/records.py`), not through `depends_on` or its sources, so this is new behaviour, not inherited.
 
@@ -81,10 +93,10 @@ Staleness follows `depends_on`, `rests_on` and `cites`. In v1 a claim goes stale
 The hypothesis under test, not a settled design:
 
 - A claim's `id` is assigned once and never derived from its text. Its content digest changes whenever the record does.
-- At a new revision, a claim **carries over** (same `id`, `succeeds` edge) when its `subject` still resolves and its checks from the previous revision still load and run against that subject.
+- At a new revision, a claim **carries over** (a claim record with the same `id` in the new revision's network, and a `succeeds` edge to the old record) when its `subject` still resolves and its checks from the previous revision still load and run against that subject.
 - A carried-over claim whose check passed before and fails now is **Behavior Changed**.
 - A claim whose subject no longer resolves is **orphaned**. It is reported, never silently dropped or silently rematched.
-- A model may propose that an orphan matches a new claim. The match is recorded as proposed and counts as a carry-over only if the old checks pass or fail identically on the new subject.
+- A model may propose that an orphan matches a new claim. The match is recorded as a `succeeds` edge with `match` `proposed`, from the new claim's `id` to the orphan's, and counts as a carry-over only if the old checks pass or fail identically on the new subject.
 
 ## Verification
 

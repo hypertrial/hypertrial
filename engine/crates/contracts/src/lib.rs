@@ -24,8 +24,8 @@ mod sentence;
 mod trace;
 
 pub use common::{
-    Artifact, Basis, ClaimStatus, Common, Correspondence, EdgeKind, Freshness, Method, NodeKind,
-    Provenance, RunOutcome, SourceRole,
+    Artifact, Basis, ClaimStatus, Common, Correspondence, CoverageDegree, EdgeKind, Method,
+    NodeKind, Provenance, RunOutcome, SourceRole, SuccessMatch,
 };
 pub use digest::Digest;
 pub use edges::{Cites, DependsOn, Derives, Discharges, Evidences, RestsOn, Succeeds};

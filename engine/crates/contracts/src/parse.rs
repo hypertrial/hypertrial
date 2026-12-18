@@ -2,13 +2,14 @@
 //!
 //! Rules, applied to every object: the object must have exactly the fields its record kind names (the common fields
 //! plus its own); unknown fields are refused, not ignored; every field is required, since no field is optional; a
-//! string must match its newtype's rule; a closed vocabulary accepts only its wire values; numbers must be integers; a
-//! stored sentence must equal its regenerated sentence. Duplicate keys are refused when the text is parsed, because a
-//! parsed `serde_json::Value` has already dropped them.
+//! string must match its newtype's rule; a closed vocabulary accepts only its wire values; numbers must be integers,
+//! where `-0` is the integer zero and `-0.0`, `1.0` and `1e0` are not integers; a stored sentence must equal its
+//! regenerated sentence; a set-valued list must be sorted and hold no repeats. Duplicate keys are refused when the text
+//! is parsed, because a parsed `serde_json::Value` has already dropped them.
 
 use crate::common::{
-    Artifact, Basis, ClaimStatus, Common, Correspondence, Freshness, Method, Provenance,
-    RunOutcome, SourceRole,
+    Artifact, Basis, ClaimStatus, Common, Correspondence, CoverageDegree, Method, Provenance,
+    RunOutcome, SourceRole, SuccessMatch,
 };
 use crate::digest::Digest;
 use crate::edges::{Cites, DependsOn, Derives, Discharges, Evidences, RestsOn, Succeeds};
@@ -17,12 +18,12 @@ use crate::nodes::{
     Assumption, AssumptionRef, AssumptionStatement, Check, CheckRef, Claim, ClaimRef, LineRange,
     Obligation, ObligationRef, Source, SourceRef, Statement,
 };
-use crate::primitives::{Cost, InvalidValue, RecordId, Revision, Symbol, Text};
+use crate::primitives::{Cost, InvalidValue, RecordId, RelPath, Revision, Symbol, Text};
 use crate::record::Record;
 use crate::result::{CheckResult, Coverage, ResultRef};
 use crate::trace::{Call, Expectation, Integer, Observation, Scalar, Step, Trace};
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
 use std::fmt;
 
@@ -33,14 +34,12 @@ const EDGE: &[&str] = &["from", "to"];
 impl Record {
     /// Parses and validates one record from JSON text.
     ///
-    /// The text must be a single JSON object that satisfies every rule in the crate. Duplicate keys are refused.
-    /// Numbers are not checked for canonical spelling: `from_json` accepts any spelling of a valid record, and the
-    /// digest is always taken over the canonical bytes.
+    /// The text must be one JSON object that satisfies every rule in the crate. Duplicate keys are refused. Numbers
+    /// are not checked for canonical spelling: any spelling of a valid record is accepted, and the digest is always
+    /// taken over the canonical bytes.
     pub fn from_json(text: &str) -> Result<Self, RecordError> {
-        let StrictValue(value) =
-            serde_json::from_str(text).map_err(|error| RecordError::InvalidJson {
-                reason: error.to_string(),
-            })?;
+        let raw: &RawValue = serde_json::from_str(text).map_err(invalid_json)?;
+        let value = strict_value(raw)?;
         Self::from_value(&value)
     }
 
@@ -68,8 +67,7 @@ impl Record {
                 .map(|(common, from, to)| Record::Discharges(Discharges { common, from, to })),
             "evidences" => edge(&fields, ResultRef::new, CheckRef::new)
                 .map(|(common, from, to)| Record::Evidences(Evidences { common, from, to })),
-            "succeeds" => edge(&fields, ClaimRef::new, ClaimRef::new)
-                .map(|(common, from, to)| Record::Succeeds(Succeeds { common, from, to })),
+            "succeeds" => succeeds(&fields).map(Record::Succeeds),
             other => Err(RecordError::UnknownType {
                 found: other.to_owned(),
             }),
@@ -77,72 +75,110 @@ impl Record {
     }
 }
 
-/// A JSON value parsed with duplicate keys refused.
-struct StrictValue(Value);
-
-impl<'de> Deserialize<'de> for StrictValue {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(StrictVisitor).map(StrictValue)
+fn invalid_json(error: serde_json::Error) -> RecordError {
+    RecordError::InvalidJson {
+        reason: error.to_string(),
     }
 }
 
-struct StrictVisitor;
+/// The deepest nesting `strict_value` follows. It is serde_json's own default limit. `RawValue` skips nesting without
+/// a limit, so this bound is what keeps the recursion below from overflowing the stack.
+const MAX_DEPTH: usize = 128;
 
-impl<'de> Visitor<'de> for StrictVisitor {
-    type Value = Value;
+/// Turns raw JSON text into a `Value`, refusing duplicate keys and keeping each number's spelling long enough to tell
+/// `-0` (the integer zero) from `-0.0` (a float). `serde_json::Value` cannot tell them apart.
+fn strict_value(raw: &RawValue) -> Result<Value, RecordError> {
+    strict_at(raw, 0)
+}
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("JSON without duplicate keys")
+fn strict_at(raw: &RawValue, depth: usize) -> Result<Value, RecordError> {
+    let text = raw.get();
+    if depth >= MAX_DEPTH && matches!(text.as_bytes().first(), Some(b'{' | b'[')) {
+        return Err(RecordError::InvalidJson {
+            reason: format!("nesting is deeper than {MAX_DEPTH} levels"),
+        });
     }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
-        Ok(Value::Bool(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
-        Ok(Value::from(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
-        Ok(Value::from(value))
-    }
-
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("a number must be finite"))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
-        Ok(Value::String(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Value, E> {
-        Ok(Value::String(value))
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(StrictValue(item)) = seq.next_element()? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut object = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if object.contains_key(&key) {
-                return Err(de::Error::custom(format!("duplicate key {key:?}")));
+    match text.as_bytes().first() {
+        Some(b'{') => {
+            let members: Members = serde_json::from_str(text).map_err(invalid_json)?;
+            let mut object = Map::new();
+            for (key, member) in members.0 {
+                object.insert(key, strict_at(&member, depth + 1)?);
             }
-            let StrictValue(value) = map.next_value()?;
-            object.insert(key, value);
+            Ok(Value::Object(object))
         }
-        Ok(Value::Object(object))
+        Some(b'[') => {
+            let items: Vec<Box<RawValue>> = serde_json::from_str(text).map_err(invalid_json)?;
+            items
+                .iter()
+                .map(|item| strict_at(item, depth + 1))
+                .collect::<Result<Vec<Value>, RecordError>>()
+                .map(Value::Array)
+        }
+        Some(b'"') => serde_json::from_str::<String>(text)
+            .map(Value::String)
+            .map_err(invalid_json),
+        Some(b't') => Ok(Value::Bool(true)),
+        Some(b'f') => Ok(Value::Bool(false)),
+        Some(b'n') => Ok(Value::Null),
+        _ => number(text),
+    }
+}
+
+/// A number as written. An integer spelling is an integer value, so `-0` is zero. Any other spelling is a float, which
+/// no record accepts where an integer is expected.
+fn number(text: &str) -> Result<Value, RecordError> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let integer_spelling = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    if integer_spelling {
+        if let Ok(signed) = text.parse::<i64>() {
+            return Ok(Value::from(signed));
+        }
+        if let Ok(unsigned) = text.parse::<u64>() {
+            return Ok(Value::from(unsigned));
+        }
+    }
+    let float: f64 = text.parse().map_err(|_| RecordError::InvalidJson {
+        reason: format!("{text} is not a number"),
+    })?;
+    Number::from_f64(float)
+        .map(Value::Number)
+        .ok_or_else(|| RecordError::InvalidJson {
+            reason: format!("{text} is out of range"),
+        })
+}
+
+/// The members of a JSON object, in the order written, with duplicate keys refused.
+struct Members(Vec<(String, Box<RawValue>)>);
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members, A::Error> {
+                let mut members: Vec<(String, Box<RawValue>)> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if members.iter().any(|(seen, _)| *seen == key) {
+                        return Err(serde::de::Error::custom(format!("duplicate key {key:?}")));
+                    }
+                    let value = map.next_value::<Box<RawValue>>()?;
+                    members.push((key, value));
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visit)
     }
 }
 
@@ -223,6 +259,12 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| self.wrong_type(name, "a string"))
     }
 
+    fn bool(&self, name: &str) -> Result<bool, RecordError> {
+        self.get(name)?
+            .as_bool()
+            .ok_or_else(|| self.wrong_type(name, "a boolean"))
+    }
+
     /// A string field parsed by a newtype constructor.
     fn parsed<T>(
         &self,
@@ -267,6 +309,25 @@ impl<'a> Fields<'a> {
             .as_u64()
             .and_then(|number| u32::try_from(number).ok())
             .ok_or_else(|| self.wrong_type(name, "an integer from 0 to 4294967295"))
+    }
+
+    /// A list of symbols, parsed in the order written. Ordering is checked by the constructor that receives them.
+    fn symbols(&self, name: &str) -> Result<Vec<Symbol>, RecordError> {
+        self.array(name)?
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let path = self.child_path(&format!("{name}.{index}"));
+                let text = item.as_str().ok_or_else(|| RecordError::WrongType {
+                    path: path.clone(),
+                    expected: "a string",
+                })?;
+                Symbol::new(text).map_err(|error| RecordError::Invalid {
+                    path,
+                    reason: error.reason,
+                })
+            })
+            .collect()
     }
 }
 
@@ -318,10 +379,11 @@ fn provenance(fields: &Fields) -> Result<Provenance, RecordError> {
         };
     }
     let model = Fields::at(value, path)?;
-    model.only(&[&["model", "prompt_version", "cost_usd"]])?;
+    model.only(&[&["model", "prompt_version", "call", "cost_usd"]])?;
     Ok(Provenance::Model {
         model: model.parsed("model", Text::new)?,
         prompt_version: model.parsed("prompt_version", Text::new)?,
+        call: model.parsed("call", RecordId::new)?,
         cost: model.parsed("cost_usd", Cost::parse)?,
     })
 }
@@ -348,6 +410,15 @@ fn stored_sentence(fields: &Fields, expected: &str) -> Result<(), RecordError> {
     }
 }
 
+/// Maps a constructor's refusal onto the field it concerns.
+fn refused(fields: &Fields, name: &str) -> impl use<> + Fn(InvalidValue) -> RecordError {
+    let path = fields.child_path(name);
+    move |error| RecordError::Invalid {
+        path: path.clone(),
+        reason: error.reason,
+    }
+}
+
 fn claim(fields: &Fields) -> Result<Claim, RecordError> {
     fields.only(&[
         TYPED,
@@ -360,7 +431,8 @@ fn claim(fields: &Fields) -> Result<Claim, RecordError> {
         fields.wire("basis", Basis::from_wire, Basis::WIRE_VALUES)?,
         fields.wire("status", ClaimStatus::from_wire, ClaimStatus::WIRE_VALUES)?,
         statement(&fields.object("statement")?)?,
-    )?;
+    )
+    .map_err(refused(fields, "statement.subject"))?;
     stored_sentence(fields, claim.sentence().as_str())?;
     Ok(claim)
 }
@@ -389,15 +461,11 @@ fn source(fields: &Fields) -> Result<Source, RecordError> {
     fields.only(&[TYPED, COMMON, &["path", "lines", "role", "content_digest"]])?;
     let lines = fields.object("lines")?;
     lines.only(&[&["start", "end"]])?;
-    let range = LineRange::new(lines.line_number("start")?, lines.line_number("end")?).map_err(
-        |error| RecordError::Invalid {
-            path: fields.child_path("lines"),
-            reason: error.reason,
-        },
-    )?;
+    let range = LineRange::new(lines.line_number("start")?, lines.line_number("end")?)
+        .map_err(refused(fields, "lines"))?;
     Ok(Source {
         common: common(fields)?,
-        path: fields.parsed("path", crate::primitives::RelPath::new)?,
+        path: fields.parsed("path", RelPath::new)?,
         lines: range,
         role: fields.wire("role", SourceRole::from_wire, SourceRole::WIRE_VALUES)?,
         content_digest: fields.parsed("content_digest", Digest::from_hex)?,
@@ -504,54 +572,49 @@ fn check_result(fields: &Fields) -> Result<CheckResult, RecordError> {
         COMMON,
         &[
             "outcome",
+            "control_outcome",
+            "witness_reached",
             "artifact",
             "method",
             "coverage",
             "correspondence",
-            "freshness",
             "log_digest",
         ],
     ])?;
     let coverage = fields.object("coverage")?;
-    coverage.only(&[&["reached", "gaps"]])?;
-    let symbols = |name: &str| {
-        coverage
-            .array(name)?
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let path = coverage.child_path(&format!("{name}.{index}"));
-                item.as_str()
-                    .ok_or_else(|| RecordError::WrongType {
-                        path: path.clone(),
-                        expected: "a string",
-                    })
-                    .and_then(|text| {
-                        Symbol::new(text).map_err(|error| RecordError::Invalid {
-                            path,
-                            reason: error.reason,
-                        })
-                    })
-            })
-            .collect::<Result<Vec<Symbol>, RecordError>>()
-    };
+    coverage.only(&[&["degree", "reached", "gaps"]])?;
+    let coverage = Coverage::new(
+        coverage.wire(
+            "degree",
+            CoverageDegree::from_wire,
+            CoverageDegree::WIRE_VALUES,
+        )?,
+        coverage.symbols("reached")?,
+        coverage.symbols("gaps")?,
+    )
+    .map_err(refused(fields, "coverage"))?;
     Ok(CheckResult {
         common: common(fields)?,
         outcome: fields.wire("outcome", RunOutcome::from_wire, RunOutcome::WIRE_VALUES)?,
+        control_outcome: fields.wire(
+            "control_outcome",
+            RunOutcome::from_wire,
+            RunOutcome::WIRE_VALUES,
+        )?,
+        witness_reached: fields.bool("witness_reached")?,
         artifact: fields.wire("artifact", Artifact::from_wire, Artifact::WIRE_VALUES)?,
         method: fields.wire("method", Method::from_wire, Method::WIRE_VALUES)?,
-        coverage: Coverage::new(symbols("reached")?, symbols("gaps")?)?,
+        coverage,
         correspondence: fields.wire(
             "correspondence",
             Correspondence::from_wire,
             Correspondence::WIRE_VALUES,
         )?,
-        freshness: fields.wire("freshness", Freshness::from_wire, Freshness::WIRE_VALUES)?,
         log_digest: fields.parsed("log_digest", Digest::from_hex)?,
     })
 }
 
-/// Reads the common fields and both endpoints of an edge. The endpoints are typed by the caller's constructors.
+/// Reads the common fields and both endpoints of an edge whose endpoints are plain identifiers.
 fn edge<F, T>(
     fields: &Fields,
     from: fn(RecordId) -> F,
@@ -563,4 +626,21 @@ fn edge<F, T>(
         fields.parsed("from", RecordId::new).map(from)?,
         fields.parsed("to", RecordId::new).map(to)?,
     ))
+}
+
+fn succeeds(fields: &Fields) -> Result<Succeeds, RecordError> {
+    fields.only(&[
+        TYPED,
+        COMMON,
+        &["from", "to", "to_revision", "to_digest", "match"],
+    ])?;
+    Succeeds::new(
+        common(fields)?,
+        fields.parsed("from", RecordId::new).map(ClaimRef::new)?,
+        fields.parsed("to", RecordId::new).map(ClaimRef::new)?,
+        fields.parsed("to_revision", Revision::new)?,
+        fields.parsed("to_digest", Digest::from_hex)?,
+        fields.wire("match", SuccessMatch::from_wire, SuccessMatch::WIRE_VALUES)?,
+    )
+    .map_err(refused(fields, "to_revision"))
 }

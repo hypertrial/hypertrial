@@ -39,16 +39,24 @@ pub const NODE_KINDS: [&str; 6] = [
     "result",
 ];
 
-/// The closed vocabularies of the prototype, by field name.
-pub const VOCABULARIES: [(&str, &[&str]); 8] = [
+/// The closed vocabularies of the brief, by field name.
+pub const VOCABULARIES: &[(&str, &[&str])] = &[
     ("basis", &["stated", "inferred"]),
-    ("status", &["observed", "corroborated"]),
+    ("status", &["proposed", "observed", "corroborated"]),
     ("role", &["code", "doc", "test"]),
-    ("method", &["test", "trace"]),
+    (
+        "method",
+        &["test", "trace", "model_check", "proof", "ruling"],
+    ),
     ("outcome", &["passed", "failed", "error"]),
-    ("artifact", &["source"]),
-    ("correspondence", &["mapped", "unresolved", "out_of_scope"]),
-    ("freshness", &["current", "stale"]),
+    ("control_outcome", &["passed", "failed", "error"]),
+    ("artifact", &["model", "source", "mir", "executable"]),
+    ("degree", &["none", "sampled", "bounded", "universal"]),
+    (
+        "correspondence",
+        &["unknown", "assumed", "tested", "proved"],
+    ),
+    ("match", &["same_subject", "proposed"]),
 ];
 
 /// The fixture's check (`check-full-enqueue`) shape: one trace used for body and failing control.
@@ -188,10 +196,11 @@ pub fn cost_string(micro: u64) -> String {
 pub fn arb_provenance() -> impl Strategy<Value = Value> {
     prop_oneof![
         Just(json!("engine")),
-        (arb_text(), arb_text(), 0_u64..=1_000_000_000_000).prop_map(
-            |(model, prompt_version, micro)| json!({
+        (arb_text(), arb_text(), arb_id(), 0_u64..=1_000_000_000_000).prop_map(
+            |(model, prompt_version, call, micro)| json!({
                 "model": model,
                 "prompt_version": prompt_version,
+                "call": call,
                 "cost_usd": cost_string(micro),
             })
         ),
@@ -262,17 +271,17 @@ pub fn arb_claim() -> impl Strategy<Value = Value> {
         arb_revision(),
         arb_provenance(),
         arb_symbol(),
-        any::<bool>(),
-        any::<bool>(),
+        arb_wire("basis"),
+        arb_wire("status"),
         arb_text(),
         arb_text(),
     )
         .prop_map(
-            |(id, revision, provenance, subject, stated, corroborated, condition, guarantee)| {
+            |(id, revision, provenance, subject, basis, status, condition, guarantee)| {
                 let fields = json!({
                     "subject": subject,
-                    "basis": if stated { "stated" } else { "inferred" },
-                    "status": if corroborated { "corroborated" } else { "observed" },
+                    "basis": basis,
+                    "status": status,
                     "statement": {"subject": subject, "condition": condition, "guarantee": guarantee},
                     "sentence": "",
                 });
@@ -373,9 +382,9 @@ pub fn arb_check() -> impl Strategy<Value = Value> {
         )
 }
 
-/// A coverage pair whose lists are distinct and disjoint, built from one set of symbols.
+/// A coverage record: a degree, and two lists of distinct, disjoint symbols, each sorted as the record requires.
 pub fn arb_coverage() -> impl Strategy<Value = Value> {
-    btree_set(arb_symbol(), 0..6).prop_map(|set| {
+    (arb_wire("degree"), btree_set(arb_symbol(), 0..6)).prop_map(|(degree, set)| {
         let (reached, gaps): (Vec<String>, Vec<String>) = set.into_iter().enumerate().fold(
             (Vec::new(), Vec::new()),
             |(mut reached, mut gaps), (index, symbol)| {
@@ -387,7 +396,7 @@ pub fn arb_coverage() -> impl Strategy<Value = Value> {
                 (reached, gaps)
             },
         );
-        json!({"reached": reached, "gaps": gaps})
+        json!({"degree": degree, "reached": reached, "gaps": gaps})
     })
 }
 
@@ -397,10 +406,12 @@ pub fn arb_result() -> impl Strategy<Value = Value> {
         arb_revision(),
         arb_provenance(),
         arb_wire("outcome"),
+        arb_wire("control_outcome"),
+        any::<bool>(),
+        arb_wire("artifact"),
         arb_wire("method"),
         arb_coverage(),
         arb_wire("correspondence"),
-        arb_wire("freshness"),
         arb_hex64(),
     )
         .prop_map(
@@ -409,24 +420,35 @@ pub fn arb_result() -> impl Strategy<Value = Value> {
                 revision,
                 provenance,
                 outcome,
+                control_outcome,
+                witness_reached,
+                artifact,
                 method,
                 coverage,
                 correspondence,
-                freshness,
                 digest,
             )| {
                 let fields = json!({
                     "outcome": outcome,
-                    "artifact": "source",
+                    "control_outcome": control_outcome,
+                    "witness_reached": witness_reached,
+                    "artifact": artifact,
                     "method": method,
                     "coverage": coverage,
                     "correspondence": correspondence,
-                    "freshness": freshness,
                     "log_digest": digest,
                 });
                 record_of("result", id, revision, provenance, fields)
             },
         )
+}
+
+/// The same revision with its last digit changed, so the result differs from `revision`.
+pub fn differing_revision(revision: &str) -> String {
+    let mut chars: Vec<char> = revision.chars().collect();
+    let last = chars.pop().expect("a revision is not empty");
+    chars.push(if last == 'a' { 'b' } else { 'a' });
+    chars.into_iter().collect()
 }
 
 pub fn arb_edge() -> impl Strategy<Value = Value> {
@@ -437,16 +459,41 @@ pub fn arb_edge() -> impl Strategy<Value = Value> {
         arb_provenance(),
         arb_id(),
         arb_id(),
+        arb_revision(),
+        arb_hex64(),
+        arb_wire("match"),
     )
-        .prop_map(|((edge, _, _), id, revision, provenance, from, to)| {
-            record_of(
-                edge,
+        .prop_map(
+            |(
+                (edge, _, _),
                 id,
                 revision,
                 provenance,
-                json!({"from": from, "to": to}),
-            )
-        })
+                from,
+                to,
+                to_revision,
+                to_digest,
+                matched,
+            )| {
+                let fields = if edge == "succeeds" {
+                    let to_revision = if to_revision == revision {
+                        differing_revision(&revision)
+                    } else {
+                        to_revision
+                    };
+                    json!({
+                        "from": from,
+                        "to": to,
+                        "to_revision": to_revision,
+                        "to_digest": to_digest,
+                        "match": matched,
+                    })
+                } else {
+                    json!({"from": from, "to": to})
+                };
+                record_of(edge, id, revision, provenance, fields)
+            },
+        )
 }
 
 /// Any node record.
@@ -600,9 +647,9 @@ fn alternative_wire(field: &str, current: &str) -> Option<&'static str> {
 /// A string that differs from `current` and still satisfies the rule of its field, or `None` when the field has no
 /// such edit (sentences, types, coverage items, the one provenance string).
 fn perturb_string(name: &str, path: &[String], current: &str) -> Option<Value> {
-    if path.iter().any(|segment| segment == "coverage")
-        || matches!(name, "sentence" | "type" | "provenance")
-    {
+    // The coverage degree is editable; the symbols inside coverage are not, since a changed symbol must stay sorted.
+    let symbol_in_coverage = path.iter().any(|segment| segment == "coverage") && name != "degree";
+    if symbol_in_coverage || matches!(name, "sentence" | "type" | "provenance") {
         return None;
     }
     if let Some(next) = alternative_wire(name, current) {
@@ -615,7 +662,7 @@ fn perturb_string(name: &str, path: &[String], current: &str) -> Option<Value> {
         } else {
             "0.000001"
         })),
-        "revision" | "content_digest" | "log_digest" => {
+        "revision" | "to_revision" | "content_digest" | "to_digest" | "log_digest" => {
             let mut chars: Vec<char> = current.chars().collect();
             let last = chars.pop()?;
             chars.push(if last == 'a' { 'b' } else { 'a' });
@@ -661,7 +708,29 @@ pub fn perturb(record: &Value, path: &[String]) -> Option<Value> {
         out["statement"]["subject"] = next;
     }
     resync(&mut out);
-    Some(out)
+    if parse(&out).is_ok() {
+        return Some(out);
+    }
+    // The edit broke a rule between fields: a revision equal to the edge's own, for instance. Try other trailing hex
+    // digits before giving up, so that a valid edit exists for every hex field.
+    let Value::String(text) = &current else {
+        return None;
+    };
+    for digit in "0123456789abcdef".chars() {
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.pop()?;
+        chars.push(digit);
+        let candidate: String = chars.into_iter().collect();
+        if &candidate == text {
+            continue;
+        }
+        let mut out = record.clone();
+        *node_mut(&mut out, path) = json!(candidate);
+        if parse(&out).is_ok() {
+            return Some(out);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

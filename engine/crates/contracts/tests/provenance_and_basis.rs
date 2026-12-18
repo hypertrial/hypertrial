@@ -82,7 +82,7 @@ proptest! {
 }
 
 #[test]
-fn the_provenance_of_a_model_names_its_model_prompt_and_cost() {
+fn the_provenance_of_a_model_names_its_model_prompt_call_and_cost() {
     let claim = fixture_claim();
     let record = parse(&claim).expect("the fixture claim is valid");
     let Record::Claim(claim_record) = &record else {
@@ -92,10 +92,12 @@ fn the_provenance_of_a_model_names_its_model_prompt_and_cost() {
         Provenance::Model {
             model,
             prompt_version,
+            call,
             cost,
         } => {
             assert_eq!(model.as_str(), "claude-haiku-5-5");
             assert_eq!(prompt_version.as_str(), "claim-v1");
+            assert_eq!(call.as_str(), "call-claim-full");
             assert_eq!(cost.to_string(), "0.012345");
         }
         other => panic!("expected model provenance, got {other:?}"),
@@ -123,8 +125,8 @@ fn provenance_is_the_word_engine_or_a_complete_model_object() {
         Err(RecordError::WrongType { path, .. }) if path == "provenance"
     ));
 
-    // The object: all three keys, and no others.
-    for key in ["model", "prompt_version", "cost_usd"] {
+    // The object: all four keys, and no others.
+    for key in ["model", "prompt_version", "call", "cost_usd"] {
         let edited = support::without_key(&base, &["provenance".to_owned(), key.to_owned()]);
         assert!(
             matches!(parse(&edited), Err(RecordError::MissingField { path }) if path == format!("provenance.{key}")),

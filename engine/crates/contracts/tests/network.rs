@@ -5,7 +5,7 @@ mod common;
 use common::{fixture_records, fixture_values, value_of};
 use hypertrial_contracts::{
     Basis, Claim, ClaimRef, ClaimStatus, Common, DependsOn, EdgeKind, Network, NetworkError,
-    NodeKind, Provenance, Record, RecordId, Revision, Statement, Symbol, Text,
+    NodeKind, Provenance, Record, RecordError, RecordId, Revision, Statement, Symbol, Text,
 };
 use serde_json::{Value, json};
 
@@ -190,43 +190,65 @@ fn an_acyclic_chain_of_dependencies_is_accepted() {
     assert!(network_of(&values).is_ok());
 }
 
-#[test]
-fn succeeds_links_a_claim_to_the_same_claim_at_a_previous_revision() {
-    let new = "3c1a0b0c5d2e4f6a7b8c9d0e1f2a3b4c5d6e7f80";
-    let mut values = fixture_values();
-    values.push(claim_value(
-        "claim-size-bounded-r2",
-        new,
-        "waiting_queue.WaitingQueue",
-    ));
-    values.push(json!({
+fn succeeds_edge(id: &str, from: &str, to: &str, to_revision: &str) -> Value {
+    json!({
         "type": "succeeds",
-        "id": "edge-succeeds",
-        "revision": new,
+        "id": id,
+        "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
         "provenance": "engine",
-        "from": "claim-size-bounded-r2",
-        "to": "claim-size-bounded"
-    }));
+        "from": from,
+        "to": to,
+        "to_revision": to_revision,
+        "to_digest": "0".repeat(64),
+        "match": "same_subject"
+    })
+}
+
+#[test]
+fn succeeds_to_an_id_absent_from_the_network_is_accepted() {
+    // The previous revision's claim is not in this network, so `to` is not looked up.
+    let mut values = fixture_values();
+    values.push(succeeds_edge(
+        "edge-succeeds",
+        "claim-size-bounded",
+        "claim-size-bounded-at-old-revision",
+        "3c1a0b0c5d2e4f6a7b8c9d0e1f2a3b4c5d6e7f80",
+    ));
     assert!(network_of(&values).is_ok());
 }
 
 #[test]
-fn succeeds_cannot_join_a_claim_to_itself() {
+fn succeeds_must_name_a_different_previous_revision() {
+    let edge = succeeds_edge(
+        "edge-same-revision",
+        "claim-size-bounded",
+        "claim-size-bounded",
+        "246b8b2f94f7004707a42582b1560eba41178ea7",
+    );
+    assert!(matches!(
+        Record::from_value(&edge),
+        Err(RecordError::Invalid { path, .. }) if path == "to_revision"
+    ));
+}
+
+#[test]
+fn a_claim_may_have_only_one_succeeds_edge_leaving_it() {
     let mut values = fixture_values();
-    values.push(json!({
-        "type": "succeeds",
-        "id": "edge-self-succeeds",
-        "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
-        "provenance": "engine",
-        "from": "claim-size-bounded",
-        "to": "claim-size-bounded"
-    }));
+    values.push(succeeds_edge(
+        "edge-first",
+        "claim-size-bounded",
+        "claim-size-bounded",
+        "3c1a0b0c5d2e4f6a7b8c9d0e1f2a3b4c5d6e7f80",
+    ));
+    values.push(succeeds_edge(
+        "edge-second",
+        "claim-size-bounded",
+        "claim-size-bounded",
+        "4d2b1c1d6e3f5a7b8c9d0e1f2a3b4c5d6e7f8091",
+    ));
     assert!(matches!(
         network_of(&values),
-        Err(NetworkError::SelfEdge {
-            kind: EdgeKind::Succeeds,
-            ..
-        })
+        Err(NetworkError::DuplicateSuccessor { claim }) if claim.as_str() == "claim-size-bounded"
     ));
 }
 

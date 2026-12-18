@@ -47,9 +47,10 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// A claim's status in the prototype. `approved` is not in the prototype, and adding it later means a new wire
-    /// value; the two values here keep their meaning.
-    ClaimStatus { Observed = "observed", Corroborated = "corroborated" }
+    /// A claim's status. `proposed` is a claim the search for useless implementations put forward; it has no result
+    /// yet. `observed` and `corroborated` are the prototype's statuses. `approved` is not in the prototype, and a
+    /// later status is added as a new wire value, so the values here keep their meaning.
+    ClaimStatus { Proposed = "proposed", Observed = "observed", Corroborated = "corroborated" }
 }
 
 wire_enum! {
@@ -58,28 +59,40 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// How a check is run, or how a result was produced: the target's own test, or a structured trace.
-    Method { Test = "test", Trace = "trace" }
+    /// How a check is run, or how a result was produced. A check's `method` must equal the `method` of each result
+    /// that evidences it. The prototype produces `trace` only.
+    Method {
+        Test = "test",
+        Trace = "trace",
+        ModelCheck = "model_check",
+        Proof = "proof",
+        Ruling = "ruling",
+    }
 }
 
 wire_enum! {
-    /// The outcome of one run of a check.
+    /// The outcome of one run of a check, or of its failing control.
     RunOutcome { Passed = "passed", Failed = "failed", Error = "error" }
 }
 
 wire_enum! {
-    /// What a result was produced from. The prototype has only `source`.
-    Artifact { Source = "source" }
+    /// What a result was produced from. The prototype produces `source` only.
+    Artifact { Model = "model", Source = "source", Mir = "mir", Executable = "executable" }
 }
 
 wire_enum! {
-    /// Whether a check's subject maps to code at the result's revision.
-    Correspondence { Mapped = "mapped", Unresolved = "unresolved", OutOfScope = "out_of_scope" }
+    /// How much of the code a result covers: none, sampled cases, a bound, or a universal claim.
+    CoverageDegree { None = "none", Sampled = "sampled", Bounded = "bounded", Universal = "universal" }
 }
 
 wire_enum! {
-    /// Whether a result still describes the current network: `stale` once a record it rests on has changed.
-    Freshness { Current = "current", Stale = "stale" }
+    /// How well a check's subject corresponds to the code it tests: unknown, assumed, tested or proved.
+    Correspondence { Unknown = "unknown", Assumed = "assumed", Tested = "tested", Proved = "proved" }
+}
+
+wire_enum! {
+    /// How a `succeeds` edge's target was matched: the same subject, or a model's proposed match of an orphan.
+    SuccessMatch { SameSubject = "same_subject", Proposed = "proposed" }
 }
 
 /// Who or what produced a record.
@@ -87,12 +100,18 @@ wire_enum! {
 pub enum Provenance {
     /// The engine produced the record and no model wrote it. Serialized as the string `"engine"`.
     Engine,
-    /// A model wrote the record. Serialized as an object with `model`, `prompt_version` and `cost_usd`.
+    /// A model wrote the record. Serialized as an object with `model`, `prompt_version`, `call` and `cost_usd`.
+    ///
+    /// `call` names the model call that wrote the record, and `cost` is that call's cost, not this record's share of
+    /// it. A call that writes ten records gives all ten the same `call` and the same `cost`. Totals must count each
+    /// call once; the crate does not sum costs.
     Model {
         /// The model that wrote the record.
         model: Text,
         /// The version of the prompt the model ran under.
         prompt_version: Text,
+        /// The identifier of the model call that wrote the record.
+        call: RecordId,
         /// What the model call cost.
         cost: Cost,
     },
@@ -105,11 +124,13 @@ impl Serialize for Provenance {
             Self::Model {
                 model,
                 prompt_version,
+                call,
                 cost,
             } => {
-                let mut map = serializer.serialize_map(Some(3))?;
+                let mut map = serializer.serialize_map(Some(4))?;
                 map.serialize_entry("model", model)?;
                 map.serialize_entry("prompt_version", prompt_version)?;
+                map.serialize_entry("call", call)?;
                 map.serialize_entry("cost_usd", cost)?;
                 map.end()
             }

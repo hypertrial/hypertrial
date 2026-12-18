@@ -53,9 +53,9 @@ fn bad_cost() -> impl Strategy<Value = String> {
 fn overlapping_coverage() -> impl Strategy<Value = Value> {
     (arb_symbol(), arb_symbol(), any::<bool>()).prop_map(|(shared, other, both_in_gaps)| {
         if both_in_gaps {
-            json!({"reached": [other], "gaps": [shared.clone(), shared]})
+            json!({"degree": "sampled", "reached": [other], "gaps": [shared.clone(), shared]})
         } else {
-            json!({"reached": [shared.clone(), other], "gaps": [shared]})
+            json!({"degree": "sampled", "reached": [shared.clone(), other], "gaps": [shared]})
         }
     })
 }
@@ -184,7 +184,7 @@ fn an_approved_claim_status_is_refused_because_the_prototype_has_no_approval() {
         } => {
             assert_eq!(path, "status");
             assert_eq!(found, "approved");
-            assert_eq!(allowed, ["observed", "corroborated"]);
+            assert_eq!(allowed, ["proposed", "observed", "corroborated"]);
         }
         other => panic!("expected a refused status, got {other:?}"),
     }

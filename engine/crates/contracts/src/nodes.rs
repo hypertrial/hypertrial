@@ -6,7 +6,6 @@
 
 use crate::common::{Basis, ClaimStatus, Common, Method, SourceRole, typed_ref};
 use crate::digest::Digest;
-use crate::error::RecordError;
 use crate::primitives::{InvalidValue, RelPath, Symbol, Text, invalid};
 use crate::sentence::Sentence;
 use crate::trace::Trace;
@@ -34,7 +33,8 @@ pub struct AssumptionStatement {
 
 /// A claim: a statement about a symbol, grounded as `stated` or `inferred`.
 ///
-/// Build it with [`Claim::new`], which requires a basis and generates the sentence.
+/// Build it with [`Claim::new`], which requires a basis and generates the sentence. The sentence is a rendering of the
+/// statement, not a unique name for it: two statements can render the same sentence, so the statement is the record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Claim {
     /// Identifier, revision and provenance.
@@ -57,12 +57,9 @@ impl Claim {
         basis: Basis,
         status: ClaimStatus,
         statement: Statement,
-    ) -> Result<Self, RecordError> {
+    ) -> Result<Self, InvalidValue> {
         if statement.subject != subject {
-            return Err(RecordError::Invalid {
-                path: "statement.subject".to_owned(),
-                reason: "must equal the claim's subject",
-            });
+            return Err(invalid("statement.subject must equal the claim's subject"));
         }
         let sentence = Sentence::for_claim(&statement);
         Ok(Self {
@@ -225,7 +222,7 @@ pub struct Check {
     /// Identifier, revision and provenance.
     #[serde(flatten)]
     pub common: Common,
-    /// Whether the check is the target's own test or a trace.
+    /// How the check runs. Each result that evidences the check has the same method.
     pub method: Method,
     /// The trace that tests the obligation.
     pub body: Trace,

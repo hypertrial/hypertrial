@@ -1,12 +1,19 @@
-//! Check results: one run of a check at one revision, with the five dimensions the prototype records (V2-012).
+//! Check results: one run of a check at one revision, with the facts the prototype records (V2-012).
 
-use crate::common::{Artifact, Common, Correspondence, Freshness, Method, RunOutcome, typed_ref};
+use crate::common::{
+    Artifact, Common, Correspondence, CoverageDegree, Method, RunOutcome, typed_ref,
+};
 use crate::digest::Digest;
-use crate::error::RecordError;
-use crate::primitives::Symbol;
+use crate::primitives::{InvalidValue, Symbol, invalid};
 use serde::Serialize;
+use std::collections::BTreeSet;
 
-/// One run of a check at one revision. Its fields are public: no rule links them beyond their types.
+/// One run of a check at one revision.
+///
+/// The record stores what the run observed. It does not refuse a result whose failing control passed, and it does not
+/// decide anything: [`CheckResult::counts_as_evidence`] is a pure reading of the stored facts, and the decision rules
+/// that use it belong to the `decision` crate. Freshness is not stored; it is derived from the revision and the
+/// staleness rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckResult {
     /// Identifier, revision and provenance.
@@ -14,60 +21,86 @@ pub struct CheckResult {
     pub common: Common,
     /// Passed, failed or errored.
     pub outcome: RunOutcome,
+    /// The outcome of the failing control: the check's own trace run against a case it must fail.
+    pub control_outcome: RunOutcome,
+    /// Whether the witness trace reached the case the check tests.
+    pub witness_reached: bool,
     /// What the run was produced from.
     pub artifact: Artifact,
-    /// Whether the check ran as a test or as a trace.
+    /// How the run was made. Equal to the `method` of the check it evidences.
     pub method: Method,
-    /// The code the run reached, and the code it did not.
+    /// How much of the code the run covers, and which symbols it reached and did not reach.
     pub coverage: Coverage,
-    /// Whether the check's subject maps to code at this revision.
+    /// How well the check's subject corresponds to the code it tests.
     pub correspondence: Correspondence,
-    /// Whether this result still describes the current network.
-    pub freshness: Freshness,
     /// Digest of the run's log.
     pub log_digest: Digest,
 }
 
-/// The symbols a check reached, and the symbols it did not. Each list has no repeats, and no symbol is in both.
-/// Code no check reaches is listed in `gaps`, so it is visible rather than silently uncovered.
+impl CheckResult {
+    /// Whether the stored facts make this result evidence (V2-010): the failing control failed, so the check can
+    /// fail, and the witness reached the case, so the check's case can occur.
+    ///
+    /// This is a reading of the record, not a decision. It does not look at `outcome`, which says whether the check
+    /// itself passed, and it does not check that the control was run on the right implementation.
+    pub fn counts_as_evidence(&self) -> bool {
+        self.control_outcome == RunOutcome::Failed && self.witness_reached
+    }
+}
+
+/// The coverage of a run: its degree, and the symbols it reached and did not reach.
+///
+/// `reached` and `gaps` are sets. Each is stored sorted and without repeats, and a symbol is in at most one of them.
+/// Input that is unsorted or repeats a symbol is refused, not reordered, so a parsed record has one canonical form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Coverage {
+    degree: CoverageDegree,
     reached: Vec<Symbol>,
     gaps: Vec<Symbol>,
 }
 
 impl Coverage {
-    /// Builds coverage. Fails when a list repeats a symbol or a symbol appears in both lists.
-    pub fn new(reached: Vec<Symbol>, gaps: Vec<Symbol>) -> Result<Self, RecordError> {
-        let distinct = |symbols: &[Symbol]| {
-            let mut sorted: Vec<&Symbol> = symbols.iter().collect();
-            sorted.sort();
-            sorted.windows(2).all(|pair| pair[0] != pair[1])
-        };
-        if !distinct(&reached) || !distinct(&gaps) {
-            return Err(RecordError::Invalid {
-                path: "coverage".to_owned(),
-                reason: "a symbol is listed at most once in each of reached and gaps",
-            });
+    /// Builds coverage. Fails when either list is not strictly increasing (which also refuses repeats), or when a
+    /// symbol is in both lists.
+    pub fn new(
+        degree: CoverageDegree,
+        reached: Vec<Symbol>,
+        gaps: Vec<Symbol>,
+    ) -> Result<Self, InvalidValue> {
+        if !is_strictly_increasing(&reached) || !is_strictly_increasing(&gaps) {
+            return Err(invalid(
+                "reached and gaps are sorted and hold no symbol twice",
+            ));
         }
-        if reached.iter().any(|symbol| gaps.contains(symbol)) {
-            return Err(RecordError::Invalid {
-                path: "coverage".to_owned(),
-                reason: "a symbol is either reached or a gap, not both",
-            });
+        let reached_set: BTreeSet<&Symbol> = reached.iter().collect();
+        if gaps.iter().any(|symbol| reached_set.contains(symbol)) {
+            return Err(invalid("a symbol is either reached or a gap, not both"));
         }
-        Ok(Self { reached, gaps })
+        Ok(Self {
+            degree,
+            reached,
+            gaps,
+        })
     }
 
-    /// The symbols the run reached.
+    /// The degree of coverage.
+    pub fn degree(&self) -> CoverageDegree {
+        self.degree
+    }
+
+    /// The symbols the run reached, sorted.
     pub fn reached(&self) -> &[Symbol] {
         &self.reached
     }
 
-    /// The symbols the run did not reach.
+    /// The symbols the run did not reach, sorted.
     pub fn gaps(&self) -> &[Symbol] {
         &self.gaps
     }
+}
+
+fn is_strictly_increasing(symbols: &[Symbol]) -> bool {
+    symbols.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 typed_ref!(

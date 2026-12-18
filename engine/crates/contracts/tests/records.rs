@@ -403,12 +403,26 @@ fn a_result_names_only_the_prototype_vocabularies() {
         json!("binary"),
     );
     assert!(matches!(parse(&value), Err(RecordError::WrongValue { .. })));
+    // The v1 correspondence vocabulary and a control outcome outside the brief's vocabulary.
+    let value = with(
+        value_of("result-full-enqueue-r1"),
+        "correspondence",
+        json!("mapped"),
+    );
+    assert!(matches!(parse(&value), Err(RecordError::WrongValue { .. })));
+    let value = with(
+        value_of("result-full-enqueue-r1"),
+        "control_outcome",
+        json!("stopped"),
+    );
+    assert!(matches!(parse(&value), Err(RecordError::WrongValue { .. })));
+    // Freshness is derived, not stored, so a stored freshness is an unknown field.
     let value = with(
         value_of("result-full-enqueue-r1"),
         "freshness",
-        json!("approved"),
+        json!("current"),
     );
-    assert!(matches!(parse(&value), Err(RecordError::WrongValue { .. })));
+    assert_error(parse(&value), &unknown("freshness"));
 }
 
 #[test]
@@ -514,17 +528,109 @@ fn digest_is_the_sha256_of_the_canonical_bytes() {
     assert_eq!(record.digest().expect("digest"), Digest::of_bytes(&bytes));
 }
 
+/// The digest of every fixture record, pinned. A change to canonical form, to a field's meaning, or to the fixture
+/// changes these, and every digest stored anywhere changes with them.
+const PINNED_DIGESTS: [(&str, &str); 15] = [
+    (
+        "claim-full-rejects",
+        "02f291ae5af1ce614c8a65c3c0497fec8bd436518df3a46788510c49ebe7a952",
+    ),
+    (
+        "claim-size-bounded",
+        "076faa141a1cd381b8277d0b4c163c9b36ef07daea42e4187fe709cd78a79076",
+    ),
+    (
+        "assumption-single-thread",
+        "b01bcceb3d8e9e6ba6858e2f4be22be34deb15bcf39bb1ebdbd881e067636b82",
+    ),
+    (
+        "obligation-size-unchanged",
+        "e3dfd78a041bdbc3b785ceb2655c1ac10de58433122767ce1467faf0932fb131",
+    ),
+    (
+        "source-queue-enqueue",
+        "f74bc46786fad379b974ec33d9bfbf82024338ff5ecaee01696bf388b0748a3c",
+    ),
+    (
+        "source-spec-capacity",
+        "8732ca69e24bdfff26d213d4a63ccacb34e5636f90cc874bca8e78ee6407e5ec",
+    ),
+    (
+        "check-full-enqueue",
+        "12a3d647cf185e0f4507805f0e5f03b6161ec77ca4bbe41138c0b06fb74e51f7",
+    ),
+    (
+        "result-full-enqueue-r1",
+        "fd23218f1cae053a25c29eb0ec963903adffde29d4799dd48f89c3dfa84516d7",
+    ),
+    (
+        "edge-full-depends-bounded",
+        "80f401a7123da2d3b232b927bd07a946299c18f292973443351da6bb5d30f0bc",
+    ),
+    (
+        "edge-full-rests-single-thread",
+        "e85fdbe2d80d8de1f0b4d2f69d8f7ad51d8ea046ccca0695ca3e5d92be90e836",
+    ),
+    (
+        "edge-full-cites-spec",
+        "0a8c5c717f717f0afdbd9428f304f78c0ee1fce6fa39466294dce03d83e27691",
+    ),
+    (
+        "edge-bounded-cites-code",
+        "71bbb502b80915865a92d07b746142f881d65507ae0606f805a97337caaefa5a",
+    ),
+    (
+        "edge-full-derives-size",
+        "f556959e78b01205342d1ee638503e3505eac915cf9680f090fb92ad1d22d9b7",
+    ),
+    (
+        "edge-check-discharges-size",
+        "fe908417f0f94d3965ef3df0ee55df9bec11ffb0bbf2af41c89e3c3e73cd9908",
+    ),
+    (
+        "edge-result-evidences-check",
+        "034dfd73ca234b3e97e33df1d3484689b1956067668d5a7d5fc84ab8fa792daa",
+    ),
+];
+
 #[test]
 fn the_fixture_digests_are_pinned() {
-    // Pinned against the canonical bytes at the time of writing. A change here changes every stored digest.
+    for (id, pinned) in PINNED_DIGESTS {
+        let record = parse(&value_of(id)).expect("accepted");
+        assert_eq!(
+            record.digest().expect("digest").to_string(),
+            pinned,
+            "digest of {id}"
+        );
+    }
+}
+
+#[test]
+fn the_canonical_bytes_of_a_source_are_pinned() {
+    // The exact bytes, not only the digest, for one record, so a change to canonical form is readable in a diff.
     let record = parse(&value_of("source-spec-capacity")).expect("accepted");
     let bytes = record.canonical_bytes().expect("serializes");
     assert_eq!(
         std::str::from_utf8(&bytes).expect("UTF-8"),
         r#"{"content_digest":"36fe440545c1a96e3552684e5f33dc13c96a12f2c3c296a762d17cc64661ba5b","id":"source-spec-capacity","lines":{"end":5,"start":3},"path":"docs/spec.md","provenance":"engine","revision":"246b8b2f94f7004707a42582b1560eba41178ea7","role":"doc","type":"source"}"#
     );
-    assert_eq!(
-        record.digest().expect("digest").to_string(),
-        "8732ca69e24bdfff26d213d4a63ccacb34e5636f90cc874bca8e78ee6407e5ec"
-    );
+}
+
+#[test]
+fn coverage_lists_must_be_sorted_and_are_not_reordered() {
+    // The brief stores sets as sorted lists. Unsorted input is refused, not silently sorted, so a stored record has
+    // one canonical form.
+    let mut value = value_of("result-full-enqueue-r1");
+    at_mut(&mut value, &["coverage", "reached"]).clone_from(&json!([
+        "waiting_queue.WaitingQueue.zeta",
+        "waiting_queue.WaitingQueue.alpha"
+    ]));
+    assert_error(parse(&value), &invalid_at("coverage"));
+}
+
+#[test]
+fn a_proposed_claim_is_accepted_with_no_result_of_its_own() {
+    // `proposed` is the first status: a claim put forward and not yet observed or corroborated.
+    let value = with(value_of("claim-full-rejects"), "status", json!("proposed"));
+    assert!(parse(&value).is_ok());
 }
