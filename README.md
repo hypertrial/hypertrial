@@ -2,6 +2,8 @@
 
 Hypertrial audits existing software. Agents draft a specification of what the code should do, a human approves it in Duke, and the agents then check the pinned code against it and report supported bugs and gaps. The design is in [`docs/design.md`](docs/design.md).
 
+This describes v1, which is frozen. v2, a Rust engine that keeps a living, checked specification, is being built under `engine/` to [`docs/v2-plan.md`](docs/v2-plan.md). It is not usable yet.
+
 Run `make dev` to open the local [Hypertrial app](duke/README.md) on macOS. Add a Git repository, choose a commit and scope, and check the spending, time and round limits before starting. Starting an audit or approving its specification can run tools and use model credit.
 
 The [review workspace](docs/review-workspace.md) lets you inspect claims, pinned source and recorded evidence, publish a report and compare published audits. Inspection does not run checks or call a model. Choose Classic in Settings to switch presentations.

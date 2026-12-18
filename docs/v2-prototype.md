@@ -12,7 +12,7 @@ Items marked **Decided** were settled by the owner on 2026-12-18.
 2. **Recheck.** Once the network exists, is checking a change cheaper than reading the code again, at the same detection?
 3. **Gaps.** Does the search for useless implementations find requirements that are too weak? No 1.1.0 audit questioned one (0 of 3).
 
-It is a throwaway prototype. Its records, crate layout and interfaces carry no compatibility promise.
+The prototype's code evolves into the engine. Its records and interfaces carry no compatibility promise until the schema freeze at the end of Phase 2 of [the plan](v2-plan.md). The plan changed four things in this brief on 2026-12-18: this paragraph, the record encoding, the form of a check, and the crate layout.
 
 ## Inputs
 
@@ -47,7 +47,7 @@ Out of scope: proofs and the shared model (V2-009, V2-011), a second model famil
 
 ## Records
 
-Canonical JSON, one record per file, addressed by the digest of its canonical bytes, as in v1 (`src/hypertrial/canonical.py`).
+RFC 8785 canonical JSON, one record per file, addressed by the digest of its canonical bytes. v1's canonical bytes (`src/hypertrial/canonical.py`) are not reused, so v1 and v2 digests are not comparable.
 
 Every record: `type`, `id`, `revision` (the target commit it was made at), `provenance` (`model`, `prompt_version`, `cost_usd`, or `engine` for records no model wrote).
 
@@ -57,7 +57,7 @@ Every record: `type`, `id`, `revision` (the target commit it was made at), `prov
 | `assumption` | `statement`, `sentence`, `invalidated_when` |
 | `source` | `path`, `lines`, `role` (`code`, `doc`, `test`), `content_digest` |
 | `obligation` | `statement`, `sentence` |
-| `check` | `method`, `body` (the executable test or trace), `failing_control`, `witness` |
+| `check` | `method`, `body` (a structured trace: steps and expected observations, as data), `failing_control`, `witness` |
 | `result` | `outcome`, `artifact`, `method`, `coverage`, `correspondence`, `freshness`, `log_digest` |
 
 | Edge | From → to | Meaning |
@@ -69,6 +69,8 @@ Every record: `type`, `id`, `revision` (the target commit it was made at), `prov
 | `discharges` | check → obligation | The check tests the obligation |
 | `evidences` | result → check | One run of the check at one revision |
 | `succeeds` | claim → claim | The same claim at the previous revision |
+
+A model writes a check's `body` as data only. A reviewed, pinned harness in the target language runs it inside the Docker runner, as v1's trace harness does. No model-written code executes.
 
 An edge is a record with the common fields plus `from` and `to`, each a record `id`.
 
@@ -110,7 +112,7 @@ Results are adjudicated as in 1.1.0, by an adjudicator who does not know which t
 
 ## Where the code lives
 
-**Decided:** a Cargo workspace under `engine/` in this repository, so this brief, review and the Make standard apply to it. Before the first engine change:
+**Decided:** a Cargo workspace under `engine/` in this repository, with the ten crates [the plan](v2-plan.md) names from the first commit, so this brief, review and the Make standard apply to it. Before the first engine change:
 
 - Pin the toolchain in `rust-toolchain.toml`
 - Map `make build`, `format`, `format-check`, `lint`, `typecheck` and `test` to `cargo` for `engine/`, and record the mapping in the README, as [Hypertrial Make v0.1.0](https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md) requires
