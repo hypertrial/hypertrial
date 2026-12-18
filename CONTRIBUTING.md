@@ -1,6 +1,6 @@
 # Contributing to Hypertrial
 
-Use Python 3.12, uv, and Git. Duke, in `duke/`, needs Node.js 24 or later and the pnpm version pinned in `duke/package.json`; the gates install its dependencies.
+Use Python 3.12, uv, and Git. Duke, in `duke/`, needs Node.js 24 or later and the pnpm version pinned in `duke/package.json`; the gates install its dependencies. The v2 engine in `engine/` needs Rust (see [Engine (v2)](#engine-v2)).
 
 ```sh
 uv sync --locked
@@ -8,6 +8,19 @@ scripts/verify-fast
 ```
 
 `make help` lists the Make targets that wrap these commands. Run `scripts/verify` before pushing. Hosted CI checks tracked Python syntax and commit whitespace, then typechecks, tests and builds Duke in a separate job. Run the Core suite and browser checks locally.
+
+## Engine (v2)
+
+The v2 Rust workspace is in `engine/`. It needs Rust with `cargo` from [rustup](https://rustup.rs). `engine/rust-toolchain.toml` pins the toolchain and its `rustfmt` and `clippy` components, and rustup installs them on the first `cargo` run in `engine/`.
+
+```sh
+cd engine
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+`make format-check`, `make lint`, `make typecheck` and `make test` run these commands, and `make check` and `make ci` run them locally. Hosted CI does not run them yet.
 
 ## Docker runner
 

@@ -20,19 +20,21 @@ Run `make help` for this project's commands and prerequisites.
 | `make setup` | `make install`, then Duke's `pnpm install --frozen-lockfile` and Playwright Chromium (network) |
 | `make install` | `uv sync --locked`: creates or updates `.venv` |
 | `make dev` / `make stop` | Starts or stops Duke for a private data folder (`DUKE_ROOT`, default `duke/.dev`) |
-| `make build` | `uv build --no-sources` (sdist and wheel in `dist/`), then Duke's web bundle |
-| `make format` / `make format-check` | `ruff format .` (edits source) / `ruff format --check .` |
-| `make lint` | `ruff check .` |
-| `make typecheck` | `pyright` on `src/hypertrial`, then `tsc` in each Duke package |
-| `make test` | `pytest` without `tests/test_static_checks.py`, then Duke's Vitest suite |
-| `make check` | format-check, lint, typecheck and test |
+| `make build` | `uv build --no-sources` (sdist and wheel in `dist/`), then Duke's web bundle, then `cargo build --locked` in `engine/` (`engine/target/`) |
+| `make format` / `make format-check` | `ruff format .` (edits source) / `ruff format --check .`; in `engine/`, `cargo fmt` (edits source) / `cargo fmt --check` |
+| `make lint` | `ruff check .`; in `engine/`, `cargo clippy --all-targets --locked -- -D warnings` |
+| `make typecheck` | `pyright` on `src/hypertrial`, then `tsc` in each Duke package; in `engine/`, `cargo check --all-targets --locked` |
+| `make test` | `pytest` without `tests/test_static_checks.py`, then Duke's Vitest suite; in `engine/`, `cargo test --locked` |
+| `make check` | format-check, lint, typecheck and test, each covering Python, Duke and `engine/` |
 | `make verify` | Duke's Playwright suite on mocked API responses |
 | `make ci` | build, check, verify, then the Python syntax and `git diff --check` checks from hosted CI |
-| `make clean` | removes `dist/`, Python caches and Duke's test output; keeps `.venv`, source and Duke state |
+| `make clean` | removes `dist/`, Python caches, Duke's test output and `engine/target/`; keeps `.venv`, source and Duke state |
 
 `make verify` checks the review workspace acceptance cases that the Duke suite covers. It does not check audit results, the Docker runner, or every width, contrast and theme case in [the workspace specification](docs/review-workspace.md). It needs no model credit.
 
 Not wrapped: `scripts/verify-docker`. It needs the running Docker runner and is required only for the changes listed in [CONTRIBUTING.md](CONTRIBUTING.md#docker-runner). Audit runs spend model credit, so no `make` target runs them.
+
+The engine in `engine/` needs Rust. `make setup` does not install Rust: rustup installs the pinned toolchain on the first `cargo` run in `engine/`. `make verify` does not cover the engine yet.
 
 `scripts/verify-fast` (development gate) and `scripts/verify` (completion gate) still work directly and run the same native commands.
 
