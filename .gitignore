@@ -2,6 +2,7 @@
 /.venv/
 /dist/
 /duke/.dev/
+/engine/target/
 __pycache__/
 .hypothesis/
 .pytest_cache/
