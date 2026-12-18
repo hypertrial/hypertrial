@@ -1,0 +1,125 @@
+# Hypertrial v2 prototype brief
+
+Draft, 2026-12-18. The owner accepted its scope and four decisions on 2026-12-18. An independent review on 2026-12-18 led to the changes marked below. This is the scope for step 1 of the Notion page "v2 — A Living, Checked Specification" (approved 2026-12-18): prototype the engine in Rust on waiting-queue. That page holds the design and the requirements V2-001 to V2-028. This brief says which of them the prototype must meet, on what inputs, and how it is judged. [design.md](design.md) and [v1.1-design.md](v1.1-design.md) remain the specification for the released Python engine.
+
+Items marked **Decided** were settled by the owner on 2026-12-18.
+
+## The question
+
+1.1.0 found all six seeded defects, and so did a one-shot read by the same model at about $0.01 a run ([release notes](release-1.1.0.md)). Finding the defects again proves nothing. The prototype answers three questions a one-shot read cannot:
+
+1. **Identity.** Does a claim keep its identity when the code changes under it?
+2. **Recheck.** Once the network exists, is checking a change cheaper than reading the code again, at the same detection?
+3. **Gaps.** Does the search for useless implementations find requirements that are too weak? No 1.1.0 audit questioned one (0 of 3).
+
+It is a throwaway prototype. Its records, crate layout and interfaces carry no compatibility promise.
+
+## Inputs
+
+- **Target.** `hypertrial/waiting-queue` (private, Python).
+- **Revision 1.** `246b8b2f94f7004707a42582b1560eba41178ea7`, the revision every existing cohort is built on.
+- **Changes.** **Decided:** each variant of the third blind set (`hypertrial-targets-eval`, `targets/waiting-queue/v13-blinded`) is a change applied to revision 1, and the healthy and sound cases are changes that must raise nothing. This reuses the adjudicated cohort and gives many second revisions instead of one. The third blind set has been run once and is no longer blind to the team, so results on it are development results, not a release claim.
+- **v1 baseline.** **Decided:** the tag `v1.1.0` (evaluated engine `98ecb59`), not `main`. `main` adds #240 and #241, and no live audit has run on either.
+- **One-shot read.** The existing "plain" condition in `hypertrial-targets-eval` (`claude -p` with Read, Glob and Grep). Today it reads one snapshot with a fixed prompt. It must be extended to take revision 1 and the change before the comparison runs.
+- **Tool-using agent.** No such condition exists yet. It must be added to `hypertrial-targets-eval` at a matched budget before the comparison runs.
+- **Driver.** The cohorts are driven through the Python bridge (`scoring/hypertrial_driver.py`). The prototype needs its own driver in `hypertrial-targets-eval` that emits the same result shape, so the existing adjudication applies unchanged.
+
+The waiting-queue checkout and the cohorts are outside this repository. `tests/audit/test_execute_docker.py` reads the target from a fixed path on an external volume. The prototype takes both paths as arguments.
+
+## Scope
+
+In scope, with the reading this brief uses where the page is ambiguous:
+
+| Requirement | In the prototype |
+| --- | --- |
+| V2-001 | Every node and edge is a record in the schema below. Claims, assumptions and obligations carry a sentence generated from the record, and regenerating it reproduces it exactly. Other records carry no sentence in the prototype |
+| V2-002 | Every claim is `stated` or `inferred` |
+| V2-003 | `observed` and `corroborated` only. A claim is corroborated only by a passing executable check. Approval is out of scope, so nothing is `approved` and nothing blocks |
+| V2-004 | An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: that is Sources Disagree |
+| V2-007 | Each obligation is checked against its claim. Empty, constant, identity, always-reject and always-abort implementations run against the claim's obligations. An implementation that passes **all** of them is a survivor and becomes a proposed missing claim. Failing every obligation is not the test: an always-reject queue rightly passes "size never exceeds capacity". Spec mutants are not run |
+| V2-010 | Every check has a failing control that fails and a witness that its case can occur |
+| V2-012 | Each result records Artifact (`source` only), Method (`test` or `trace` only), Coverage, Correspondence and Freshness. Code no check reaches is listed as a gap |
+| V2-020 | Each record names the model, prompt version and cost that produced it |
+| V2-023 | The engine runs locally. Every transfer to a model provider is logged with what was sent. There is no owner setting: only files of the target are sent |
+| Revision loop | No requirement ID on the page. Revision 1's network is the baseline for each change. Behavior Changed is defined below |
+
+Out of scope: proofs and the shared model (V2-009, V2-011), a second model family (V2-006), weakening and approval (V2-005, role B), triage and review routing (V2-013 to V2-018), run tiers and spend routing (V2-019), model upgrades (V2-021), attention budget (V2-022), refinement chain and trusted base (V2-025, V2-026), Duke and any UI, upstream reports, Iceberg-Go. V2-008 (distinguishing power) is reported if cheap and gates nothing. V2-027 is not built, but checks go through one function boundary so a backend can be added later.
+
+## Records
+
+Canonical JSON, one record per file, addressed by the digest of its canonical bytes, as in v1 (`src/hypertrial/canonical.py`).
+
+Every record: `type`, `id`, `revision` (the target commit it was made at), `provenance` (`model`, `prompt_version`, `cost_usd`, or `engine` for records no model wrote).
+
+| Node | Fields beyond the common ones |
+| --- | --- |
+| `claim` | `subject` (qualified symbol, such as `waiting_queue.WaitingQueue.enqueue`), `basis` (`stated` or `inferred`), `status` (`observed` or `corroborated`), `statement` (structured: subject, condition, guarantee), `sentence` |
+| `assumption` | `statement`, `sentence`, `invalidated_when` |
+| `source` | `path`, `lines`, `role` (`code`, `doc`, `test`), `content_digest` |
+| `obligation` | `statement`, `sentence` |
+| `check` | `method`, `body` (the executable test or trace), `failing_control`, `witness` |
+| `result` | `outcome`, `artifact`, `method`, `coverage`, `correspondence`, `freshness`, `log_digest` |
+
+| Edge | From → to | Meaning |
+| --- | --- | --- |
+| `depends_on` | claim → claim | The claim uses the other's guarantee |
+| `rests_on` | claim → assumption | Scope of the claim |
+| `cites` | claim → source | Where the claim comes from |
+| `derives` | claim → obligation | The obligation is part of what the claim requires |
+| `discharges` | check → obligation | The check tests the obligation |
+| `evidences` | result → check | One run of the check at one revision |
+| `succeeds` | claim → claim | The same claim at the previous revision |
+
+An edge is a record with the common fields plus `from` and `to`, each a record `id`.
+
+Staleness follows `depends_on`, `rests_on` and `cites`. In v1 a claim goes stale only through its assumption digests (`Claim.depends` in `src/hypertrial/audit/records.py`), not through `depends_on` or its sources, so this is new behaviour, not inherited.
+
+## Claim identity
+
+The hypothesis under test, not a settled design:
+
+- A claim's `id` is assigned once and never derived from its text. Its content digest changes whenever the record does.
+- At a new revision, a claim **carries over** (same `id`, `succeeds` edge) when its `subject` still resolves and its checks from the previous revision still load and run against that subject.
+- A carried-over claim whose check passed before and fails now is **Behavior Changed**.
+- A claim whose subject no longer resolves is **orphaned**. It is reported, never silently dropped or silently rematched.
+- A model may propose that an orphan matches a new claim. The match is recorded as proposed and counts as a carry-over only if the old checks pass or fail identically on the new subject.
+
+## Verification
+
+**Decided:** these pass bars are fixed before any comparison run, as the 1.1.0 release rule was, apart from the Gaps bar, which is conditional as noted below. A later change to one is recorded here with its date and reason.
+
+| Measure | Pass bar |
+| --- | --- |
+| Records | Every record validates. Every sentence regenerates exactly. Checked in the crate's tests on a fixture network |
+| Controls | No check is accepted without a failing control that fails and a witness. Checked by a test that submits a check with a passing control |
+| Identity | Applying a no-op change to revision 1's network: 100% of its claims carry over. Across the healthy and sound changes other than the unchanged one, pooled: at least 90% of revision 1's claims carry over, and every orphan is listed |
+| Detection | Every seeded defect that the target's own tests miss is reported in at least 2 of 3 runs, the 1.1.0 rule |
+| Recheck cost | Median model spend to check one change against an existing network is no more than the one-shot read's on the same change. The cost of building revision 1's network is reported separately and not gated |
+| False findings | No finding on the healthy and sound changes in at least 8 of 9 runs, the 1.1.0 result |
+| Gaps | On the 1.1.0 empty-requirement case, a survivor is reported as a proposed missing claim in at least 2 of 3 runs. Each of the five degenerate implementations is reported per claim as fails or survives |
+| Sources Disagree | On the contradictory-requirement case, where two documents disagree, a Sources Disagree finding naming both documents is reported in at least 2 of 3 runs, the 1.1.0 result. The page defines Sources Disagree as code against docs and tests, so this extends it to document against document. Added after review and accepted by the owner on 2026-12-18 |
+
+Two limits on these bars, found in review:
+
+- The variants were written to seed defects, not to rename or move symbols, and they were not checked for either. The cohort is likely to test identity weakly, so a pass here does not show that identity survives refactoring
+- The empty-requirement case is a vacuous sentence about the default capacity. Before the first comparison run, confirm that a degenerate implementation can survive its claims. If none can, the Gaps bar is replaced and the change recorded here
+
+Results are adjudicated as in 1.1.0, by an adjudicator who does not know which tool produced them.
+
+**Done** when every measure has a recorded result against a named engine commit, pass or fail, and the three questions above each have a written answer. A failed bar with a clear reason is a finished prototype. Whether to go on to Iceberg-Go is a separate decision made on that record.
+
+## Where the code lives
+
+**Decided:** a Cargo workspace under `engine/` in this repository, so this brief, review and the Make standard apply to it. Before the first engine change:
+
+- Pin the toolchain in `rust-toolchain.toml`
+- Map `make build`, `format`, `format-check`, `lint`, `typecheck` and `test` to `cargo` for `engine/`, and record the mapping in the README, as [Hypertrial Make v0.1.0](https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md) requires
+- Add a hosted CI job that runs them. Hosted CI today checks Python syntax and whitespace, and Duke on changes under `duke/`
+- Point `AGENTS.md` at this brief for changes under `engine/`
+
+## Corrections to the Notion page
+
+Found while writing this brief and applied to the page on 2026-12-18: the V2-004, V2-007 and V2-009 criteria, the origins of the SCL and IVL loops, where V11-014 applies, what v1 staleness follows, the Paper Review heading on trivial code, and the wording of step 1. Two items remain open:
+
+- The Ruling loop makes each answer at C an approved claim, which bypasses B and the Corroborated step of V2-003. It is now an Open Question on the page. The prototype approves nothing, so it does not depend on the answer
+- [v1.1-design.md](v1.1-design.md) still defers work to v1.2, v2.1 and v2.2, which the page retires. That file is a frozen copy and is left as it is
