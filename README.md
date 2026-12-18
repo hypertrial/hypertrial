@@ -13,7 +13,7 @@ Duke communicates with Core through the protocol 3 stdio bridge (`hypertrial bri
 ## Commands
 
 We follow [Hypertrial Make v0.1.0](https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md).
-Run `make help` for this project's commands and prerequisites.
+Run `make help` for this project's commands and prerequisites. The `build`, `format`, `format-check`, `lint`, `typecheck`, `test`, `check` and `ci` targets need Rust: cargo from rustup, with the toolchain pinned in `engine/rust-toolchain.toml`. Without cargo they stop at once with a message. `CARGO=<path>` selects another cargo.
 
 | Command | Runs here |
 | --- | --- |
@@ -34,8 +34,8 @@ Run `make help` for this project's commands and prerequisites.
 
 Not wrapped: `scripts/verify-docker`. It needs the running Docker runner and is required only for the changes listed in [CONTRIBUTING.md](CONTRIBUTING.md#docker-runner). Audit runs spend model credit, so no `make` target runs them.
 
-The engine in `engine/` needs Rust. `make setup` does not install Rust: rustup installs the pinned toolchain on the first `cargo` run in `engine/`. `make verify` does not cover the engine yet.
+The engine in `engine/` needs Rust. `make setup` does not install Rust: rustup installs the pinned toolchain on the first `cargo` run in `engine/`. `make verify` does not cover the engine yet. Hosted CI does not run the cargo checks yet, so `make check` and `make ci` run them locally.
 
-`scripts/verify-fast` (development gate) and `scripts/verify` (completion gate) still work directly and run the same native commands.
+`scripts/verify-fast` (development gate) and `scripts/verify` (completion gate) run the v1 Python and Duke checks only. They do not run cargo, so a change under `engine/` also needs `make check`.
 
 Print the package identity with `uv run hypertrial --version --json`.

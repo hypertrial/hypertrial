@@ -116,7 +116,7 @@ Results are adjudicated as in 1.1.0, by an adjudicator who does not know which t
 
 - Pin the toolchain in `rust-toolchain.toml`
 - Map `make build`, `format`, `format-check`, `lint`, `typecheck` and `test` to `cargo` for `engine/`, and record the mapping in the README, as [Hypertrial Make v0.1.0](https://github.com/hypertrial/standards/blob/v0.1.0/standards/make.md) requires
-- Add a hosted CI job that runs them. Hosted CI today checks Python syntax and whitespace, and Duke on changes under `duke/`
+- Add a hosted CI job that runs them. Hosted CI today checks Python syntax and whitespace, and Duke on changes under `duke/`. Deferred on 2026-12-18: `tests/test_lean_ci.py` holds hosted CI to two lightweight workflows, so adding an engine job is the owner's decision. Until then the cargo checks run locally through `make check`.
 - Point `AGENTS.md` at this brief for changes under `engine/`
 
 ## Corrections to the Notion page
