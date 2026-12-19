@@ -132,56 +132,39 @@ impl EngineReport {
 /// manifest and the logs of its stages, which hold every field of the engine report of the build. A build's run that has not
 /// completed has no report yet.
 ///
-/// Errors are typed: [`Error::NoReport`] when the revision has no head, when its report is not stored, or when its build has
-/// not completed; [`Error::Corrupt`] when the stored report does not hold up.
+/// Errors are typed, and the typing decides the exit code of `report`. [`Error::NoReport`] means the revision has no report
+/// yet: it has no head, or its head is a build's whose run has not completed. Every other failure is a store fault, which
+/// `verify` reports as a fault too, and it is returned as the store returns it: [`Error::Corrupt`] for a file that does not
+/// hold up, a head that names a network of another revision, or a stage log or run file that does not parse, and
+/// [`Error::Missing`] for a file the report needs that is absent, such as the network or the report a head names.
+///
+/// The head's network is loaded in full before the report is read, whichever loop made the head, and it must be of this
+/// revision.
 ///
 /// The engine report carries the run, revision, network, spend, findings, suspected items, identity (revise only), the
 /// search (build only), the two stage statuses, gaps, error and limits. Every one of these is read back. The build's
 /// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
-/// part of the engine report and are not stored, so they are not returned.
+/// part of the engine report, so they are neither reconstructed nor returned.
 pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
     let network = store.head(revision)?.ok_or_else(|| Error::NoReport {
         revision: revision.clone(),
         reason: "the revision has no head".to_owned(),
     })?;
+    let (_, manifest) = store.load_network(revision)?;
     match store.head_report(revision)? {
-        Some(digest) => store
-            .read_report_for(&digest, &network, revision)
-            .map_err(|error| match error {
-                Error::Missing { .. } => Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "its head names a report that is not stored".to_owned(),
-                },
-                other => other,
-            }),
+        Some(digest) => store.read_report_for(&digest, &network, revision),
+        None if manifest.previous.is_some() => Err(Error::Corrupt {
+            path: store.head_path(revision),
+            reason: "its head names no report, but a check or a revise made its network".to_owned(),
+        }),
         None => {
-            let not_stored = |error: Error| match error {
-                Error::Missing { .. } => Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "a record that its network or its build made is not stored".to_owned(),
-                },
-                other => other,
-            };
-            if store
-                .network_manifest(&network)
-                .map_err(not_stored)?
-                .previous
-                .is_some()
-            {
-                return Err(Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "its head names no report, but a check or a revise made its network"
-                        .to_owned(),
-                });
-            }
-            let Some(manifest) = store.run_manifest_of(&network).map_err(not_stored)? else {
+            let Some(run) = store.run_manifest_of(&network)? else {
                 return Err(Error::NoReport {
                     revision: revision.clone(),
                     reason: "the build that made its network has not completed".to_owned(),
                 });
             };
-            let report =
-                crate::build::stored::engine_report(store, &manifest).map_err(not_stored)?;
+            let report = crate::build::stored::engine_report(store, &run)?;
             report.canonical_json().map_err(|source| Error::Encode {
                 reason: source.to_string(),
             })

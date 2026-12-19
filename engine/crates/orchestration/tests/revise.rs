@@ -2112,7 +2112,7 @@ fn a_deleted_report_is_a_fault_and_has_no_stored_report() {
     );
     assert!(matches!(
         stored_report(&ws.store, &revision),
-        Err(StoreError::NoReport { .. })
+        Err(StoreError::Missing { .. })
     ));
 }
 

@@ -29,9 +29,10 @@ pub struct ReviseReport {
     /// What the model calls of this run cost. The loop makes no model call except for orphan matching, which is not
     /// built, so this is zero.
     pub model_cost: Cost,
-    /// Whether the revision already had a head committed from this base. Then nothing was run or written, and the report
-    /// is rebuilt from the stored network: `check_runs` is zero and `check_errors` is empty, because runner errors are not
-    /// stored.
+    /// Whether nothing was run or written, and the report is rebuilt from the stored network. That holds in two cases: the
+    /// changed snapshot has the base's digest (a no-op, which reports the base revision), or the changed revision already
+    /// had a head committed from this base. `check_runs` is then zero and `check_errors` is empty, because runner errors
+    /// are not stored.
     pub already_applied: bool,
     /// Source records whose file is gone, or whose cited lines are not in the new file. The status rule decides their
     /// claims: decision has no hold for a missing source (open decision O24).

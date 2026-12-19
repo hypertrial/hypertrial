@@ -1,8 +1,8 @@
 //! The commands. Each one checks its arguments and the repository first, then asks the runner whether it is available, and
 //! only then touches the model's key and transfer log, the store and the scratch directory. A command that is refused
-//! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run,
-//! 2 usage, 3 a build that stopped and can be resumed, 4 the runner is unavailable, and 5 an invalid store (from `verify`
-//! only).
+//! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run
+//! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
+//! unavailable, and 5 an invalid store, for every command that opens one.
 
 use crate::args::{Build, Change, Check, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
@@ -543,7 +543,7 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Failure, cannot_run, resolve, store_failure, usage, valid_target};
-    use hypertrial_contracts::RecordId;
+    use hypertrial_contracts::{RecordId, Revision};
     use hypertrial_orchestration::Error as StoreError;
     use hypertrial_orchestration::ports::IdKind;
     use std::io;
@@ -573,6 +573,10 @@ mod tests {
             assert_eq!(failure.message, text);
         }
         let cannot_run_errors = [
+            StoreError::NoReport {
+                revision: Revision::new(&"0".repeat(40)).expect("revision"),
+                reason: "the revision has no head".to_owned(),
+            },
             StoreError::NoStore { path: path.clone() },
             StoreError::Locked { path: path.clone() },
             StoreError::ReadOnly { path: path.clone() },

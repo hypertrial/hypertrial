@@ -1365,7 +1365,7 @@ fn a_tampered_stored_report_exits_5_and_prints_nothing() {
 }
 
 #[test]
-fn a_head_that_names_a_report_which_is_not_stored_exits_1() {
+fn a_head_that_names_a_report_which_is_not_stored_exits_5() {
     let sandbox = Sandbox::new();
     built(&sandbox);
     let checked = call(
@@ -1380,14 +1380,149 @@ fn a_head_that_names_a_report_which_is_not_stored_exits_1() {
     fs::remove_file(&file).expect("remove");
 
     let run = reported(&sandbox, &sandbox.revision);
-    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("missing"), "{:?}", run.stderr);
+}
+
+/// The network digest a revision's head names: the first word of its HEAD file.
+fn head_network(sandbox: &Sandbox, revision: &str) -> String {
+    let head = fs::read_to_string(
+        sandbox
+            .target_dir()
+            .join("revisions")
+            .join(revision)
+            .join("HEAD"),
+    )
+    .expect("the head");
+    head.trim().split(' ').next().expect("a network").to_owned()
+}
+
+/// Appends one line to the index of the target's first run, which the built fixture has.
+fn append_index(sandbox: &Sandbox, line: &str) {
+    let index = sandbox
+        .target_dir()
+        .join("runs")
+        .join("run-0001")
+        .join("index.jsonl");
+    let mut text = fs::read_to_string(&index).expect("the index");
+    text.push_str(line);
+    text.push('\n');
+    fs::write(&index, text).expect("append");
+}
+
+#[test]
+fn a_head_whose_network_is_missing_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let network = head_network(&sandbox, &sandbox.revision);
+    fs::remove_file(
+        sandbox
+            .target_dir()
+            .join("networks")
+            .join(format!("{network}.json")),
+    )
+    .expect("remove the network");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+}
+
+#[test]
+fn a_head_that_names_the_network_of_another_revision_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    write_tree(
+        &sandbox.repo,
+        &[("notes.txt", b"a second revision\n".to_vec())],
+    );
+    git(&sandbox.repo, &["add", "-A"]);
+    git(
+        &sandbox.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"],
+    );
+    let second = git(&sandbox.repo, &["rev-parse", "HEAD"]);
+    let made = call(
+        &sandbox.args(
+            "build",
+            &[
+                "--revision",
+                &second,
+                "--model",
+                MODEL,
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                "replay",
+            ],
+        ),
+        &Fakes::complete_run(),
+    );
+    assert_eq!(made.code, 0, "stderr: {:?}", made.stderr);
+    // The first revision's head now names the second revision's network, which is stored and valid.
+    let revisions = sandbox.target_dir().join("revisions");
+    let head = fs::read(revisions.join(&second).join("HEAD")).expect("the second head");
+    fs::write(revisions.join(&sandbox.revision).join("HEAD"), head).expect("point the head");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
     assert!(run.stdout.is_none());
     assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
     assert!(
-        run.stderr[0].contains("its head names a report that is not stored"),
+        run.stderr[0].contains("HEAD names a network of another revision"),
         "{:?}",
         run.stderr
     );
+}
+
+#[test]
+fn a_stage_log_that_does_not_parse_exits_5_and_names_its_file() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let bytes = b"not a stage log";
+    let hex = Digest::of_bytes(bytes).to_string();
+    let log = sandbox
+        .target_dir()
+        .join("logs")
+        .join(&hex[..2])
+        .join(format!("{hex}.log"));
+    fs::create_dir_all(log.parent().expect("a shard")).expect("the shard");
+    fs::write(&log, bytes).expect("the log, under its own digest");
+    append_index(
+        &sandbox,
+        &format!("{{\"kind\":\"stage\",\"log\":\"{hex}\"}}"),
+    );
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains(&format!("{hex}.log")),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[0].contains("a stage log does not parse"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_stage_line_that_names_no_log_exits_5_and_names_the_index() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(&sandbox, "{\"kind\":\"stage\"}");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
 }
 
 #[test]

@@ -314,6 +314,11 @@ impl RunDir<'_> {
         Ok(notice)
     }
 
+    /// The file of the run's index, whether or not it exists.
+    pub(crate) fn index_path(&self) -> PathBuf {
+        self.path.join(INDEX_FILE)
+    }
+
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
     /// return, a line over the limit, or an index over [`MAX_INDEX_BYTES`] is an error. Nothing is repaired.
     pub fn index_lines(&self) -> Result<Vec<String>, Error> {

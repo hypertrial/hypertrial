@@ -4,7 +4,10 @@
 //! and suspected items. The search object under `search/` is checked to be present, since the report names its digest.
 //!
 //! What the build reports beyond the engine report (its claim and check counts, its refused items, its held claims and
-//! its call counts) is not read here. The engine report does not carry it, and the store does not hold it.
+//! its call counts) is neither reconstructed nor returned here, because the engine report does not carry it.
+//!
+//! A file that does not hold what the report needs is a store fault, [`Error::Corrupt`] at that file. It is not a missing
+//! report: only a run that has not completed has no report yet.
 
 use super::journal::stage_from_json;
 use super::report::SearchReport;
@@ -16,10 +19,12 @@ use crate::report::{EngineReport, FORMAT, LIMITS};
 use crate::store::{RunManifest, Store};
 use hypertrial_contracts::Digest;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 /// The engine report of the completed run `manifest` describes. Reads the run's index and the logs it names, and the
 /// search object. Writes nothing.
 pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<EngineReport, Error> {
+    let manifest_file = manifest_path(store, manifest)?;
     let stage_logs = stage_logs(store, manifest)?;
     let mut outcomes = Vec::new();
     let mut survivors = Vec::new();
@@ -28,7 +33,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
     let mut object = None;
     for log in stage_logs {
         let bytes = store.get_log(&log)?;
-        let out = stage_from_json(&bytes).map_err(|halt| unreadable(manifest, &halt))?;
+        let out = stage_from_json(&bytes).map_err(|halt| unreadable(store, &log, &halt))?;
         outcomes.extend(out.search);
         survivors.extend(out.survivors);
         gaps.extend(out.gaps);
@@ -41,11 +46,11 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         store.get_search(&digest)?;
     }
     let search = SearchReport {
-        status: Some(status_of(manifest, "search")?),
+        status: Some(status_of(&manifest_file, manifest, "search")?),
         formula: FORMULA.to_owned(),
         outcomes,
         survivors,
-        cap: cap_of(manifest)?,
+        cap: cap_of(&manifest_file, manifest)?,
         object,
     };
     Ok(EngineReport {
@@ -58,8 +63,16 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         suspected,
         identity: None,
         search: Some(search),
-        missing_claims: Some(status_of::<StageStatus>(manifest, "missing_claims")?),
-        sources_disagree: Some(status_of::<StageStatus>(manifest, "sources_disagree")?),
+        missing_claims: Some(status_of::<StageStatus>(
+            &manifest_file,
+            manifest,
+            "missing_claims",
+        )?),
+        sources_disagree: Some(status_of::<StageStatus>(
+            &manifest_file,
+            manifest,
+            "sources_disagree",
+        )?),
         gaps: gaps
             .iter()
             .map(serde_json::to_value)
@@ -72,10 +85,16 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
     })
 }
 
+/// The file the run's manifest is stored at: a log, named by the digest of its canonical bytes.
+fn manifest_path(store: &Store, manifest: &RunManifest) -> Result<PathBuf, Error> {
+    Ok(store.log_path(&Digest::of_bytes(&manifest.canonical_bytes()?)))
+}
+
 /// The digests of the stage logs the run's index names, in the order the index holds them.
 fn stage_logs(store: &Store, manifest: &RunManifest) -> Result<Vec<Digest>, Error> {
+    let run = store.run_dir(&manifest.run)?;
     let mut logs = Vec::new();
-    for line in store.run_dir(&manifest.run)?.index_lines()? {
+    for line in run.index_lines()? {
         let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -86,7 +105,10 @@ fn stage_logs(store: &Store, manifest: &RunManifest) -> Result<Vec<Digest>, Erro
             .get("log")
             .and_then(Value::as_str)
             .and_then(|text| Digest::from_hex(text).ok())
-            .ok_or_else(|| unreadable_run(manifest, "a stage line names no log digest"))?;
+            .ok_or_else(|| Error::Corrupt {
+                path: run.index_path(),
+                reason: "a stage line names no log digest".to_owned(),
+            })?;
         logs.push(log);
     }
     Ok(logs)
@@ -94,6 +116,7 @@ fn stage_logs(store: &Store, manifest: &RunManifest) -> Result<Vec<Digest>, Erro
 
 /// The status of one search-dependent stage, from the run manifest's status object.
 fn status_of<T: serde::de::DeserializeOwned>(
+    file: &Path,
     manifest: &RunManifest,
     key: &str,
 ) -> Result<T, Error> {
@@ -101,12 +124,12 @@ fn status_of<T: serde::de::DeserializeOwned>(
         .status
         .get(key)
         .cloned()
-        .ok_or_else(|| unreadable_run(manifest, &format!("the status has no {key}")))?;
-    serde_json::from_value(value).map_err(|source| unreadable_run(manifest, &source.to_string()))
+        .ok_or_else(|| corrupt_manifest(file, &format!("the status has no {key}")))?;
+    serde_json::from_value(value).map_err(|source| corrupt_manifest(file, &source.to_string()))
 }
 
 /// The cap of the search the run was started with: `None` when the search was off.
-fn cap_of(manifest: &RunManifest) -> Result<Option<u64>, Error> {
+fn cap_of(file: &Path, manifest: &RunManifest) -> Result<Option<u64>, Error> {
     if manifest.search == "off" {
         return Ok(None);
     }
@@ -115,21 +138,25 @@ fn cap_of(manifest: &RunManifest) -> Result<Option<u64>, Error> {
         .strip_prefix("on:")
         .and_then(|cap| cap.parse::<u64>().ok())
         .map(Some)
-        .ok_or_else(|| unreadable_run(manifest, "the search setting is neither off nor on:<cap>"))
+        .ok_or_else(|| corrupt_manifest(file, "the search setting is neither off nor on:<cap>"))
 }
 
-fn unreadable_run(manifest: &RunManifest, reason: &str) -> Error {
-    Error::NoReport {
-        revision: manifest.revision.clone(),
-        reason: format!("run {}: {reason}", manifest.run),
+fn corrupt_manifest(file: &Path, reason: &str) -> Error {
+    Error::Corrupt {
+        path: file.to_path_buf(),
+        reason: format!("the run manifest: {reason}"),
     }
 }
 
-fn unreadable(manifest: &RunManifest, halt: &Halt) -> Error {
+/// A stage log that does not parse, at the file it is stored in.
+fn unreadable(store: &Store, log: &Digest, halt: &Halt) -> Error {
     let reason = match halt {
         Halt::Failed(BuildError::Record(reason)) => reason.clone(),
         Halt::Failed(error) => error.to_string(),
         Halt::Stop { reason, .. } => reason.clone(),
     };
-    unreadable_run(manifest, &format!("a stage log does not parse: {reason}"))
+    Error::Corrupt {
+        path: store.log_path(log),
+        reason: format!("a stage log does not parse: {reason}"),
+    }
 }

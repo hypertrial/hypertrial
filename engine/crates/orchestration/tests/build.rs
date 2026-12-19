@@ -4372,7 +4372,7 @@ fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returne
 }
 
 #[test]
-fn a_build_head_whose_network_is_not_stored_has_no_stored_report() {
+fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
     let fixture = Fixture::new(&[]);
     run(&fixture, &happy_model(), &Runner::default()).expect("build");
     let network = fixture
@@ -4391,9 +4391,9 @@ fn a_build_head_whose_network_is_not_stored_has_no_stored_report() {
     assert!(
         matches!(
             stored_report(&fixture.store, &fixture.revision()),
-            Err(StoreError::NoReport { .. })
+            Err(StoreError::Missing { .. })
         ),
-        "a head whose network is not stored has no report to return"
+        "a head whose network is not stored is a store fault, not a report that is not yet there"
     );
 }
 
