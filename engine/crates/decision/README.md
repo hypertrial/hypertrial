@@ -231,7 +231,7 @@ it is not counted.
 - **Build decisions for the owner, not in the brief.** (i) A claim already `corroborated` is judged again on both paths. It
   stays corroborated only with a passing, current chain and no failed check. Otherwise it lapses to `observed`, including when
   no result exists at all. On the change path an orphan reason takes precedence over a lapse: a corroborated claim that
-  `carry_over` orphans (its previous subject does not resolve, or case (ii)) is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
+  `carry_over` orphans, for any orphan reason, is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
   (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no `CheckFailed` hold, so a claim
   can still corroborate on another check's counting chain. When it is the claim's only result, the obligation stays
   unsatisfied and is listed as an obligation hold.
