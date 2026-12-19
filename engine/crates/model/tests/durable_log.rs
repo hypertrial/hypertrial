@@ -6,8 +6,10 @@ mod support;
 use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
-    AllowRule, CallError, Gateway, LedgerError, PriceTable, ProviderError, Request, Usage,
+    AllowRule, CallError, Gateway, Included, OpenError, Part, PriceTable, ProviderError, Request,
+    Usage, read_log,
 };
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::request;
@@ -22,7 +24,7 @@ fn log_file(name: &str) -> PathBuf {
     file
 }
 
-fn open(file: &Path, cap: u64, steps: Vec<Step>) -> Result<Gateway, LedgerError> {
+fn open(file: &Path, cap: u64, steps: Vec<Step>) -> Result<Gateway, OpenError> {
     let provider = FakeProvider::new("fake");
     for step in steps {
         provider.push(step);
@@ -158,4 +160,132 @@ fn a_refusal_naming_another_model_is_malformed_and_charged_the_worst_case() {
         }
         other => panic!("expected a provider error, got {other:?}"),
     }
+}
+
+#[test]
+fn a_second_open_of_a_held_log_is_refused_and_the_lock_is_released_on_drop() {
+    let file = log_file("lock");
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![]).expect("open");
+    assert!(matches!(
+        open(&file, 10 * ONE_DOLLAR, vec![]),
+        Err(OpenError::Locked)
+    ));
+    drop(gateway);
+    open(&file, 10 * ONE_DOLLAR, vec![]).expect("reopen after the drop");
+}
+
+#[test]
+fn a_child_process_is_refused_while_the_log_is_held() {
+    if let Ok(file) = std::env::var("HYPERTRIAL_MODEL_LOCK_CHILD") {
+        let refused = matches!(
+            open(Path::new(&file), 10 * ONE_DOLLAR, vec![]),
+            Err(OpenError::Locked)
+        );
+        assert!(refused, "the child opened a log that another gateway holds");
+        return;
+    }
+    let file = log_file("child-lock");
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![]).expect("open");
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_child_process_is_refused_while_the_log_is_held",
+        ])
+        .env("HYPERTRIAL_MODEL_LOCK_CHILD", &file)
+        .status()
+        .expect("run the child");
+    assert!(status.success(), "the child was not refused");
+    drop(gateway);
+}
+
+#[test]
+fn a_failed_reply_over_the_bound_is_a_bound_violation() {
+    let file = log_file("failed-bound");
+    let gateway = open(
+        &file,
+        10 * ONE_DOLLAR,
+        vec![Step::Fail(ProviderError::Refused {
+            usage: Some(Usage {
+                input_tokens: 100_000,
+                output_tokens: 1,
+                ..Usage::default()
+            }),
+            model: Some("claude-haiku-5-5".to_owned()),
+        })],
+    )
+    .expect("open");
+    assert!(matches!(
+        gateway.call(&request_with("call-1")),
+        Err(CallError::BoundExceeded {
+            completion: None,
+            ..
+        })
+    ));
+    assert_eq!(gateway.budget().remaining().micro_dollars(), 0);
+}
+
+fn collect_objects(value: &Value, pointer: String, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            out.push(pointer.clone());
+            for (name, item) in map {
+                collect_objects(item, format!("{pointer}/{name}"), out);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_objects(item, format!("{pointer}/{index}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn an_unknown_key_at_any_object_in_a_logged_entry_is_refused() {
+    let file = log_file("walk");
+    let rule = AllowRule::with_globs(&["src/**"])
+        .expect("glob")
+        .with_predicate(|inclusion| matches!(inclusion, Included::Record(_) | Included::Path(_)));
+    let provider = FakeProvider::new("fake");
+    provider.push(answer(10));
+    let gateway = Gateway::open(
+        Box::new(provider),
+        Arc::new(PriceTable::builtin().expect("builtin prices")),
+        Cost::from_micro_dollars(10 * ONE_DOLLAR),
+        rule,
+        &file,
+    )
+    .expect("open");
+    let mut call = request_with("call-1");
+    call.messages[0].parts.push(Part::Source {
+        source: Included::Record(RecordId::new("claim-1").expect("id")),
+        bytes: "x".to_owned(),
+    });
+    gateway.call(&call).expect("call");
+    drop(gateway);
+
+    let text = std::fs::read_to_string(&file).expect("log");
+    let mut checked = 0;
+    for line in text.lines() {
+        let root: Value = serde_json::from_str(line).expect("a logged line is JSON");
+        assert!(read_log(&format!("{line}\n")).is_ok(), "{line}");
+        let mut pointers = Vec::new();
+        collect_objects(&root, String::new(), &mut pointers);
+        for pointer in pointers {
+            checked += 1;
+            let mut edited = root.clone();
+            edited
+                .pointer_mut(&pointer)
+                .and_then(Value::as_object_mut)
+                .expect("an object")
+                .insert("unexpected_key".to_owned(), Value::from(1));
+            let changed = format!("{}\n", serde_json::to_string(&edited).expect("json"));
+            assert!(
+                read_log(&changed).is_err(),
+                "an unknown key at {pointer:?} was accepted: {changed}"
+            );
+        }
+    }
+    assert!(checked >= 10, "only {checked} objects were checked");
 }

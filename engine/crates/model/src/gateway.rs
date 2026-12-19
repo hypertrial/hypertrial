@@ -151,7 +151,7 @@ pub enum CallError {
         /// The cost the provider's report gives.
         actual: Cost,
         /// The answer the provider returned, with the usual fields.
-        completion: Box<Completion>,
+        completion: Option<Box<Completion>>,
     },
 }
 
@@ -196,6 +196,26 @@ struct State {
     poisoned: bool,
 }
 
+/// Why a gateway could not be opened on its log.
+#[derive(Debug)]
+pub enum OpenError {
+    /// Another gateway holds the log, in this process or another. Nothing was read or sent.
+    Locked,
+    /// The log cannot be opened, or does not read as a ledger.
+    Ledger(LedgerError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Locked => f.write_str("the transfer log is held by another gateway"),
+            Self::Ledger(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
 /// Calls one provider under a budget, an allow rule, a retry policy and a transfer log.
 pub struct Gateway {
     provider: Box<dyn Provider>,
@@ -209,30 +229,38 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// A gateway over the transfer log at `path`, created when it does not exist. The log is read with the strict
-    /// reader. The budget starts with the spend it records, its call ids are refused, and every event is appended to
-    /// the same file. An exhausted log leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap
-    /// given here applies until the first override in the log.
+    /// A gateway over the transfer log at `path`, created when it does not exist. The file is locked for the life of the
+    /// gateway: another open of the same log, in this process or another, is refused with [`OpenError::Locked`] and makes
+    /// no call. The log is read with the strict reader. The budget starts with the spend it records, its call ids are
+    /// refused, and every event is appended to the same file. An exhausted log leaves the gateway exhausted until
+    /// [`Gateway::override_cap`] is called. The cap given here applies until the first override in the log.
     pub fn open(
         provider: Box<dyn Provider>,
         prices: Arc<PriceTable>,
         cap: Cost,
         allow: AllowRule,
         path: &std::path::Path,
-    ) -> Result<Self, LedgerError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(_) => return Err(LedgerError::unreadable()),
-        };
-        let events = crate::transfer::read_log(&text).map_err(|_| LedgerError::invalid_line())?;
+    ) -> Result<Self, OpenError> {
         let file = std::fs::OpenOptions::new()
-            .create(true)
+            .read(true)
             .append(true)
+            .create(true)
             .open(path)
-            .map_err(|_| LedgerError::unreadable())?;
+            .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(OpenError::Locked),
+            Err(std::fs::TryLockError::Error(_)) => {
+                return Err(OpenError::Ledger(LedgerError::unreadable()));
+            }
+        }
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut &file, &mut text)
+            .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
+        let events = crate::transfer::read_log(&text)
+            .map_err(|_| OpenError::Ledger(LedgerError::invalid_line()))?;
         let sink: Arc<dyn TransferSink> = Arc::new(crate::transfer::JsonLinesSink::new(file));
-        Self::resume(provider, prices, cap, allow, sink, &events)
+        Self::resume(provider, prices, cap, allow, sink, &events).map_err(OpenError::Ledger)
     }
 
     /// A gateway over an in-memory sink, for tests. `prior` holds the events of an earlier run, or is empty for a new
@@ -489,7 +517,6 @@ impl Gateway {
                 Ok(response) => call.check(response),
                 Err(error) => call.check_error(error),
             };
-            let over_bound = matches!(checked, Checked::OverBound(..));
             match checked {
                 Checked::Accepted(response, cost) => {
                     charged = charged.saturating_add(cost);
@@ -521,32 +548,40 @@ impl Gateway {
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
                         actual: Cost::from_micro_dollars(cost),
-                        completion: Box::new(call.completion(response, charged, number, waits)),
+                        completion: Some(Box::new(
+                            call.completion(response, charged, number, waits),
+                        )),
                     });
                 }
-                Checked::Rejected(error, cost) | Checked::OverBound(error, cost) => {
+                Checked::OverBound(error, cost) => {
                     charged = charged.saturating_add(cost);
-                    if over_bound {
-                        self.budget.exhaust();
-                    }
-                    let outcome = if over_bound {
-                        Outcome::BoundExceeded
-                    } else {
-                        Outcome::Failed(error.class())
-                    };
+                    self.budget.exhaust();
                     let mut entry = call.base.entry(
                         number,
                         wait_before,
-                        outcome,
+                        Outcome::BoundExceeded,
+                        Cost::from_micro_dollars(cost),
+                    );
+                    entry.usage = error.usage();
+                    self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
+                    return Err(CallError::BoundExceeded {
+                        reserved: Cost::from_micro_dollars(call.worst),
+                        actual: Cost::from_micro_dollars(cost),
+                        completion: None,
+                    });
+                }
+                Checked::Rejected(error, cost) => {
+                    charged = charged.saturating_add(cost);
+                    let mut entry = call.base.entry(
+                        number,
+                        wait_before,
+                        Outcome::Failed(error.class()),
                         Cost::from_micro_dollars(cost),
                     );
                     entry.usage = error.usage();
                     let seed = jitter_seed(&call.base.call_id, number);
-                    let wait = if over_bound {
-                        None
-                    } else {
-                        self.retry_wait(error.retry(), number, seed, accounted, call.time_limit)
-                    };
+                    let wait =
+                        self.retry_wait(error.retry(), number, seed, accounted, call.time_limit);
                     // The next attempt's reservation is taken before this outcome is written, so a retry is never
                     // started without the budget for its worst case.
                     let next = wait.and_then(|_| self.budget.reserve(call.worst).ok());

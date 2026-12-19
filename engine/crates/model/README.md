@@ -20,7 +20,7 @@ provider's HTTPS call, which tests never make.
   `Attempt` has no public constructor.
 - `Gateway::open` takes the cap, the allow rule and a log path. It reads the log with the strict reader, builds the
   budget from the spend the log records, refuses every call id it holds, and appends every event to the same file. It
-  is the only durable constructor. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
+  is the only durable constructor. The log file is locked for the gateway's life, so a second open of it fails with `OpenError::Locked` and makes no call; the cap therefore holds per log file. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
   `fake` feature. A log that records an exhausted budget leaves the gateway exhausted until `Gateway::override_cap` sets
   a new cap, which is itself logged. `Gateway::call` is the only way to reach a provider.
 - Each call checks the allow rule, prices the call, reserves the worst case from the budget, writes an intent and syncs
@@ -49,7 +49,7 @@ provider's HTTPS call, which tests never make.
   refuses every later write, since a partial line may have reached the file. `read_log` refuses a line that is not a
   complete event with no unknown field at any level. An attempt number above `MAX_ATTEMPTS` is refused. A final line with no newline is reported as torn, not skipped.
 - **The ledger.** `spend_so_far` charges each attempt its outcome's cost. An attempt with an intent and no outcome costs
-  its reserved amount. An attempt number missing from a call's sequence costs that call's largest reservation. An outcome
+  its reserved amount. An attempt number missing from a call's sequence costs that call's largest reservation. This is a deliberate conservative choice: a gap is charged at the worst case rather than refused, because a missing record may still have been sent. An outcome
   with no intent, or an attempt recorded twice, is an error. The sums saturate rather than wrap.
 - **Exact bytes.** The intent and outcome record the SHA-256 and length of the exact request body. Encoding is
   deterministic: JSON objects are written with sorted keys, and a golden test pins the bytes.
@@ -57,7 +57,7 @@ provider's HTTPS call, which tests never make.
   unsettled is charged in full, so a panic inside a provider is charged its worst case.
 - **The cap bounds reservations, not bills.** A provider that reports more input or output tokens than the reservation
   allowed has already billed them. The call then charges that actual cost, writes a `BoundExceeded` outcome, and returns
-  `CallError::BoundExceeded`, which carries the reserved worst case, the actual cost and the answer. The budget is then
+  `CallError::BoundExceeded`, which carries the reserved worst case, the actual cost and the answer (`None` for a failed reply, which has no answer). The budget is then
   exhausted, and every later call is refused. This stops the run; the caller must treat the error as a stop.
 - **Cost.** Integer micro-dollars, rounded up once per call. Every sum is checked, and a zero rate is refused. An unknown
   model is an error, never a zero cost. Cache tokens are priced only when the table confirms the cache prices for that
@@ -77,8 +77,8 @@ provider's HTTPS call, which tests never make.
   errors, and nothing is parsed from them. No input panics the parser.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
-- **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_` and `-`, and does
-  not contain `sk-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key.
+- **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key, and an error body that contains the key is replaced by `invalid`. A 2xx reply that contains the key anywhere (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of

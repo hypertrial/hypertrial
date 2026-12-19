@@ -418,6 +418,7 @@ fn a_reply_reporting_more_tokens_than_allowed_exhausts_the_budget_and_returns_th
         }) => {
             // 100 input at $0.10 and 9999 output at $0.50 per million: 10 + 4999.5, rounded up to 5010 micro-dollars.
             assert_eq!(actual.micro_dollars(), 5010);
+            let completion = completion.expect("an answer came back");
             assert_eq!(completion.response.usage.output_tokens, 9999);
         }
         other => panic!("expected a bound violation, got {other:?}"),
@@ -462,7 +463,8 @@ fn the_key_never_appears_in_any_error_text_even_when_the_provider_echoes_it() {
             "key-shaped text leaked: {text}"
         );
     }
-    assert!(shown.contains("[redacted]"));
+    // An error body that echoes the key is replaced by the fixed text "invalid", not scrubbed.
+    assert!(shown.contains("invalid"), "{shown}");
     let log = format!("{:?}", sink.entries());
     assert!(!log.contains(FAKE_KEY));
     // The key was really sent: the test is not vacuous.

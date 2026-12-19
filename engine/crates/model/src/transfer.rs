@@ -241,7 +241,12 @@ fn de_cost<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Cost, D::Error>
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 enum IncludedWire {
     Path(String),
     Record(String),

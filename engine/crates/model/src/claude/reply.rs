@@ -19,8 +19,14 @@ pub(super) fn success(
     provider_request_id: Option<String>,
     key: &str,
 ) -> Result<Response, ProviderError> {
+    if leaks(&String::from_utf8_lossy(body), key) {
+        return Err(unsafe_reply(body));
+    }
     let root: Value =
         serde_json::from_slice(body).map_err(|_| malformed("the reply is not JSON", None, None))?;
+    if value_has_key(&root, key) {
+        return Err(unsafe_reply(body));
+    }
     let object = root
         .as_object()
         .ok_or_else(|| malformed("the reply is not a JSON object", None, None))?;
@@ -76,9 +82,15 @@ pub(super) fn success(
     if text.is_empty() {
         return Err(fail("the message has no text"));
     }
+    if leaks(&text, key) {
+        return Err(unsafe_reply(body));
+    }
     let json = if structured {
         let parsed: Value =
             serde_json::from_str(&text).map_err(|_| fail("the structured answer is not JSON"))?;
+        if value_has_key(&parsed, key) {
+            return Err(unsafe_reply(body));
+        }
         Some(parsed)
     } else {
         None
@@ -103,7 +115,11 @@ pub(super) fn failure(
     retry_after: Option<Duration>,
     key: &str,
 ) -> ProviderError {
-    let message = error_message(body, key);
+    let message = if leaks(&String::from_utf8_lossy(body), key) {
+        INVALID.to_owned()
+    } else {
+        error_message(body, key)
+    };
     match status {
         400 | 404 | 413 | 422 => ProviderError::InvalidRequest {
             status: Some(status),
@@ -116,6 +132,37 @@ pub(super) fn failure(
         },
         503 | 529 => ProviderError::Overloaded { message },
         _ => ProviderError::Api { status, message },
+    }
+}
+
+/// Whether `text` contains the key. An empty key matches nothing.
+fn leaks(text: &str, key: &str) -> bool {
+    !key.is_empty() && text.contains(key)
+}
+
+/// Whether any string in the value, or any object key, contains the key. Checks the decoded strings, so an escaped key
+/// is found as well as a literal one.
+fn value_has_key(value: &Value, key: &str) -> bool {
+    match value {
+        Value::String(text) => leaks(text, key),
+        Value::Array(items) => items.iter().any(|item| value_has_key(item, key)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(name, item)| leaks(name, key) || value_has_key(item, key)),
+        _ => false,
+    }
+}
+
+/// A reply that contains the configured key is refused, and its content is dropped. Its usage is still read, so the
+/// attempt is charged as an answered reply.
+fn unsafe_reply(body: &[u8]) -> ProviderError {
+    let usage = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|root| usage(root.get("usage")).ok());
+    ProviderError::Malformed {
+        reason: "the reply contains the configured key",
+        usage,
+        model: None,
     }
 }
 
@@ -366,39 +413,21 @@ mod key_echo_tests {
     }
 
     #[test]
-    fn a_key_in_a_provider_identifier_is_replaced_by_invalid() {
+    fn a_key_in_a_provider_identifier_refuses_the_whole_reply() {
         let with_key = format!("msg_{KEY}");
         assert_eq!(identifier(&with_key, KEY), INVALID);
-        let response = success(
-            &reply(&with_key, "claude-haiku-5-5", "end_turn"),
-            false,
-            None,
-            KEY,
-        )
-        .expect("parses");
-        assert_eq!(response.message_id, INVALID);
-        assert!(!format!("{response:?}").contains(KEY));
-
-        let other = success(
-            &reply("msg_1", &format!("claude-{KEY}"), "end_turn"),
-            false,
-            None,
-            KEY,
-        )
-        .expect("parses");
-        assert_eq!(other.model, INVALID);
-        assert!(!format!("{other:?}").contains(KEY));
-
-        let refused = success(
-            &reply("msg_1", &format!("claude-{KEY}"), "refusal"),
-            false,
-            None,
-            KEY,
-        );
-        assert!(
-            matches!(&refused, Err(ProviderError::Refused { model: Some(model), .. }) if model == INVALID),
-            "{refused:?}"
-        );
+        for body in [
+            reply(&with_key, "claude-haiku-5-5", "end_turn"),
+            reply("msg_1", &format!("claude-{KEY}"), "end_turn"),
+            reply("msg_1", &format!("claude-{KEY}"), "refusal"),
+        ] {
+            let refused = success(&body, false, None, KEY).expect_err("refused");
+            assert!(
+                matches!(refused, ProviderError::Malformed { usage: Some(_), .. }),
+                "{refused:?}"
+            );
+            assert!(!format!("{refused:?} {refused}").contains(KEY));
+        }
     }
 
     #[test]
@@ -417,5 +446,41 @@ mod key_echo_tests {
         assert_eq!(identifier("has space", KEY), INVALID);
         assert_eq!(identifier("", KEY), INVALID);
         assert_eq!(identifier(&"a".repeat(129), KEY), INVALID);
+    }
+
+    fn reply_with_text(text: &str) -> Vec<u8> {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{escaped}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":3,"output_tokens":1}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_key_in_reply_text_or_a_structured_string_refuses_the_reply() {
+        let plain = reply_with_text(&format!("answer {KEY}"));
+        let refused = success(&plain, false, None, KEY).expect_err("refused");
+        assert!(
+            matches!(
+                refused,
+                ProviderError::Malformed {
+                    usage: Some(_),
+                    model: None,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert!(!format!("{refused:?} {refused}").contains(KEY));
+
+        let structured = reply_with_text(&format!(r#"{{"answer": "{KEY}"}}"#));
+        assert!(success(&structured, true, None, KEY).is_err());
+
+        // The key written with a JSON escape: the raw bytes do not contain it, the decoded answer does.
+        let escaped = format!("\\u0073{}", &KEY[1..]);
+        let body = reply_with_text(&format!(r#"{{"answer": "{escaped}"}}"#));
+        assert!(!String::from_utf8_lossy(&body).contains(KEY));
+        let refused = success(&body, true, None, KEY).expect_err("refused");
+        assert!(!format!("{refused:?} {refused}").contains(KEY));
     }
 }
