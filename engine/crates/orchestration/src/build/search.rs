@@ -10,7 +10,7 @@
 //! it (see the resume trust boundary in `docs/v2-orchestration.md`).
 
 use super::inventory::Inventory;
-use super::state::{SearchEntry, StageOut, State, Survivor};
+use super::state::{InconclusiveReason, SearchEntry, StageOut, State, Survivor};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckRunError, Stub, StubKind, StubOutcome};
 use hypertrial_contracts::{
@@ -235,6 +235,44 @@ impl Facts {
     }
 }
 
+impl Facts {
+    /// Why a claim's verdict is inconclusive, sorted, given the stub outcomes of its subject. `searched` is whether the
+    /// subject has a corroborated claim, so its passing checks were run. A verdict that is not inconclusive has none.
+    fn reasons(
+        &self,
+        claim: &RecordId,
+        ended: &BTreeMap<RecordId, Ended>,
+        searched: bool,
+    ) -> Vec<InconclusiveReason> {
+        let mut reasons = BTreeSet::new();
+        let obligations = self.derives.get(claim).cloned().unwrap_or_default();
+        if obligations.iter().any(|obligation| {
+            self.discharges
+                .get(obligation)
+                .is_none_or(BTreeSet::is_empty)
+        }) {
+            reasons.insert(InconclusiveReason::NoCheck);
+        }
+        for check in self.checks_of_claim(claim) {
+            let reason = if !self.passing.contains(&check) {
+                InconclusiveReason::NormalNotCounting
+            } else if !searched {
+                InconclusiveReason::NotSearched
+            } else {
+                match ended.get(&check) {
+                    Some(Ended::Killed | Ended::Survives) => continue,
+                    Some(Ended::NotReached) => InconclusiveReason::NotReached,
+                    Some(Ended::NotApplicable(_)) => InconclusiveReason::NotApplicable,
+                    Some(Ended::Error(_)) => InconclusiveReason::RunnerError,
+                    None => InconclusiveReason::NotSearched,
+                }
+            };
+            reasons.insert(reason);
+        }
+        reasons.into_iter().collect()
+    }
+}
+
 /// The stub runs the search makes when it runs: each kind, on each subject, against each searched check of that subject.
 pub(crate) fn planned_runs(state: &State) -> u64 {
     let facts = Facts::of(state);
@@ -247,14 +285,20 @@ pub(crate) fn planned_runs(state: &State) -> u64 {
     checks.saturating_mul(u64::try_from(StubKind::ALL.len()).unwrap_or(u64::MAX))
 }
 
-/// Runs the search over the corroborated claims of the state, and returns its verdicts, its survivors and the object that
-/// holds every stub run.
+/// Runs the search, and returns its verdicts, its survivors and the object that holds every stub run. Every subject of a
+/// claim takes the five kinds, so each claim has a verdict per implementation. Stub runs happen only for a subject with a
+/// corroborated claim, against its searched checks; a claim of any other subject is inconclusive, and says why.
 pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
     let facts = Facts::of(state);
-    let mut outcomes: Vec<SearchOutcome> = Vec::new();
+    let mut judged: Vec<(SearchOutcome, Vec<InconclusiveReason>)> = Vec::new();
     let mut trail: Vec<Value> = Vec::new();
-    for subject in &facts.corroborated {
-        let checks = facts.searched(subject);
+    for subject in facts.claims_of.keys() {
+        let searched = facts.corroborated.contains(subject);
+        let checks = if searched {
+            facts.searched(subject)
+        } else {
+            Vec::new()
+        };
         for kind in StubKind::ALL {
             let stub = Stub {
                 subject: subject.clone(),
@@ -270,14 +314,29 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
             }
             // An implementation's verdicts are about the claims of its own subject: its stubs touch no other.
             for claim in facts.claims_of.get(subject).into_iter().flatten() {
-                outcomes.push(facts.judge(&name, claim, &ended));
+                let outcome = facts.judge(&name, claim, &ended);
+                let reasons = facts.reasons(claim, &ended, searched);
+                judged.push((outcome, reasons));
             }
         }
     }
+    let outcomes: Vec<SearchOutcome> = judged.iter().map(|(outcome, _)| outcome.clone()).collect();
     let network = Network::new(state.records.values().cloned().collect())?;
+    let survivors = survivors(&network, &outcomes)?;
+    let raised: BTreeSet<(RecordId, String)> = survivors
+        .iter()
+        .map(|survivor| (survivor.claim.clone(), survivor.implementation.clone()))
+        .collect();
+    let search = judged
+        .iter()
+        .map(|(outcome, reasons)| {
+            let raised = raised.contains(&(outcome.claim.clone(), outcome.implementation.clone()));
+            entry_of(outcome, reasons, raised)
+        })
+        .collect::<Step<Vec<_>>>()?;
     let mut out = StageOut {
-        search: outcomes.iter().map(entry_of).collect::<Step<Vec<_>>>()?,
-        survivors: survivors(&network, &outcomes)?,
+        search,
+        survivors,
         ..StageOut::default()
     };
     let stub_runs = u64::try_from(trail.len()).unwrap_or(u64::MAX);
@@ -297,14 +356,27 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
     Ok(out)
 }
 
-/// One verdict as the report keeps it.
-fn entry_of(outcome: &SearchOutcome) -> Step<SearchEntry> {
+/// One verdict as the report keeps it. A survivor the V2-004 gate does not raise is inconclusive, and says so: it is not a
+/// gap, and the Gaps bar reads it as not evaluated.
+fn entry_of(
+    outcome: &SearchOutcome,
+    reasons: &[InconclusiveReason],
+    raised: bool,
+) -> Step<SearchEntry> {
+    let (verdict, reasons) = match outcome.verdict {
+        SearchVerdict::Survives if !raised => {
+            ("inconclusive", vec![InconclusiveReason::HeldByGate])
+        }
+        SearchVerdict::Inconclusive => ("inconclusive", reasons.to_vec()),
+        verdict => (verdict_name(verdict)?, Vec::new()),
+    };
     Ok(SearchEntry {
         implementation: outcome.implementation.clone(),
         claim: outcome.claim.clone(),
-        verdict: verdict_name(outcome.verdict)?.to_owned(),
+        verdict: verdict.to_owned(),
         failing: outcome.failing.clone(),
         unchecked: outcome.unchecked.clone(),
+        reasons,
     })
 }
 

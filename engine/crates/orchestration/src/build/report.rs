@@ -202,7 +202,10 @@ pub(crate) fn assemble(
         state
             .rejected
             .iter()
-            .filter(|item| item.stage.starts_with("claims-"))
+            .filter(|item| {
+                item.stage.starts_with("claims-")
+                    || item.stage == crate::prompt::missing_claim::STAGE
+            })
             .count(),
     );
     let unchecked: Vec<String> = obligations.difference(&tested).cloned().collect();

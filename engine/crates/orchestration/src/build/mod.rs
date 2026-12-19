@@ -24,8 +24,8 @@ pub use report::{
     BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
 };
 pub use state::{
-    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus, Survivor,
-    Suspected,
+    DisagreeInput, Gap, HeldClaim, InconclusiveReason, Rejected, SearchEntry, SearchStatus,
+    StageStatus, Survivor, Suspected,
 };
 
 use crate::Error as StoreError;
@@ -235,6 +235,14 @@ pub(crate) struct Run<'a> {
     pub(crate) search: Search,
 }
 
+/// The search setting, as the run's first line records it: `off`, or `on:<cap>`.
+fn search_setting(search: Search) -> String {
+    match search {
+        Search::Off => "off".to_owned(),
+        Search::On { max_stub_runs } => format!("on:{max_stub_runs}"),
+    }
+}
+
 /// Runs the build and returns its report. A budget stop returns a report with `stopped` set; everything written before
 /// the stop is in the store, and running the same build again resumes it.
 pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
@@ -250,17 +258,26 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     };
     let dir = input.store.run_dir(&run_id).map_err(BuildError::Store)?;
     let mut index = Index::open(&dir).map_err(into_error)?;
+    let setting = search_setting(input.search);
     if input.resume.is_some() {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
                 "run {run_id} is not a run of this revision and package"
             )));
         }
+        // The search is fixed by the run's first invocation. A resume with another setting would report stages that
+        // the first invocation decided otherwise, so it is refused before anything is written.
+        if index.search() != Some(setting.as_str()) {
+            return Err(BuildError::Input(format!(
+                "run {run_id} was started with search {}, not {setting}",
+                index.search().unwrap_or("none")
+            )));
+        }
     } else {
         index
             .append(
                 &dir,
-                &json!({"kind": "run", "run": run_id.as_str(), "build": key}),
+                &json!({"kind": "run", "run": run_id.as_str(), "build": key, "search": setting}),
             )
             .map_err(into_error)?;
     }

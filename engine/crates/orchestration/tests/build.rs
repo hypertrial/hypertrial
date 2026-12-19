@@ -8,7 +8,8 @@ use hypertrial_contracts::{
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
-    BuildError, BuildInput, BuildReport, Search, SearchStatus, StageStatus, Suspected, build,
+    BuildError, BuildInput, BuildReport, InconclusiveReason, Search, SearchStatus, StageStatus,
+    Suspected, build,
 };
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
@@ -2328,8 +2329,16 @@ fn the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivo
     );
     assert_eq!(
         verdict_of(&report, &format!("empty@{CLASS_SUBJECT}")),
-        "survives"
+        "inconclusive",
+        "the inferred claim's survivor is held back by the V2-004 gate"
     );
+    let class = report
+        .search
+        .outcomes
+        .iter()
+        .find(|entry| entry.implementation == format!("empty@{CLASS_SUBJECT}"))
+        .expect("the class verdict");
+    assert_eq!(class.reasons, vec![InconclusiveReason::HeldByGate]);
     assert_eq!(
         report.search.survivors.len(),
         1,
@@ -2374,6 +2383,7 @@ fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
     );
     assert_eq!(stubs.runs.get(), 0, "no stub runs");
     assert!(report.search.outcomes.is_empty());
+    assert!(report.gaps.is_empty(), "a skipped search raises no gap");
     assert_eq!(report.search.object, None);
     assert_eq!(report.model_cost.to_string(), "0.037000");
 }
@@ -2685,6 +2695,10 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
         "the repaired claim is proposed"
     );
     assert_eq!(report.claims.proposed, 1);
+    assert_eq!(
+        report.claims.refused, 1,
+        "the refused missing claim is counted"
+    );
     assert_eq!(report.calls.attempted, 9, "the repair is a second call");
 }
 
@@ -3768,5 +3782,99 @@ fn no_search_skips_the_search_and_the_missing_claims_and_still_runs_sources_disa
         "Sources Disagree runs under --no-search"
     );
     assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_resume_with_another_search_setting_is_refused_and_writes_nothing() {
+    let fixture = Fixture::new(&[]);
+    let first = run_searching(
+        &fixture,
+        &search_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(first.stopped, None);
+    let head = fixture.store.head(&fixture.revision()).expect("head");
+    let error = run_searching(
+        &fixture,
+        &search_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+        Search::Off,
+    )
+    .expect_err("the resume is refused");
+    assert!(
+        matches!(&error, BuildError::Input(reason) if reason.contains("was started with search on:10")),
+        "got {error}"
+    );
+    assert_eq!(fixture.store.head(&fixture.revision()).expect("head"), head);
+    assert_verifies(fixture);
+}
+
+/// A runner whose every check fails its body. A check of a stated claim is kept as a failing check, which the search does
+/// not run; a check of an inferred claim is refused.
+struct Failing<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for Failing<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.outcome = RunOutcome::Failed;
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn a_failing_check_is_inconclusive_for_every_implementation_and_raises_no_gap() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let report = run_searching(
+        &fixture,
+        &search_model(),
+        &Failing { inner: &inner },
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        !report.search.outcomes.is_empty(),
+        "every claim has verdicts"
+    );
+    let mut stated = false;
+    for entry in &report.search.outcomes {
+        assert_eq!(entry.verdict, "inconclusive", "{}", entry.implementation);
+        assert!(
+            entry.reasons.iter().all(|reason| matches!(
+                reason,
+                InconclusiveReason::NoCheck | InconclusiveReason::NormalNotCounting
+            )),
+            "{}: {:?}",
+            entry.implementation,
+            entry.reasons
+        );
+        stated |= entry.reasons == [InconclusiveReason::NormalNotCounting];
+    }
+    assert!(stated, "the stated claim's failing check does not count");
+    assert!(
+        report.gaps.is_empty(),
+        "an inconclusive verdict is not a gap"
+    );
     assert_verifies(fixture);
 }

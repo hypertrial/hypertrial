@@ -123,6 +123,8 @@ impl Ledger {
 #[derive(Debug)]
 pub struct Index {
     build: Option<(RecordId, String)>,
+    /// The search setting the run was started with, as the run's first line records it.
+    search: Option<String>,
     replies: BTreeMap<String, (RecordId, Digest)>,
     stages: BTreeMap<String, Digest>,
     begun: BTreeMap<String, (RecordId, String)>,
@@ -143,6 +145,7 @@ impl Index {
     pub fn open(run: &RunDir<'_>) -> Step<Self> {
         let mut index = Self {
             build: None,
+            search: None,
             replies: BTreeMap::new(),
             stages: BTreeMap::new(),
             begun: BTreeMap::new(),
@@ -168,9 +171,11 @@ impl Index {
                 let run =
                     RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
                 let key = field(entry, "build")?.to_owned();
+                let search = field(entry, "search")?.to_owned();
                 if self.build.replace((run, key)).is_some() {
                     return Err(corrupt("the index names two runs"));
                 }
+                self.search = Some(search);
             }
             "reply" => {
                 let key = field(entry, "key")?.to_owned();
@@ -245,6 +250,11 @@ impl Index {
             String::from_utf8(bytes).map_err(|error| BuildError::Invariant(error.to_string()))?;
         run.append_index(&line)?;
         self.load(entry)
+    }
+
+    /// The search setting the run was started with, once the index names it.
+    pub fn search(&self) -> Option<&str> {
+        self.search.as_deref()
     }
 
     /// The run this build was started as, and the build key it belongs to, once the index names them.

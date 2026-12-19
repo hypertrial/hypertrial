@@ -36,6 +36,27 @@ fn de_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Recor
         .collect()
 }
 
+/// Why a search verdict is inconclusive, or held back from a gap. A verdict that is inconclusive has one or more of these, and
+/// a stub run that did not run is never a gap: the Gaps bar reads these as "not evaluated".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InconclusiveReason {
+    /// An obligation of the claim has no check that discharges it.
+    NoCheck,
+    /// A check of the claim does not count as a pass at revision 1, so the search does not run it.
+    NormalNotCounting,
+    /// A passing check of a subject with no corroborated claim, which the search does not run.
+    NotSearched,
+    /// A stub run of a check ended with the stub not reached: the body never got to the case the stub changes.
+    NotReached,
+    /// A stub run of a check ended with the stub not applicable to it.
+    NotApplicable,
+    /// A stub run did not run: the runner refused it, or failed.
+    RunnerError,
+    /// The implementation survives the claim, but the V2-004 gate raises no survivor for it.
+    HeldByGate,
+}
+
 /// One implementation's verdict against one claim, as the search judged it. The verdict is one of `fails`, `survives`,
 /// `inconclusive` and `no_obligation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +74,9 @@ pub struct SearchEntry {
     /// The obligations no check tests, sorted.
     #[serde(deserialize_with = "de_ids")]
     pub unchecked: Vec<RecordId>,
+    /// Why the verdict is inconclusive, sorted. Empty for any other verdict.
+    #[serde(default)]
+    pub reasons: Vec<InconclusiveReason>,
 }
 
 /// A survivor the V2-004 gate raises: the claim, and the implementation that passes every check of it.
