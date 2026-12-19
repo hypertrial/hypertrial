@@ -73,7 +73,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
-| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. Any command that opens such a store exits 5. For `report`, that includes: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; and a stage log, the run manifest or the run's index that does not parse or does not hold what the report needs. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
+| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest of another revision, or a complete index entry with no manifest digest; and a stage log, the run manifest or the run's index that does not parse or does not hold what the report needs. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
 Exit 4 has three cases:
 
@@ -92,7 +92,7 @@ the design document (`docs/v2-orchestration.md`).
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
 
-Exit 5 is not limited to `verify`. Any command that finds the store invalid exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
+Exit 5 is not limited to `verify`. A command that reads a fault in the store exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
 ### Output fields
 
@@ -103,7 +103,7 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   `run`, `revision`, `network` (`null` when stopped), `spent_usd`, `findings`, `suspected`, `identity`, `search`,
   `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`.
   - `identity` is `null` on a build: a build has no previous network to compare with.
-  - `search` always has `status`, `formula`, `outcomes`, `survivors`, `cap` and `object`. `status` is `{"status":"off"}`
+  - `search` always has `status`, `formula`, `outcomes`, `survivors`, `cap` and `object`. `status` is `null` for a build stopped before the search, and otherwise `{"status":"off"}`
     under `--no-search`, `{"status":"skipped","planned","cap"}` when the plan is over the cap, or `{"status":"ran","runs"}`.
     `formula` is always set. `outcomes` and `survivors` are empty unless the search ran. `cap` is `null` under
     `--no-search`, and the cap otherwise, skipped runs included. `object` is the digest of the search result when the
@@ -112,13 +112,12 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
     survives, the implementation as `<kind>@<subject>`, and the identifiers of the claims proposed for it. A survivor
     with no accepted proposal has an empty `proposed`.
   - `missing_claims` is `ran`, `off` (under `--no-search`), or `skipped` (the search was over its cap). `sources_disagree`
-    is `ran` on a completed build. A revise or a check has neither, so both are `null` there. Section 4 names them, and
-    section 7's field list omits them.
+    is `ran` on a completed build. A revise or a check has neither, so both are `null` there. Section 4 names them.
   - `error` is `null`, or an object with `stage`, `spent` (a decimal string such as `"0.010000"`) and `reason`.
 - `revise`: `report`, the engine report of the revision, and beside it `already_applied`, `check_runs`, `downgraded` and
-  `faults`. `already_applied` is true when nothing ran and the report was rebuilt from the stored network. That is a no-op, whose
-  changed snapshot is the base's and whose report names the base revision, or a revision that already had a head from this
-  base. `check_runs` is then 0. `downgraded` lists the claims the status rule
+  `faults`. `already_applied` is true when nothing ran and the report was rebuilt from the stored network. It is true for a no-op,
+  whose changed snapshot is the base's and whose report names the base revision. It is also true for a revision that
+  already had a head from this base. `check_runs` is then 0. `downgraded` lists the claims the status rule
   lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
 - `check`: `report`, the engine report of the revision (`hypertrial-engine-report/1`), and beside it `check_runs`,
   `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. The report holds the revision, `network`,
@@ -232,9 +231,11 @@ The end-to-end tests cover:
 - A live build over an earlier transfer log, which is refused, and a tampered store, which exits 5 from `verify`.
 - `report` after a build, a check and a revise: each stored report is byte-identical (canonical JSON) to the `report` that
   command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
-  resumed) (exit 1); a head whose stored report or network is missing, a head whose network is another revision's, a stage
-  log that does not parse, a stage line that names no log, and a tampered report (each exit 5); no store,
-  a store held by a writer, and an invalid `--revision` (exit 1). `report` writes nothing, and creates no scratch directory.
+  resumed); a head whose stored report or network is missing, a head whose network is another revision's, a stage
+  log that does not parse, a stage line that names no log, a stage named twice, an index line that is not an object, a
+  complete entry with no manifest digest, a run manifest of another revision, and a tampered report (each exit 5); no
+  store, a store held by a writer, and an invalid `--revision` (exit 1). A torn index in another run does not hide a
+  healthy revision's report (exit 0). `report` writes nothing, and creates no scratch directory.
 
 The unit tests cover the stub mapping (every verdict, and every adapter error, with only an unavailable runner flagged),
 every stub kind's name, every store error's exit code, the argument parser's `--max-stub-runs` and its conflicts, and the flags of `report`. The

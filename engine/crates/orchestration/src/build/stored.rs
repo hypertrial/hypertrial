@@ -19,6 +19,7 @@ use crate::report::{EngineReport, FORMAT, LIMITS};
 use crate::store::{RunManifest, Store};
 use hypertrial_contracts::Digest;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The engine report of the completed run `manifest` describes. Reads the run's index and the logs it names, and the
@@ -86,29 +87,40 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
 }
 
 /// The file the run's manifest is stored at: a log, named by the digest of its canonical bytes.
-fn manifest_path(store: &Store, manifest: &RunManifest) -> Result<PathBuf, Error> {
+pub(crate) fn manifest_path(store: &Store, manifest: &RunManifest) -> Result<PathBuf, Error> {
     Ok(store.log_path(&Digest::of_bytes(&manifest.canonical_bytes()?)))
 }
 
-/// The digests of the stage logs the run's index names, in the order the index holds them.
+/// The digests of the stage logs the run's index names, in the order the index holds them. Each index line must be a JSON
+/// object, and each stage may be named once, as the journal's own reader requires. A torn last line is skipped, as
+/// `verify` skips it.
 fn stage_logs(store: &Store, manifest: &RunManifest) -> Result<Vec<Digest>, Error> {
     let run = store.run_dir(&manifest.run)?;
+    let corrupt = |reason: &str| Error::Corrupt {
+        path: run.index_path(),
+        reason: reason.to_owned(),
+    };
     let mut logs = Vec::new();
-    for line in run.index_lines()? {
+    let mut stages = BTreeSet::new();
+    for line in run.complete_index_lines()? {
         let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
-            continue;
+            return Err(corrupt("an index line is not a JSON object"));
         };
         if entry.get("kind").and_then(Value::as_str) != Some("stage") {
             continue;
+        }
+        let stage = entry
+            .get("stage")
+            .and_then(Value::as_str)
+            .ok_or_else(|| corrupt("a stage line names no stage"))?;
+        if !stages.insert(stage.to_owned()) {
+            return Err(corrupt(&format!("stage {stage} is complete twice")));
         }
         let log = entry
             .get("log")
             .and_then(Value::as_str)
             .and_then(|text| Digest::from_hex(text).ok())
-            .ok_or_else(|| Error::Corrupt {
-                path: run.index_path(),
-                reason: "a stage line names no log digest".to_owned(),
-            })?;
+            .ok_or_else(|| corrupt("a stage line names no log digest"))?;
         logs.push(log);
     }
     Ok(logs)

@@ -129,20 +129,24 @@ impl EngineReport {
 /// The head of the revision decides where the report comes from. A head that a check or a revise moved names the digest
 /// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the head's
 /// network and the revision. A head that a build moved has no stored report: the report is read from the build's run, its
-/// manifest and the logs of its stages, which hold every field of the engine report of the build. A build's run that has not
-/// completed has no report yet.
+/// manifest and the logs of its stages, which hold the fields of the engine report that a build sets. A build's run that has
+/// not completed has no report yet.
 ///
-/// Errors are typed, and the typing decides the exit code of `report`. [`Error::NoReport`] means the revision has no report
-/// yet: it has no head, or its head is a build's whose run has not completed. Every other failure is a store fault, which
-/// `verify` reports as a fault too, and it is returned as the store returns it: [`Error::Corrupt`] for a file that does not
-/// hold up, a head that names a network of another revision, or a stage log or run file that does not parse, and
-/// [`Error::Missing`] for a file the report needs that is absent, such as the network or the report a head names.
+/// Errors decide the exit code of `report`. [`Error::NoReport`] means the revision has no report yet: it has no head, or its
+/// head is a build's whose run has not completed. A store fault on the path `report` reads is [`Error::Corrupt`] at its
+/// file, for a file that does not hold up, a head that names a network of another revision, a run manifest of another
+/// revision, or a stage log, run manifest or index that does not parse or does not hold what the report needs. A file the
+/// report needs that is absent, such as the network or the report a head names, is [`Error::Missing`]. An I/O or encoding
+/// error is returned as it is ([`Error::Io`], [`Error::Encode`]), and the CLI exits 1 for it, as for every command.
 ///
 /// The head's network is loaded in full before the report is read, whichever loop made the head, and it must be of this
 /// revision.
 ///
-/// The engine report carries the run, revision, network, spend, findings, suspected items, identity (revise only), the
-/// search (build only), the two stage statuses, gaps, error and limits. Every one of these is read back. The build's
+/// The engine report carries the run, revision, network, spend, findings, suspected items, identity, search, the two stage
+/// statuses, gaps, error and limits. A check's or a revise's report is read back whole, from its file. A build's report
+/// reads back its run, revision, network, spend, suspected items, search, the two stage statuses and gaps from its manifest
+/// and stage logs. For a build the other fields are constants: `findings` is empty, `identity` is `null`, `error` is `null`
+/// (only a stopped build has an error, and a stopped build has no stored report), and `limits` is [`LIMITS`]. The build's
 /// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
 /// part of the engine report, so they are neither reconstructed nor returned.
 pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
@@ -164,6 +168,12 @@ pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Erro
                     reason: "the build that made its network has not completed".to_owned(),
                 });
             };
+            if run.revision != *revision {
+                return Err(Error::Corrupt {
+                    path: crate::build::stored::manifest_path(store, &run)?,
+                    reason: "the run manifest names another revision than the head's".to_owned(),
+                });
+            }
             let report = crate::build::stored::engine_report(store, &run)?;
             report.canonical_json().map_err(|source| Error::Encode {
                 reason: source.to_string(),

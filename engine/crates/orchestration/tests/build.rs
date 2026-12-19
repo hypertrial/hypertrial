@@ -2407,6 +2407,31 @@ fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
 }
 
 #[test]
+fn a_search_skipped_for_its_cap_reads_back_the_report_it_returned() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 9 },
+    )
+    .expect("build");
+    assert_eq!(report.missing_claims, Some(StageStatus::Skipped));
+    let returned = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&fixture.store, &fixture.revision()).expect("stored"),
+        returned,
+        "the skipped search and its skipped missing claims read back"
+    );
+}
+
+#[test]
 fn a_search_turned_off_runs_no_stub() {
     let fixture = Fixture::new(&[]);
     let stubs = Stubs::new(Some(StubKind::Empty));

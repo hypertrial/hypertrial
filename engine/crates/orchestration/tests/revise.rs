@@ -2020,7 +2020,7 @@ fn the_stored_report_of_a_check_and_of_a_revise_is_the_report_each_returned() {
 }
 
 #[test]
-fn a_revision_with_no_head_or_no_report_has_no_stored_report() {
+fn a_revision_with_no_head_has_no_stored_report() {
     let ws = Workspace::new();
     let revision = Revision::new(&"a".repeat(40)).expect("revision");
     assert!(matches!(
@@ -2113,6 +2113,17 @@ fn a_deleted_report_is_a_fault_and_has_no_stored_report() {
     assert!(matches!(
         stored_report(&ws.store, &revision),
         Err(StoreError::Missing { .. })
+    ));
+}
+
+#[test]
+fn a_check_head_with_no_report_is_corrupt_not_missing() {
+    let ws = Workspace::new();
+    let (revision, _, network, _) = checked_base(&ws);
+    write_head_by_hand(&ws, &revision, &network, None);
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::Corrupt { .. })
     ));
 }
 

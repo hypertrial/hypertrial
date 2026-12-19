@@ -97,8 +97,7 @@ pub enum Error {
         /// The highest identifier of the kind the store has issued.
         issued: RecordId,
     },
-    /// The engine report of a revision cannot be read from the store: its head was made by no completed build, check or
-    /// revise, or the stored report is missing.
+    /// The revision has no report yet: it has no head, or its head is a build's whose run has not completed.
     NoReport {
         /// The revision.
         revision: Revision,

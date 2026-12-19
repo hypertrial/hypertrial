@@ -2,7 +2,7 @@
 //! only then touches the model's key and transfer log, the store and the scratch directory. A command that is refused
 //! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run
 //! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
-//! unavailable, and 5 an invalid store, for every command that opens one.
+//! unavailable, and 5 a store fault the command reads: `verify` reads the whole store, and `report` the files on its path.
 
 use crate::args::{Build, Change, Check, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
@@ -511,7 +511,8 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
 }
 
 /// `report`: the engine report of a revision, read from the store alone. Read-only: nothing is written, swept or created,
-/// and no runner, repository, key or model is touched. A revision with no stored report is a cannot-run error (exit 1).
+/// and no runner, repository, key or model is touched. A revision with no report yet is a cannot-run error (exit 1). A
+/// fault on the files it reads is exit 5, and a file it does not read is not checked (O69).
 pub fn report_command(args: &Report) -> Outcome {
     valid_target(&args.target)?;
     let revision = Revision::new(&args.revision)

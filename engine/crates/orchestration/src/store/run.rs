@@ -319,6 +319,21 @@ impl RunDir<'_> {
         self.path.join(INDEX_FILE)
     }
 
+    /// The index lines without a torn last line, in order: what a lookup in the index may rely on. `verify` reports the
+    /// torn line as a notice, and the next append removes it, so a lookup skips it. A missing index has none. Any other
+    /// fault is an error, as in [`RunDir::index_lines`].
+    pub(crate) fn complete_index_lines(&self) -> Result<Vec<String>, Error> {
+        let path = self.file(INDEX_FILE)?;
+        let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(Error::Missing { .. }) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        parse_index(&bytes)
+            .map(|(lines, _)| lines)
+            .map_err(|reason| corrupt(&path, reason))
+    }
+
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
     /// return, a line over the limit, or an index over [`MAX_INDEX_BYTES`] is an error. Nothing is repaired.
     pub fn index_lines(&self) -> Result<Vec<String>, Error> {
@@ -578,19 +593,26 @@ impl Store {
         self.put_log(&manifest.canonical_bytes()?)
     }
 
-    /// The manifest of the completed run that made `network`, or `None` when no completed run did. Reads the run
-    /// directories and writes nothing.
+    /// The manifest of the completed run that made `network`, or `None` when no completed run did. The runs are read in
+    /// numeric order, and the first `complete` entry that names `network` decides. A torn last line in any run's index is
+    /// skipped, as `verify` skips it. A `complete` entry that names `network` but no manifest digest is corrupt. Reads the
+    /// run directories and writes nothing.
     pub fn run_manifest_of(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
         let dir = self.root().join(RUNS);
         if !dir.is_dir() {
             return Ok(None);
         }
-        for entry in listing(&dir)? {
-            let Some(id) = run_id(&entry.file_name().to_string_lossy()) else {
-                continue;
-            };
+        let mut runs: Vec<(u64, RecordId)> = listing(&dir)?
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                Some((run_number(&name)?, run_id(&name)?))
+            })
+            .collect();
+        runs.sort_by_key(|(number, _)| *number);
+        for (_, id) in runs {
             let run = self.run_dir(&id)?;
-            for line in run.index_lines()? {
+            for line in run.complete_index_lines()? {
                 let Ok(Value::Object(complete)) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -601,7 +623,10 @@ impl Store {
                     continue;
                 }
                 let Some(manifest) = digest_entry(&complete, "manifest") else {
-                    continue;
+                    return Err(corrupt(
+                        &run.index_path(),
+                        "the complete entry names no manifest digest",
+                    ));
                 };
                 let bytes = self.get_log(&manifest)?;
                 let path = self.sharded_path("logs", &manifest, "log");
