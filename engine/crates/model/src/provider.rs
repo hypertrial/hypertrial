@@ -161,6 +161,9 @@ impl ProviderError {
 
     /// What a failed attempt may have cost. Only an HTTP error status or a connection that never opened is assumed
     /// unbilled; anything else that may have reached the provider is charged the worst case unless it reported usage.
+    /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
+    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), and a connection that
+    /// was refused before any byte was written. Every other failure is charged the worst case, unless it reported usage.
     pub(crate) fn billing(&self) -> Billing {
         match self {
             Self::InvalidRequest { .. }
@@ -170,14 +173,11 @@ impl ProviderError {
             | Self::Transport {
                 before_send: true, ..
             } => Billing::Nothing,
-            // A server error may have been raised after the work was done, so it is charged at the worst case. Only 503
-            // (overload) is known to have done no work.
-            Self::Api { status, .. } if *status >= 500 => Billing::WorstCase,
-            Self::Api { .. } => Billing::Nothing,
             Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
                 usage.map_or(Billing::WorstCase, Billing::Reported)
             }
-            Self::Timeout
+            Self::Api { .. }
+            | Self::Timeout
             | Self::Transport {
                 before_send: false, ..
             } => Billing::WorstCase,

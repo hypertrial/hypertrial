@@ -15,7 +15,7 @@ pub enum StopReason {
 }
 
 /// Tokens billed for one call. Cache tokens are counted apart from input tokens because they are priced apart.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Usage {
     /// Uncached input tokens.
     pub input_tokens: u64,

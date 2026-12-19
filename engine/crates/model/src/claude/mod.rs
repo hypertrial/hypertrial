@@ -60,8 +60,10 @@ impl ClaudeProvider {
         )
     }
 
-    /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests. It refuses any
-    /// host other than `127.0.0.1`, `::1` or `localhost`, so the key cannot leave the machine through it.
+    /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests, and it is compiled
+    /// only with the `loopback-test` feature, which only this crate's own dev-dependency enables. It refuses any host
+    /// other than `127.0.0.1`, `::1` or `localhost`, so the key cannot leave the machine through it.
+    #[cfg(feature = "loopback-test")]
     pub fn with_loopback_base_url_for_tests(
         key: ApiKey,
         base_url: &str,
@@ -160,7 +162,7 @@ impl Provider for ClaudeProvider {
             .map_err(transport_error)?;
         // The status is read before the body, so a cut or oversized body keeps the status and its billing rule.
         let status = response.status().as_u16();
-        let request_id = text_header(response.headers().get("request-id"));
+        let request_id = request_id(response.headers().get("request-id"), self.key.expose());
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -173,12 +175,7 @@ impl Provider for ClaudeProvider {
             .limit(MAX_REPLY_BYTES)
             .read_to_vec();
         match (status, read) {
-            (200, Ok(body)) => reply::success(
-                &body,
-                request.model.as_str(),
-                request.schema.is_some(),
-                request_id,
-            ),
+            (200, Ok(body)) => reply::success(&body, request.schema.is_some(), request_id),
             (200, Err(error)) => Err(body_error(error)),
             (_, Ok(body)) => Err(reply::failure(
                 status,
@@ -200,11 +197,24 @@ fn message_value(message: &Message) -> Value {
 }
 
 /// A header value kept only when it is short visible ASCII. Anything else is not a request id.
-fn text_header(value: Option<&HeaderValue>) -> Option<String> {
-    let text = value?.to_str().ok()?;
-    let plausible =
-        !text.is_empty() && text.len() <= 256 && text.bytes().all(|b| b.is_ascii_graphic());
-    plausible.then(|| text.to_owned())
+/// The request id, kept only when it is short and made of letters, digits, `_` and `-`, and does not contain the key
+/// or the `sk-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log as written.
+fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
+    let value = value?;
+    let text = value.to_str().ok();
+    let plausible = text.is_some_and(|text| {
+        !text.is_empty()
+            && text.len() <= 128
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && !text.contains("sk-")
+            && (key.is_empty() || !text.contains(key))
+    });
+    Some(match (plausible, text) {
+        (true, Some(text)) => text.to_owned(),
+        _ => "invalid".to_owned(),
+    })
 }
 
 /// Connection failures. Only a refused connection or a failed name lookup is known to have sent nothing.

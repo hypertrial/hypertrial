@@ -11,13 +11,18 @@ glob.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# Enables the loopback test constructor for this crate's own tests. Other crates cannot reach it.
+hypertrial-model = { path = ".", features = ["loopback-test"] }
 
 [features]
 # A scripted provider for other crates' tests. It goes through Gateway like any provider.
 fake = []
+# A constructor that sends the key to a loopback stub. Enabled only by this crate's self dev-dependency.
+loopback-test = []
 
 [lints]
 workspace = true

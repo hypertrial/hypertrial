@@ -11,11 +11,10 @@ const MESSAGE: &str = "message";
 const SECRET_PREFIX: &str = "sk-ant-";
 const TEXT_LIMIT: usize = 500;
 
-/// Parses a 200 reply. `requested_model` is the model the request named, and `structured` says whether the request
-/// asked for JSON, which the answer must then parse as.
+/// Parses a 200 reply. `structured` says whether the request asked for JSON, which the answer must then parse as. The
+/// model the reply names is returned as written; the gateway decides whether it is the model requested.
 pub(super) fn success(
     body: &[u8],
-    requested_model: &str,
     structured: bool,
     provider_request_id: Option<String>,
 ) -> Result<Response, ProviderError> {
@@ -33,10 +32,6 @@ pub(super) fn success(
     }
     let message_id = text_field(object, "id").ok_or_else(|| fail("the message has no id"))?;
     let model = text_field(object, "model").ok_or_else(|| fail("the message names no model"))?;
-    // A reply from another model is priced by a different table, so its usage cannot be trusted for this request.
-    if model != requested_model {
-        return Err(malformed("the reply names a different model", None));
-    }
     match object.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn") => {}
         Some("refusal") => return Err(ProviderError::Refused { usage: reported }),
@@ -235,7 +230,7 @@ mod tests {
             bytes in prop::collection::vec(any::<u8>(), 0..512),
             structured in any::<bool>(),
         ) {
-            let _ = success(&bytes, MODEL, structured, None);
+            let _ = success(&bytes, structured, None);
         }
 
         #[test]
@@ -244,7 +239,7 @@ mod tests {
             structured in any::<bool>(),
         ) {
             let bytes = serde_json::to_vec(&value).expect("JSON encodes");
-            let _ = success(&bytes, MODEL, structured, None);
+            let _ = success(&bytes, structured, None);
         }
 
         #[test]
@@ -274,7 +269,7 @@ mod tests {
     #[test]
     fn a_plain_answer_parses() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
-        let response = success(body, MODEL, false, Some("r".to_owned())).expect("parses");
+        let response = success(body, false, Some("r".to_owned())).expect("parses");
         assert_eq!(response.text, "hi");
         assert_eq!(response.json, None);
         assert_eq!(response.usage.input_tokens, 3);
@@ -287,7 +282,7 @@ mod tests {
     #[test]
     fn a_null_cache_count_is_zero() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":null}}"#;
-        assert!(success(body, MODEL, true, None).is_ok());
+        assert!(success(body, true, None).is_ok());
     }
 
     #[test]

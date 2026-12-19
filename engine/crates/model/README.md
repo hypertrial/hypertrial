@@ -17,61 +17,80 @@ any price table. Its only network access is the provider's HTTPS call, which tes
   encoded.
 - `Provider` encodes a `Request` into the exact bytes it sends (`encode`) and makes one attempt (`exchange`). Its
   `Attempt` has no public constructor.
-- `Gateway::call` is the only way to reach a provider. It checks the allow rule, prices the call, reserves the worst
-  case from the `Budget`, writes an intent before each attempt, makes attempts under a `RetryPolicy`, settles the budget,
-  and writes an outcome after each attempt. It returns a `Completion` with the `Response`, the cost, the attempts and
-  the waits.
-- `spend_so_far` reads a log's events and returns the spend they record. An intent with no outcome is charged its
-  reserved worst case. `Budget::resumed` starts a budget from that spend, so a restarted run cannot pass the cap.
+- `Gateway::new` takes the cap, the allow rule, the sink and the events already in the log (an empty slice for a new
+  log). It builds the budget from the spend those events record, and it refuses every call id they hold. No other
+  constructor exists, so a restart cannot ignore prior spend. `Gateway::call` is the only way to reach a provider.
+- Each call checks the allow rule, prices the call, reserves the worst case from the budget, writes an intent and syncs
+  it before each attempt, makes attempts under a `RetryPolicy`, settles the budget, and writes an outcome after each
+  attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
+- `spend_so_far` reads a log's events and returns the spend they record. `read_log` reads a JSON-lines log strictly.
 - `Completion::provenance` gives the `hypertrial_contracts::Provenance` for records the call wrote. `total_cost` sums
   several records and counts each call once.
 - `fake` (feature `fake`) is a scripted provider for other crates' tests. It still goes through `Gateway`.
 
 ## What the crate enforces
 
-- **Declared inclusions are the encoded sources.** The allow rule checks exactly the `Source` parts of a request. A
-  source cannot be sent without being declared, because the declaration is the part itself.
-- **The allow rule does not read free text.** `Part::Text` names no source, so the rule cannot see a path or record that
-  a caller writes into prompt text. Put sources in `Part::Source`, and keep free text free of sources you have not
-  checked.
-- **Nothing is sent before its intent is logged.** Each attempt first writes an intent with the request's digest, length,
-  destination, reserved worst case and inclusions. If that write fails, nothing is sent, and the call returns
-  `CallError::Log`.
-- **Refusals send nothing.** A request is refused before sending when it is invalid, when a source is not allowed, when
-  the model has no price, when its worst-case cost exceeds the remaining budget, or when its call id was already used
-  by this gateway. A refused call writes one outcome entry, except a reused call id, which writes none.
+- **Declared sources are the encoded sources.** The allow rule checks the `Source` parts of a request, and each one is
+  written into the log.
+- **Free text is not checked.** The allow rule does not read `Part::Text`. It cannot see a path or record written into
+  prompt text. Put every source in a `Part::Source`, and keep free text free of sources you have not checked.
+- **Nothing is sent before its intent is synced.** Each attempt first writes an intent with the request's digest and
+  length, the destination, the system text and schema declared by digest and length, the reserved worst case and the
+  sources. If that write fails, nothing is sent.
+- **Every refusal before a send writes one entry.** Refusals are an invalid request (including an unsupported schema
+  keyword), a call id already in the log or used by this gateway, a source the allow rule does not permit, an unknown
+  model, a price that cannot be computed, and a worst case above the remaining budget. Each writes one outcome with
+  attempt 0 and the reason. Nothing is sent. Once a log write has failed, the gateway refuses every later call without
+  writing, because the log cannot be written.
+- **The sink is strict.** `JsonLinesSink` syncs each line to disk after writing it. After the first failed write it
+  refuses every later write, since a partial line may have reached the file. `read_log` refuses a line that is not a
+  complete event with no unknown fields. A final line with no newline is reported as torn, not skipped.
+- **The ledger.** `spend_so_far` charges each attempt its outcome's cost. An attempt with an intent and no outcome costs
+  its reserved amount. An attempt number missing from a call's sequence costs that call's largest reservation. An outcome
+  with no intent, or an attempt recorded twice, is an error.
 - **Exact bytes.** The intent and outcome record the SHA-256 and length of the exact request body. Encoding is
   deterministic: JSON objects are written with sorted keys, and a golden test pins the bytes.
 - **Budget.** Spent plus reserved never exceeds the cap, even under concurrent calls. A reservation that is dropped
-  unsettled is charged in full. A settled call can exceed its reservation only if the provider reports more usage than
-  the request's bounds allow, and that overrun is recorded.
-- **Cost.** Integer micro-dollars, rounded up once per call. An unknown model is an error, never a zero cost. Cache
-  tokens are priced only when the table confirms the cache prices for that model; until then, a reply that reports
-  cache tokens is charged the worst case. The builtin table confirms none.
-- **Billing by outcome.** A refused connection, a failed name lookup, a 400, 401, 403, 404, 413, 422, 429, 503 or 529
-  is charged nothing. Any other status, a timeout, a connection that failed after a request was written, a reply from
-  another model, and a reply cut short are charged the worst case, unless the reply reported usage. A reply that
-  reports usage is charged that usage.
-- **Retries.** Only rate limits (429), overload (503, 529) and connections refused before any byte was written are
-  retried. An invalid request is never retried. A `retry-after` longer than the policy's cap ends the call. A backoff is
-  jittered between half and all of its base, from the call id and attempt, so it is the same on every run. The overall
-  deadline counts each attempt at the provider's time limit and each wait; the crate reads no clock, so this is an
-  accounted bound, not a measurement.
-- **Replies.** A reply is accepted only with `stop_reason` `end_turn`, from the requested model, with readable usage,
-  within the tokens budgeted, and, for structured output, valid against the requested schema. `max_tokens` and `refusal`
-  are typed errors and never parsed. No input panics the parser.
+  unsettled is charged in full, so a panic inside a provider is charged its worst case.
+- **The cap bounds reservations, not bills.** A provider that reports more input or output tokens than the reservation
+  allowed has already billed them. The call then charges that actual cost, writes a `BoundExceeded` outcome, and returns
+  `CallError::BoundExceeded`, which carries the reserved worst case, the actual cost and the answer. The budget is then
+  exhausted, and every later call is refused. This stops the run; the caller must treat the error as a stop.
+- **Cost.** Integer micro-dollars, rounded up once per call. Every sum is checked, and a zero rate is refused. An unknown
+  model is an error, never a zero cost. Cache tokens are priced only when the table confirms the cache prices for that
+  model. Until then, a reply that reports cache tokens is charged the worst case. The builtin table confirms none.
+- **Billing by outcome.** Only these are charged nothing: a request the provider rejected before any work (400, 401,
+  403, 404, 413, 422), a rate limit (429), an overload (503, 529), and a connection refused before any byte was written.
+  Every other failure is charged the worst case, unless the reply reported usage. A reply that reports usage is charged
+  that usage.
+- **Retries.** Only rate limits, overload and connections refused before any byte was written are retried. An invalid
+  request is never retried. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
+  half and all of its base, from the call id and attempt, so it is the same on every run. The overall deadline counts
+  each attempt at the provider's time limit and each wait. The crate reads no clock, so this is an accounted bound, not a
+  measurement.
+- **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
+  and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
+  errors, and nothing is parsed from them. No input panics the parser.
+- **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
+  `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
+- **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_` and `-`, and does
+  not contain `sk-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
-  `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. The constraints
-  are removed from the request, because the API rejects them, and checked against the reply here. Keywords are removed
-  only where a schema is expected, so a property named `minimum` is kept.
-- **Endpoint.** `ClaudeProvider::new` sends only to `https://api.anthropic.com`. Other origins are reachable only through
-  `with_loopback_base_url_for_tests`, which accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with
-  userinfo, a path, a query, a fragment or a trailing-dot host is refused.
+  `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
+  the wrong type, or a `multipleOf` that is not positive, is refused. Integer bounds are compared exactly, so values above
+  2^53 are not rounded together. Non-integer `multipleOf` checks use a tolerance of 1e-9. The constraints are removed from
+  the request, because the API rejects them, and checked against the reply here. Keywords are removed only where a schema
+  is expected, so a property named `minimum` is kept.
+- **Endpoint.** `ClaudeProvider::new` sends only to `https://api.anthropic.com`. The constructor that sends to a loopback
+  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature, which only this crate's own
+  dev-dependency enables. A normal build does not contain it. It accepts `127.0.0.1`, `::1` and `localhost`, and nothing
+  else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
 - **No redirects, no proxies.** Redirects are not followed, so the key is never resent elsewhere. Proxy environment
   variables (`ALL_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are not read.
 - **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` is not
-  logged. The crate installs no logger.
+  logged. The crate installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system
+  text or the schema.
 
 ## Secret handling
 
@@ -80,29 +99,32 @@ any price table. Its only network access is the provider's HTTPS call, which tes
   names. Nothing is read from a file in the repository, and no variable is read unless named. A Keychain command that
   does not answer within 30 seconds is killed.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
-  set the `x-api-key` header. On drop its buffer is overwritten with zeros. This is best effort: copies the operating
-  system or the HTTP client made are not reached.
-- Provider messages are scrubbed of the key and of anything shaped like an Anthropic key, then shortened to 500
-  characters. Error types carry no key.
+  set the `x-api-key` header.
+- **What is cleared.** The key's text and the Keychain read's buffer are `zeroize` buffers, zeroed when dropped.
+- **What is not cleared.** Copies this crate does not control are not cleared. These include the caller's own `&str`
+  passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory, and
+  the copy `ureq` makes of the header value when it sends the request. Zeroing is best effort for what is listed above.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
   a stand-in program.
 
 ## Limits
 
-- **Token bound.** The input budget is the body's byte length plus 8,192 tokens. This assumes the tokenizer never
-  produces more tokens than there are bytes. That assumption is not verified here. A reply that exceeds the bound is
-  refused, and its usage is charged.
+- **Token bound.** The input reservation is the body's byte length plus 8,192 tokens. This assumes the tokenizer never
+  produces more tokens than there are bytes. That assumption is not verified here. A reply above the bound is a bound
+  violation (see above).
 - **Output cap.** A non-streaming request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
   the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation.
-- **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured (see above).
+- **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured.
 - **Non-streaming only.** The request has no thinking, effort or tools.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
   `CallError::Log` carries the cost. The intent for that attempt stays in the log, so `spend_so_far` charges it its
   reserved worst case, which is at least what was billed.
-- **Allow rule.** Path matching uses glob with `**` not crossing directories, and a `*` or `**` does not match a dot-file
-  unless the pattern writes the dot. It checks declared sources only (see above).
-- **Call ids.** A gateway refuses a call id it has already used. A new gateway in a new process does not know earlier
-  ids. Replaying the log with `spend_so_far` rejects a call that repeats an attempt number.
+- **Allow rule.** It is lexical. It reads path text and does not resolve symbolic links, so a link inside an allowed
+  directory can name a file outside it. Callers must open declared sources without following symbolic links. A `*` or
+  `**` does not match a component that starts with `.` unless the pattern writes the dot.
+- **Call ids.** The gateway holds one id per call, and the set grows with the log it was built from and with each call
+  it makes. Nothing bounds it. The set is the size of the log, which is small for a run.
+- **Tests.** The tests that send a truncated reply use raw sockets, and they are platform-dependent.
 
 ## Before the first live call
 
@@ -111,13 +133,18 @@ in the phase notes:
 
 1. The structured-output request field, `output_config.format` with `type` `json_schema`, is accepted over raw HTTP for
    the chosen model, and the reply's JSON matches the schema.
-2. The request-id response header name (`request-id`) is the one the API sends.
+2. The request-id response header name (`request-id`) is the one the API sends, and the value is within the pattern
+   above. Otherwise the id is recorded as `invalid`.
 3. Extended thinking is off by default for the chosen models, and no thinking field is sent.
 4. Each model id (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) is accepted, and the reply's `model` field
-   echoes the id requested.
+   echoes the id requested. If the API returns a dated id for an alias, list that id under `accepted_model_ids` for the
+   model in the price table. Until the live call confirms it, the list is empty, and an echo other than the requested id
+   is refused.
 5. The measured input tokens for a request are no more than its body's byte length plus 8,192.
 6. The prices in `data/prices.json` match the published list, and the cache write and read prices are confirmed. Until
    they are, a reply with cache tokens is charged the worst case.
+7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
+   list above. Any other status is charged the worst case until it is confirmed.
 
 ## Models and prices
 
@@ -131,5 +158,5 @@ which could not be checked offline for this change. Confirm each id, and its pri
 The table records an effective date (`2026-12-11`) and a source. Input and output prices come from v1, which cites the
 claude-api skill model table. **Cache prices are not in v1.** They are set at 1.25 times input for writes and 0.1 times
 input for reads, and are unconfirmed, so every model's `cache_confirmed` is false. A caller may load another table with
-`PriceTable::from_json`, and may set `cache_confirmed` to true for a model whose cache prices it has checked. Rates are
-micro-dollars per million tokens.
+`PriceTable::from_json`, may set `cache_confirmed` to true for a model whose cache prices it has checked, and may list
+accepted echo ids in `accepted_model_ids`. Rates are micro-dollars per million tokens, and every rate must be positive.

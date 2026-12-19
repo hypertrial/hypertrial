@@ -161,14 +161,17 @@ mod tests {
 
     fn gateway(fake: FakeProvider) -> (Gateway, Arc<MemorySink>, Arc<Budget>) {
         let sink = Arc::new(MemorySink::new());
-        let budget = Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000)));
+        let cap = Cost::from_micro_dollars(1_000_000);
         let gateway = Gateway::new(
             Box::new(fake),
             Arc::new(PriceTable::builtin().expect("prices")),
-            budget.clone(),
+            cap,
             AllowRule::default(),
             sink.clone(),
-        );
+            &[],
+        )
+        .expect("a new log");
+        let budget = gateway.budget_handle();
         (gateway, sink, budget)
     }
 
@@ -262,10 +265,12 @@ mod tests {
         let gateway = Gateway::new(
             Box::new(SharedFake(Arc::clone(&fake))),
             Arc::new(PriceTable::builtin().expect("prices")),
-            Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+            Cost::from_micro_dollars(1_000_000),
             AllowRule::default(),
             sink,
-        );
+            &[],
+        )
+        .expect("a new log");
         gateway.call(&request(None)).expect("completes");
         assert_eq!(fake.attempts(), 1);
         let body = String::from_utf8_lossy(&fake.bodies()[0]).into_owned();

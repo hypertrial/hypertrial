@@ -163,7 +163,7 @@ fn a_caller_table_replaces_the_builtin_one() {
           "unit": "micro_usd_per_million_tokens",
           "effective_date": "2027-01-01",
           "source": "a test table",
-          "models": { "claude-test-1": { "standard": { "input": 1000000, "output": 2000000, "cache_write": 0, "cache_read": 0 } } }
+          "models": { "claude-test-1": { "standard": { "input": 1000000, "output": 2000000, "cache_write": 1, "cache_read": 1 } } }
         }"#,
     )
     .expect("a valid table");
