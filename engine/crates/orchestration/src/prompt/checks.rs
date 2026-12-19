@@ -119,8 +119,7 @@ pub fn prompt(
 fn instruction(package: &str) -> String {
     format!(
         "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order \
-given. Each obligation is a record; its sentence says what the code must meet. The file follows them. Each line starts \
-with its line number and a tab; the number is not part of the text.\n\
+given. Each obligation is a record; its sentence says what the code must meet. The file follows them.\n\
 \n\
 For each obligation write one check with three traces. A trace is a list of steps. Each step calls one operation with \
 scalar arguments, states what the call returns or the name of the exception it raises, and lists the observations \

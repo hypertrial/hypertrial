@@ -13,9 +13,9 @@ pub mod edges;
 pub mod fidelity;
 pub mod obligations;
 
-use crate::ports::{ModelRequest, Part};
+use crate::ports::{Included, ModelRequest, Part};
 use hypertrial_contracts::{Record, RelPath, Text};
-use hypertrial_repository::{RepositoryError, Snapshot, SymbolIndex};
+use hypertrial_repository::{RepositoryError, Snapshot, SymbolIndex, SymbolKind};
 use serde_json::Value;
 use std::fmt::Write as _;
 
@@ -97,15 +97,11 @@ impl From<serde_json::Error> for PromptError {
     }
 }
 
-/// A target file as the model sees it: every line, numbered from 1. The bytes are read through
-/// [`Snapshot::read_source`], so only what the snapshot holds is sent.
+/// A target file as the model sees it: its text, exactly as the snapshot returned it. The bytes sent are the bytes read,
+/// so a citation's lines are counted from the first line of the file.
 pub fn included(snapshot: &Snapshot, path: &RelPath) -> Result<Part, PromptError> {
     let source = snapshot.read_source(path.as_str(), None)?;
-    Ok(Part::Included {
-        path: path.clone(),
-        lines: None,
-        bytes: numbered(&source.text).into_bytes(),
-    })
+    Ok(Part::Included(Included::from_source(&source)))
 }
 
 /// A record as the part the port sends: its identifier and its canonical JSON.
@@ -117,19 +113,19 @@ pub fn record_part(record: &Record) -> Result<Part, PromptError> {
     })
 }
 
-/// The text of a file with a line number before each line.
-pub fn numbered(text: &str) -> String {
+/// The symbols a claim may be about, one per line: the qualified name, its kind, and the file and lines that define it.
+/// Only classes, functions and methods of `package` are listed, and only those defined in `scope` when it is given. A
+/// module is not a subject, so it is not listed.
+pub fn symbol_list(index: &SymbolIndex, package: &str, scope: Option<&RelPath>) -> String {
     let mut out = String::new();
-    for (index, line) in text.lines().enumerate() {
-        out.push_str(&format!("{:>5}\t{line}\n", index + 1));
-    }
-    out
-}
-
-/// The symbols of the snapshot, one per line: the qualified name, its kind, and the file and lines that define it.
-pub fn symbol_list(index: &SymbolIndex) -> String {
-    let mut out = String::new();
+    let inside = format!("{package}.");
     for definition in index.definitions() {
+        if definition.kind == SymbolKind::Module
+            || !definition.symbol.as_str().starts_with(&inside)
+            || scope.is_some_and(|file| &definition.path != file)
+        {
+            continue;
+        }
         out.push_str(&format!(
             "- {} ({}, {}:{}-{})\n",
             definition.symbol,

@@ -1,5 +1,7 @@
 //! Citations: a file, a line range and a quote. A citation is accepted only when its file is part of the target, its
-//! lines exist in the snapshot, and its quote occurs in those lines after whitespace is normalised.
+//! range is at most [`MAX_CITED_LINES`] lines, its quote has at least [`MIN_QUOTE_CHARS`] characters, and the quote occurs
+//! wholly inside the range, matched as whole words after whitespace is normalised. The stored span is the lines the quote
+//! spans.
 
 use super::{exact_keys, integer, string};
 use hypertrial_contracts::{Basis, Digest, LineRange, RelPath, SourceRole};
@@ -12,7 +14,7 @@ use std::collections::BTreeMap;
 pub struct Cite {
     /// The cited file, relative to the target root.
     pub path: RelPath,
-    /// The cited lines, 1-based and inclusive.
+    /// The lines the quote spans, 1-based and inclusive. Always inside the range the model cited.
     pub lines: LineRange,
     /// Whether the file is code, a document or a test.
     pub role: SourceRole,
@@ -21,6 +23,11 @@ pub struct Cite {
 }
 
 const CITATION_KEYS: [&str; 4] = ["path", "start", "end", "quote"];
+
+/// The most lines one citation may cover. A wider range is refused, so that a quote is found in a passage.
+pub const MAX_CITED_LINES: u32 = 40;
+/// The fewest characters outside spaces a quote may have. Shorter quotes match too many places to show anything.
+pub const MIN_QUOTE_CHARS: usize = 12;
 
 /// Checks one citation object against the snapshot and the roles of its files.
 pub fn check(
@@ -40,18 +47,51 @@ pub fn check(
     let end = integer(object, "end")?;
     let lines = LineRange::new(start, end)
         .map_err(|error| format!("lines {start}-{end} of {path_text}: {error}"))?;
-    let quote = normalise(string(object, "quote")?);
+    if end - start >= MAX_CITED_LINES {
+        return Err(format!(
+            "lines {start}-{end} of {path_text} are more than {MAX_CITED_LINES} lines"
+        ));
+    }
+    let quote = string(object, "quote")?;
+    let words: Vec<&str> = quote.split_whitespace().collect();
+    let letters: usize = words.iter().map(|word| word.chars().count()).sum();
+    if letters < MIN_QUOTE_CHARS {
+        return Err(format!(
+            "the quote has fewer than {MIN_QUOTE_CHARS} characters outside spaces"
+        ));
+    }
     let source = snapshot
         .read_source(path_text, Some(lines))
         .map_err(|error| error.to_string())?;
-    if quote.is_empty() || !normalise(&source.text).contains(&quote) {
+    // Words are compared whole, so a quote matches only at word boundaries, and it lies wholly inside the cited lines.
+    let tokens: Vec<(u32, &str)> = source
+        .text
+        .lines()
+        .enumerate()
+        .flat_map(|(offset, line)| {
+            let number = start + u32::try_from(offset).unwrap_or(u32::MAX);
+            line.split_whitespace().map(move |word| (number, word))
+        })
+        .collect();
+    let found = tokens.windows(words.len()).position(|window| {
+        window
+            .iter()
+            .zip(&words)
+            .all(|((_, token), word)| token == word)
+    });
+    let Some(index) = found else {
         return Err(format!(
             "the quote does not occur in {path_text} lines {start}-{end}"
         ));
-    }
+    };
+    // The stored span is the lines the quote spans, not the whole cited range.
+    let first = tokens[index].0;
+    let last = tokens[index + words.len() - 1].0;
+    let span = LineRange::new(first, last)
+        .map_err(|error| format!("the quote's lines of {path_text}: {error}"))?;
     Ok(Cite {
         path,
-        lines,
+        lines: span,
         role,
         content_digest: source.content_digest,
     })

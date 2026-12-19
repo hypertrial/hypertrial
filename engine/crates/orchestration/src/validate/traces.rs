@@ -38,7 +38,8 @@ pub fn parse_check(
 }
 
 /// The engine's own rules for a parsed check: the body differs from its failing control, every operation of every trace
-/// resolves to a definition inside `package`, and the body and the witness both call `subject`.
+/// resolves to a definition inside `package`, and the body, the failing control and the witness all call `subject` or a
+/// member of it. The rule is the engine's, so it can refuse a check the model wrote; it does not make the check true.
 pub fn check_rules(
     index: &SymbolIndex,
     package: &str,
@@ -62,7 +63,11 @@ pub fn check_rules(
             }
         }
     }
-    for (name, trace) in [("body", &check.body), ("witness", &check.witness)] {
+    for (name, trace) in [
+        ("body", &check.body),
+        ("failing control", &check.failing_control),
+        ("witness", &check.witness),
+    ] {
         if !calls(trace, package, subject) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }

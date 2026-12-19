@@ -70,6 +70,7 @@ pub(crate) fn claims_schema() -> Value {
 pub fn prompt(
     snapshot: &Snapshot,
     index: &SymbolIndex,
+    package: &str,
     files: &[RelPath],
 ) -> Result<Prompt, PromptError> {
     let parts = files
@@ -79,13 +80,13 @@ pub fn prompt(
     Ok(Prompt {
         stage: STAGE,
         prompt_version: PROMPT_VERSION,
-        instruction: instruction(index),
+        instruction: instruction(index, package),
         parts,
         schema: schema(),
     })
 }
 
-fn instruction(index: &SymbolIndex) -> String {
+fn instruction(index: &SymbolIndex, package: &str) -> String {
     format!(
         "You read the documents and tests of a Python package and state what they say the package must do.\n\
          \n\
@@ -97,8 +98,9 @@ fn instruction(index: &SymbolIndex) -> String {
          - condition: when the behaviour applies, as a short phrase with no final punctuation.\n\
          - guarantee: what holds when the condition holds, as a short phrase with no final punctuation.\n\
          - citations: one or more passages that support the claim. Each has path (the file, as named below), start and end \
-         (the first and last line numbers of the passage) and quote (the words of the passage, copied exactly from those \
-         lines, without the line numbers).\n\
+         (the first and last line of the passage, counting the first line of each file as 1) and quote (the words of the \
+         passage, copied exactly from those lines). A quote has at least 12 characters outside spaces, and a passage covers \
+         at most 40 lines.\n\
          - assumptions: conditions the claim depends on, each with condition and invalidated_when (when it stops holding). \
          Use an empty list when there are none.\n\
          \n\
@@ -106,7 +108,7 @@ fn instruction(index: &SymbolIndex) -> String {
          \n\
          Symbols of the package:\n\
          {}\n\
-         The files follow. Each line starts with its line number and a tab; the number is not part of the text.\n",
-        symbol_list(index)
+         The files follow.\n",
+        symbol_list(index, package, None)
     )
 }

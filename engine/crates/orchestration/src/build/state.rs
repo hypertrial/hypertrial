@@ -111,3 +111,11 @@ impl State {
             .collect()
     }
 }
+
+impl StageOut {
+    /// Adds `by` to the count `name`.
+    pub fn count(&mut self, name: &str, by: u64) {
+        let entry = self.counts.entry(name.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(by);
+    }
+}

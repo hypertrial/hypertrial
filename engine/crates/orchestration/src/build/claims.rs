@@ -50,7 +50,12 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
     if files.is_empty() {
         return Ok(out);
     }
-    let prompt = claims_stated::prompt(&inventory.snapshot, &inventory.index, &files)?;
+    let prompt = claims_stated::prompt(
+        &inventory.snapshot,
+        &inventory.index,
+        &inventory.package,
+        &files,
+    )?;
     let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
         validate_reply(inventory, Basis::Stated, value, info)
     })?;
@@ -63,7 +68,12 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
     let mut out = StageOut::default();
     let mut items = Vec::new();
     for file in inventory.code_files() {
-        let prompt = claims_inferred::prompt(&inventory.snapshot, &inventory.index, &file)?;
+        let prompt = claims_inferred::prompt(
+            &inventory.snapshot,
+            &inventory.index,
+            &inventory.package,
+            &file,
+        )?;
         items.extend(
             run.gather(claims_inferred::STAGE, &prompt, &mut out, &|value, info| {
                 validate_reply(inventory, Basis::Inferred, value, info)
@@ -151,8 +161,9 @@ fn check_assumption(value: &Value) -> Result<(Text, Text), String> {
     ))
 }
 
-/// Builds the records of the accepted candidates. Identifiers are allocated after validation, in sorted order: sources
-/// first, then claims, then assumptions. A source that an earlier stage wrote is reused, not written again.
+/// Builds the records of the accepted candidates. Identifiers are allocated after validation. New sources come first, in
+/// path and line order; then the claims, in the order of their candidate keys; then their assumptions. A source that an
+/// earlier stage wrote is reused, not written again.
 fn write(
     run: &mut Run<'_>,
     inventory: &Inventory,
@@ -205,7 +216,7 @@ fn write(
             common(claim_id.clone(), &revision, provenance.clone()),
             candidate.subject.clone(),
             candidate.basis,
-            ClaimStatus::Proposed,
+            ClaimStatus::Observed,
             statement,
         )?;
         out.written.push(Record::Claim(claim));

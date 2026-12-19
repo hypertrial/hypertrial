@@ -1,12 +1,13 @@
 //! The build's report: what was written, what was refused and why, what each check did, what the model cost, and where a
-//! budget stop happened. The report has no clock and no ordering that depends on the input order, so the same build
-//! gives the same bytes.
+//! build stopped. The report has no clock and no ordering that depends on the input order, so the same build gives the
+//! same bytes.
 
-use super::Run;
-use super::journal::Log;
+use super::journal::Ledger;
 use super::state::{DisagreeInput, Rejected, State};
+use super::{BuildError, Run};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, Revision};
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 /// What a build produced and what it cost. Serialised as the engine's neutral report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -15,29 +16,32 @@ pub struct BuildReport {
     pub revision: Revision,
     /// The digest of the network manifest, or `None` when the build stopped before the network was written.
     pub network: Option<Digest>,
-    /// The claims in the network, and the claim items refused.
+    /// The claims in the state, by status and basis, and the claim items refused.
     pub claims: ClaimCounts,
-    /// The obligations written, the ones dropped, and the claims their obligations do not cover.
+    /// The obligations written, the ones dropped, the claims they do not cover, and the obligations no check tests.
     pub obligations: ObligationCounts,
     /// What became of the checks.
     pub checks: CheckCounts,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
-    /// The failing bodies of stated claims, which are the inputs to Sources Disagree.
+    /// The failing bodies of stated claims, which are the inputs to Sources Disagree. Such a claim is never corroborated
+    /// in the build that found the failure.
     pub sources_disagree_inputs: Vec<DisagreeInput>,
-    /// The total model cost, each call counted once, refused and failed attempts included.
+    /// The total model cost, each call counted once: its charge, or its worst case when it was interrupted.
     pub model_cost: Cost,
-    /// The model calls charged, the ones that failed, and the ones replayed from the journal.
+    /// The model calls: how many began, how many were billed, how many did not reply, and how many were replayed.
     pub calls: CallCounts,
-    /// Set when the budget stopped the build. The stage named is the one that did not run.
+    /// Set when the build stopped before it finished, with the stage that stopped it and why.
     pub stopped: Option<Stopped>,
 }
 
 /// The claims of the network, by status and basis, and the claim items refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClaimCounts {
-    /// Claims with status `proposed`.
-    pub proposed: u64,
+    /// Claims with status `observed`.
+    pub observed: u64,
+    /// Claims with status `corroborated`.
+    pub corroborated: u64,
     /// Claims whose basis is `stated`.
     pub stated: u64,
     /// Claims whose basis is `inferred`.
@@ -53,8 +57,11 @@ pub struct ObligationCounts {
     pub written: u64,
     /// Obligations judged not part of their claim, and so not written.
     pub dropped: u64,
-    /// Claims that their obligations do not cover, after one re-derivation.
+    /// Claims that no obligation covers: their fidelity was not covered after one re-derivation, or no obligation of
+    /// theirs was kept. Such a claim is never corroborated.
     pub uncovered: Vec<String>,
+    /// Written obligations that no accepted check tests. Such an obligation holds its claim back from corroboration.
+    pub unchecked: Vec<String>,
 }
 
 /// What became of each check.
@@ -70,81 +77,97 @@ pub struct CheckCounts {
     pub errored: u64,
     /// Checks whose body fails on an inferred claim.
     pub refused_inferred_failing: u64,
+    /// Checks beyond the first for an obligation, which are refused.
+    pub refused_extra: u64,
 }
 
-/// How many model calls the build charged, how many failed, and how many it replayed from the journal.
+/// How many model calls the build began, how many were billed, how many did not reply, and how many were replayed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CallCounts {
-    /// Calls charged, each counted once by identifier.
-    pub charged: u64,
-    /// Calls refused or failed.
+    /// Calls begun, over every invocation of the build. Each has an intent in the typed journal.
+    pub attempted: u64,
+    /// Calls with a positive cost: a charged transfer, or an interrupted call charged its worst case.
+    pub billed: u64,
+    /// Calls whose transfer is not a reply: refused, failed, or stopped by the budget before they were sent.
     pub failed: u64,
-    /// Calls answered from the journal in this run, which cost nothing.
+    /// Calls answered from the index in this invocation, which cost nothing.
     pub replayed: u64,
 }
 
-/// Where a budget stop happened.
+/// Where a build stopped and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Stopped {
-    /// The stage that was running when the budget stopped it.
+    /// The stage that was running when the build stopped. It is not journaled as complete, so a resumed build runs it again.
     pub stage: String,
-    /// What had been spent when the budget stopped the call.
+    /// What had been spent when the build stopped.
     pub spent: Cost,
+    /// Why it stopped: the budget, or a call that was refused or failed.
+    pub reason: String,
 }
 
-/// Builds the report from the run's state.
+/// Builds the report from the run's state and the ledger of the typed journal.
 pub(crate) fn assemble(
     run: &Run<'_>,
     state: &State,
+    ledger: &Ledger,
     network: Option<Digest>,
     stopped: Option<Stopped>,
-) -> BuildReport {
-    let mut proposed = 0;
-    let mut stated = 0;
-    let mut inferred = 0;
+) -> Result<BuildReport, BuildError> {
+    let mut claims = ClaimCounts {
+        observed: 0,
+        corroborated: 0,
+        stated: 0,
+        inferred: 0,
+        refused: 0,
+    };
+    let mut obligations: BTreeSet<String> = BTreeSet::new();
+    let mut tested: BTreeSet<String> = BTreeSet::new();
     let mut written = 0;
     for record in state.records.values() {
         match record {
             Record::Claim(claim) => {
-                if claim.status() == ClaimStatus::Proposed {
-                    proposed += 1;
+                match claim.status() {
+                    ClaimStatus::Observed => claims.observed += 1,
+                    ClaimStatus::Corroborated => claims.corroborated += 1,
+                    _ => {}
                 }
                 match claim.basis() {
-                    Basis::Stated => stated += 1,
-                    Basis::Inferred => inferred += 1,
+                    Basis::Stated => claims.stated += 1,
+                    Basis::Inferred => claims.inferred += 1,
                     _ => {}
                 }
             }
-            Record::Obligation(_) => written += 1,
+            Record::Obligation(obligation) => {
+                written += 1;
+                obligations.insert(obligation.common.id.to_string());
+            }
+            Record::Discharges(edge) => {
+                tested.insert(edge.to.id().to_string());
+            }
             _ => {}
         }
     }
-    let refused = state
-        .rejected
-        .iter()
-        .filter(|item| item.stage.starts_with("claims-"))
-        .count();
+    claims.refused = as_count(
+        state
+            .rejected
+            .iter()
+            .filter(|item| item.stage.starts_with("claims-"))
+            .count(),
+    );
+    let unchecked: Vec<String> = obligations.difference(&tested).cloned().collect();
     let mut uncovered = state.uncovered.clone();
     uncovered.sort();
     let mut disagree = state.disagree.clone();
     disagree.sort_by(|a, b| a.check.cmp(&b.check));
-    BuildReport {
+    Ok(BuildReport {
         revision: run.revision.clone(),
         network,
-        claims: ClaimCounts {
-            proposed,
-            stated,
-            inferred,
-            refused: as_count(refused),
-        },
+        claims,
         obligations: ObligationCounts {
             written,
-            dropped: state
-                .counts
-                .get("obligations.dropped")
-                .copied()
-                .unwrap_or(0),
+            dropped: count(state, "obligations.dropped"),
             uncovered,
+            unchecked,
         },
         checks: CheckCounts {
             accepted: count(state, "checks.accepted"),
@@ -152,25 +175,23 @@ pub(crate) fn assemble(
             refused_witness: count(state, "checks.refused_witness"),
             errored: count(state, "checks.errored"),
             refused_inferred_failing: count(state, "checks.refused_inferred_failing"),
+            refused_extra: count(state, "checks.refused_extra"),
         },
         rejected: state.rejected.clone(),
         sources_disagree_inputs: disagree,
-        model_cost: total(&run.log),
+        model_cost: ledger.spent,
         calls: CallCounts {
-            charged: run.log.charged_calls(),
-            failed: run.log.failed_calls(),
+            attempted: ledger.attempted,
+            billed: ledger.billed,
+            failed: ledger.failed,
             replayed: run.replayed,
         },
         stopped,
-    }
+    })
 }
 
 fn count(state: &State, name: &str) -> u64 {
     state.counts.get(name).copied().unwrap_or(0)
-}
-
-fn total(log: &Log<'_>) -> Cost {
-    log.total_cost()
 }
 
 fn as_count(value: usize) -> u64 {

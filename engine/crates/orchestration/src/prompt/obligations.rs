@@ -65,8 +65,7 @@ pub fn prompt(
 }
 
 const INSTRUCTION: &str = "The claims below are about symbols of one Python file, numbered 1 to n in the order given. \
-Each claim is a record; its sentence says what it claims. The file follows the claims. Each line starts with its line \
-number and a tab; the number is not part of the text.\n\
+Each claim is a record; its sentence says what it claims. The file follows the claims.\n\
 \n\
 For each claim, list its obligations: the parts of what the claim requires of the code, each of which a test could check. \
 Each obligation has claim (the number of the claim it is part of), subject (the claim's subject, exactly as the claim \

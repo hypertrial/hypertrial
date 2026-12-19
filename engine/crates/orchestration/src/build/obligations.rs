@@ -96,46 +96,63 @@ pub(crate) fn judge(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> 
     for claim in state.claims() {
         let mut held = held_for(state, &claim.common.id);
         let mut outcome = judge_claim(run, claim, &held, &mut out)?;
-        if let Some(first) = &outcome
-            && !first.covered
-        {
-            held = rederive(run, inventory, claim, &first.missing, &mut out)?;
+        // Obligations judged in the first round and not kept are dropped, even when the re-derivation replaces them.
+        let mut dropped = 0;
+        if !is_covered(&outcome) {
+            dropped += held.len() - kept(&outcome).len();
+            let missing = match &outcome {
+                Some(judgement) => judgement.missing.clone(),
+                None => "the fidelity reply was refused".to_owned(),
+            };
+            held = rederive(run, inventory, claim, &missing, &mut out)?;
             outcome = judge_claim(run, claim, &held, &mut out)?;
         }
-        let (keep, covered) = match &outcome {
-            Some(judgement) => (
-                judgement
-                    .verdicts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, verdict)| **verdict == "part_of_claim")
-                    .map(|(index, _)| index)
-                    .collect::<Vec<usize>>(),
-                judgement.covered,
-            ),
-            None => (Vec::new(), false),
-        };
-        let dropped = held.len() - keep.len();
+        if outcome.is_none() {
+            out.count("fidelity.malformed", 1);
+        }
+        let keep = kept(&outcome);
+        dropped += held.len() - keep.len();
         for index in keep {
             let pair = &held[index];
             out.written.push(pair.obligation.clone());
             out.written.push(pair.derives.clone());
         }
         if dropped > 0 {
-            let count = u64::try_from(dropped).unwrap_or(u64::MAX);
-            out.counts
-                .entry("obligations.dropped".to_owned())
-                .and_modify(|total| *total += count)
-                .or_insert(count);
+            out.count(
+                "obligations.dropped",
+                u64::try_from(dropped).unwrap_or(u64::MAX),
+            );
         }
-        if !covered {
+        if !is_covered(&outcome) {
             out.uncovered.push(claim.common.id.to_string());
         }
     }
     Ok(out)
 }
 
-/// The numbered claims a derivation reply may refer to: each claim's identifier and subject, in the order listed.
+/// The positions of the obligations judged `part_of_claim`.
+fn kept(outcome: &Option<Judgement>) -> Vec<usize> {
+    match outcome {
+        Some(judgement) => judgement
+            .verdicts
+            .iter()
+            .enumerate()
+            .filter(|(_, verdict)| **verdict == "part_of_claim")
+            .map(|(index, _)| index)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// A claim is covered only when the reply says so and at least one of its obligations is kept as `part_of_claim`. A claim
+/// left with no obligation is not covered, whatever the model says.
+fn is_covered(outcome: &Option<Judgement>) -> bool {
+    match outcome {
+        Some(judgement) => judgement.covered && judgement.verdicts.contains(&"part_of_claim"),
+        None => false,
+    }
+}
+
 fn numbered_claims(records: &[Record]) -> Vec<(RecordId, Symbol)> {
     records
         .iter()

@@ -5,6 +5,10 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What exists
 
+- **Build** (`src/build/`). Stages S0 to S6 of the build loop, offline against the ports, with a stage journal that
+  resumes a stopped build. Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+- **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
+  with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never
   mints a verdict.
@@ -15,9 +19,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What does not exist yet
 
-- The build loop (stages S0 to S9), the check and revision loop, the budget, resume, and the report.
-- The run directory (`runs/`), the search results (`search/`) and the rejected-output log (`rejected/`). The run manifest
-  type and the journal exist. Nothing in the store writes a run directory yet.
+- The check and revision loop (stages S7 to S9 of the build are not built either).
+- The search results (`search/`) and the rejected-output log (`rejected/`).
+- The run manifest is not written. The build's run directory (`runs/`) holds the typed journal and an index instead.
 - The `build`, `revise`, `check` and `report` commands.
 - Any use of `hypertrial-runner` or `hypertrial-decision` in the crate itself. The runner is a test-only dependency, used
   to show that the runner's digest is not a result's log digest.
@@ -30,7 +34,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
 | `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>` | An error means the check did not run. |
-| `ModelCalls` | `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `ModelCallError` is `BudgetStop { spent }`, `Refused { charged }` or `Failed { charged }`. Orchestration does not estimate cost. |
+| `ModelCalls` | `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `ModelCallError` is `BudgetStop { spent }`, `Refused { charged }` or `Failed { charged }`. Orchestration does not estimate cost. The reply must name the call identifier that orchestration minted, which the request does not carry yet (open decision O16). |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
 carries the digest of the bytes it sends), `ModelRequest`, `ModelReply` and `IdKind`.

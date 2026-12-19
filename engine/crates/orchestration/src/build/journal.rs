@@ -1,20 +1,29 @@
-//! The build's journal, read back on resume. Two kinds of entry go to the store's journal file, and each carries the build's
-//! key so that entries of other builds are ignored:
+//! The build's journals. A build keeps two files in its run directory, `targets/<target>/runs/<build key>/`:
 //!
-//! - `call`: one model call. An `ok` entry holds the reply, so a resumed build replays it without calling the model. A
-//!   `refused` or `failed` entry holds what the attempt cost, under an identifier of its own, so the spend is counted.
-//! - `stage`: one completed stage, with the records it wrote and held, its refusals and counts, as canonical JSON.
-//!   A resumed build restores these instead of running the stage again, so the identifiers it allocated are reused.
+//! - `journal.jsonl`: the store's typed journal. Each model call writes an `Intent` before it is made, and a `Transfer`
+//!   after it. The costs, and the number of each call, are read from here. An intent with no transfer is an interrupted
+//!   call: it is charged its worst case, and it is not replayed.
+//! - `index.jsonl`: this build's index, canonical JSON, one entry per line. It names the run, each completed call's reply
+//!   (stored as a log), each refused or failed attempt, and each completed stage (stored as a log). A resumed build reads
+//!   it, so a completed call or stage is not asked again.
 //!
-//! A call whose entry was never written (a crash in the middle of it) is not recorded, and its cost is not known. The
-//! design's intent journal, which would charge it in full on resume, is not built.
+//! Lines split on `\n` only. A torn last line is refused, because a crash in the middle of an append must not be read as
+//! a completed entry.
 
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
-use crate::store::Journal;
-use hypertrial_contracts::{Cost, Record, RecordId, Text};
+use crate::store::{Journal, JournalEntry, TransferOutcome};
+use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The file name of the typed journal inside a run directory.
+pub const JOURNAL_FILE: &str = "journal.jsonl";
+/// The file name of the build's index inside a run directory.
+pub const INDEX_FILE: &str = "index.jsonl";
 
 /// Who answered a model call, what it cost, and the prompt version it ran under. Provenance is made from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,171 +47,249 @@ pub struct Reply {
     pub info: CallInfo,
 }
 
-/// The journal of one build: the replies and costs it has, and the stages it completed.
-#[derive(Debug)]
-pub struct Log<'a> {
-    journal: &'a Journal,
-    build: String,
-    replies: BTreeMap<String, Reply>,
-    attempts: BTreeMap<String, u64>,
-    costs: BTreeMap<String, Cost>,
-    failed: u64,
-    stages: BTreeMap<String, Value>,
+/// What the typed journal says about the build's calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ledger {
+    /// The calls begun: one per intent, whatever became of it.
+    pub attempted: u64,
+    /// The calls charged a cost: a transfer with a positive charge, or an interrupted call with a positive worst case.
+    pub billed: u64,
+    /// The calls whose transfer is not a reply.
+    pub failed: u64,
+    /// The total spend: each call's charge, or its worst case when it was interrupted.
+    pub spent: Cost,
+    /// The number of the next call. Calls of a build are numbered from 1 in the order they begin.
+    pub next: u64,
 }
 
-impl<'a> Log<'a> {
-    /// Reads the journal and keeps the entries of the build `build`.
-    pub fn open(journal: &'a Journal, build: &str) -> Result<Self, Halt> {
-        let mut log = Self {
-            journal,
-            build: build.to_owned(),
-            replies: BTreeMap::new(),
-            attempts: BTreeMap::new(),
-            costs: BTreeMap::new(),
-            failed: 0,
-            stages: BTreeMap::new(),
-        };
-        for entry in journal.entries()? {
-            if field(&entry, "build")? != build {
-                continue;
-            }
-            match field(&entry, "entry")? {
-                "call" => log.load_call(&entry)?,
-                "stage" => {
-                    let stage = field(&entry, "stage")?.to_owned();
-                    log.stages.entry(stage).or_insert(entry);
+impl Ledger {
+    /// Reads the typed journal. An intent is matched with its transfer by call identifier. A transfer with no intent, or
+    /// two intents with one identifier, is refused.
+    pub fn read(journal: &Journal) -> Step<Self> {
+        let mut intents: BTreeMap<RecordId, Cost> = BTreeMap::new();
+        let mut transfers: BTreeMap<RecordId, (TransferOutcome, Cost)> = BTreeMap::new();
+        for entry in journal
+            .entries()
+            .map_err(|error| corrupt(&error.to_string()))?
+        {
+            match entry {
+                JournalEntry::Intent {
+                    call, worst_case, ..
+                } => {
+                    if intents.insert(call.clone(), worst_case).is_some() {
+                        return Err(corrupt(&format!("call {call} has two intents")));
+                    }
                 }
-                other => return Err(corrupt(&format!("an entry has the kind {other:?}"))),
+                JournalEntry::Transfer {
+                    call,
+                    outcome,
+                    charged,
+                    ..
+                } => {
+                    if transfers.insert(call.clone(), (outcome, charged)).is_some() {
+                        return Err(corrupt(&format!("call {call} has two transfers")));
+                    }
+                }
             }
         }
-        Ok(log)
+        let mut spent = 0_u64;
+        let mut billed = 0_u64;
+        let mut failed = 0_u64;
+        for (call, worst) in &intents {
+            let amount = match transfers.get(call) {
+                Some((outcome, charged)) => {
+                    if *outcome != TransferOutcome::Replied {
+                        failed += 1;
+                    }
+                    *charged
+                }
+                None => *worst,
+            };
+            spent += amount.micro_dollars();
+            if amount.micro_dollars() > 0 {
+                billed += 1;
+            }
+        }
+        if let Some(call) = transfers.keys().find(|call| !intents.contains_key(*call)) {
+            return Err(corrupt(&format!(
+                "call {call} has a transfer and no intent"
+            )));
+        }
+        let attempted = count(intents.len());
+        Ok(Self {
+            attempted,
+            billed,
+            failed,
+            spent: Cost::from_micro_dollars(spent),
+            next: attempted + 1,
+        })
+    }
+}
+
+/// The build's index. Its entries are read when it is opened, and each new entry is appended and synced.
+#[derive(Debug)]
+pub struct Index {
+    path: PathBuf,
+    run: Option<RecordId>,
+    replies: BTreeMap<String, (RecordId, Digest)>,
+    stages: BTreeMap<String, Digest>,
+}
+
+impl Index {
+    /// Reads the index at `path`. A missing file is an empty index.
+    pub fn open(path: &Path) -> Step<Self> {
+        let mut index = Self {
+            path: path.to_owned(),
+            run: None,
+            replies: BTreeMap::new(),
+            stages: BTreeMap::new(),
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+            Err(error) => return Err(corrupt(&format!("reading the index: {error}"))),
+        };
+        if bytes.is_empty() {
+            return Ok(index);
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(corrupt("the index's last line is torn"));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| corrupt("the index is not UTF-8"))?;
+        for line in text.split_terminator('\n') {
+            let entry: Value =
+                serde_json::from_str(line).map_err(|_| corrupt("an index line is not JSON"))?;
+            index.load(&entry)?;
+        }
+        Ok(index)
     }
 
-    fn load_call(&mut self, entry: &Value) -> Result<(), Halt> {
-        let key = field(entry, "key")?.to_owned();
-        match field(entry, "outcome")? {
-            "ok" => {
-                let info = CallInfo {
-                    call: RecordId::new(field(entry, "call")?).map_err(|_| corrupt("a call id"))?,
-                    model: Text::new(field(entry, "model")?)
-                        .map_err(|_| corrupt("a model name"))?,
-                    cost: Cost::parse(field(entry, "cost")?).map_err(|_| corrupt("a cost"))?,
-                    prompt_version: Text::new(field(entry, "prompt_version")?)
-                        .map_err(|_| corrupt("a prompt version"))?,
-                };
-                let value = entry
-                    .get("reply")
-                    .cloned()
-                    .ok_or_else(|| corrupt("a reply is missing"))?;
-                self.costs.entry(info.call.to_string()).or_insert(info.cost);
-                self.replies.entry(key).or_insert(Reply { value, info });
+    fn load(&mut self, entry: &Value) -> Step<()> {
+        match field(entry, "kind")? {
+            "run" => {
+                let run =
+                    RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
+                if self.run.replace(run).is_some() {
+                    return Err(corrupt("the index names two runs"));
+                }
             }
-            "refused" | "failed" => {
-                let attempt = field(entry, "attempt")?.to_owned();
-                let cost = Cost::parse(field(entry, "cost")?).map_err(|_| corrupt("a cost"))?;
-                *self.attempts.entry(key).or_insert(0) += 1;
-                self.costs.entry(attempt).or_insert(cost);
-                self.failed += 1;
+            "reply" => {
+                let key = field(entry, "key")?.to_owned();
+                let call = RecordId::new(field(entry, "call")?)
+                    .map_err(|_| corrupt("a call identifier"))?;
+                let log =
+                    Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
+                if self.replies.insert(key.clone(), (call, log)).is_some() {
+                    return Err(corrupt(&format!("request {key} has two replies")));
+                }
             }
-            other => return Err(corrupt(&format!("a call has the outcome {other:?}"))),
+            "stage" => {
+                let stage = field(entry, "stage")?.to_owned();
+                let log =
+                    Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
+                if self.stages.insert(stage.clone(), log).is_some() {
+                    return Err(corrupt(&format!("stage {stage} is complete twice")));
+                }
+            }
+            other => return Err(corrupt(&format!("an index entry has the kind {other:?}"))),
         }
         Ok(())
     }
 
-    /// The reply recorded for the request `key`, if the call completed.
-    pub fn reply(&self, key: &str) -> Option<Reply> {
+    /// Appends one entry and syncs it.
+    pub fn append(&mut self, entry: &Value) -> Step<()> {
+        let mut line = serde_json_canonicalizer::to_vec(entry)
+            .map_err(|error| BuildError::Invariant(error.to_string()))?;
+        line.push(b'\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| corrupt(&format!("opening the index: {error}")))?;
+        file.write_all(&line)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| corrupt(&format!("writing the index: {error}")))?;
+        self.load(entry)
+    }
+
+    /// The run this build belongs to, once it has one.
+    pub fn run(&self) -> Option<&RecordId> {
+        self.run.as_ref()
+    }
+
+    /// The reply recorded for the request `key`: its call identifier and the log that holds its provenance and value.
+    pub fn reply(&self, key: &str) -> Option<(RecordId, Digest)> {
         self.replies.get(key).cloned()
     }
 
-    /// Records a completed call: its reply and its cost.
-    pub fn record_ok(&mut self, key: &str, value: &Value, info: &CallInfo) -> Step<()> {
-        let entry = json!({
-            "entry": "call",
-            "build": self.build,
-            "key": key,
-            "outcome": "ok",
-            "call": info.call.as_str(),
-            "model": info.model.as_str(),
-            "cost": info.cost.to_string(),
-            "prompt_version": info.prompt_version.as_str(),
-            "reply": value,
-        });
-        self.journal.append(&entry)?;
-        self.costs.entry(info.call.to_string()).or_insert(info.cost);
-        self.replies.insert(
-            key.to_owned(),
-            Reply {
-                value: value.clone(),
-                info: info.clone(),
-            },
-        );
-        Ok(())
-    }
-
-    /// Records an attempt that was refused or failed. It gets its own identifier, so its cost is counted once.
-    pub fn record_attempt(&mut self, key: &str, outcome: &str, cost: Cost) -> Step<()> {
-        let number = self.attempts.get(key).copied().unwrap_or(0);
-        let attempt = format!("{}-attempt-{number}", &key[..16]);
-        let entry = json!({
-            "entry": "call",
-            "build": self.build,
-            "key": key,
-            "outcome": outcome,
-            "attempt": attempt,
-            "cost": cost.to_string(),
-        });
-        self.journal.append(&entry)?;
-        *self.attempts.entry(key.to_owned()).or_insert(0) += 1;
-        self.costs.entry(attempt).or_insert(cost);
-        self.failed += 1;
-        Ok(())
-    }
-
-    /// The output of a completed stage, restored from the journal.
-    pub fn stage(&self, stage: &str) -> Step<Option<StageOut>> {
-        match self.stages.get(stage) {
-            Some(entry) => stage_from_json(entry).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Journals a completed stage.
-    pub fn record_stage(&mut self, stage: &str, out: &StageOut) -> Step<()> {
-        let entry = stage_to_json(&self.build, stage, out)?;
-        self.journal.append(&entry)?;
-        self.stages.insert(stage.to_owned(), entry);
-        Ok(())
-    }
-
-    /// The total cost of every call charged to this build, each call identifier counted once.
-    pub fn total_cost(&self) -> Cost {
-        let micro: u64 = self.costs.values().map(|cost| cost.micro_dollars()).sum();
-        Cost::from_micro_dollars(micro)
-    }
-
-    /// The number of calls charged, failed and refused calls included.
-    pub fn charged_calls(&self) -> u64 {
-        u64::try_from(self.costs.len()).unwrap_or(u64::MAX)
-    }
-
-    /// The number of attempts that were refused or failed.
-    pub fn failed_calls(&self) -> u64 {
-        self.failed
+    /// The log of a completed stage.
+    pub fn stage(&self, stage: &str) -> Option<Digest> {
+        self.stages.get(stage).copied()
     }
 }
 
-fn field<'a>(entry: &'a Value, name: &str) -> Result<&'a str, Halt> {
+/// The payload of a reply log: what the reply provenance needs, and the reply itself.
+pub fn reply_payload(value: &Value, info: &CallInfo) -> Value {
+    json!({
+        "call": info.call.as_str(),
+        "model": info.model.as_str(),
+        "cost": info.cost.to_string(),
+        "prompt_version": info.prompt_version.as_str(),
+        "value": value,
+    })
+}
+
+/// The reply and its provenance, from a reply log's payload.
+pub fn reply_from_payload(bytes: &[u8]) -> Step<Reply> {
+    let payload: Value =
+        serde_json::from_slice(bytes).map_err(|_| corrupt("a reply log is not JSON"))?;
+    let info = CallInfo {
+        call: RecordId::new(field(&payload, "call")?).map_err(|_| corrupt("a call identifier"))?,
+        model: Text::new(field(&payload, "model")?).map_err(|_| corrupt("a model name"))?,
+        cost: Cost::parse(field(&payload, "cost")?).map_err(|_| corrupt("a cost"))?,
+        prompt_version: Text::new(field(&payload, "prompt_version")?)
+            .map_err(|_| corrupt("a prompt version"))?,
+    };
+    let value = payload
+        .get("value")
+        .cloned()
+        .ok_or_else(|| corrupt("a reply log lacks its value"))?;
+    Ok(Reply { value, info })
+}
+
+/// The journal entry an attempt's transfer is written as.
+pub fn transfer(
+    call: &RecordId,
+    stage: &str,
+    model: &str,
+    outcome: TransferOutcome,
+    charged: Cost,
+) -> Step<JournalEntry> {
+    Ok(JournalEntry::Transfer {
+        call: call.clone(),
+        stage: Text::new(stage).map_err(|_| BuildError::Invariant(format!("stage {stage:?}")))?,
+        model: Text::new(model).map_err(|_| BuildError::Invariant(format!("model {model:?}")))?,
+        outcome,
+        charged,
+    })
+}
+
+fn field<'a>(entry: &'a Value, name: &str) -> Step<&'a str> {
     entry
         .get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| corrupt(&format!("an entry lacks the text field `{name}`")))
 }
 
+fn count(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
 fn corrupt(reason: &str) -> Halt {
     Halt::Failed(BuildError::Journal(reason.to_owned()))
 }
 
-fn records_json(records: &[Record]) -> Result<Vec<Value>, Halt> {
+fn records_json(records: &[Record]) -> Step<Vec<Value>> {
     records
         .iter()
         .map(|record| {
@@ -211,7 +298,7 @@ fn records_json(records: &[Record]) -> Result<Vec<Value>, Halt> {
         .collect()
 }
 
-fn records_from(value: Option<&Value>) -> Result<Vec<Record>, Halt> {
+fn records_from(value: Option<&Value>) -> Step<Vec<Record>> {
     let items = value
         .and_then(Value::as_array)
         .ok_or_else(|| corrupt("a stage lacks its record list"))?;
@@ -221,11 +308,9 @@ fn records_from(value: Option<&Value>) -> Result<Vec<Record>, Halt> {
         .collect()
 }
 
-/// The journal entry of a completed stage.
-fn stage_to_json(build: &str, stage: &str, out: &StageOut) -> Step<Value> {
+/// The stage output as canonical JSON, for its log.
+pub fn stage_to_json(stage: &str, out: &StageOut) -> Step<Value> {
     let mut entry = Map::new();
-    entry.insert("entry".to_owned(), json!("stage"));
-    entry.insert("build".to_owned(), json!(build));
     entry.insert("stage".to_owned(), json!(stage));
     entry.insert(
         "written".to_owned(),
@@ -244,8 +329,10 @@ fn stage_to_json(build: &str, stage: &str, out: &StageOut) -> Step<Value> {
     Ok(Value::Object(entry))
 }
 
-/// The stage output a journal entry holds.
-fn stage_from_json(entry: &Value) -> Step<StageOut> {
+/// The stage output a stage log holds.
+pub fn stage_from_json(bytes: &[u8]) -> Step<StageOut> {
+    let entry: Value =
+        serde_json::from_slice(bytes).map_err(|_| corrupt("a stage log is not JSON"))?;
     let rejected: Vec<Rejected> =
         serde_json::from_value(entry.get("rejected").cloned().unwrap_or(Value::Null))
             .map_err(|_| corrupt("a stage's refusals are not valid"))?;

@@ -6,7 +6,7 @@ use super::call::{Checked, Keyed};
 use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
-use super::state::{StageOut, State};
+use super::state::{Rejected, StageOut, State};
 use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::checks as prompt_checks;
@@ -17,6 +17,7 @@ use hypertrial_contracts::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 /// A check the model proposed, parsed and checked, with its obligation, and not yet numbered.
 #[derive(Debug, Clone)]
@@ -27,8 +28,13 @@ pub(crate) struct Proposal {
 }
 
 impl Keyed for Proposal {
+    /// The obligation and the three traces. The provenance is left out, so a check the model repeats in a repair is the
+    /// same item, and it is not a second check.
     fn key(&self) -> String {
-        format!("{}\u{1f}{:?}", self.obligation, self.check)
+        format!(
+            "{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}",
+            self.obligation, self.check.body, self.check.failing_control, self.check.witness
+        )
     }
 }
 
@@ -79,8 +85,23 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
     }
     proposals.sort_by_key(|proposal| proposal.key());
     proposals.dedup_by(|a, b| a.key() == b.key());
-    let revision = run.revision.clone();
+    // Exactly one check per obligation. The first in key order is kept, and each other is refused and listed.
+    let mut tested: BTreeSet<RecordId> = BTreeSet::new();
+    let mut kept = Vec::new();
     for proposal in proposals {
+        if tested.insert(proposal.obligation.clone()) {
+            kept.push(proposal);
+        } else {
+            out.rejected.push(Rejected {
+                stage: prompt_checks::STAGE.to_owned(),
+                item: format!("obligation {}", proposal.obligation),
+                reason: "a second check for this obligation, which is refused".to_owned(),
+            });
+            out.count("checks.refused_extra", 1);
+        }
+    }
+    let revision = run.revision.clone();
+    for proposal in kept {
         let id = run.store.allocate_id(IdKind::Check)?;
         let provenance = model(&proposal.info);
         let mut check = proposal.check;

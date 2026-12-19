@@ -1,12 +1,15 @@
-//! Model calls. A call is answered from the journal when the same request completed before. Otherwise the port is called,
-//! and its reply is validated item by item. A reply with refused items gets one repair retry, which names the refusals.
+//! Model calls. A call is answered from the index when the same request completed before. Otherwise its intent is
+//! journaled, the port is called, and the reply is validated item by item. A reply with refused items gets one repair
+//! retry, which names the refusals. A call that is refused or fails stops the stage: nothing of the stage is journaled as
+//! complete, and a resumed build runs the stage again under new call identifiers.
 
-use super::journal::{CallInfo, Reply};
+use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfer};
 use super::state::{Rejected, StageOut};
-use super::{Halt, Run, Step};
+use super::{BuildError, Halt, Run, Step};
 use crate::ports::{ModelCallError, ModelRequest, Part};
 use crate::prompt::Prompt;
-use hypertrial_contracts::Digest;
+use crate::store::{JournalEntry, TransferOutcome};
+use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -24,45 +27,117 @@ pub(crate) type Checked<T> = Result<Vec<(String, Result<T, String>)>, String>;
 pub(crate) type Validate<'v, T> = dyn Fn(&Value, &CallInfo) -> Checked<T> + 'v;
 
 impl Run<'_> {
-    /// Makes one call, or replays it. `None` means the attempt was refused or failed; its cost is charged and recorded.
-    pub(crate) fn ask(
-        &mut self,
-        stage: &'static str,
-        request: &ModelRequest,
-    ) -> Step<Option<Reply>> {
+    /// Makes one call, or replays it. A completed call is replayed from the index at no charge. Any other call is
+    /// journaled before it is made. A call that does not reply stops the stage with [`Halt::Stop`].
+    pub(crate) fn ask(&mut self, stage: &'static str, request: &ModelRequest) -> Step<Reply> {
         let key = request_key(request)?;
-        if let Some(reply) = self.log.reply(&key) {
+        if let Some((call, log)) = self.index.reply(&key) {
+            let reply = reply_from_payload(&self.store.get_log(&log)?)?;
+            if reply.info.call != call {
+                return Err(Halt::Failed(BuildError::Journal(format!(
+                    "request {key} is indexed under call {call} but its reply names {}",
+                    reply.info.call
+                ))));
+            }
             self.replayed += 1;
-            return Ok(Some(reply));
+            return Ok(reply);
         }
+        let call = RecordId::new(&format!("call-{}-{}", self.run_id, self.ledger()?.next))
+            .map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))?;
+        let worst_case = (self.reserve)(request);
+        self.journal.append(&JournalEntry::Intent {
+            call: call.clone(),
+            stage: text(stage)?,
+            worst_case,
+        })?;
         match self.models.call(request) {
             Ok(reply) => {
+                if reply.call != call {
+                    self.journal.append(&transfer(
+                        &call,
+                        stage,
+                        reply.model.as_str(),
+                        TransferOutcome::Replied,
+                        reply.cost,
+                    )?)?;
+                    return Err(Halt::Failed(BuildError::Invariant(format!(
+                        "the model answered as {} for call {call}",
+                        reply.call
+                    ))));
+                }
                 let info = CallInfo {
-                    call: reply.call,
-                    model: reply.model,
+                    call: call.clone(),
+                    model: reply.model.clone(),
                     cost: reply.cost,
                     prompt_version: request.prompt_version.clone(),
                 };
-                self.log.record_ok(&key, &reply.value, &info)?;
-                Ok(Some(Reply {
+                let payload = serde_json_canonicalizer::to_vec(&reply_payload(&reply.value, &info))
+                    .map_err(|error| BuildError::Invariant(error.to_string()))?;
+                let log = self.store.put_log(&payload)?;
+                self.index.append(&json!({
+                    "kind": "reply",
+                    "key": key,
+                    "call": call.as_str(),
+                    "log": log.to_string(),
+                }))?;
+                self.journal.append(&transfer(
+                    &call,
+                    stage,
+                    reply.model.as_str(),
+                    TransferOutcome::Replied,
+                    reply.cost,
+                )?)?;
+                Ok(Reply {
                     value: reply.value,
                     info,
-                }))
+                })
             }
-            Err(ModelCallError::BudgetStop { spent }) => Err(Halt::Stop { stage, spent }),
+            Err(ModelCallError::BudgetStop { .. }) => {
+                // The call was not sent. Its intent is closed with no charge, so it is not counted as spend.
+                self.journal.append(&transfer(
+                    &call,
+                    stage,
+                    "none",
+                    TransferOutcome::Failed,
+                    Cost::from_micro_dollars(0),
+                )?)?;
+                Err(Halt::Stop {
+                    stage,
+                    reason: "the budget stopped a call before it was sent".to_owned(),
+                })
+            }
             Err(ModelCallError::Refused { charged }) => {
-                self.log.record_attempt(&key, "refused", charged)?;
-                Ok(None)
+                self.journal.append(&transfer(
+                    &call,
+                    stage,
+                    "unknown",
+                    TransferOutcome::Refused,
+                    charged,
+                )?)?;
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!("call {call} was refused by the model"),
+                })
             }
             Err(ModelCallError::Failed { charged }) => {
-                self.log.record_attempt(&key, "failed", charged)?;
-                Ok(None)
+                self.journal.append(&transfer(
+                    &call,
+                    stage,
+                    "unknown",
+                    TransferOutcome::Failed,
+                    charged,
+                )?)?;
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!("call {call} failed"),
+                })
             }
         }
     }
 
     /// Runs a prompt through the model and returns the accepted items. Refused items are listed in `out`. When some were
-    /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept.
+    /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept. A call
+    /// that does not reply stops the stage.
     pub(crate) fn gather<T: Keyed>(
         &mut self,
         stage: &'static str,
@@ -74,9 +149,7 @@ impl Run<'_> {
         let mut keys: BTreeSet<String> = BTreeSet::new();
         let mut request = prompt.request()?;
         for attempt in 0..2 {
-            let Some(reply) = self.ask(stage, &request)? else {
-                break;
-            };
+            let reply = self.ask(stage, &request)?;
             let checked = match validate(&reply.value, &reply.info) {
                 Ok(checked) => checked,
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
@@ -108,6 +181,10 @@ impl Run<'_> {
     }
 }
 
+fn text(value: &str) -> Step<Text> {
+    Text::new(value).map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))
+}
+
 /// The key of a request: its stage, prompt version, the digests of what it sends, and its schema. The same request
 /// always has the same key, so a completed call is found again on resume.
 fn request_key(request: &ModelRequest) -> Step<String> {
@@ -120,20 +197,20 @@ fn request_key(request: &ModelRequest) -> Step<String> {
         "max_output_tokens": request.max_output_tokens,
     });
     let bytes = serde_json_canonicalizer::to_vec(&value)
-        .map_err(|error| super::BuildError::Record(error.to_string()))?;
+        .map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))?;
     Ok(Digest::of_bytes(&bytes).to_string())
 }
 
 fn part_key(part: &Part) -> Value {
     match part {
         Part::Instruction(text) => json!({"instruction": text}),
-        Part::Included { path, lines, bytes } => json!({
-            "path": path.as_str(),
-            "lines": match lines {
+        Part::Included(included) => json!({
+            "path": included.path().as_str(),
+            "lines": match included.lines() {
                 Some(range) => json!([range.start(), range.end()]),
                 None => Value::Null,
             },
-            "sha256": Digest::of_bytes(bytes).to_string(),
+            "sha256": included.digest().to_string(),
         }),
         Part::Record { id, json } => json!({"record": id.as_str(), "json": json}),
     }

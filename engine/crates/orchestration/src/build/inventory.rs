@@ -23,6 +23,8 @@ pub struct Inventory {
     pub roles: BTreeMap<RelPath, SourceRole>,
     /// The package under test.
     pub package: String,
+    /// Files with a role that were skipped, with the reason. They are listed in the report and never sent.
+    pub skipped: Vec<(RelPath, String)>,
 }
 
 impl Inventory {
@@ -87,9 +89,16 @@ pub fn take(
         .map_err(BuildError::Repository)?;
     let index = SymbolIndex::build(&snapshot, &[&Python]).map_err(BuildError::Repository)?;
     let mut roles = BTreeMap::new();
+    let mut skipped = Vec::new();
     for (path, _) in snapshot.files() {
         if let Some(role) = role_of(package.as_str(), path) {
-            roles.insert(path.clone(), role);
+            // A file that is not UTF-8 text cannot be sent or cited. It is skipped and listed, and the build goes on.
+            match snapshot.read_source(path.as_str(), None) {
+                Ok(_) => {
+                    roles.insert(path.clone(), role);
+                }
+                Err(error) => skipped.push((path.clone(), error.to_string())),
+            }
         }
     }
     Ok(Inventory {
@@ -97,6 +106,7 @@ pub fn take(
         snapshot,
         index,
         roles,
+        skipped,
         package: package.as_str().to_owned(),
     })
 }

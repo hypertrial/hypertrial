@@ -1,12 +1,15 @@
 //! Subjects: a qualified symbol that resolves to exactly one definition of the snapshot.
 
 use hypertrial_contracts::Symbol;
-use hypertrial_repository::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};
+use hypertrial_repository::{AmbiguityReason, Resolution, SymbolIndex, SymbolKind, Unresolved};
 
 /// The symbol `text` names, when it is a valid symbol that resolves to exactly one definition.
 pub fn subject(index: &SymbolIndex, text: &str) -> Result<Symbol, String> {
     let symbol = Symbol::new(text).map_err(|error| format!("{text:?} is not a symbol: {error}"))?;
     match index.resolve(&symbol) {
+        Resolution::Defined(definition) if definition.kind == SymbolKind::Module => Err(format!(
+            "{text:?} is a module: a subject is a class, function or method"
+        )),
         Resolution::Defined(_) => Ok(symbol),
         Resolution::Unresolved(reason) => Err(format!(
             "{text:?} does not resolve to one definition: {}",

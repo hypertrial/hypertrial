@@ -8,7 +8,7 @@
 use super::inventory::Inventory;
 use super::state::{DisagreeInput, Rejected, StageOut, State};
 use super::{BuildError, Halt, Run, Step};
-use crate::ports::{CheckInputs, CheckOutcome};
+use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
     Basis, Check, CheckRef, Cites, Claim, Evidences, Method, Provenance, Record, RecordId,
     ResultRef, RunOutcome, Source,
@@ -33,7 +33,6 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
         }
     }
     checks.sort_by(|a, b| a.common.id.cmp(&b.common.id));
-    let short = inventory.revision.as_str()[..12].to_owned();
     for check in checks {
         let check_id = check.common.id.clone();
         let Some(Record::Discharges(discharge)) = discharges.get(&check_id) else {
@@ -48,7 +47,10 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             ))));
         };
         let inputs = CheckInputs {
-            result_id: RecordId::new(&format!("res-{check_id}-{short}"))?,
+            result_id: run
+                .store
+                .allocate_id(IdKind::Result)
+                .map_err(BuildError::Store)?,
             revision: inventory.revision.clone(),
             nonce: run.nonces.next_nonce(),
         };
@@ -132,16 +134,10 @@ fn decide(outcome: &CheckOutcome, basis: Basis) -> Decision {
 
 /// Why a run's outcome does not match what it was given, or `None` when it matches.
 fn mismatch(outcome: &CheckOutcome, check: &Check, inputs: &CheckInputs) -> Option<String> {
+    if let Err(OutcomeMismatch { reason }) = outcome.validate_against(inputs) {
+        return Some(reason);
+    }
     let result = &outcome.result;
-    if !outcome.log_matches_result() {
-        return Some("the log digest does not match the result".to_owned());
-    }
-    if result.common.id != inputs.result_id {
-        return Some("the result has another identifier than the one it was given".to_owned());
-    }
-    if result.common.revision != inputs.revision {
-        return Some("the result is at another revision than the one it was given".to_owned());
-    }
     if result.method != check.method || result.method != Method::Trace {
         return Some("the result's method is not the check's method".to_owned());
     }

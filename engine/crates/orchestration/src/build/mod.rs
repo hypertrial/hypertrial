@@ -21,20 +21,21 @@ pub use report::{BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCo
 pub use state::{DisagreeInput, Rejected};
 
 use crate::Error as StoreError;
-use crate::ports::{CheckRunner, ModelCalls, NonceSource};
+use crate::ports::{CheckRunner, IdKind, ModelCalls, ModelRequest, NonceSource};
 use crate::prompt::{self, PromptError};
 use crate::store::{Journal, Store};
 use hypertrial_contracts::{
-    Cost, Digest, InvalidValue, NetworkError, RecordError, Revision, Symbol,
+    Cost, Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol,
 };
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
 use inventory::Inventory;
-use journal::Log;
+use journal::{INDEX_FILE, Index, JOURNAL_FILE, Ledger, stage_from_json, stage_to_json};
 use serde_json::json;
 use state::{StageOut, State};
 use std::fmt;
+use std::fs;
 use std::path::Path;
 
 /// Everything a build is given. The build reads nothing else: no clock, no environment, no network.
@@ -49,8 +50,13 @@ pub struct BuildInput<'a> {
     pub scratch: &'a Path,
     /// The store of the target.
     pub store: &'a Store,
-    /// The journal that makes a stopped build resumable. The build keeps its own entries, marked with its key.
-    pub journal: &'a Journal,
+    /// The state directory the store lives in. The build's run directory is below `targets/<target>/runs/`.
+    pub state: &'a Path,
+    /// The target's name, as the store was created with it.
+    pub target: &'a str,
+    /// The worst case a call may cost, from the model crate's reservation. Orchestration does not estimate cost: it
+    /// writes this figure in the call's intent before the call, and it is charged if the call never ends.
+    pub reserve: &'a dyn Fn(&ModelRequest) -> Cost,
     /// The model port.
     pub models: &'a dyn ModelCalls,
     /// The check port.
@@ -87,6 +93,13 @@ pub enum BuildError {
         /// The filesystem error.
         source: std::io::Error,
     },
+    /// The build's run directory cannot be prepared.
+    RunDir {
+        /// The directory.
+        path: std::path::PathBuf,
+        /// The filesystem error.
+        source: std::io::Error,
+    },
     /// An invariant of the build failed. This is an engine fault.
     Invariant(String),
 }
@@ -103,6 +116,9 @@ impl fmt::Display for BuildError {
             Self::Prompt(error) => write!(f, "prompt: {error:?}"),
             Self::Journal(reason) => write!(f, "journal: {reason}"),
             Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
+            Self::RunDir { path, source } => {
+                write!(f, "run directory {}: {source}", path.display())
+            }
             Self::Invariant(reason) => write!(f, "invariant: {reason}"),
         }
     }
@@ -110,15 +126,15 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
-/// Why a stage stopped the run: the budget, or an error. Internal: a budget stop becomes a report.
+/// Why a stage stopped the run: a call that did not reply, or an error. Internal: a stop becomes a report.
 #[derive(Debug)]
 pub(crate) enum Halt {
-    /// The budget stopped the run before a call. `spent` is what had been spent.
+    /// The run stopped in a stage, which is not journaled as complete. A resumed build runs the stage again.
     Stop {
         /// The stage that was running.
         stage: &'static str,
-        /// The spend so far.
-        spent: Cost,
+        /// Why: the budget, or a call that did not reply.
+        reason: String,
     },
     /// The build failed.
     Failed(BuildError),
@@ -150,14 +166,19 @@ halt_from! {
     serde_json::Error => |error: serde_json::Error| BuildError::Record(error.to_string()),
 }
 
-/// The context of one build: the ports, the journal, the store and the revision.
+/// The context of one build: the ports, the journals, the store and the revision.
 pub(crate) struct Run<'a> {
     pub(crate) store: &'a Store,
     pub(crate) models: &'a dyn ModelCalls,
     pub(crate) checks: &'a dyn CheckRunner,
     pub(crate) nonces: &'a dyn NonceSource,
+    pub(crate) reserve: &'a dyn Fn(&ModelRequest) -> Cost,
     pub(crate) revision: Revision,
-    pub(crate) log: Log<'a>,
+    /// The run's identifier. Its calls are `call-<run>-<n>`.
+    pub(crate) run_id: RecordId,
+    pub(crate) journal: Journal,
+    pub(crate) index: Index,
+    /// Calls answered from the index in this invocation.
     pub(crate) replayed: u64,
 }
 
@@ -166,26 +187,62 @@ pub(crate) struct Run<'a> {
 pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let package = package_name(input.package)?;
     let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
-    let build = build_key(&inventory.revision, &package)?;
-    let log = Log::open(input.journal, &build).map_err(into_error)?;
+    let key = build_key(&inventory.revision, &package)?;
+    let directory = input
+        .state
+        .join("targets")
+        .join(input.target)
+        .join("runs")
+        .join(&key);
+    fs::create_dir_all(&directory).map_err(|source| BuildError::RunDir {
+        path: directory.clone(),
+        source,
+    })?;
+    let mut index = Index::open(&directory.join(INDEX_FILE)).map_err(into_error)?;
+    let run_id = match index.run().cloned() {
+        Some(run_id) => run_id,
+        None => {
+            let run_id = input
+                .store
+                .allocate_id(IdKind::Run)
+                .map_err(BuildError::Store)?;
+            index
+                .append(&json!({"kind": "run", "run": run_id.as_str()}))
+                .map_err(into_error)?;
+            run_id
+        }
+    };
     let mut run = Run {
         store: input.store,
         models: input.models,
         checks: input.checks,
         nonces: input.nonces,
+        reserve: input.reserve,
         revision: inventory.revision.clone(),
-        log,
+        run_id,
+        journal: Journal::at(directory.join(JOURNAL_FILE)),
+        index,
         replayed: 0,
     };
     let mut state = State::default();
-    match pipeline(&mut run, &inventory, &mut state) {
-        Ok(network) => Ok(report::assemble(&run, &state, network, None)),
-        Err(Halt::Stop { stage, spent }) => {
+    for (path, reason) in &inventory.skipped {
+        state.rejected.push(Rejected {
+            stage: "inventory".to_owned(),
+            item: path.to_string(),
+            reason: format!("skipped, because it is not UTF-8 text: {reason}"),
+        });
+    }
+    let outcome = pipeline(&mut run, &inventory, &mut state);
+    let ledger = Ledger::read(&run.journal).map_err(into_error)?;
+    match outcome {
+        Ok(network) => report::assemble(&run, &state, &ledger, network, None),
+        Err(Halt::Stop { stage, reason }) => {
             let stopped = Stopped {
                 stage: stage.to_owned(),
-                spent,
+                spent: ledger.spent,
+                reason,
             };
-            Ok(report::assemble(&run, &state, None, Some(stopped)))
+            report::assemble(&run, &state, &ledger, None, Some(stopped))
         }
         Err(Halt::Failed(error)) => Err(error),
     }
@@ -216,25 +273,34 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
 }
 
 impl<'a> Run<'a> {
-    /// Runs one journaled stage. A completed stage is restored from the journal; otherwise `work` runs, and its output is
-    /// journaled before its records are stored.
+    /// Runs one stage. A completed stage is restored from its log in the index; otherwise `work` runs, and its output is
+    /// logged and indexed before its records are stored.
     pub(crate) fn stage(
         &mut self,
         name: &'static str,
         state: &mut State,
         work: impl FnOnce(&mut Run<'a>, &State) -> Step<StageOut>,
     ) -> Step<()> {
-        let out = match self.log.stage(name)? {
-            Some(out) => out,
+        let out = match self.index.stage(name) {
+            Some(log) => stage_from_json(&self.store.get_log(&log)?)?,
             None => {
                 let out = work(self, state)?;
-                self.log.record_stage(name, &out)?;
+                let payload = serde_json_canonicalizer::to_vec(&stage_to_json(name, &out)?)
+                    .map_err(|error| BuildError::Invariant(error.to_string()))?;
+                let log = self.store.put_log(&payload)?;
+                self.index
+                    .append(&json!({"kind": "stage", "stage": name, "log": log.to_string()}))?;
                 out
             }
         };
         self.put_records(&out.written)?;
         state.absorb(out)?;
         Ok(())
+    }
+
+    /// The ledger of the build's calls, as the typed journal holds them now.
+    pub(crate) fn ledger(&self) -> Step<Ledger> {
+        Ledger::read(&self.journal)
     }
 
     /// Stores records. Storing a record again writes nothing, so a restored stage may store its records again.
@@ -273,8 +339,8 @@ fn build_key(revision: &Revision, package: &Symbol) -> Result<String, BuildError
 fn into_error(halt: Halt) -> BuildError {
     match halt {
         Halt::Failed(error) => error,
-        Halt::Stop { stage, .. } => {
-            BuildError::Invariant(format!("the budget stopped {stage} before the build began"))
+        Halt::Stop { stage, reason } => {
+            BuildError::Invariant(format!("{stage} stopped before the build began: {reason}"))
         }
     }
 }
