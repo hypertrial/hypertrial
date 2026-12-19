@@ -209,10 +209,12 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   a regular file, and a symbolic link in a run directory. Only a real directory with an issuable run identifier raises
   the run counter, so a file or a link named like a run is its own fault and no counter fault is blamed on `ids.json`.
 - **Notices** do not make the store invalid. They include temp files, an object that no network names (a crash
-  between writing objects and writing a manifest leaves these), a log that no result in a network names, a revision directory with no `HEAD`, a target with no
+  between writing objects and writing a manifest leaves these, and so does a record that a later stage rewrote), a log that no result in a network names, a revision directory with no `HEAD`, a target with no
   lock file in a read-only check, a torn last line in a run's journal or index, and any file or directory in a run
-  directory other than the journal and the index. The notice names the file relative to the target. A log is stored for every run, and only a result that a network
-  holds refers to its log, so a completed build with no fault can still give unreferenced-log notices.
+  directory other than the journal and the index. The notice names the file relative to the target. A completed build with no fault gives notices too. The `logs` area
+  also holds the build's reply logs, stage logs and check logs, which no result names, so each is an unreferenced-log
+  notice. A claim is written `observed` and written again when it is corroborated, so the first object is no longer named
+  by the network and is an unreferenced-object notice.
 
 `verify` never writes. The CLI's `verify` command opens the store read-only and prints the report (section 7).
 
