@@ -96,6 +96,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                 stage: prompt_checks::STAGE.to_owned(),
                 item: format!("obligation {}", proposal.obligation),
                 reason: "a second check for this obligation, which is refused".to_owned(),
+                record: None,
             });
             out.count("checks.refused_extra", 1);
         }

@@ -13,9 +13,10 @@ use hypertrial_orchestration::fake::CounterNonce;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
 };
+use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
-    FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports, ReviseError,
-    ReviseReport, check, revise,
+    CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports,
+    ReviseError, ReviseReport, check, revise,
 };
 use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
@@ -184,14 +185,18 @@ impl CheckRunner for Scripted {
     }
 }
 
-/// The symbols each check reaches.
-fn reached_by(check: &Check) -> Vec<Symbol> {
+/// The symbols each check reaches: the symbol of its own subject, and the subjects it was asked about, as a real run does.
+fn reached_by(check: &Check, subjects: &[Symbol]) -> Vec<Symbol> {
     let name = if check.common.id.as_str() == CHECK_ENQUEUE {
         ENQUEUE
     } else {
         SIZE
     };
-    vec![Symbol::new(name).expect("symbol")]
+    let mut reached = vec![Symbol::new(name).expect("symbol")];
+    reached.extend(subjects.iter().cloned());
+    reached.sort();
+    reached.dedup();
+    reached
 }
 
 /// How a run's result is shaped: the outcome of its failing control, whether its witness reached the case, and how the
@@ -235,8 +240,12 @@ fn shaped(check: &Check, inputs: &CheckInputs, outcome: RunOutcome, shape: Shape
             witness_reached: shape.witness_reached,
             artifact: Artifact::Source,
             method: check.method,
-            coverage: Coverage::new(CoverageDegree::Sampled, reached_by(check), Vec::new())
-                .expect("coverage"),
+            coverage: Coverage::new(
+                CoverageDegree::Sampled,
+                reached_by(check, &inputs.subjects),
+                Vec::new(),
+            )
+            .expect("coverage"),
             correspondence: shape.correspondence,
             log_digest: Digest::of_bytes(&log),
         },
@@ -645,6 +654,16 @@ fn no_op_change_runs_nothing_and_writes_nothing() {
     assert!(report.identity.removed.is_empty());
     assert!(report.findings.is_empty());
     assert_eq!(report.model_cost, Cost::from_micro_dollars(0));
+    let engine = EngineReport::from_revise(&report).expect("engine report");
+    let json: serde_json::Value =
+        serde_json::from_slice(&engine.canonical_json().expect("canonical")).expect("JSON");
+    assert_eq!(json["run"], serde_json::Value::Null, "a revise has no run");
+    assert_eq!(
+        json["search"],
+        serde_json::Value::Null,
+        "a revise runs no search"
+    );
+    assert_eq!(json["spent_usd"], "0.000000");
     assert_eq!(ws.store.head(&revision).expect("head"), head);
     assert_eq!(listing(&ws.target_dir()), before, "no file was written");
 }
@@ -817,6 +836,7 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
         if check.common.id.as_str() == CHECK_SIZE {
             Err(CheckRunError {
                 reason: "the harness did not start".to_owned(),
+                unavailable: false,
             })
         } else {
             Ok(ran(check, inputs, RunOutcome::Passed))
@@ -854,6 +874,36 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
         }]
     );
     assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
+}
+
+#[test]
+fn a_verdict_that_reached_none_of_its_subjects_is_refused_and_nothing_is_committed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&base_revision).expect("head");
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        let mut outcome = ran(check, inputs, RunOutcome::Passed);
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
+    });
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner)
+        .expect_err("a verdict about no subject is refused");
+    assert!(
+        matches!(&error, ReviseError::Outcome { reason, .. } if reason.contains("none of the check's subjects")),
+        "got {error}"
+    );
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+    let changed = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+    assert_eq!(
+        ws.store.head(&changed).expect("head"),
+        None,
+        "nothing was committed"
+    );
 }
 
 #[test]
@@ -1648,4 +1698,264 @@ fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
     )
     .expect_err("the head write fails");
     verify_read_only(ws);
+}
+
+#[test]
+fn each_check_of_a_revise_is_run_with_the_subject_it_is_about() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    type Seen = Vec<(String, Vec<String>)>;
+    let seen: std::sync::Arc<std::sync::Mutex<Seen>> = Default::default();
+    let recorder = std::sync::Arc::clone(&seen);
+    let runner = Scripted::new(move |_, check, inputs| {
+        recorder.lock().expect("lock").push((
+            check.common.id.as_str().to_owned(),
+            inputs
+                .subjects
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+        ));
+        Ok(ran(check, inputs, RunOutcome::Passed))
+    });
+    run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let seen = seen.lock().expect("lock");
+    let enqueue = seen
+        .iter()
+        .find(|(id, _)| id == CHECK_ENQUEUE)
+        .expect("the enqueue check ran");
+    assert_eq!(enqueue.1.len(), 1, "one subject: {:?}", enqueue.1);
+    assert!(enqueue.1[0].ends_with("enqueue"), "{:?}", enqueue.1);
+    assert!(
+        seen.iter().all(|(_, subjects)| !subjects.is_empty()),
+        "{seen:?}"
+    );
+}
+
+/// Every file under the state directory, with its bytes.
+fn stored_bytes(ws: &Workspace) -> BTreeMap<PathBuf, Vec<u8>> {
+    listing(&ws.state)
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).expect("read");
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn an_unavailable_runner_during_revise_commits_nothing_and_a_rerun_applies_the_change() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe");
+    let new_revision = directory_revision(&changed);
+    let before = stored_bytes(&ws);
+
+    let down = Scripted::new(|_, _, _| Err(CheckRunError::unavailable("the harness is down")));
+    let error = run_revise(&ws, &base_revision, &base, &change, &down).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        None,
+        "no head moved"
+    );
+
+    // The store numbers each identifier as it allocates it, so its counter file changes. Nothing else may.
+    let after = stored_bytes(&ws);
+    let without_counters = |files: &BTreeMap<PathBuf, Vec<u8>>| {
+        files
+            .iter()
+            .filter(|(path, _)| path.file_name().is_none_or(|name| name != "ids.json"))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_counters(&before),
+        without_counters(&after),
+        "no record, log, network or head was written"
+    );
+
+    let again = change_tree(&ws.scratch("change-again"), "comment");
+    let rerun = run_revise(&ws, &base_revision, &base, &again, &all_pass()).expect("rerun");
+    assert!(!rerun.already_applied, "a stopped revise was not applied");
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        Some(rerun.network)
+    );
+}
+
+/// The stored bytes, without the counter file. The store numbers each identifier as it allocates it, so `ids.json` changes
+/// when a check starts, and nothing else may change for a stopped check.
+fn without_counters(files: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<(PathBuf, Vec<u8>)> {
+    files
+        .iter()
+        .filter(|(path, _)| path.file_name().is_none_or(|name| name != "ids.json"))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect()
+}
+
+/// The ports of a check of the workspace's base revision, with the given runner.
+fn check_with(
+    ws: &Workspace,
+    revision: &Revision,
+    base: &Snapshot,
+    runner: &dyn CheckRunner,
+) -> Result<CheckReport, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    check(
+        &ws.store,
+        revision,
+        base,
+        &Ports {
+            runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+}
+
+#[test]
+fn an_unavailable_runner_at_the_first_check_of_a_check_commits_nothing() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&revision).expect("head");
+    let before = stored_bytes(&ws);
+
+    let down = Scripted::new(|_, _, _| Err(CheckRunError::unavailable("the harness is down")));
+    let error = check_with(&ws, &revision, &base, &down).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        head,
+        "no head moved"
+    );
+    assert_eq!(
+        without_counters(&before),
+        without_counters(&stored_bytes(&ws)),
+        "nothing was written but the counters"
+    );
+}
+
+/// A runner that runs the first check, and whose later checks find the runner down. The first check's log is new to the
+/// store: it is not the bootstrap's log, and it is not committed.
+fn down_after_the_first_check() -> Scripted {
+    let calls = AtomicUsize::new(0);
+    Scripted::new(move |_, check, inputs| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut outcome = ran(check, inputs, RunOutcome::Passed);
+            outcome.log =
+                format!("a run of {} that is not committed\n", check.common.id).into_bytes();
+            outcome.result.log_digest = Digest::of_bytes(&outcome.log);
+            Ok(outcome)
+        } else {
+            Err(CheckRunError::unavailable("the harness is down"))
+        }
+    })
+}
+
+/// After a stop at a later check, the store holds only what the finished checks logged: logs that no result names, which
+/// verify reports as notices and not faults. Nothing else changed but the counters.
+fn assert_only_logs_and_counters_added(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    let added: Vec<&PathBuf> = after
+        .keys()
+        .filter(|path| !before.contains_key(*path))
+        .collect();
+    assert!(!added.is_empty(), "the finished check's log is stored");
+    assert!(
+        added
+            .iter()
+            .all(|path| path.components().any(|part| part.as_os_str() == "logs")),
+        "only logs were added: {added:?}"
+    );
+    let changed: Vec<&PathBuf> = before
+        .iter()
+        .filter(|(path, bytes)| after.get(*path) != Some(bytes))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        changed
+            .iter()
+            .all(|path| path.file_name().is_some_and(|name| name == "ids.json")),
+        "only the counters changed: {changed:?}"
+    );
+}
+
+#[test]
+fn an_unavailable_runner_at_a_later_check_leaves_only_unreferenced_logs_and_a_rerun_commits() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&revision).expect("head");
+    let before = stored_bytes(&ws);
+
+    let error =
+        check_with(&ws, &revision, &base, &down_after_the_first_check()).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        head,
+        "no head moved"
+    );
+    assert_only_logs_and_counters_added(&before, &stored_bytes(&ws));
+    let verified = ws.store.verify();
+    assert!(verified.faults.is_empty(), "{:?}", verified.faults);
+
+    let rerun = check_with(&ws, &revision, &base, &all_pass()).expect("the rerun commits");
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        Some(rerun.network),
+        "the rerun moves the head"
+    );
+}
+
+#[test]
+fn an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced_logs_and_a_rerun_applies_the_change()
+ {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe");
+    let new_revision = directory_revision(&changed);
+    let before = stored_bytes(&ws);
+
+    let error = run_revise(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &down_after_the_first_check(),
+    )
+    .expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        None,
+        "nothing was committed"
+    );
+    assert_only_logs_and_counters_added(&before, &stored_bytes(&ws));
+
+    let again = change_tree(&ws.scratch("change-again"), "comment");
+    let rerun = run_revise(&ws, &base_revision, &base, &again, &all_pass()).expect("rerun");
+    assert!(!rerun.already_applied, "a stopped revise was not applied");
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        Some(rerun.network)
+    );
 }

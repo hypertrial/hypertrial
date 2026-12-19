@@ -30,6 +30,7 @@
 //! Limits. A file over its limit is never read: it is a fault (or, when written, an error). The limits are the
 //! constants below. `.DS_Store` files are skipped everywhere and are neither faults nor notices.
 
+mod blobs;
 mod ids;
 mod journal;
 mod lock;
@@ -59,6 +60,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
 /// The most bytes of one log the store reads or writes.
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest search result, in bytes. A file over it is refused before it is read.
+pub const MAX_SEARCH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest rejected-output record, in bytes. A file over it is refused before it is read.
+pub const MAX_REJECTED_BYTES: u64 = 64 * 1024;
 /// The most bytes of one network manifest the store reads or writes.
 pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes of the id counter file.
@@ -75,7 +82,15 @@ pub const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_INDEX_LINE_BYTES: u64 = 1024 * 1024;
 
 /// The directories a target holds, besides `ids.json` and `.lock`.
-const DIRECTORIES: [&str; 5] = ["objects", "logs", "networks", "revisions", "runs"];
+const DIRECTORIES: [&str; 7] = [
+    "objects",
+    "logs",
+    "networks",
+    "revisions",
+    "runs",
+    "search",
+    "rejected",
+];
 const LOCK_FILE: &str = ".lock";
 const IDS_FILE: &str = "ids.json";
 const DS_STORE: &str = ".DS_Store";
@@ -214,6 +229,7 @@ impl Store {
         }
         self.verify_objects(&mut report, &mut walk);
         self.verify_logs(&mut report, &mut walk);
+        self.verify_blobs(&mut report);
         self.verify_networks(&mut report, &mut walk);
         self.verify_revisions(&mut report);
         self.verify_runs(&mut report, &mut walk);
@@ -422,7 +438,7 @@ impl Store {
     /// revision directory. Symbolic links are not followed.
     fn scan_directories(&self) -> Vec<PathBuf> {
         let mut found = vec![self.root.clone(), self.root.join("networks")];
-        for parent in ["objects", "logs", "revisions"] {
+        for parent in ["objects", "logs", "revisions", "search", "rejected"] {
             found.extend(subdirectories(&self.root.join(parent)));
         }
         found

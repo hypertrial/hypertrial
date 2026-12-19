@@ -8,17 +8,25 @@
 mod call;
 mod checks;
 mod claims;
+mod disagree;
 mod edges;
 mod execute;
 mod inventory;
 mod journal;
+mod missing;
 mod obligations;
 mod report;
+mod search;
 mod state;
 mod status;
 
-pub use report::{BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, Stopped};
-pub use state::{DisagreeInput, HeldClaim, Rejected};
+pub use report::{
+    BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
+};
+pub use state::{
+    DisagreeInput, Gap, HeldClaim, InconclusiveReason, Rejected, SearchEntry, SearchStatus,
+    StageStatus, Survivor, Suspected,
+};
 
 use crate::Error as StoreError;
 use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
@@ -36,6 +44,20 @@ use serde_json::json;
 use state::{StageOut, State};
 use std::fmt;
 use std::path::Path;
+
+/// Whether the search for useless implementations (V2-007) runs, and how many stub runs it may make. The search costs no
+/// model spend, so the cap bounds the harness runs only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    /// The search does not run. This is the `--no-search` input of the CLI.
+    Off,
+    /// The search runs when the stub runs it plans do not exceed `max_stub_runs`. Otherwise it is skipped, and the report
+    /// says so with the planned count.
+    On {
+        /// The most stub runs the search may make.
+        max_stub_runs: u64,
+    },
+}
 
 /// Everything a build is given. The build reads nothing else: no clock, no environment, no network.
 pub struct BuildInput<'a> {
@@ -63,6 +85,8 @@ pub struct BuildInput<'a> {
     pub checks: &'a dyn CheckRunner,
     /// The nonce source. Each check run takes one.
     pub nonces: &'a dyn NonceSource,
+    /// Whether the search for useless implementations runs, and its cap on stub runs.
+    pub search: Search,
 }
 
 /// The build did not finish, and nothing it did not write is in the store. A budget stop is not an error: it is reported
@@ -94,6 +118,24 @@ pub enum BuildError {
     Prompt(PromptError),
     /// The journal holds an entry the build cannot read.
     Journal(String),
+    /// A completed check in the run's index does not match what its stored run decides, so the resume is refused. `line`
+    /// is the 1-based line of the index entry that names the check.
+    Index {
+        /// The index line, counting from 1.
+        line: usize,
+        /// What does not match, in words.
+        reason: String,
+    },
+    /// The revision's head names another network than this run makes. The head is not moved, and nothing of this run is
+    /// written, so a run older than the head cannot move it back.
+    HeadMoved {
+        /// The revision.
+        revision: Revision,
+        /// The network at the head.
+        head: Digest,
+        /// The network this run makes.
+        network: Digest,
+    },
     /// The scratch directory cannot be prepared.
     Scratch {
         /// The directory.
@@ -120,6 +162,15 @@ impl fmt::Display for BuildError {
             Self::Evidence(error) => write!(f, "evidence: {error}"),
             Self::Prompt(error) => write!(f, "prompt: {error:?}"),
             Self::Journal(reason) => write!(f, "journal: {reason}"),
+            Self::Index { line, reason } => write!(f, "index line {line}: {reason}"),
+            Self::HeadMoved {
+                revision,
+                head,
+                network,
+            } => write!(
+                f,
+                "revision {revision} has head {head}, and this run makes {network}, so the head is not moved"
+            ),
             Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
             Self::Invariant(reason) => write!(f, "invariant: {reason}"),
         }
@@ -180,6 +231,16 @@ pub(crate) struct Run<'a> {
     pub(crate) index: Index,
     /// Calls answered from the index in this invocation.
     pub(crate) replayed: u64,
+    /// Whether the search runs, and its cap.
+    pub(crate) search: Search,
+}
+
+/// The search setting, as the run's first line records it: `off`, or `on:<cap>`.
+fn search_setting(search: Search) -> String {
+    match search {
+        Search::Off => "off".to_owned(),
+        Search::On { max_stub_runs } => format!("on:{max_stub_runs}"),
+    }
 }
 
 /// Runs the build and returns its report. A budget stop returns a report with `stopped` set; everything written before
@@ -197,17 +258,26 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     };
     let dir = input.store.run_dir(&run_id).map_err(BuildError::Store)?;
     let mut index = Index::open(&dir).map_err(into_error)?;
+    let setting = search_setting(input.search);
     if input.resume.is_some() {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
                 "run {run_id} is not a run of this revision and package"
             )));
         }
+        // The search is fixed by the run's first invocation. A resume with another setting would report stages that
+        // the first invocation decided otherwise, so it is refused before anything is written.
+        if index.search() != Some(setting.as_str()) {
+            return Err(BuildError::Input(format!(
+                "run {run_id} was started with search {}, not {setting}",
+                index.search().unwrap_or("none")
+            )));
+        }
     } else {
         index
             .append(
                 &dir,
-                &json!({"kind": "run", "run": run_id.as_str(), "build": key}),
+                &json!({"kind": "run", "run": run_id.as_str(), "build": key, "search": setting}),
             )
             .map_err(into_error)?;
     }
@@ -220,6 +290,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         dir,
         index,
         replayed: 0,
+        search: input.search,
     };
     let mut state = State::default();
     for (path, reason) in &inventory.skipped {
@@ -227,6 +298,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             stage: "inventory".to_owned(),
             item: path.to_string(),
             reason: format!("skipped, because it is not UTF-8 text: {reason}"),
+            record: None,
         });
     }
     let outcome = pipeline(&mut run, &inventory, &mut state);
@@ -256,7 +328,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     }
 }
 
-/// The stages in order. S5 and S6 make no model call and are never journaled, so a stop cannot fall in them.
+/// The stages in order. S5, S6 and S7 make no model call. S5 and S6 are never journaled, so a stop cannot fall in them, and
+/// S7 is journaled when it completes, as its stub runs are indexed one by one.
 fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step<Option<Digest>> {
     run.stage(prompt::claims_stated::STAGE, state, |run, state| {
         claims::stated(run, inventory, state)
@@ -277,7 +350,38 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         checks::propose(run, inventory, state)
     })?;
     execute::run(run, inventory, state)?;
-    status::finish(run, inventory, state).map(Some)
+    status::judge(inventory, state)?;
+    let planned = search::planned_runs(state);
+    let status = match run.search {
+        Search::Off => SearchStatus::Off,
+        Search::On { max_stub_runs } if planned > max_stub_runs => SearchStatus::Skipped {
+            planned,
+            cap: max_stub_runs,
+        },
+        Search::On { .. } => SearchStatus::Ran { runs: planned },
+    };
+    state.search_status = Some(status);
+    // The search and the missing claims (S8), which proposes claims for the search's survivors, run together or not at
+    // all. Sources Disagree (S9) does not depend on the search, so it runs under `--no-search` too.
+    let searched = matches!(status, SearchStatus::Ran { .. });
+    state.missing_status = Some(match status {
+        SearchStatus::Ran { .. } => StageStatus::Ran,
+        SearchStatus::Off => StageStatus::Off,
+        SearchStatus::Skipped { .. } => StageStatus::Skipped,
+    });
+    if searched {
+        run.stage(search::STAGE, state, |run, state| {
+            search::run(run, inventory, state)
+        })?;
+        run.stage(prompt::missing_claim::STAGE, state, |run, state| {
+            missing::run(run, inventory, state)
+        })?;
+    }
+    run.stage(prompt::sources_disagree::STAGE, state, |run, state| {
+        disagree::run(run, inventory, state)
+    })?;
+    state.disagree_status = Some(StageStatus::Ran);
+    status::commit(run, inventory, state).map(Some)
 }
 
 impl<'a> Run<'a> {
@@ -293,6 +397,7 @@ impl<'a> Run<'a> {
             Some(log) => stage_from_json(&self.store.get_log(&log)?)?,
             None => {
                 let out = work(self, state)?;
+                state.check_written(&out)?;
                 let payload = serde_json_canonicalizer::to_vec(&stage_to_json(name, &out)?)
                     .map_err(|error| BuildError::Invariant(error.to_string()))?;
                 let log = self.store.put_log(&payload)?;

@@ -1,8 +1,8 @@
 # Orchestration and CLI: specification (Phase 1)
 
 Status: the store, ports and `verify` are built, and the review fixes D1 to D7 are applied in the follow-up slice. The
-build loop (stages S0 to S6, section 2) is built and tested offline. The check and revision loop and the CLI are specified
-here and not built. This document is
+build loop (stages S0 to S9, section 2) and the check and revision loops (section 3) are built and tested offline. The CLI has `--version` and `verify` only; the build, revise, check and report commands are specified and
+not built. This document is
 the specification the later slices are written against. It was produced by a planning pass and then corrected against the
 crates on `main`, as noted in [Corrections](#corrections-to-the-planning-pass). Where a point is an assumption, it is
 marked and listed in [Open decisions](#open-decisions).
@@ -85,7 +85,7 @@ ids.json                     the id counters, `hypertrial-ids/1`, canonical JSON
 .lock                        an advisory lock held by an open store (exclusive) or by a read-only verify (shared)
 ```
 
-`<aa>` is the first two hex digits of the digest. The planned later additions `search/` and `rejected/` are not built.
+`<aa>` is the first two hex digits of the digest. The additions `search/` and `rejected/` are written by the build (section 2).
 `runs/<run>/` holds the journal and the index, and only those two files are checked. A run manifest type exists, and
 nothing writes it yet.
 
@@ -217,8 +217,8 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
 
 ## 2. Build loop (revision 1)
 
-Built, offline. `orchestration::build` runs stages S0 to S6 for one revision and one package, against the
-`ModelCalls` and `CheckRunner` ports with fakes in the tests. S7 to S9 and the check and revision loop are not built.
+Built, offline. `orchestration::build` runs stages S0 to S9 for one revision and one package, against the
+`ModelCalls` and `CheckRunner` ports with fakes in the tests. S7 to S9 are built (rows below). The check and revision loops are section 3.
 Each model stage makes calls through one path: the call is journaled, the reply is validated item by item, and a
 reply with refused items gets one repair retry that names the refusals. Refused items are listed. A call that is
 refused or fails stops the build (see [Stops and resume](#stops-and-resume)).
@@ -234,6 +234,36 @@ refused or fails stops the build (see [Stops and resume](#stops-and-resume)).
 | S4 checks | `checks/1`, one call per code file | the kept obligations of that file, and the file | Exactly one check per obligation: a second check is refused and listed. Parsed by `Record::from_value`, then held until S5. |
 | S5 execute | none | per check (index) | Each held check runs through `CheckRunner::run_check` at revision 1, then `CheckOutcome::validate_against`. Each check is indexed as it completes, as described below (Checks). |
 | S6 status | none | none | `decision::corroborate_built` gives the new claim objects, and holds the rest with reasons. The network is validated, its records stored, its manifest written, and HEAD moved. A completed run is checked against its recorded digest and written nothing. |
+| S7 search | none | none | Each subject takes each of the five stubs, applied to the body of each searched check of that subject: a check that counts as a pass at revision 1, of a subject with a corroborated claim. Stub runs are the five kinds times those checks, with no model call. Every claim of every subject gets a verdict per implementation, and an inconclusive verdict carries its reasons (O39). Verdicts are made here (O1, O37). `decision::survivor_findings` raises the survivors the V2-004 gate allows, and a survival it does not raise is inconclusive (`held_by_gate`). The search object is written under `search/`. |
+| S8 missing claims | `missing-claim/1`, one call per survivor | the survivor and the known sources | The reply passes the stated-claim validation, and its subject must be the survivor's. An accepted claim is written `proposed`, the only use of that status. The survivor is a gap, with the claims proposed for it. A stated claim that derives no obligation is a suspected item (O2). Refusals count in `claims.refused`. Runs only when the search runs (O48). |
+| S9 Sources Disagree | `sources-disagree/1`, one call per `decision::source_candidates` pair | the two claims, and the file each cites | Each passage must be a real passage of the file its claim cites. A pair the model judges to disagree is a suspected item naming both sources (O36). Nothing is written to the network. |
+
+**Ports (as built).** `CheckRunner::run_check` receives `CheckInputs`: the result identifier, the revision, a nonce, and
+`subjects`, the symbols the check is about: the subjects of the claims whose obligations it discharges. The build and revise fill
+`subjects` from those claims (O43). `CheckOutcome::validate_against` does not compare the list itself, since an outcome does not carry it. `CheckRunner::run_stub` takes the
+check and a `Stub`, and returns a `StubOutcome` (`Survives`, `Killed`, `NotReached` or `NotApplicable`), which is not a check result.
+A runner that applies no stubs refuses every one, so an adapter opts in (O38). A passing or failing result counts only if its
+coverage reached one of `subjects` (O51). A `CheckRunError` is either a check that did not run
+(`CheckRunError::new`) or an unavailable runner (`CheckRunError::unavailable`). An unavailable runner stops the stage at once: the
+build's checks and the search's stub runs index nothing for the stopped check, write no network, complete no run and move no head.
+The check's begun entry stays, so the run id reported lets `--resume` run that check again under the identifiers it began with (O44). `revise` and `check` return
+`ReviseError::Unavailable` before they write a network or a head (O42).
+
+**Resume trust boundary (as built).** The run directory is not authenticated. `journal.jsonl`, `index.jsonl`, and the logs and
+objects they name can be written by anyone with write access to the state directory. The defence is that directory's file
+permissions; the engine does not defend against a writer. What a resume does with them:
+- A completed stage is restored from its log without being re-derived. The log's digest is checked when it is read, but an index
+  line names a log, and the line can name a different one. So a writer can replace a stage's output (its claims, edges,
+  obligations or Sources Disagree judgements) with records that agree with each other.
+- A completed check with a result is re-derived. Its result identifier, nonce, revision and subject are checked against its begun
+  entry and the claim it discharges, and its outcome is judged again with the engine's rules. A line that the re-derivation does
+  not reproduce is refused (`BuildError::Index`, naming the line).
+- An errored check is accepted from its begun entry and a stored refusal whose result is `null`. This is the one reuse that is not
+  re-derived. A writer can therefore make a check read as an errored refusal, and the resumed build does not run it again.
+- A stub outcome has no stored record, so its index line is trusted as recorded. A forged stub line changes the verdicts, and the
+  search object written from them is consistent with it.
+- `verify` checks each object and log against its digest. It does not check who wrote them, so a self-consistent forgery passes it
+  (O41).
 
 **Subject rule (S1).** A subject is a class, function or method of the package, that resolves to exactly one definition.
 A module is refused. The model names subjects; the engine checks them against the symbol index.
@@ -249,8 +279,7 @@ and `inferred` when it comes from the inferred stage and every citation is code.
 chooses the basis, the identifier, the sentence or the status. A model reply that supplies any of them, or any other
 field, is refused, and every such field is named in the refusal.
 
-**Status rule (S1, S6).** `observed` and `corroborated` are the statuses of V2-003, and `proposed` is for survivors of the
-search (S7), which is not built. So S1 writes each claim `observed`, and S6 calls `decision::corroborate_built`, with the claim
+**Status rule (S1, S6).** `observed` and `corroborated` are the statuses of V2-003, and `proposed` is written only by S8, for a missing claim proposed for a survivor of the search (S7). So S1 writes each claim `observed`, and S6 calls `decision::corroborate_built`, with the claim
 subjects that resolve in the snapshot, which moves the claims it corroborates. A claim with a failing result, or with no kept obligation, or with an obligation no check
 tests, is not corroborated.
 
@@ -292,7 +321,8 @@ refused inside a well-formed reply are listed, and the rest of the reply proceed
 adapter fault: it fails the build with an invariant error rather than stopping it (open decision O32). Nothing of a stopped
 stage is journaled as complete, and no HEAD moves. The report names the stage and the reason. A build is resumed by naming
 its run (`BuildInput::resume`, which the CLI is to expose as `--resume RUN`). Completed stages, completed calls and completed
-checks are not asked again (see Checks below and section 5). A run that completed is not run again.
+checks are not asked again (see Checks below and section 5). A run that completed is not run again. An unavailable check
+runner is a stop, not a refused check (see Ports above).
 
 **Inherent limits.** The body, the failing control, the witness, the obligations and the claims are all written by the
 model. So a passing check proves only the scenario the model chose, and a citation proves that the quote exists in the cited
@@ -343,14 +373,20 @@ obligation counts, the uncovered claims and the unchecked obligations, check cou
 Sources Disagree inputs, the held claims with each reason they are held (an obligation with no accepted chain, a failed
 check, or an unresolved subject), `model_cost`, the call counts (`attempted`, `billed`, `failed`, `replayed`), and `stopped`
 with its stage and reason. The cost counts every call once, and an interrupted call at its worst case. A call that was not
-sent is attempted, but it is neither billed nor failed.
+sent is attempted, but it is neither billed nor failed. The report also carries the search (`SearchReport`, with its formula, cap,
+verdicts, survivors, and the digest of the search object), the gaps, the suspected items, and the rejected items with the digest
+of their record under `rejected/` (O40). `orchestration::report::EngineReport` is made from the loop's report and serializes to
+canonical JSON (section 7). Each stage that depends on the search reports its own status: `search` (ran, off or skipped),
+`missing_claims` (the same as the search), and `sources_disagree` (ran under `--no-search` too). An inconclusive search entry
+names its reasons. `claims.refused` counts the missing-claim refusals as well (O52).
 
 **Scale.** The calls for a target are one `claims-stated`, one `claims-inferred` and one `obligations` and one `checks`
 per code file, one `edges`, one `fidelity` per claim, and one repair per refused reply, plus one re-derivation per
 uncovered claim. For seven code files and fourteen claims that is about 37 calls before repairs. This is an estimate, not
 a measurement. The earlier figure of 25 to 35 assumed one fidelity call per file, which is not what is built.
 
-**Not built: S7 to S9.** The design for these stages is kept here unchanged. They are not part of revision 1.
+**S7 to S9 as built.** The design below is what was built, except where the stage table above and the open decisions (O1, O2, O36,
+O37, O39) say otherwise.
 
 S8 missing claims (`missing-claim/1`, one call per survivor of S7) passes the S1 validation, then writes a claim with
 status `proposed`, which is the only use of that status. S9 Sources Disagree (`sources-disagree/1`, one call per candidate)
@@ -403,7 +439,8 @@ no model call, so they have no run to record. The run directory belongs to the b
    `check_errors` with its reason. There is no reuse key and no lookup of an earlier result. Narrowing by which symbols
    were reached is unsound, because module-level state can change a result.
 5. `carry_over` keeps the orphans in the revision-2 network and lists them with their reasons (`SubjectUnresolved`,
-   `NotRun`, `Errored`). It refuses equal revisions (`crates/decision/src/carry.rs:179`), so the loop never calls it with
+   `NotRun`, `Errored`). The revise loop never produces `Errored`: an errored run writes no result, so its check reads as `NotRun`. It refuses equal
+revisions (`crates/decision/src/carry.rs:221`), so the loop never calls it with
    equal revisions (D1). The succeeds edges and `check_succeeds` follow.
 6. **Status.** `corroborate_all`, with the same facts as `carry_over`, returns one outcome per claim, and the loop writes
    it: `Moved` (corroborated), `Stays` (not corroborated, left as it was), `Lapsed` (a corroborated claim that no longer
@@ -464,6 +501,12 @@ The table below maps each bar to the code that computes it. It is not part of th
 | Gaps | `judge_search`, `survivor_findings` | `search[{claim, implementation, verdict}]`, `suspected[]` |
 | Sources Disagree | `source_candidates`, then S9 | `suspected[]` naming both sources |
 
+**Stage outputs as built.** The Gaps bar is the search's survivors, after the V2-004 gate, each with the claims proposed for it. The
+Sources Disagree bar is `suspected[]`, naming both sources, and it is never a finding: decision has no finding kind for it (O3, O36).
+A stub verdict counts only together with the normal counting result of its check (O1). An inconclusive verdict is not a gap: the
+Gaps bar reads a skipped search, and an inconclusive verdict for any reason (including `held_by_gate`), as not evaluated, never as
+no gap.
+
 The evaluation README requires these fields: `auditId`; `status` (`completed`, `held` or `error`); `statusReached`;
 `holdReason`; `holdAction`; `resumes`; `spendStarted`; `spentDollars`; `error`; `bugs`; `staleBugs`; `rejected`;
 `suspected`; `suspectedListed`; `exportedTo`. Each bug is `{obligation, obligationText, findings, disputed}`. Each finding
@@ -476,7 +519,9 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 
 ## 5. Budget and what may be sent
 
-- One budget per invocation: the lesser of `--max-dollars` and the phase cap less all spend recorded so far.
+- One budget per target, decided for the owner (O46): the lesser of `--max-dollars` and the phase cap, less all spend recorded in
+  the target's transfer log. `--max-dollars` caps the cumulative spend of every invocation on the target, not the spend of one.
+  A resumed or repeated command cannot spend past it. The model crate owns the budget and the reservation (section 5).
 - The model crate owns the budget and the reservation. Orchestration does not estimate cost (D5). The request for an
   orchestration-side estimate was rejected, because a second estimate would disagree with the reservation.
 - The allowed set is the target's configured globs, plus a predicate that allows only this store's records. Nothing else
@@ -536,20 +581,23 @@ hypertrial report --state S --target N --revision REV
 hypertrial verify --state S --target N
 ```
 
-Built now: `--version --json` and `verify`. Each other command is unbuilt. `verify` reports the run directories' faults and
+Built now: `--version --json` and `verify`. Each other command is unbuilt. `--no-search` skips S7 and S8 and nothing else: Sources
+Disagree (S9) runs. The run's first line records the search setting, so a resume with another setting is refused (O48, O52). `verify` reports the run directories' faults and
 notices (section 1) in the same arrays and on stderr, so a torn journal tail exits 0 with a notice, and a malformed journal
 line exits 5.
 
 - **Stdout.** One JSON object on exit 0 and 5, and nothing on exit 1 and 2. For `verify`:
   `{"format":"hypertrial-cli/1","command":"verify","ok":bool,"faults":[{"path","reason"}],"notices":[{"path","reason"}]}`.
-  `ok` is true when `faults` is empty. Notices do not change `ok`. The planned build and revise objects also carry `run`,
-  `revision`, `network`, `spent_usd`, `findings`, `suspected`, `identity`, `search`, `gaps` and `error`.
+  `ok` is true when `faults` is empty. Notices do not change `ok`. The engine report (`orchestration::report::EngineReport`, format `hypertrial-engine-report/1`) carries `run`, `revision`,
+  `network`, `spent_usd`, `findings`, `suspected`, `identity`, `search`, `gaps`, `error` and `limits`, in canonical JSON. `limits` is the
+  list of inherent limits (section 2). The CLI that prints it is not built.
 - **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 0 and 5, one line per fault and per notice,
   `<level> <stage> <message>`. The level is `fault` or `notice`, the stage is `verify`, and the message is `<path>: <reason>`,
   or the reason alone when the problem concerns the target as a whole. Faults come first. The same findings appear in the
   JSON arrays.
 - **Exit codes.** `verify` uses 0 (valid), 1 (the store cannot be opened: missing, locked, or an I/O error), 2 (usage or an
-  invalid target name), and 5 (invalid store). The planned codes are 3 (budget stop, resumable) and 4 (runner unavailable).
+  invalid target name), and 5 (invalid store). Exit code 3 means any resumable stop: a budget stop, a refused or failed call, or an unavailable runner, not only a budget stop
+(decided for the owner, O47). The planned code 4 (runner unavailable) is not used, because that stop is resumable and exits 3.
   The first design listed 1 as a general error. The build uses 1 for "cannot run" and 2 for usage (O12).
 - **Read-only.** `verify` opens the store with `Store::open_read_only`, so it never writes, sweeps or creates a file.
 - The driver copies a built state for each run, calls `revise --change-dir`, and maps stdout.
@@ -565,8 +613,10 @@ line exits 5.
 - `store/`: `mod.rs` (create, open, open read-only, verify, size limits), `objects.rs`, `logs.rs`, `network.rs` (networks,
   heads and the audit), `manifest.rs`, `ids.rs`, `lock.rs`, `journal.rs` (the journal and its entries), `run.rs` (the run
   manifest type and `RunDir`), `report.rs` (`StoreReport`, `Fault`, `Notice`).
-- Planned, not built: `prompt/*.rs`, `validate/{citations,subjects,traces}.rs`, `build/*.rs` (one per stage),
-  `revise/{apply,restamp,select,carry,orphans}.rs`, `report.rs` for the engine report.
+- Built: `prompt/*.rs` (one module per stage prompt), `validate/{citations,subjects,traces}.rs`, `build/*.rs` (stages S0 to S9,
+  the journal and the report), `revise/*.rs` (the loops, the ledger and the report), `report.rs` (`EngineReport`), and the search
+  and rejected records under `search/` and `rejected/` in `store/blobs.rs`.
+- Not built: a store-side engine report (O35), the CLI, and the revise steps of the end-to-end test (O45).
 
 Build order:
 
@@ -576,9 +626,11 @@ Build order:
    property test over hand-built networks.
 2. **Check and revise loops, no model.** Hand-written network and `FakeChecks`. Tests: no-op (0 calls, 0 runs, 100%),
    Behavior Changed, orphan, and an errored check.
-3. **Build S0 to S6.** Scripted `FakeModel`. Tests: wrong quote, unresolved subject, passing control refused, budget stop,
+3. **Build S0 to S6** (built; S7 to S9 are item 4). Scripted `FakeModel`. Tests: wrong quote, unresolved subject, passing control refused, budget stop,
    and resume without double spend.
-4. **S7 to S9, report, driver mapping.** End-to-end offline test on a small fixture target: build, no-op, defect, golden
+4. **S7 to S9, report, driver mapping.** Built: S7 to S9, the engine report, and the build half of the end-to-end test. Not built:
+   the revise steps of that test (no-op, unrelated, defect), the fixture `tiny_queue`, and the driver mapping. The plan was an
+   end-to-end offline test on a small fixture target: build, no-op, defect, golden
    report.
 5. **Live, `#[ignore]`.** The real harness on the VM, one capped live model call, and the Gaps precondition.
 
@@ -648,8 +700,8 @@ owner to accept or change.
 | F7 | Recheck cost is the `revise` run's total model cost. | Yes (decision 7). | None. |
 | F8 | The CLI emits a neutral report; the evaluation repository maps it. | Yes (decision 8). | None. |
 | F9 | Orchestration depends on adapters and model only through its two ports. | Yes (decision 9). | Compile without the adapters crate. |
-| O1 | Survival needs a counting run, but a witness may not be reached under a stub, so survivors read `Inconclusive`. Do control and witness facts come from the revision-1 run? | Open. | The same fixture through `judge_search`. |
-| O2 | The Gaps bar: the V2-004 gate holds back survivors of inferred claims, and a vacuous claim may derive no obligation (`NoObligation`, decision D5). | Report a stated `ClaimWithoutObligation` as a suspected item, and amend the bar. | Hand-write the vacuous claim, then run the search. |
+| O1 | Survival needs a counting run, but a witness may not be reached under a stub. Do control and witness facts come from the revision-1 run? | Settled (orchestrator, 2026-12-19): a stub run executes only the check's body under the stub and reports a `StubOutcome`. The control and witness facts come from the check's normal result at revision 1. S7 searches only checks whose normal result counts as a pass, and a survival is a gap only together with that result. Verdicts are made in orchestration (O37). | `the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivor`; `a_stub_the_body_never_reaches_leaves_its_claims_inconclusive_and_raises_nothing`. |
+| O2 | The Gaps bar: the V2-004 gate holds back survivors of inferred claims. | Built: a survivor's missing claim is written `proposed` (S8). A stated claim that derives no obligation is a suspected item, not a finding. The Gaps bar counts survivors only, after the gate. | `a_stated_claim_that_derives_no_obligation_is_listed_as_suspected`; `a_survivor_yields_one_gap_and_one_proposed_claim`. |
 | O3 | Decision has no `Finding::SourcesDisagree`, and a stated claim's failing check at revision 1 has no finding kind. | Add both to decision. Orchestration must not mint verdicts. | Unit test on two contradictory stated claims. |
 | O4 | "2 of 3 runs": `revise` is deterministic on one network. | Three independent builds. | None. |
 | O5 | Re-issued results on an identical snapshot. | Obsolete under D1 and D2: an identical snapshot re-issues nothing. | None. |
@@ -657,11 +709,11 @@ owner to accept or change.
 | O7 | Re-stamping and line drift in sources. | Keep lines, and recompute the digest. | None. |
 | O8 | Identity is tested weakly (limit 1). | Add a rename case to the PR 2 tests, outside the bar. | None. |
 | O9 | Worst-case reservation is body bytes plus 8,192 tokens. | Owned by the model crate (D5). Size the cap for it. | Dry-run sum. |
-| O24 | Claims are written `observed` at creation. `proposed` is reserved for search survivors (V2-003, V2-007). | Adopted (section 2, status rule). | A claim with no result stays `observed`, and the unit test for S1 status. |
+| O24 | Claims are written `observed` at creation. `proposed` is written by S8 for the missing claims of survivors (V2-003, V2-007). | Adopted (section 2, status rule). | A claim with no result stays `observed`, and the unit test for S1 status. |
 | O25 | Fidelity is asked once per claim, not once per file, so one reply cannot classify another claim's obligations. | Adopted (section 2, S3f). The estimate is updated. | Fidelity test with two claims. |
 | O26 | The stated stage lists the package's symbols, not the symbols of the files it sends, because a claim must name a subject the stage has not read. Modules are never listed. | Build's choice, for the owner to accept. | Symbol list test on the fixture. |
 | O27 | Line numbers are not sent. The model counts lines from 1, and a wrong count is refused and repaired. | Build's choice. A port change or a numbered part would change it. | Citation tests with wrong lines. |
-| O28 | Refused and failed calls are asked again on resume under new identifiers. | Adopted (section 2, stops and resume). | Refused-call resume test. |
+| O28 | Refused and failed calls are asked again on resume under new identifiers. | Adopted (section 2, stops and resume). Measured: a crash inside an in-flight model call is asked again under a new identifier, so the resumed network differs, while the gaps and the spend match. The end-to-end test asserts the stage-boundary crashes only (O45). | `a_refused_missing_claim_call_stops_the_stage_and_a_resume_asks_again_to_the_same_network`. The in-flight measurement is not kept as a test. |
 | O29 | Resume names the run. The store lists no runs, so an earlier run cannot be found from its build key. | Build's choice: `BuildInput::resume` (to be exposed by the CLI as `--resume RUN`) names the run, and its index must name the same build key. A fresh build allocates a new run. | `a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_call`. Refusing another build's run is not tested. |
 | O30 | A call the port cannot price is journaled with a zero worst case and a `not_sent` transfer, and the stage stops. | Build's choice (section 2). | `a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage`. |
 | O31 | A reply's duplicate keys and nesting depth are not checked: the port hands over a parsed `serde_json::Value`, which has already dropped duplicate keys. | Open, and a port change. `ModelReply` must carry the reply text as received, and orchestration parses that text with a strict pass in `validate/` that refuses duplicate keys and nesting over 128. Contracts' strict parser is private to `Record::from_json`, so it cannot be reused for an arbitrary reply. Not made here. | None until the port carries the text. |
@@ -669,17 +721,39 @@ owner to accept or change.
 | O33 | A kill between the allocation of a check's result identifier and the append of its begun entry leaves that identifier unused, so the resumed network's identifier numbering can differ. | Accepted window. Closing it needs the allocation and the begun entry to be one write. | None. |
 | O10 | Traces cannot express every obligation. | List as `ObligationWithoutCheck`. | None. |
 | O11 | `Timestamp` is defined in this crate because contracts has no timestamp type. | Keep it here. Move it to contracts only through the serialized contracts lane. | None. |
-| O12 | The planned exit codes 3 and 4, and the use of 1 for "cannot run". | As in section 7. | None. |
+| O12 | The planned exit codes 3 and 4, and the use of 1 for "cannot run". | As in section 7, except that exit 3 covers every resumable stop (O47), so 4 is not used. | None. |
 | O13 | Assumptions A1 to A5 above. | Unverified. | Each is marked where it is used. |
 | O14 | S5: a failing body on an inferred claim is not written (V2-004). Should it instead be reported as a finding? | Not written, as section 2 says. Open. | Hand-written inferred claim with a failing body. |
 | O15 | The workspace allows `unused_workspace_dependencies` while `hypertrial-decision` has no user. | Allowed, with a comment. Remove the allow when every declared dependency has a user. | `cargo build` without the allow, after the decision crate is wired. |
 | O16 | `Store::open` checks the counters from the network manifests and the run directory names. Objects are not read. | Built: one read per network manifest, no object read. A counter behind an object that no manifest names is found by `verify` only. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest`. |
 | O17 | `ModelCallError::BudgetStop` carries no call. | Built. The journal's `not_sent` transfer takes its call from the request, and the spec's rule is that only errors that report a charge echo the call. | None. |
 | O18 | The gateway has no public worst-case method. The adapter must delegate to the model crate's reservation (D5). | Not built. `Gateway::call` computes the figure privately. A model-crate change adds a public method, and it is out of this slice. | Once the method exists: `worst_case` equals the amount `Budget::reserve` takes for the same request. |
-| O19 | Where a run manifest lives. | Not written. A run directory holds only the journal and the index (section 1), so a run manifest is a notice until its location is decided. | None. |
+| O19 | Where a run manifest lives. | Not written. Its fields are harness, image, price-table and mode facts that the build does not receive, so a manifest here would need values the build does not have. The location stays open for the owner. | None. |
 | O20 | The counter refusal is a typed error. | Built: `Error::CounterBehind { kind, counter, issued }` in `lib.rs`, the one enum change this slice makes. A `runs/` entry that cannot be a run is `Corrupt` on that entry. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest`, `a_file_or_symbolic_link_named_like_a_run_is_its_own_fault_not_a_counter_fault`. |
 | O21 | `Store::run_dir` returns `Result<RunDir, Error>`, and `RunDir` borrows the store. The brief's `journal()` is replaced by `append_journal` and `journal_entries`. `Journal` is not public. | Built. A bare `Journal` could be written without the store's lock, so every write goes through `RunDir`, which requires the exclusive lock. | `writes_need_the_exclusive_lock`. |
 | O22 | What the store checks in `index.jsonl`. | Built: the size limit, UTF-8, non-empty lines with no line break or carriage return, the line limit, and a torn last line as a notice. Replies and stage records are opaque and not parsed. | `index_lines_round_trip_in_order`, `a_torn_index_line_is_a_notice_...`. |
 | O23 | A run directory name counts as an issued identifier. | Built. A loop allocates `run-NNNN` from the counter before it calls `run_dir`, so a run directory with no allocation is a counter fault. | `a_writer_refuses_a_counter_below_a_run_directory_name`, and the CLI test `verify_faults_a_run_counter_below_its_run_directory`. |
 | O24 | A cited source is gone, or its cited lines are not in the new file. Decision has no hold for a missing source, so its claims are judged on their checks and can corroborate. | Built as decision returns it: the claims are judged like any other, and `missing_sources` lists them with the claims that cite them. The loop does not invent a hold. | The tests `deleted_cited_document_is_listed_and_decision_decides_its_claim` and `cited_lines_missing_from_the_new_file_are_listed`. Owner: whether decision should hold a claim whose cited source is missing; that needs a hold kind in decision.
 | O26 | Correspondence. `counts_as_evidence` does not read correspondence, and decision's chain rule accepts a result whose correspondence is unknown. Contracts has no "inconclusive" run outcome. | Follows decision's rule. | Owner: whether correspondence must be tested or proved for a result to count. The decision crate decides. |
+| O34 | Search cap. A plan over the stub-run cap: does the search run part of it? | Adopted: the search is skipped whole and reported with its planned count and its cap. No partial search. | `a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make`. |
+| O35 | A store-side engine report, made from a revision. | Not built. `EngineReport::from_build` and `from_revise` are built from the loop's reports. A report read back from the store is not built. A resumed completed build gives the same bytes. | `the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_resumed`. |
+| O36 | Sources Disagree: the product text names "a Sources Disagree finding naming both documents" (`docs/v2-prototype.md`, line 115), and section 4 names `suspected[]`. | Built as `suspected[]`, naming both sources, because decision has no finding kind (O3), and orchestration does not mint verdicts. Owner decides: either decision gains a finding kind, or the product text is amended. | `two_stated_claims_citing_different_documents_are_judged_as_sources_disagree`. |
+| O37 | `decision::judge_search` takes a `CheckResult`, but a stubbed run reports a `StubOutcome`. | Not called by the build. Orchestration makes the verdicts from the stub outcome and the normal result (O1). Wanted from decision, not done here: a stub-typed input to `judge_search`, so the verdict rule lives in one place. | `the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivor`. |
+| O38 | Adapters must implement `CheckRunner::run_stub`. | Built with a default that refuses every stub with an ordinary error, so that stub is inconclusive and the search does not fail. An adapter opts in. The adapters crate is not edited here. | None in this crate. |
+| O39 | A check whose normal result is not a counting pass is not searched. | Built (O1). Every claim of every subject has a verdict per implementation. A claim whose check is not searched is inconclusive, and its entry says why (`normal_not_counting`, `not_searched` or `no_check`). An inconclusive verdict is not a gap; the Gaps bar reads it as not evaluated (section 4). | `a_failing_check_is_inconclusive_for_every_implementation_and_raises_no_gap`. |
+| O40 | Scope of the rejected log. | Built for refusals the call layer makes: each refused item of a reply, and each reply refused as a whole. Engine refusals (an edge that closes a cycle, an inventory skip, a check that repeats an obligation) have no record: `record: None`. A reply refused as a whole after the repair stops the stage and is not written, because nothing journals it. The run manifest is not written (O19). | `a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault`. |
+| O41 | Resume trust boundary: what write access to the state directory can and cannot do. | Written in section 2. Completed stage logs are restored without re-derivation, errored checks are accepted from their begun entry, and stub lines are trusted. The defence is the state directory's file permissions. | `a_forged_index_line_naming_a_result_of_another_identifier_is_refused_with_its_line`; `a_forged_errored_line_without_its_begun_entry_is_refused_with_its_line`; `a_stub_line_with_an_unknown_outcome_is_refused_with_its_line`; `a_changed_search_object_is_a_fault_in_verify`. |
+| O42 | An outage during revise, and the counter file. The store persists each identifier as it is allocated, so `ids.json` changes though no record, network or head is written. | Built as stated. An outage at the first check leaves every file but `ids.json` unchanged. An outage at a later check also leaves the logs of the checks that finished: they are content-addressed, and no result names them. `verify` reports each as `unreferenced log: no referenced result names it`, a notice and not a fault. A rerun commits, and it is not `already_applied`. Making the counter file identical would need its writes deferred to the commit, which is a store change. | `an_unavailable_runner_during_revise_commits_nothing_and_a_rerun_applies_the_change`; `an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced_logs_and_a_rerun_applies_the_change`; `an_unavailable_runner_at_the_first_check_of_a_check_commits_nothing`; `an_unavailable_runner_at_a_later_check_leaves_only_unreferenced_logs_and_a_rerun_commits`. |
+| O43 | `CheckInputs.subjects`, and whether `validate_against` should compare them. | Built: the build takes the subject of the claim a check discharges, and revise takes the subjects of its claims. `validate_against` does not compare them. | `each_check_is_run_with_the_subject_of_the_claim_it_discharges`; `each_check_of_a_revise_is_run_with_the_subject_it_is_about`. |
+| O44 | An unavailable runner during the build: which records stay. | Built: the begun entry stays, so a resumed build runs the check again under the same identifiers. Nothing else is indexed for it, the run is not complete, and no head moves. | `an_unavailable_runner_at_the_first_or_last_check_stops_the_build_and_a_resume_reaches_the_same_network`. The middle check is not tested. |
+| O45 | Scope of the end-to-end test. | Built for the build path only, in `tests/build.rs`, with the golden report under `tests/fixtures/build/golden/`. Not built: `tests/end_to_end.rs`, the fixture `tiny_queue`, and the revise steps (no-op, unrelated, defect). | `end_to_end_build_matches_the_golden_report_and_is_identical_in_a_fresh_store`. |
+| O46 | `--max-dollars` caps the cumulative spend recorded in the target's transfer log, not one invocation. | Decided in section 5, for the owner. Not enforced in this crate: the model crate's gateway owns the budget. | None in this crate. |
+| O47 | Exit code 3 means any resumable stop, not only a budget stop. | Decided in section 7, for the owner. The CLI is not built, so no exit code is tested. | None. |
+| O48 | `--no-search` skips S7 and S8 and nothing else. | Adopted (owner's decision). S8's listing of stated claims that derive no obligation is part of S8, so it is skipped too, and S9 runs. The build reports each stage's status (section 4). | `no_search_skips_the_search_and_the_missing_claims_and_still_runs_sources_disagree`. |
+| O49 | A fresh build of a revision that already has a head. | Refused with `BuildError::HeadMoved`, and nothing is written. A fresh build numbers its identifiers after the earlier run's, so its network differs from the head's even when the content is the same. The owner decides whether a rebuild should replace the head. | `a_fresh_build_over_a_head_is_refused_and_the_head_stays`; `a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_nothing`. |
+| O50 | A refused stub and a runner error share one reason. | `CheckRunError` carries no kind beyond `unavailable`, so both read `runner_error`. Splitting them needs a kind on the port. | None. |
+| O51 | Subjects are enforced by the engine, not trusted to the runner. | A passing or failing result counts only if its coverage reached one of the check's subjects. An outcome that reached none is refused: the build refuses the check, and revise stops with `ReviseError::Outcome`. An empty subject list refuses every verdict. | `a_runner_that_reaches_none_of_the_subjects_corroborates_nothing`; `a_verdict_that_reached_none_of_its_subjects_is_refused_and_nothing_is_committed`; `a_passing_outcome_that_reached_none_of_the_subjects_is_refused`. |
+| O52 | The search setting is fixed by the run. | The run's first line records `off` or `on:<cap>`. A resume with another setting is refused with `BuildError::Input` before anything is written, so a run cannot report a skipped search beside gaps from an earlier invocation. `claims.refused` counts the missing-claim refusals too. | `a_resume_with_another_search_setting_is_refused_and_writes_nothing`; `a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted`. |
+| O53 | A reply indexed before its transfer is written. | A kill between the two leaves an intent with no transfer. A resume settles the replayed reply once, at the cost its log records, and not at the worst case. | `a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_on_resume`. |
+| O54 | A claim that cites one source twice. | Its citations are one edge per source. A stage whose records repeat an identifier is refused before it is indexed (`State::check_written`), so such a stage cannot wedge a resume. | `a_claim_that_cites_one_source_twice_is_built_and_resumes_to_the_same_network`. |
+| O55 | Two claims citing two line ranges of one file. | Not a Sources Disagree pair: the pair is skipped with no call, so no item names one file twice. | `two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree`. |

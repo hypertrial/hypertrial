@@ -16,8 +16,8 @@ use super::state::{DisagreeInput, Rejected, StageOut, State};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
-    Basis, Check, CheckRef, Cites, Claim, Evidences, Method, Provenance, Record, RecordId,
-    ResultRef, RunOutcome, Source,
+    Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Record, RecordId,
+    ResultRef, RunOutcome, Source, Symbol,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -25,14 +25,24 @@ use std::collections::BTreeMap;
 /// The name a rejected check carries in the rejected list.
 const STAGE: &str = "checks-run";
 
-/// What one check adds to the build: the stage output it contributes, and a Sources Disagree input when it has one.
+/// What one check adds to the build: the stage output it contributes, its Sources Disagree input when it has one, and
+/// the outcome of its run when it had one. The outcome is what a resume decides the check again from.
 struct Delta {
     out: StageOut,
     disagree: Option<DisagreeInput>,
+    outcome: Option<CheckOutcome>,
 }
 
-/// Runs every held check, in identifier order, and writes the accepted ones. A check the index already holds is restored
-/// from its log instead of run.
+/// The records a check is judged against: the check, its discharge, the obligation it tests and the claim that derives it.
+struct Target<'r> {
+    check: &'r Check,
+    discharge: &'r Record,
+    obligation: &'r RecordId,
+    claim: &'r Claim,
+}
+
+/// Runs every held check, in identifier order, and writes the accepted ones. A check the index already holds is
+/// re-derived from its stored log, and the log must decide exactly what the stored entry says.
 pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step<()> {
     let held = std::mem::take(&mut state.held);
     let mut checks: Vec<Check> = Vec::new();
@@ -50,11 +60,6 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
     for check in checks {
         let check_id = check.common.id.clone();
         let key = check_id.to_string();
-        if let Some(log) = run.index.check(&key) {
-            let delta = delta_from(&run.store.get_log(&log)?)?;
-            restore(run, state, delta)?;
-            continue;
-        }
         let Some(discharge @ Record::Discharges(edge)) = discharges.get(&check_id) else {
             return Err(Halt::Failed(BuildError::Invariant(format!(
                 "check {check_id} has no discharge"
@@ -66,20 +71,36 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
                 "obligation {obligation} has no claim"
             ))));
         };
-        let inputs = begin(run, inventory, &key)?;
+        let target = Target {
+            check: &check,
+            discharge,
+            obligation: &obligation,
+            claim: &claim,
+        };
+        if let Some(log) = run.index.check(&key) {
+            let line = run.index.check_line(&key).ok_or_else(|| {
+                Halt::Failed(BuildError::Invariant(format!(
+                    "check {key} is indexed but has no line"
+                )))
+            })?;
+            let delta = reuse(run, inventory, state, &key, line, &log, &target)?;
+            restore(run, state, delta)?;
+            continue;
+        }
+        let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
         let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
-            Ok(outcome) => judge(
-                run,
-                state,
-                Judged {
-                    check: &check,
-                    discharge,
-                    obligation: &obligation,
-                    claim: &claim,
-                    inputs: &inputs,
-                    outcome,
-                },
-            )?,
+            Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
+            // An unavailable runner stops the stage. The begun entry stays, so a resumed build runs this check again under
+            // the same identifiers, and nothing is recorded for it.
+            Err(error) if error.unavailable => {
+                return Err(Halt::Stop {
+                    stage: "execute",
+                    reason: format!(
+                        "the check runner is unavailable at {check_id}: {}",
+                        error.reason
+                    ),
+                });
+            }
             Err(error) => refused(&check_id, "checks.errored", error.reason),
         };
         apply(run, state, &key, delta)?;
@@ -89,12 +110,18 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
 
 /// The inputs of a check's run. A check that began and did not complete keeps the identifiers it began with. Otherwise
 /// they are new, and they are recorded in the index before the run starts.
-fn begin(run: &mut Run<'_>, inventory: &Inventory, key: &str) -> Step<CheckInputs> {
+fn begin(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    key: &str,
+    subjects: Vec<Symbol>,
+) -> Step<CheckInputs> {
     if let Some((result_id, nonce)) = run.index.begun(key) {
         return Ok(CheckInputs {
             result_id,
             revision: inventory.revision.clone(),
             nonce,
+            subjects,
         });
     }
     let result_id = run
@@ -110,69 +137,120 @@ fn begin(run: &mut Run<'_>, inventory: &Inventory, key: &str) -> Step<CheckInput
         result_id,
         revision: inventory.revision.clone(),
         nonce,
+        subjects,
     })
 }
 
-/// What checking one run needs: the check, its discharge and claim, the inputs it ran with and its outcome.
-struct Judged<'r> {
-    check: &'r Check,
-    discharge: &'r Record,
-    obligation: &'r RecordId,
-    claim: &'r Claim,
-    inputs: &'r CheckInputs,
-    outcome: CheckOutcome,
+/// Re-derives a completed check from the log the index names, as a fresh run would decide it, and returns the delta it
+/// decides. The stored log must equal that delta, or the index line is refused with [`BuildError::Index`] naming the line.
+///
+/// A run that returned an error has no outcome to decide again. Its stored refusal is accepted only in the shape the
+/// engine writes for that case: no records, the `checks.errored` count alone, and a begun entry. This is the one reuse
+/// that is not re-derived (see the crate's README, resume trust boundary).
+fn reuse(
+    run: &Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    key: &str,
+    line: usize,
+    log: &Digest,
+    target: &Target<'_>,
+) -> Step<Delta> {
+    let refuse = |reason: String| Halt::Failed(BuildError::Index { line, reason });
+    let bytes = run
+        .store
+        .get_log(log)
+        .map_err(|error| refuse(format!("its log {log} cannot be read: {error}")))?;
+    let stored: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| refuse("its log is not a check record".to_owned()))?;
+    if stored.get("check").and_then(Value::as_str) != Some(key) {
+        return Err(refuse(format!("its log is not the log of check {key}")));
+    }
+    let stored_delta = delta_from(&bytes).map_err(|_| refuse("its log is not valid".to_owned()))?;
+    let Some(result_value) = stored.get("result").filter(|value| !value.is_null()) else {
+        let errored = stored_delta.out.written.is_empty()
+            && stored_delta.disagree.is_none()
+            && stored_delta.out.counts == BTreeMap::from([("checks.errored".to_owned(), 1)])
+            && run.index.begun(key).is_some();
+        return if errored {
+            Ok(stored_delta)
+        } else {
+            Err(refuse(
+                "its log records no run, and is not the refusal of an errored run".to_owned(),
+            ))
+        };
+    };
+    let Ok(Record::Result(result)) = Record::from_value(result_value) else {
+        return Err(refuse("its result is not a check result".to_owned()));
+    };
+    let Some((result_id, nonce)) = run.index.begun(key) else {
+        return Err(refuse(format!("check {key} has no begun entry")));
+    };
+    let outcome_log = run
+        .store
+        .get_log(&result.log_digest)
+        .map_err(|error| refuse(format!("the result's log cannot be read: {error}")))?;
+    let inputs = CheckInputs {
+        result_id,
+        revision: inventory.revision.clone(),
+        nonce,
+        subjects: vec![target.claim.subject().clone()],
+    };
+    let outcome = CheckOutcome {
+        result,
+        log: outcome_log,
+    };
+    let fresh = judge(run, state, target, &inputs, outcome)?;
+    if delta_json(&fresh, key)? != stored {
+        return Err(refuse(
+            "the stored check does not match what its stored run decides".to_owned(),
+        ));
+    }
+    Ok(fresh)
 }
 
 /// Decides what a run adds to the build. A run that does not match its inputs, whose control did not fail, or whose
-/// verdict is refused, adds only a refusal.
-fn judge(run: &Run<'_>, state: &State, judged: Judged<'_>) -> Step<Delta> {
-    let Judged {
-        check,
-        discharge,
-        obligation,
-        claim,
-        inputs,
-        outcome,
-    } = judged;
-    let check_id = check.common.id.clone();
-    if let Some(problem) = mismatch(&outcome, check, inputs) {
-        return Ok(refused(&check_id, "checks.errored", problem));
-    }
-    if !outcome.result.counts_as_evidence() {
+/// verdict is refused, adds only a refusal. The outcome is kept in the delta, so the log of the run can be stored.
+fn judge(
+    run: &Run<'_>,
+    state: &State,
+    target: &Target<'_>,
+    inputs: &CheckInputs,
+    outcome: CheckOutcome,
+) -> Step<Delta> {
+    let check_id = target.check.common.id.clone();
+    let delta = if let Some(problem) = mismatch(&outcome, target.check, inputs) {
+        refused(&check_id, "checks.errored", problem)
+    } else if !outcome.result.counts_as_evidence() {
         let counter = if outcome.result.control_outcome == RunOutcome::Failed {
             "checks.refused_witness"
         } else {
             "checks.refused_control"
         };
-        return Ok(refused(
+        refused(
             &check_id,
             counter,
             "the failing control did not fail, or the witness did not reach the case".to_owned(),
-        ));
-    }
-    match decide(&outcome, claim.basis()) {
-        Decision::Error => Ok(refused(
-            &check_id,
-            "checks.errored",
-            "the check's run errored".to_owned(),
-        )),
-        Decision::RefuseInferred => Ok(refused(
-            &check_id,
-            "checks.refused_inferred_failing",
-            "the body fails on an inferred claim".to_owned(),
-        )),
-        Decision::Accept => accept(
-            run,
-            state,
-            Accepted {
-                check,
-                discharge,
-                obligation,
-                claim,
-                outcome,
-            },
-        ),
-    }
+        )
+    } else {
+        match decide(&outcome, target.claim.basis()) {
+            Decision::Error => refused(
+                &check_id,
+                "checks.errored",
+                "the check's run errored".to_owned(),
+            ),
+            Decision::RefuseInferred => refused(
+                &check_id,
+                "checks.refused_inferred_failing",
+                "the body fails on an inferred claim".to_owned(),
+            ),
+            Decision::Accept => accept(run, state, target, &outcome)?,
+        }
+    };
+    Ok(Delta {
+        outcome: Some(outcome),
+        ..delta
+    })
 }
 
 /// What a checked run means for the claim it tests.
@@ -199,7 +277,11 @@ fn decide(outcome: &CheckOutcome, basis: Basis) -> Decision {
 }
 
 /// Why a run's outcome does not match what it was given, or `None` when it matches.
-fn mismatch(outcome: &CheckOutcome, check: &Check, inputs: &CheckInputs) -> Option<String> {
+pub(super) fn mismatch(
+    outcome: &CheckOutcome,
+    check: &Check,
+    inputs: &CheckInputs,
+) -> Option<String> {
     if let Err(OutcomeMismatch { reason }) = outcome.validate_against(inputs) {
         return Some(reason);
     }
@@ -213,26 +295,15 @@ fn mismatch(outcome: &CheckOutcome, check: &Check, inputs: &CheckInputs) -> Opti
     None
 }
 
-/// An accepted run and the records it is written with.
-struct Accepted<'r> {
-    check: &'r Check,
-    discharge: &'r Record,
-    obligation: &'r RecordId,
-    claim: &'r Claim,
-    outcome: CheckOutcome,
-}
-
-/// The delta of an accepted check: its check, discharge, result and evidence edge. The run's log is stored here. A failing
-/// body on a stated claim is also a Sources Disagree input.
-fn accept(run: &Run<'_>, state: &State, accepted: Accepted<'_>) -> Step<Delta> {
-    let Accepted {
-        check,
-        discharge,
-        obligation,
-        claim,
-        outcome,
-    } = accepted;
-    let check_id = check.common.id.clone();
+/// The delta of an accepted check: its check, discharge, result and evidence edge. A failing body on a stated claim is
+/// also a Sources Disagree input.
+fn accept(
+    run: &Run<'_>,
+    state: &State,
+    target: &Target<'_>,
+    outcome: &CheckOutcome,
+) -> Step<Delta> {
+    let check_id = target.check.common.id.clone();
     let result_id = outcome.result.common.id.clone();
     let evidence = Evidences {
         common: super::claims::common(
@@ -244,25 +315,28 @@ fn accept(run: &Run<'_>, state: &State, accepted: Accepted<'_>) -> Step<Delta> {
         to: CheckRef::new(check_id.clone()),
     };
     let written = vec![
-        Record::Check(check.clone()),
-        discharge.clone(),
+        Record::Check(target.check.clone()),
+        target.discharge.clone(),
         Record::Result(outcome.result.clone()),
         Record::Evidences(evidence),
     ];
-    run.store.put_log(&outcome.log)?;
     let mut out = StageOut {
         written,
         ..StageOut::default()
     };
     out.counts.insert("checks.accepted".to_owned(), 1);
     let disagree = (outcome.result.outcome == RunOutcome::Failed).then(|| DisagreeInput {
-        claim: claim.common.id.clone(),
-        obligation: obligation.clone(),
+        claim: target.claim.common.id.clone(),
+        obligation: target.obligation.clone(),
         check: check_id,
         result: result_id,
-        sources: cited_paths(state, claim),
+        sources: cited_paths(state, target.claim),
     });
-    Ok(Delta { out, disagree })
+    Ok(Delta {
+        out,
+        disagree,
+        outcome: None,
+    })
 }
 
 /// The delta of a check that is not written, with its counter and the reason it is listed.
@@ -273,18 +347,23 @@ fn refused(check: &RecordId, counter: &str, reason: String) -> Delta {
         stage: STAGE.to_owned(),
         item: check.to_string(),
         reason,
+        record: None,
     });
     Delta {
         out,
         disagree: None,
+        outcome: None,
     }
 }
 
-/// Writes a check's records, then its log and its index entry, and then applies it to the state. The index entry is last,
-/// so a check whose entry is missing runs again on resume.
+/// Writes a check's records and its run's log, then its log and its index entry, and then applies it to the state. The
+/// index entry is last, so a check whose entry is missing runs again on resume.
 fn apply(run: &mut Run<'_>, state: &mut State, key: &str, delta: Delta) -> Step<()> {
     run.put_records(&delta.out.written)?;
-    let payload = serde_json_canonicalizer::to_vec(&delta_json(&delta)?)
+    if let Some(outcome) = &delta.outcome {
+        run.store.put_log(&outcome.log)?;
+    }
+    let payload = serde_json_canonicalizer::to_vec(&delta_json(&delta, key)?)
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
     let log = run.store.put_log(&payload)?;
     run.index.append(
@@ -303,7 +382,7 @@ fn restore(run: &Run<'_>, state: &mut State, delta: Delta) -> Step<()> {
 
 /// Adds a delta to the state. Records and counts are added in order, and the Sources Disagree list stays sorted.
 fn absorb(state: &mut State, delta: Delta) -> Step<()> {
-    let Delta { out, disagree } = delta;
+    let Delta { out, disagree, .. } = delta;
     state.absorb(out)?;
     if let Some(input) = disagree {
         state.disagree.push(input);
@@ -312,8 +391,8 @@ fn absorb(state: &mut State, delta: Delta) -> Step<()> {
     Ok(())
 }
 
-/// A check's delta as JSON: its stage output, and its Sources Disagree input.
-fn delta_json(delta: &Delta) -> Step<Value> {
+/// A check's log as JSON: the check it is for, its stage output, its Sources Disagree input, and the result of its run.
+fn delta_json(delta: &Delta, key: &str) -> Step<Value> {
     let disagree = match &delta.disagree {
         None => Value::Null,
         Some(input) => json!({
@@ -324,13 +403,20 @@ fn delta_json(delta: &Delta) -> Step<Value> {
             "sources": input.sources,
         }),
     };
+    let result = match &delta.outcome {
+        None => Value::Null,
+        Some(outcome) => serde_json::to_value(Record::Result(outcome.result.clone()))
+            .map_err(|error| BuildError::Invariant(error.to_string()))?,
+    };
     Ok(json!({
+        "check": key,
         "out": stage_to_json(STAGE, &delta.out)?,
         "disagree": disagree,
+        "result": result,
     }))
 }
 
-/// A check's delta, from the log the index names.
+/// A check's delta, from the log the index names. The result is not read here: [`reuse`] decides the check again from it.
 fn delta_from(bytes: &[u8]) -> Step<Delta> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| log_error())?;
     let out = value.get("out").ok_or_else(log_error)?;
@@ -346,7 +432,11 @@ fn delta_from(bytes: &[u8]) -> Step<Delta> {
                 .map_err(|_| log_error())?,
         }),
     };
-    Ok(Delta { out, disagree })
+    Ok(Delta {
+        out,
+        disagree,
+        outcome: None,
+    })
 }
 
 fn id_field(item: &Value, name: &str) -> Step<RecordId> {
@@ -364,7 +454,7 @@ fn log_error() -> Halt {
 }
 
 /// The claim an obligation derives from, from the `derives` edges the state holds.
-fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
+pub(super) fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
     let claim_id = state.records.values().find_map(|record| match record {
         Record::Derives(edge) if edge.to.id() == obligation => Some(edge.from.id().clone()),
         _ => None,
@@ -376,7 +466,7 @@ fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
 }
 
 /// The paths of the files a claim cites, sorted.
-fn cited_paths(state: &State, claim: &Claim) -> Vec<String> {
+pub(super) fn cited_paths(state: &State, claim: &Claim) -> Vec<String> {
     let mut paths: Vec<String> = state
         .records
         .values()

@@ -1,6 +1,7 @@
-//! Stage S6: status and the network. No model is called. Claims are written `observed` by S1, so this stage calls the
+//! Stage S6: status and the network. No model is called. Claims are written `observed` by S1, so [`judge`] calls the
 //! decision crate's status rule for a fresh build, which moves the claims it corroborates and holds back the rest. The
-//! network is validated, its records are stored, its manifest is written, and HEAD moves to it.
+//! search and the missing claims come after it, so [`commit`] runs last: it stores the network, writes its manifest, and
+//! moves HEAD to it.
 
 use super::inventory::Inventory;
 use super::state::{HeldClaim, State};
@@ -11,8 +12,8 @@ use hypertrial_decision::{Corroboration, Hold, corroborate_built};
 use hypertrial_repository::Resolution;
 use std::collections::BTreeSet;
 
-/// Moves the claims, writes the network and moves HEAD to it. Returns the network's digest.
-pub(crate) fn finish(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step<Digest> {
+/// Moves the claims the status rule corroborates, and holds back the rest. Nothing is written.
+pub(crate) fn judge(inventory: &Inventory, state: &mut State) -> Step<()> {
     let network = network_of(state)?;
     let resolving = resolving(inventory, state);
     let outcomes =
@@ -41,8 +42,15 @@ pub(crate) fn finish(run: &mut Run<'_>, inventory: &Inventory, state: &mut State
         }
     }
     state.count("claims.corroborated", corroborated);
-    // The network is validated again with its final statuses before anything is stored.
+    Ok(())
+}
+
+/// Writes the network of the state, moves HEAD to it, and returns its digest. A completed run writes nothing, and checks
+/// that its rebuilt network is the one it recorded.
+pub(crate) fn commit(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<Digest> {
+    // The network is validated with its final statuses before anything is stored.
     network_of(state)?;
+    let head = run.store.head(&run.revision)?;
     let mut refs = Vec::with_capacity(state.records.len());
     for record in state.records.values() {
         refs.push(RecordRef {
@@ -58,6 +66,20 @@ pub(crate) fn finish(run: &mut Run<'_>, inventory: &Inventory, state: &mut State
         records: refs,
     };
     let digest = Digest::of_bytes(&manifest.canonical_bytes()?);
+    // A head names one network. A run that makes another one refuses before it writes anything, and a run that makes the
+    // one at the head writes nothing.
+    if let Some(head) = head {
+        if head != digest {
+            return Err(Halt::Failed(BuildError::HeadMoved {
+                revision: run.revision.clone(),
+                head,
+                network: digest,
+            }));
+        }
+        if run.index.complete().is_none() {
+            return Ok(digest);
+        }
+    }
     if let Some(done) = run.index.complete() {
         // A completed run is not written again. Its network is rebuilt from its logs, and it must be the one it recorded.
         if done != digest {

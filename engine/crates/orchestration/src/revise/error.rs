@@ -46,6 +46,14 @@ pub enum ReviseError {
     },
     /// The changed tree is at the revision of the base.
     SameRevision(Revision),
+    /// The check runner is unavailable. Nothing was committed: no network and no head were written, and the command can be
+    /// run again once the runner is back.
+    Unavailable {
+        /// The check that found the runner unavailable.
+        check: RecordId,
+        /// Why, as the runner reported it.
+        reason: String,
+    },
     /// An internal invariant does not hold. This is a bug in the loop, and nothing was committed.
     Internal(String),
 }
@@ -70,6 +78,10 @@ impl fmt::Display for ReviseError {
             Self::SameRevision(revision) => {
                 write!(f, "the change is at the base revision {revision}")
             }
+            Self::Unavailable { check, reason } => write!(
+                f,
+                "the check runner is unavailable at check {check}, so nothing was committed: {reason}"
+            ),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
     }
