@@ -16,8 +16,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 ## What does not exist yet
 
 - The build loop (stages S0 to S9), the check and revision loop, the budget, resume, and the report.
-- The run directory (`runs/`), the search results (`search/`) and the rejected-output log (`rejected/`). The run manifest
-  type and the journal exist. Nothing in the store writes a run directory yet.
+- The search results (`search/`) and the rejected-output log (`rejected/`). The run directory (`runs/<run>/`) exists
+  for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
 - The `build`, `revise`, `check` and `report` commands.
 - Any use of `hypertrial-runner` or `hypertrial-decision` in the crate itself. The runner is a test-only dependency, used
   to show that the runner's digest is not a result's log digest.
@@ -30,10 +30,15 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
 | `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>` | An error means the check did not run. |
-| `ModelCalls` | `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `ModelCallError` is `BudgetStop { spent }`, `Refused { charged }` or `Failed { charged }`. Orchestration does not estimate cost. |
+| `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }` or `Failed { call, charged }`. Orchestration does not estimate cost. |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
 carries the digest of the bytes it sends), `ModelRequest`, `ModelReply` and `IdKind`.
+
+A model call is identified by `ModelRequest::call`, which orchestration mints as `call-<run>-<n>`. The adapter passes it
+to the model gateway as the gateway's call id, so the gateway's transfer log and the run journal share ids. A
+`ModelReply` and each error that reports a charge echo it. `FakeModel` echoes the request's call whatever the script
+held, and it can be scripted per call id (`script_call`) as well as per stage (`script`).
 
 Two checks must be made by the caller:
 
@@ -55,9 +60,25 @@ ids.json                     id counters (hypertrial-ids/1), one per kind
 .lock                        advisory lock: exclusive for an open writer, shared for a read-only verify
 ```
 
-`Store::create` makes the directories and writes zero counters. `Store::open` takes the exclusive lock, refuses a target
-that holds records but no `ids.json`, and sweeps the temp files of interrupted writes. `Store::open_read_only` takes the
-shared lock and changes nothing.
+`runs/<run>/` holds the journal (`journal.jsonl`) and the index (`index.jsonl`) of one run, and nothing else the store
+checks. `Store::create` makes the directories and writes zero counters. `Store::open` takes the exclusive lock, refuses a
+target that holds records but no `ids.json`, refuses a counter below an identifier issued in a network manifest or a run
+directory name, and sweeps the temp files of interrupted writes. `Store::open_read_only` takes the shared lock and changes
+nothing; `verify` reports the same problems as faults.
+
+## Run directories
+
+Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunDir, Error>`. The identifier must be
+`run-NNNN` (at least four digits), and nothing is created until the first write.
+
+- `RunDir::append_journal(&JournalEntry) -> Result<Option<Notice>, Error>` and `RunDir::journal_entries() -> Result<Vec<JournalEntry>, Error>`.
+- `RunDir::append_index(&str) -> Result<Option<Notice>, Error>` and `RunDir::index_lines() -> Result<Vec<String>, Error>`.
+- `RunDir::unsettled() -> Result<Vec<JournalEntry>, Error>`: the intents with no transfer, which a loop charges on resume.
+
+Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
+1 MiB. A torn last line is removed by the next append, which returns a notice naming the file relative to the target. A
+transfer with `TransferOutcome::NotSent` (a budget stop or a refusal before any send) must have zero charge, and the
+journal refuses one that does.
 
 ## Guarantees
 
@@ -70,17 +91,39 @@ shared lock and changes nothing.
 - A commit is the manifest, then HEAD. A crash before HEAD leaves the previous head in force.
 - Ids are never reused for a target. An id is persisted before it is returned. A counter below an id already issued is a
   fault.
-- A file over its size limit is refused before it is read. The limits are listed in the design.
+- A file over its size limit is refused before it is read. The limits are listed in the design. An append that would take
+  a journal or an index over its limit is refused before anything is written.
+- A network's `previous` must be stored at `previous.revision`. `heads()` lists each revision's head, sorted, and
+  `successors(&network)` lists the stored networks that name it as `previous`.
+- `verify` reads a run directory's journal strictly (a torn tail is a notice, a malformed line a fault), checks the
+  index's size and line shape, refuses symbolic links, and notices any other file. A run directory name that is not a run
+  identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file.
+- A journal's entries pair by call: a transfer needs an intent before it, and a call has one intent and one transfer. An
+  intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
 - Symbolic links are refused at and below the target directory.
 - `verify` returns every fault, and never writes. Temp files, objects and logs that no network names, a revision with no
   HEAD, and a missing lock file are notices, not faults.
 - The journal refuses a torn last line on read. An append removes it and returns a notice. A `\r` in a line is refused.
+- A run's identifier is counter-issued, and `verify` faults a run directory whose counter is behind it.
+
+## Operator recovery
+
+- `Store::open` (for a writer) refuses a target that needs a person to look at it. The cases are a corrupt or unreadable
+  network manifest, an entry in `runs/` that is not a run directory, and a counter below an issued identifier (the
+  refusal is `Error::CounterBehind`, which names the kind, the counter and the issued id). Nothing repairs these
+  automatically, and the store does not lower or raise a counter.
+- `verify` still runs read-only on such a target, and it reports each problem as a fault with the path that caused it.
+  Run it first to see what is wrong.
+- Recovery is manual. Inspect the named file, correct or remove it under your own judgment, and then open again. A
+  counter is never lowered to make a refusal go away, because lowering it lets an id be issued twice.
 
 ## Limits
 
 - The store does not check claims against the code. That is the repository crate.
-- A journal is a standalone file type. The store does not manage a journal, and nothing in this slice writes one.
+- The journal is written only through a run directory, and nothing in this slice drives a model call through it yet.
+- `Store::open` reads every network manifest to check the counters, which costs one read per network. It does not read
+  objects, so a counter behind an object that no manifest names is found only by `verify`.
 - Durability of directory creation is by syncing the parent. No test can observe a missing sync without injecting a
   filesystem fault, so this is covered by review only.
 

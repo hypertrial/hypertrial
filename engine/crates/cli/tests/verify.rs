@@ -1,10 +1,13 @@
 //! The `verify` command on a good store, a corrupted store, a missing store and bad arguments.
 
 use hypertrial_contracts::{
-    Basis, Claim, ClaimStatus, Common, Digest, Provenance, Record, RecordId, Revision, Statement,
-    Symbol, Text,
+    Basis, Claim, ClaimStatus, Common, Cost, Digest, Provenance, Record, RecordId, Revision,
+    Statement, Symbol, Text,
 };
-use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
+use hypertrial_orchestration::ports::IdKind;
+use hypertrial_orchestration::store::{
+    JournalEntry, NetworkManifest, NetworkOrigin, RecordRef, Store, TransferOutcome,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -198,4 +201,168 @@ fn bad_arguments_exit_two() {
         assert!(output.stdout.is_empty(), "args {args:?}");
         assert_one_error_line(&output);
     }
+}
+
+/// Allocates run 1 from the store's counter, as a loop does, and writes its journal and index.
+fn run_one_with_journal_and_index(state: &Path) {
+    let store = Store::open(state, TARGET).expect("open");
+    let run = store.allocate_id(IdKind::Run).expect("run id");
+    let dir = store.run_dir(&run).expect("run dir");
+    dir.append_journal(&JournalEntry::Intent {
+        call: RecordId::new("call-run-0001-1").expect("call"),
+        stage: Text::new("claims-stated").expect("stage"),
+        worst_case: Cost::from_micro_dollars(5_000),
+    })
+    .expect("intent");
+    dir.append_journal(&JournalEntry::Transfer {
+        call: RecordId::new("call-run-0001-1").expect("call"),
+        stage: Text::new("claims-stated").expect("stage"),
+        model: Text::new("claude-haiku-5-5").expect("model"),
+        outcome: TransferOutcome::Replied,
+        charged: Cost::from_micro_dollars(1_200),
+    })
+    .expect("transfer");
+    dir.append_index("{\"reply\":1}").expect("index");
+}
+
+fn run_journal(state: &Path) -> PathBuf {
+    state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join("run-0001")
+        .join("journal.jsonl")
+}
+
+#[test]
+fn verify_accepts_a_run_directory_and_notices_its_other_files() {
+    let dir = TempDir::new().expect("dir");
+    let state = dir.path().join("state");
+    good_store(&state);
+    run_one_with_journal_and_index(&state);
+    let other = state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join("run-0001")
+        .join("run.json");
+    fs::write(&other, b"{}").expect("other file");
+    let state_text = state.to_str().expect("utf8 path");
+
+    let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["faults"], serde_json::json!([]));
+    assert_eq!(
+        report["notices"],
+        serde_json::json!([{
+            "path": "runs/run-0001/run.json",
+            "reason": "not a file the store checks in a run directory; left in place",
+        }])
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert_eq!(stderr.lines().count(), 1, "stderr: {stderr}");
+    assert!(
+        stderr.starts_with("notice verify runs/run-0001/run.json: "),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verify_notices_a_torn_journal_tail_and_still_exits_zero() {
+    let dir = TempDir::new().expect("dir");
+    let state = dir.path().join("state");
+    good_store(&state);
+    run_one_with_journal_and_index(&state);
+    let mut bytes = fs::read(run_journal(&state)).expect("journal");
+    bytes.extend_from_slice(b"{\"kind\":\"tran");
+    fs::write(run_journal(&state), bytes).expect("tear");
+    let state_text = state.to_str().expect("utf8 path");
+
+    let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(report["ok"], true);
+    assert!(
+        report["notices"]
+            .as_array()
+            .expect("notices")
+            .iter()
+            .any(|notice| notice["path"] == "runs/run-0001/journal.jsonl"
+                && notice["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("torn"))),
+        "notices: {}",
+        report["notices"]
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("notice verify runs/run-0001/journal.jsonl: ")),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verify_faults_a_malformed_journal_line_and_exits_five() {
+    let dir = TempDir::new().expect("dir");
+    let state = dir.path().join("state");
+    good_store(&state);
+    run_one_with_journal_and_index(&state);
+    fs::write(run_journal(&state), b"{\"not\":\"an entry\"}\n").expect("malformed");
+    let state_text = state.to_str().expect("utf8 path");
+
+    let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
+    assert_eq!(output.status.code(), Some(5));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["faults"]
+            .as_array()
+            .expect("faults")
+            .iter()
+            .any(|fault| fault["path"] == "runs/run-0001/journal.jsonl"),
+        "faults: {}",
+        report["faults"]
+    );
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("fault verify runs/run-0001/journal.jsonl: ")),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn verify_faults_a_run_counter_below_its_run_directory() {
+    let dir = TempDir::new().expect("dir");
+    let state = dir.path().join("state");
+    good_store(&state);
+    fs::create_dir_all(
+        state
+            .join("targets")
+            .join(TARGET)
+            .join("runs")
+            .join("run-0002"),
+    )
+    .expect("run dir");
+    let state_text = state.to_str().expect("utf8 path");
+
+    let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
+    assert_eq!(output.status.code(), Some(5));
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        stderr.lines().any(|line| line.starts_with(
+            "fault verify ids.json: the run counter is 0, below the issued id run-0002"
+        )),
+        "stderr: {stderr}"
+    );
 }

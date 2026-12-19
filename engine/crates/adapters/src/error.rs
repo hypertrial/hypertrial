@@ -74,6 +74,20 @@ pub enum AdapterError {
         /// The runner's error.
         error: RunError,
     },
+    /// The run finished without a verdict the check can rest on: the harness reported `error`, or the target could not
+    /// be run to the end. A check that ends in an error has not run, so no result is made.
+    Incomplete {
+        /// The run that did not finish.
+        role: Role,
+        /// Why the run did not give a verdict.
+        reason: String,
+    },
+    /// The snapshot directory cannot be read as one tree: a symbolic link, a special file, a non-UTF-8 name or an
+    /// unreadable entry.
+    Snapshot {
+        /// What was refused, and where.
+        detail: String,
+    },
     /// The log could not be encoded. This does not happen for values the crate builds; it is kept rather than unwrapped.
     Log {
         /// What the encoder reported.
@@ -106,6 +120,10 @@ impl fmt::Display for AdapterError {
                 write!(f, "the {role} run's inputs cannot be written: {detail}")
             }
             Self::Runner { role, error } => write!(f, "the {role} run produced no result: {error}"),
+            Self::Incomplete { role, reason } => {
+                write!(f, "the {role} run did not finish with a verdict: {reason}")
+            }
+            Self::Snapshot { detail } => write!(f, "the snapshot cannot be digested: {detail}"),
             Self::Log { detail } => write!(f, "the log cannot be encoded: {detail}"),
             Self::Record { detail } => write!(f, "the result record cannot be built: {detail}"),
         }
