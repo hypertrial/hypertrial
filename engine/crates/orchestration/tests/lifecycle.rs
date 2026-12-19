@@ -1,0 +1,232 @@
+//! Crashes, temp files, the lock, id allocation, symbolic links and target names.
+
+mod common;
+
+use common::*;
+use hypertrial_contracts::Revision;
+use hypertrial_orchestration::Error;
+use hypertrial_orchestration::ports::{IdKind, IdSource};
+use hypertrial_orchestration::store::Store;
+use std::fs;
+
+#[test]
+fn objects_written_without_a_manifest_or_head_leave_the_previous_head_intact() {
+    let (_dir, state, store) = fresh();
+    let first = fixture_records();
+    let (_, first_digest) = commit(&store, &first);
+
+    // A second network whose objects were written, then a crash before its manifest and HEAD.
+    let mut second = first.clone();
+    second.push(claim(
+        "claim-extra",
+        "enqueue keeps the order",
+        hypertrial_contracts::Basis::Stated,
+        1,
+    ));
+    for record in &second {
+        store.put_record(record).expect("put");
+    }
+    drop(store);
+
+    let reopened = Store::open(&state, TARGET).expect("reopen");
+    assert_eq!(
+        reopened.head(&revision()).expect("head"),
+        Some(first_digest)
+    );
+    let (network, _) = reopened.load_network(&revision()).expect("load");
+    assert_eq!(network, network_of(&first));
+    assert!(reopened.verify().ok(), "orphan objects are not faults");
+}
+
+#[test]
+fn a_manifest_written_without_its_head_leaves_the_previous_head_intact() {
+    let (_dir, _state, store) = fresh();
+    let first = fixture_records();
+    let (_, first_digest) = commit(&store, &first);
+    let mut second = first.clone();
+    second.push(claim(
+        "claim-extra",
+        "enqueue keeps the order",
+        hypertrial_contracts::Basis::Stated,
+        1,
+    ));
+    for record in &second {
+        store.put_record(record).expect("put");
+    }
+    store
+        .write_network(&manifest_for(&second, Vec::new()))
+        .expect("write manifest");
+    assert_eq!(store.head(&revision()).expect("head"), Some(first_digest));
+    assert!(store.verify().ok());
+}
+
+#[test]
+fn a_temp_file_left_behind_is_ignored_and_reported() {
+    let (_dir, state, store) = fresh();
+    commit(&store, &fixture_records());
+    let leftover = target_dir(&state).join("objects").join("ab");
+    fs::create_dir_all(&leftover).expect("dir");
+    let temp = leftover.join(".abc.json.tmp-4242-7");
+    fs::write(&temp, b"partial").expect("temp");
+
+    let report = store.verify();
+    assert!(report.ok(), "faults: {:?}", report.faults);
+    assert_eq!(report.ignored.len(), 1);
+    assert!(report.ignored[0].ends_with(".abc.json.tmp-4242-7"));
+}
+
+#[test]
+fn id_allocation_never_repeats_across_reopen() {
+    let (_dir, state, store) = fresh();
+    assert_eq!(
+        store.allocate_id(IdKind::Claim).expect("id").as_str(),
+        "clm-0001"
+    );
+    assert_eq!(
+        store.allocate_id(IdKind::Claim).expect("id").as_str(),
+        "clm-0002"
+    );
+    assert_eq!(
+        store.allocate_id(IdKind::Assumption).expect("id").as_str(),
+        "asm-0001"
+    );
+    drop(store);
+
+    let reopened = Store::open(&state, TARGET).expect("reopen");
+    assert_eq!(
+        reopened.allocate_id(IdKind::Claim).expect("id").as_str(),
+        "clm-0003"
+    );
+    assert_eq!(
+        reopened.allocate(IdKind::Check).expect("id").as_str(),
+        "chk-0001"
+    );
+}
+
+#[test]
+fn an_id_allocated_before_a_crash_is_not_handed_out_again() {
+    let (_dir, state, store) = fresh();
+    let lost = store.allocate_id(IdKind::Obligation).expect("id");
+    assert_eq!(lost.as_str(), "obl-0001");
+    // The process dies before any record uses the id.
+    drop(store);
+
+    let reopened = Store::open(&state, TARGET).expect("reopen");
+    assert_eq!(
+        reopened
+            .allocate_id(IdKind::Obligation)
+            .expect("id")
+            .as_str(),
+        "obl-0002"
+    );
+}
+
+#[test]
+fn a_second_open_of_the_same_target_fails_while_the_first_is_held() {
+    let (_dir, state, store) = fresh();
+    assert!(matches!(
+        Store::open(&state, TARGET),
+        Err(Error::Locked { .. })
+    ));
+    drop(store);
+    assert!(Store::open(&state, TARGET).is_ok());
+}
+
+#[test]
+fn opening_a_missing_target_says_there_is_no_store() {
+    let dir = tempfile::TempDir::new().expect("dir");
+    assert!(matches!(
+        Store::open(dir.path(), "waiting-queue"),
+        Err(Error::NoStore { .. })
+    ));
+}
+
+#[test]
+fn target_names_that_are_not_one_component_are_refused() {
+    let dir = tempfile::TempDir::new().expect("dir");
+    for name in [
+        "..",
+        ".",
+        "",
+        "a/b",
+        "../escape",
+        ".hidden",
+        "-x",
+        "a b",
+        "a\\b",
+        &"x".repeat(64),
+    ] {
+        assert!(
+            matches!(
+                Store::create(dir.path(), name),
+                Err(Error::InvalidTarget { .. })
+            ),
+            "accepted {name:?}"
+        );
+    }
+    assert!(Store::create(dir.path(), "waiting-queue_2.0").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_objects_directory_is_refused() {
+    let (dir, state, store) = fresh();
+    drop(store);
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let objects = target_dir(&state).join("objects");
+    fs::remove_dir(&objects).expect("remove objects");
+    std::os::unix::fs::symlink(&elsewhere, &objects).expect("link");
+
+    let store = Store::open(&state, TARGET).expect("open");
+    let record = fixture_records().remove(0);
+    assert!(matches!(
+        store.put_record(&record),
+        Err(Error::Symlink { .. })
+    ));
+    assert!(!store.verify().ok());
+    assert_eq!(
+        fs::read_dir(&elsewhere).expect("read").count(),
+        0,
+        "nothing written through the link"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_target_directory_is_refused_on_open() {
+    let (dir, state, store) = fresh();
+    drop(store);
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let target = target_dir(&state);
+    fs::rename(&target, dir.path().join("moved")).expect("move");
+    std::os::unix::fs::symlink(&elsewhere, &target).expect("link");
+
+    assert!(matches!(
+        Store::open(&state, TARGET),
+        Err(Error::Symlink { .. })
+    ));
+}
+
+#[test]
+fn a_store_refuses_an_unknown_revision_head_as_missing() {
+    let (_dir, _state, store) = fresh();
+    let other = Revision::new("0123456789abcdef0123456789abcdef01234567").expect("revision");
+    assert!(store.head(&other).expect("head").is_none());
+    assert!(matches!(
+        store.load_network(&other),
+        Err(Error::Missing { .. })
+    ));
+}
+
+#[test]
+fn set_head_refuses_a_network_at_another_revision() {
+    let (_dir, _state, store) = fresh();
+    let (_, digest) = commit(&store, &fixture_records());
+    let other = Revision::new("0123456789abcdef0123456789abcdef01234567").expect("revision");
+    assert!(matches!(
+        store.set_head(&other, &digest),
+        Err(Error::Corrupt { .. })
+    ));
+}
