@@ -125,6 +125,8 @@ pub struct Index {
     build: Option<(RecordId, String)>,
     /// The search setting the run was started with, as the run's first line records it.
     search: Option<String>,
+    /// The harness digest and the image the run's checks ran under, as its `run` entry names them.
+    environment: Option<(String, String)>,
     replies: BTreeMap<String, (RecordId, Digest)>,
     stages: BTreeMap<String, Digest>,
     begun: BTreeMap<String, (RecordId, String)>,
@@ -146,6 +148,7 @@ impl Index {
         let mut index = Self {
             build: None,
             search: None,
+            environment: None,
             replies: BTreeMap::new(),
             stages: BTreeMap::new(),
             begun: BTreeMap::new(),
@@ -176,6 +179,16 @@ impl Index {
                     return Err(corrupt("the index names two runs"));
                 }
                 self.search = Some(search);
+                let environment = entry.get("environment");
+                let harness = environment.and_then(|value| value.get("harness"));
+                let image = environment.and_then(|value| value.get("image"));
+                self.environment = match (
+                    harness.and_then(Value::as_str),
+                    image.and_then(Value::as_str),
+                ) {
+                    (Some(harness), Some(image)) => Some((harness.to_owned(), image.to_owned())),
+                    _ => None,
+                };
             }
             "reply" => {
                 let key = field(entry, "key")?.to_owned();
@@ -255,6 +268,13 @@ impl Index {
     /// The search setting the run was started with, once the index names it.
     pub fn search(&self) -> Option<&str> {
         self.search.as_deref()
+    }
+
+    /// The harness digest and the image the run was started with, once the index names them.
+    pub fn environment(&self) -> Option<(&str, &str)> {
+        self.environment
+            .as_ref()
+            .map(|(harness, image)| (harness.as_str(), image.as_str()))
     }
 
     /// The run this build was started as, and the build key it belongs to, once the index names them.

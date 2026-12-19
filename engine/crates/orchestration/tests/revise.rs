@@ -13,12 +13,12 @@ use hypertrial_orchestration::fake::CounterNonce;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
 };
-use hypertrial_orchestration::report::EngineReport;
+use hypertrial_orchestration::report::{EngineReport, stored_report};
 use hypertrial_orchestration::revise::{
     CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports,
     ReviseError, ReviseReport, check, revise,
 };
-use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
+use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -969,15 +969,28 @@ impl Ledger for Crashing<'_> {
         self.inner.put_log(bytes)
     }
 
+    fn put_report(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
+        self.inner.put_report(bytes)
+    }
+
+    fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, StoreError> {
+        self.inner.network_manifest(network)
+    }
+
     fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, StoreError> {
         self.inner.write_network(manifest)
     }
 
-    fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), StoreError> {
+    fn set_head_reported(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: &Digest,
+    ) -> Result<(), StoreError> {
         if self.fail_set_head {
             return Err(injected());
         }
-        self.inner.set_head(revision, network)
+        self.inner.set_head_reported(revision, network, report)
     }
 
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, StoreError> {
@@ -1276,7 +1289,7 @@ fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     assert!(
         report.check_errors[0]
             .reason
-            .starts_with("the check ended in an error; its log is "),
+            .starts_with("the check ended in an error; its log is not stored"),
         "{}",
         report.check_errors[0].reason
     );
@@ -1297,6 +1310,13 @@ fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     assert_eq!(
         report.identity.orphans[0].check_errors, report.check_errors,
         "the orphan carries the reason its check did not produce a result"
+    );
+    let verified = ws.store.verify();
+    assert!(verified.ok(), "{verified:?}");
+    assert!(
+        verified.notices.is_empty(),
+        "a committed revise with an errored check leaves no unreferenced log: {:?}",
+        verified.notices
     );
 }
 
@@ -1958,4 +1978,340 @@ fn an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced
         ws.store.head(&new_revision).expect("head"),
         Some(rerun.network)
     );
+}
+
+#[test]
+fn the_stored_report_of_a_check_and_of_a_revise_is_the_report_each_returned() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    // The check replaces the head of the base revision, and its stored report is the one it returned.
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let checked = check(&ws.store, &base_revision, &base, &ports).expect("check");
+    let returned = EngineReport::from_check(&checked)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&ws.store, &base_revision).expect("stored"),
+        returned
+    );
+
+    // The revise commits a new revision, and its stored report is the one it returned.
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let returned = EngineReport::from_revise(&revised)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&ws.store, &revised.revision).expect("stored"),
+        returned
+    );
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+#[test]
+fn a_revision_with_no_head_or_no_report_has_no_stored_report() {
+    let ws = Workspace::new();
+    let revision = Revision::new(&"a".repeat(40)).expect("revision");
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::NoReport { .. })
+    ));
+}
+
+/// Runs a check of the base revision, so that its head names a stored report. Returns the base revision, its snapshot, the
+/// network the check committed and the digest of its report.
+fn checked_base(ws: &Workspace) -> (Revision, Snapshot, Digest, Digest) {
+    let (base_revision, base) = bootstrap(ws);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &base_revision, &base, &ports).expect("check");
+    let network = ws
+        .store
+        .head(&base_revision)
+        .expect("head")
+        .expect("a head");
+    let report = ws
+        .store
+        .head_report(&base_revision)
+        .expect("head report")
+        .expect("a report");
+    (base_revision, base, network, report)
+}
+
+/// The file of a stored report, below the target.
+fn report_file(ws: &Workspace, digest: &Digest) -> PathBuf {
+    let hex = digest.to_string();
+    ws.target_dir()
+        .join("reports")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"))
+}
+
+/// The canonical bytes of an engine report that names `network` at `revision` and no run, as a check makes one.
+fn report_bytes(network: &Digest, revision: &Revision) -> Vec<u8> {
+    serde_json_canonicalizer::to_vec(&serde_json::json!({
+        "format": "hypertrial-engine-report/1",
+        "run": null,
+        "revision": revision.as_str(),
+        "network": network.to_string(),
+    }))
+    .expect("canonical")
+}
+
+/// Points HEAD of `revision` at `network`, and at `report` when one is given, by writing the file directly. This is an edit
+/// of the store, not a loop's write.
+fn write_head_by_hand(
+    ws: &Workspace,
+    revision: &Revision,
+    network: &Digest,
+    report: Option<&Digest>,
+) {
+    let line = match report {
+        None => network.to_string(),
+        Some(report) => format!("{network} {report}"),
+    };
+    fs::write(
+        ws.target_dir()
+            .join("revisions")
+            .join(revision.as_str())
+            .join("HEAD"),
+        line,
+    )
+    .expect("HEAD written");
+}
+
+#[test]
+fn a_deleted_report_is_a_fault_and_has_no_stored_report() {
+    let ws = Workspace::new();
+    let (revision, _, _, report) = checked_base(&ws);
+    fs::remove_file(report_file(&ws, &report)).expect("report removed");
+    let verified = ws.store.verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason == "HEAD names a report that is not stored"),
+        "{verified:?}"
+    );
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::NoReport { .. })
+    ));
+}
+
+#[test]
+fn an_edited_report_is_a_fault_and_stored_report_refuses_it() {
+    let ws = Workspace::new();
+    let (revision, _, _, report) = checked_base(&ws);
+    let mut edited: serde_json::Value =
+        serde_json::from_slice(&fs::read(report_file(&ws, &report)).expect("read")).expect("json");
+    edited["error"] = serde_json::json!("edited");
+    fs::write(
+        report_file(&ws, &report),
+        serde_json_canonicalizer::to_vec(&edited).expect("canonical"),
+    )
+    .expect("report edited");
+    let verified = ws.store.verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path.starts_with("reports/")),
+        "{verified:?}"
+    );
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn a_report_filed_under_another_revision_or_network_is_a_fault() {
+    let ws = Workspace::new();
+    let (revision, _, network, _) = checked_base(&ws);
+    let other_revision = Revision::new(&"d".repeat(40)).expect("revision");
+    let filed = ws
+        .store
+        .put_report(&report_bytes(&network, &other_revision))
+        .expect("report");
+    write_head_by_hand(&ws, &revision, &network, Some(&filed));
+    let verified = ws.store.verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("another revision")),
+        "{verified:?}"
+    );
+    let other_network = Digest::of_bytes(b"another network");
+    let filed = ws
+        .store
+        .put_report(&report_bytes(&other_network, &revision))
+        .expect("report");
+    write_head_by_hand(&ws, &revision, &network, Some(&filed));
+    let verified = ws.store.verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("another network")),
+        "{verified:?}"
+    );
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn a_head_that_a_check_made_with_no_report_is_a_fault() {
+    let ws = Workspace::new();
+    let (revision, _, network, _) = checked_base(&ws);
+    write_head_by_hand(&ws, &revision, &network, None);
+    let verified = ws.store.verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("names no report")),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn a_report_left_by_a_crash_before_its_head_moved_is_a_notice() {
+    let ws = Workspace::new();
+    let (revision, _, network, report) = checked_base(&ws);
+    let left = ws
+        .store
+        .put_report(&report_bytes(&network, &revision))
+        .expect("report");
+    assert_ne!(left, report);
+    let verified = ws.store.verify();
+    assert!(verified.ok(), "{:?}", verified.faults);
+    assert!(
+        verified
+            .notices
+            .iter()
+            .any(|notice| notice.reason.starts_with("unreferenced report")),
+        "{verified:?}"
+    );
+    assert_eq!(
+        stored_report(&ws.store, &revision).expect("stored"),
+        ws.store.get_report(&report).expect("report")
+    );
+}
+
+#[test]
+fn an_edit_of_a_report_and_its_head_together_is_not_detected() {
+    // The trust boundary: the store checks each pointer and each object against its name, and a head and its report are
+    // both files a writer of the state directory can rewrite. A rewrite of both that is consistent passes `verify`.
+    let ws = Workspace::new();
+    let (revision, _, network, _) = checked_base(&ws);
+    let forged = ws
+        .store
+        .put_report(&report_bytes(&network, &revision))
+        .expect("report");
+    write_head_by_hand(&ws, &revision, &network, Some(&forged));
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+    assert_eq!(
+        stored_report(&ws.store, &revision).expect("stored"),
+        report_bytes(&network, &revision)
+    );
+}
+
+#[test]
+fn a_check_names_the_network_it_re_checked_as_its_previous() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let before = ws
+        .store
+        .head(&base_revision)
+        .expect("head")
+        .expect("a head");
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &base_revision, &base, &ports).expect("check");
+    let after = ws
+        .store
+        .head(&base_revision)
+        .expect("head")
+        .expect("a head");
+    assert_ne!(after, before, "the check replaced the head");
+    let manifest = ws.store.network_manifest(&after).expect("manifest");
+    assert_eq!(
+        manifest.previous,
+        Some(Previous {
+            revision: base_revision.clone(),
+            network: before,
+        })
+    );
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+#[test]
+fn a_repeated_revise_after_a_check_of_the_revised_revision_is_already_applied() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let first = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert!(!first.already_applied);
+
+    // The check replaces the head of the revised revision. Its network names that head as its previous, so the revision's
+    // base is still the base revision, and a repeated revise must find it applied from the same base.
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let passing = all_pass();
+    let ports = Ports {
+        runner: &passing,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &first.revision, &changed, &ports).expect("check of the revised revision");
+    let again = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-again"),
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect("repeated revise");
+    assert!(again.already_applied);
+    assert_eq!(again.check_runs, 0);
+    assert_eq!(
+        Some(again.network),
+        ws.store.head(&first.revision).expect("head"),
+        "the repeated revise names the checked head"
+    );
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
 }

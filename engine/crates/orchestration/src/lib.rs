@@ -1,14 +1,17 @@
 //! Build, check and revision loops that drive the other crates, and the on-disk store they write to.
 //!
-//! This slice holds the ports the loops will depend on ([`ports`]), the store that keeps records, logs and networks
-//! under a state directory ([`store`]), and in-process fakes of every port behind the `fake` feature. The loops
-//! themselves are not built yet. The crate never reads a clock, a random source, the network or a model directly: it
-//! reaches those only through the ports, and it never mints a verdict, which the decision crate owns.
+//! This crate holds the ports the loops depend on ([`ports`]), the store that keeps records, logs, networks and engine
+//! reports under a state directory ([`store`]), the build, check and revision loops ([`build`], [`revise`]), the engine
+//! report of each ([`report`]), the pass-bar quantities ([`bars`]), and in-process fakes of every port behind the `fake`
+//! feature. No command line drives the loops here: the CLI crate has `verify` only. The crate never reads a clock, a random
+//! source, the network or a model directly: it reaches those only through the ports, and it never mints a verdict, which
+//! the decision crate owns.
 //!
 //! See the crate's `README.md` for what exists and what does not, and `docs/v2-orchestration.md` for the design.
 
 #![warn(missing_docs)]
 
+pub mod bars;
 pub mod build;
 pub mod ports;
 pub mod prompt;
@@ -20,7 +23,7 @@ pub mod validate;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
-use hypertrial_contracts::RecordId;
+use hypertrial_contracts::{RecordId, Revision};
 use ports::IdKind;
 use std::fmt;
 use std::io;
@@ -94,6 +97,14 @@ pub enum Error {
         /// The highest identifier of the kind the store has issued.
         issued: RecordId,
     },
+    /// The engine report of a revision cannot be read from the store: its head was made by no completed build, check or
+    /// revise, or the stored report is missing.
+    NoReport {
+        /// The revision.
+        revision: Revision,
+        /// Why no report was found.
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -127,6 +138,12 @@ impl fmt::Display for Error {
                 "the {} counter is {counter}, below the issued id {issued}: opening for writing could hand it out again",
                 kind.prefix()
             ),
+            Self::NoReport { revision, reason } => {
+                write!(
+                    f,
+                    "revision {revision} has no report in the store: {reason}"
+                )
+            }
         }
     }
 }

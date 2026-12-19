@@ -44,7 +44,7 @@ mod run;
 pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};
-pub use run::{RUN_FORMAT, RunDir, RunManifest, RunMode};
+pub use run::{RUN_FORMAT, RunCalls, RunDir, RunManifest};
 
 use crate::Error;
 use hypertrial_contracts::{Digest, Record, RecordId};
@@ -58,6 +58,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most bytes of one record object the store reads or writes.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+/// The most bytes of one engine report the store reads or writes.
+pub const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes of one log the store reads or writes.
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -82,7 +84,7 @@ pub const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_INDEX_LINE_BYTES: u64 = 1024 * 1024;
 
 /// The directories a target holds, besides `ids.json` and `.lock`.
-const DIRECTORIES: [&str; 7] = [
+const DIRECTORIES: [&str; 8] = [
     "objects",
     "logs",
     "networks",
@@ -90,6 +92,7 @@ const DIRECTORIES: [&str; 7] = [
     "runs",
     "search",
     "rejected",
+    "reports",
 ];
 const LOCK_FILE: &str = ".lock";
 const IDS_FILE: &str = "ids.json";
@@ -128,6 +131,14 @@ struct Walk {
     records: BTreeMap<Digest, Record>,
     logs: BTreeSet<Digest>,
     referenced: BTreeSet<Digest>,
+    /// The logs that a run's index names: replies, stages, checks, check outcomes and the run manifest.
+    index_logs: BTreeSet<Digest>,
+    /// The records that a run's index names: the records each check wrote before its index entry.
+    index_objects: BTreeSet<Digest>,
+    /// The engine reports that check properly, by digest.
+    reports: BTreeSet<Digest>,
+    /// The engine reports that a HEAD names.
+    head_reports: BTreeSet<Digest>,
     ids: Vec<RecordId>,
 }
 
@@ -230,8 +241,9 @@ impl Store {
         self.verify_objects(&mut report, &mut walk);
         self.verify_logs(&mut report, &mut walk);
         self.verify_blobs(&mut report);
+        self.verify_reports(&mut report, &mut walk);
         self.verify_networks(&mut report, &mut walk);
-        self.verify_revisions(&mut report);
+        self.verify_revisions(&mut report, &mut walk);
         self.verify_runs(&mut report, &mut walk);
         self.verify_counters(&mut report, &walk, ids_present);
         self.verify_reachability(&mut report, &walk);
@@ -564,8 +576,11 @@ impl Store {
         }
     }
 
-    /// Audits each revision: its name is a revision, it holds only HEAD, and the network HEAD names is at that revision.
-    fn verify_revisions(&self, report: &mut StoreReport) {
+    /// Audits each revision: its name is a revision, it holds only HEAD, and HEAD names a network at that revision. A HEAD
+    /// that names a report must name a stored report of that network and revision. A HEAD with no report must name a build's
+    /// network: one a check or a revise made always names its report, and so a check's or a revise's network has a
+    /// `previous`. A build's network with no completed run is an interrupted build, which is a notice.
+    fn verify_revisions(&self, report: &mut StoreReport, walk: &mut Walk) {
         let dir = self.root.join("revisions");
         for revision_dir in self.entries(&dir, report) {
             let revision = match hypertrial_contracts::Revision::new(&revision_dir.name) {
@@ -590,21 +605,40 @@ impl Store {
                 );
                 continue;
             }
-            match self.head(&revision) {
+            let head_path = self.rel(&revision_dir.path.join("HEAD"));
+            match self.head_entry(&revision) {
                 Err(error) => report.push_error(&self.root, &error),
                 Ok(None) => {}
-                Ok(Some(digest)) => {
-                    let audit = self.audit_by_digest(&digest);
+                Ok(Some((network, named_report))) => {
+                    let audit = self.audit_by_digest(&network);
                     for error in &audit.errors {
                         report.push_error(&self.root, error);
                     }
-                    if let Some(manifest) = audit.manifest
-                        && manifest.revision != revision
-                    {
-                        report.fault(
-                            self.rel(&revision_dir.path.join("HEAD")),
-                            "HEAD names a network of another revision",
-                        );
+                    let Some(manifest) = audit.manifest else {
+                        continue;
+                    };
+                    if manifest.revision != revision {
+                        report.fault(head_path, "HEAD names a network of another revision");
+                        continue;
+                    }
+                    match named_report {
+                        Some(digest) => match self.read_report_for(&digest, &network, &revision) {
+                            Ok(_) => {
+                                walk.head_reports.insert(digest);
+                            }
+                            Err(Error::Missing { .. }) => {
+                                report.fault(head_path, "HEAD names a report that is not stored")
+                            }
+                            Err(error) => report.push_error(&self.root, &error),
+                        },
+                        None if manifest.previous.is_some() => report.fault(
+                            head_path,
+                            "HEAD names no report, but its network was made by a check or a revise",
+                        ),
+                        // A build's HEAD does not name its run, and it is moved before the run's `complete` entry. A
+                        // crash between them leaves a network with no completed run, which resuming the run completes.
+                        // Nothing here reports it (O68).
+                        None => {}
                     }
                 }
             }
@@ -648,18 +682,24 @@ impl Store {
         }
     }
 
-    /// Notices for the objects and logs no network names. A crash between writing an object and writing its manifest
-    /// leaves them legitimately, so they are not faults.
+    /// Notices for the objects, logs and reports nothing names. A crash between writing an object and writing its manifest
+    /// leaves them legitimately, and so does a crash before a HEAD moves; a report a moved HEAD replaced is one too.
     fn verify_reachability(&self, report: &mut StoreReport, walk: &Walk) {
+        for digest in walk.reports.difference(&walk.head_reports) {
+            report.notice(
+                self.rel(&self.sharded_path("reports", digest, "json")),
+                "unreferenced report: no HEAD names it (replaced, or left by a crash before its HEAD moved)",
+            );
+        }
         for digest in walk.records.keys() {
-            if !walk.referenced.contains(digest) {
+            if !walk.referenced.contains(digest) && !walk.index_objects.contains(digest) {
                 report.notice(
                     self.rel(&self.sharded_path("objects", digest, "json")),
                     "unreferenced object: no network manifest names it",
                 );
             }
         }
-        let mut referenced_logs = BTreeSet::new();
+        let mut referenced_logs = walk.index_logs.clone();
         for (digest, record) in &walk.records {
             if let (true, Record::Result(result)) = (walk.referenced.contains(digest), record) {
                 referenced_logs.insert(result.log_digest);

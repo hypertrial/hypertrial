@@ -22,14 +22,26 @@ pub trait Ledger: IdSource {
     /// Stores log bytes and returns their digest.
     fn put_log(&self, bytes: &[u8]) -> Result<Digest, Error>;
 
+    /// Stores the engine report of a network the loop committed, and returns its digest, which the head records.
+    fn put_report(&self, bytes: &[u8]) -> Result<Digest, Error>;
+
+    /// The manifest of the stored network `network`, checked in full.
+    fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, Error>;
+
     /// Validates a network manifest against the records it names, then stores it. Returns its digest.
     fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, Error>;
 
     /// The digests of the stored networks whose `previous` names `network`, sorted. Empty when none does.
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error>;
 
-    /// Moves the head of `revision` to `network`. This is the commit point.
-    fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), Error>;
+    /// Moves the head of `revision` to `network` and records `report`, the digest of its engine report. This is the commit
+    /// point.
+    fn set_head_reported(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: &Digest,
+    ) -> Result<(), Error>;
 }
 
 impl Ledger for Store {
@@ -49,12 +61,25 @@ impl Ledger for Store {
         Store::put_log(self, bytes)
     }
 
+    fn put_report(&self, bytes: &[u8]) -> Result<Digest, Error> {
+        Store::put_report(self, bytes)
+    }
+
+    fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, Error> {
+        Store::network_manifest(self, network)
+    }
+
     fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, Error> {
         Store::write_network(self, manifest)
     }
 
-    fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), Error> {
-        Store::set_head(self, revision, network)
+    fn set_head_reported(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: &Digest,
+    ) -> Result<(), Error> {
+        Store::set_head_reported(self, revision, network, report)
     }
 
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error> {

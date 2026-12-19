@@ -473,9 +473,7 @@ fn a_previous_network_that_is_no_longer_stored_is_a_fault_of_the_network_that_na
             network: first,
         }),
     );
-    store
-        .set_head(&revision(), &second)
-        .expect("head moves to the second");
+    set_head_reported(&store, &revision(), &second);
     assert!(store.verify().ok(), "{:?}", store.verify().faults);
 
     fs::remove_file(

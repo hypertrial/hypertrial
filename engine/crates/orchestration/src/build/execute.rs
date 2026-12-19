@@ -87,6 +87,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             restore(run, state, delta)?;
             continue;
         }
+        run.environment_ready()?;
         let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
         let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
@@ -357,18 +358,30 @@ fn refused(check: &RecordId, counter: &str, reason: String) -> Delta {
 }
 
 /// Writes a check's records and its run's log, then its log and its index entry, and then applies it to the state. The
-/// index entry is last, so a check whose entry is missing runs again on resume.
+/// index entry is last, so a check whose entry is missing runs again on resume. The entry names the check's log, the log
+/// of its run (when it had one) and the records it wrote, so `verify` finds them referenced.
 fn apply(run: &mut Run<'_>, state: &mut State, key: &str, delta: Delta) -> Step<()> {
     run.put_records(&delta.out.written)?;
-    if let Some(outcome) = &delta.outcome {
-        run.store.put_log(&outcome.log)?;
+    let outcome = match &delta.outcome {
+        Some(outcome) => Some(run.store.put_log(&outcome.log)?.to_string()),
+        None => None,
+    };
+    let mut records = Vec::with_capacity(delta.out.written.len());
+    for record in &delta.out.written {
+        records.push(record.digest()?.to_string());
     }
     let payload = serde_json_canonicalizer::to_vec(&delta_json(&delta, key)?)
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
     let log = run.store.put_log(&payload)?;
     run.index.append(
         &run.dir,
-        &json!({"kind": "check", "check": key, "log": log.to_string()}),
+        &json!({
+            "kind": "check",
+            "check": key,
+            "log": log.to_string(),
+            "outcome": outcome,
+            "records": records,
+        }),
     )?;
     absorb(state, delta)
 }

@@ -15,7 +15,7 @@ use hypertrial_orchestration::ports::{
     ModelCallError, ModelCalls, ModelReply, ModelRequest, NonceSource, Part, RunEnvironment,
     Timestamp,
 };
-use hypertrial_orchestration::store::{RunManifest, RunMode};
+use hypertrial_orchestration::store::{RunCalls, RunManifest};
 use hypertrial_repository::Snapshot;
 use serde_json::json;
 use std::fs;
@@ -364,44 +364,66 @@ fn an_included_part_carries_the_digest_of_the_bytes_it_sends() {
     assert_eq!(built.digest(), Digest::of_bytes(b"y"));
 }
 
-#[test]
-fn a_run_manifest_round_trips_and_refuses_an_empty_image() {
-    let manifest = RunManifest {
-        engine_commit: revision(),
+fn a_manifest() -> RunManifest {
+    RunManifest {
+        run: RecordId::new("run-0001").expect("run"),
+        revision: revision(),
+        package: Text::new("waiting_queue").expect("package"),
+        build: Digest::of_bytes(b"build"),
+        snapshot: Digest::of_bytes(b"snapshot"),
+        network: Digest::of_bytes(b"network"),
         harness_sha256: Digest::of_bytes(b"harness"),
         image_id: "sha256:0000".to_owned(),
         models: vec![Text::new("claude-haiku-5-5").expect("model")],
-        price_table: Digest::of_bytes(b"prices"),
-        price_effective: "2026-12-18".to_owned(),
-        cap: Cost::parse("5.000000").expect("cap"),
-        mode: RunMode::Replay,
-    };
+        spent: Cost::parse("0.012345").expect("spent"),
+        calls: RunCalls {
+            attempted: 3,
+            billed: 2,
+            failed: 0,
+        },
+        search: "on:10".to_owned(),
+        status: serde_json::json!({"search": {"status": "ran", "runs": 2}}),
+    }
+}
+
+#[test]
+fn a_run_manifest_round_trips_and_refuses_what_it_cannot_hold() {
+    let manifest = a_manifest();
     let bytes = manifest.canonical_bytes().expect("canonical");
     assert_eq!(RunManifest::from_bytes(&bytes).expect("parse"), manifest);
 
     let empty_image = RunManifest {
         image_id: String::new(),
-        ..manifest
+        ..a_manifest()
     };
     assert!(matches!(
         empty_image.canonical_bytes(),
+        Err(Error::Encode { .. })
+    ));
+    let bad_search = RunManifest {
+        search: "maybe".to_owned(),
+        ..a_manifest()
+    };
+    assert!(matches!(
+        bad_search.canonical_bytes(),
+        Err(Error::Encode { .. })
+    ));
+    let unsorted = RunManifest {
+        models: vec![
+            Text::new("b-model").expect("model"),
+            Text::new("a-model").expect("model"),
+        ],
+        ..a_manifest()
+    };
+    assert!(matches!(
+        unsorted.canonical_bytes(),
         Err(Error::Encode { .. })
     ));
 }
 
 #[test]
 fn a_run_manifest_with_spaces_in_its_json_is_refused() {
-    let manifest = RunManifest {
-        engine_commit: revision(),
-        harness_sha256: Digest::of_bytes(b"harness"),
-        image_id: "sha256:0000".to_owned(),
-        models: Vec::new(),
-        price_table: Digest::of_bytes(b"prices"),
-        price_effective: "2026-12-18".to_owned(),
-        cap: Cost::parse("0.000001").expect("cap"),
-        mode: RunMode::Live,
-    };
-    let bytes = manifest.canonical_bytes().expect("canonical");
+    let bytes = a_manifest().canonical_bytes().expect("canonical");
     let spaced = String::from_utf8(bytes).expect("utf8").replace(':', ": ");
     assert!(RunManifest::from_bytes(spaced.as_bytes()).is_err());
 }

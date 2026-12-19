@@ -32,8 +32,7 @@ only calls it.
 - `--target` is one name of letters, digits, `_`, `.` or `-`, starting with a letter or digit, at most 63 bytes. Any
   other name is a usage error, so a target cannot name a path.
 - `--max-dollars` is the budget for `build`, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
-  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag (section 7's synopsis lists
-  one): it makes no model call.
+  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag: it makes no model call.
 - `--model-mode` is `replay` (the default) or `live`.
 - `--resume <run>` names a run such as `run-0001`. A run that does not exist in the target is exit 1. A run of another
   revision or package is exit 2.
@@ -54,7 +53,7 @@ only calls it.
 
 Every command reads its arguments and the repository first (target name, revision, base, change). Only then does it ask
 the runner whether it is available. Only after that does it touch the model's key, the transfer log, the store or the
-scratch directory. A refused command therefore writes nothing: no store skeleton, no export, no log.
+scratch directory. A command refused before the runner gate writes nothing; a later refusal can leave journaled calls.
 
 A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
 head. The refusal comes before a run is allocated, so nothing is written.
@@ -64,7 +63,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a head it may not replace (`HeadMoved`). | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, or a resume of a run that records no environment (`LegacyRun`). | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
@@ -81,14 +80,13 @@ Exit 4 has three cases:
   result is numbered before the runner is asked.
 
 Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. The CLI uses
-4 for the runner so that a caller can tell a runner outage from a model stop. The design document's row O47 still gives
-exit 3 to every resumable stop; it is being brought in line with this.
+4 for the runner so that a caller can tell a runner outage from a model stop. The exit codes are decided in section 7 of
+the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
 
-Exit 5 is not limited to `verify`. Section 7 gives it to `verify`. Here any command that finds the store invalid exits 5
-with one error line, so a caller can tell a damaged store from a missing one (exit 1).
+Exit 5 is not limited to `verify`. Any command that finds the store invalid exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
 ### Output fields
 
@@ -161,7 +159,7 @@ run, which the search records as an error.
 With no network, no Docker and no key, these run:
 
 - `version`, `verify`, every usage error (exit 2), and `report` (exit 2).
-- Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write.
+- Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write. This is tested with the fake gate only.
 
 These need Docker, so without it they exit 4 at the gate:
 
@@ -225,18 +223,15 @@ at the table level only.
 
 ## Departures from the spec
 
-- Exit 4 is the runner, and exit 3 is the model side. Section 7 gives exit 3 to every resumable stop and leaves 4 unused
-  (O12, O47).
-- Exit 5 is returned by every command that finds the store invalid. Section 7 gives it to `verify`.
 - `--max-stub-runs` defaults to 1000. The spec gives no default for the cap.
-- `revise` takes no `--max-dollars`, although section 7's synopsis lists one.
 - `check` prints no engine report, and its fields are the CLI's own. `build` and `revise` print the engine report.
 - The engine report also carries `missing_claims` and `sources_disagree`, which section 4 names and section 7's list
   omits.
 
 ## What is not built
 
-- `report` (exit 2): a report read back from the store waits for the store to keep the revise findings and identity.
+- `report` (exit 2): the command is not wired. The store keeps each check's and revise's report, and the orchestration
+  crate reads one back with `report::stored_report`.
 - `--grow` (exit 2): orphan matching for added symbols.
 - The engine report for `check`.
 

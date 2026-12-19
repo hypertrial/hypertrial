@@ -19,6 +19,7 @@ mod report;
 mod search;
 mod state;
 mod status;
+pub(crate) mod stored;
 
 pub use report::{
     BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
@@ -31,9 +32,9 @@ pub use state::{
 use crate::Error as StoreError;
 use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
 use crate::prompt::{self, PromptError};
-use crate::store::{RunDir, Store};
+use crate::store::{JournalEntry, RunCalls, RunDir, RunManifest, Store};
 use hypertrial_contracts::{
-    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol,
+    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol, Text,
 };
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
@@ -42,6 +43,7 @@ use inventory::Inventory;
 use journal::{Index, Ledger, stage_from_json, stage_to_json};
 use serde_json::json;
 use state::{StageOut, State};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -106,6 +108,25 @@ pub enum BuildError {
         /// What the entry is, in words.
         kind: String,
     },
+    /// A resumed run's checks would run under another harness or image than the run was started with. Refused before the
+    /// first check or stub run of this invocation, so a resume that only replays and finishes is not refused. To finish the
+    /// run, resume it under the recorded environment.
+    ResumeEnvironment {
+        /// The run that was started under the recorded environment.
+        run: RecordId,
+        /// The harness digest and the image the run's `run` line records.
+        recorded: (String, String),
+        /// The harness digest and the image of this invocation's runner.
+        current: (String, String),
+    },
+    /// A resume of a run whose `run` line records no environment, which is a run started before the environment was
+    /// recorded. Such runs are not supported. A fresh build of a revision that already has a head is refused
+    /// (`HeadMoved`). Refused before any
+    /// call, check or write.
+    LegacyRun {
+        /// The run that records no environment.
+        run: RecordId,
+    },
     /// The store refused a read or a write.
     Store(StoreError),
     /// A record the build made did not validate. This is an engine fault, not a model fault.
@@ -153,6 +174,19 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input(reason) => write!(f, "build input refused: {reason}"),
+            Self::ResumeEnvironment {
+                run,
+                recorded: (harness, image),
+                current,
+            } => write!(
+                f,
+                "run {run} was started under harness {harness} and image {image}, and this runner is {} and {}: resume it under the recorded environment to finish it",
+                current.0, current.1
+            ),
+            Self::LegacyRun { run } => write!(
+                f,
+                "run {run} records no environment, so it cannot be resumed: runs started before the environment was recorded are not supported, and a fresh build of a revision that already has a head is refused"
+            ),
             Self::Repository(error) => write!(f, "repository: {error}"),
             Self::UnsupportedEntry { path, kind } => write!(
                 f,
@@ -243,6 +277,30 @@ pub(crate) struct Run<'a> {
     pub(crate) replayed: u64,
     /// Whether the search runs, and its cap.
     pub(crate) search: Search,
+    /// The environment this invocation's runner runs under, when a resumed run was started under another.
+    pub(crate) mismatch: Option<Mismatch>,
+}
+
+/// A resumed run whose recorded environment is not this invocation's runner's.
+pub(crate) struct Mismatch {
+    run: RecordId,
+    recorded: (String, String),
+    current: (String, String),
+}
+
+impl Run<'_> {
+    /// Refuses a check or a stub run when this invocation's runner is not under the environment the run was started with.
+    /// Called before the first call to the runner of each check, so nothing is begun for a refused check.
+    pub(crate) fn environment_ready(&self) -> Step<()> {
+        match &self.mismatch {
+            None => Ok(()),
+            Some(mismatch) => Err(Halt::Failed(BuildError::ResumeEnvironment {
+                run: mismatch.run.clone(),
+                recorded: mismatch.recorded.clone(),
+                current: mismatch.current.clone(),
+            })),
+        }
+    }
 }
 
 /// The search setting, as the run's first line records it: `off`, or `on:<cap>`.
@@ -251,6 +309,64 @@ fn search_setting(search: Search) -> String {
         Search::Off => "off".to_owned(),
         Search::On { max_stub_runs } => format!("on:{max_stub_runs}"),
     }
+}
+
+/// The manifest of a run that completed with `network`: what it was made with, what it spent, and the statuses its
+/// search-dependent stages reached. The models are the ones its journal names.
+fn manifest_of(
+    run: &Run<'_>,
+    key: &str,
+    package: &Symbol,
+    inventory: &Inventory,
+    state: &State,
+    ledger: &Ledger,
+    network: Digest,
+) -> Result<RunManifest, BuildError> {
+    // The checks ran under the environment the run's `run` line records, which a resume under another never reaches
+    // (`Run::environment_ready`). A run that finishes without a check keeps the environment of its checks. Every run that
+    // reaches here has one: a run whose `run` line records none is refused at the start of `build`.
+    let Some((harness, image)) = run.index.environment() else {
+        return Err(BuildError::Invariant(
+            "the run's run line records no environment".to_owned(),
+        ));
+    };
+    let harness_sha256 =
+        Digest::from_hex(harness).map_err(|error| BuildError::Invariant(error.to_string()))?;
+    let mut models = BTreeSet::new();
+    for entry in run.dir.journal_entries().map_err(BuildError::Store)? {
+        if let JournalEntry::Transfer { model, .. } = entry {
+            models.insert(model);
+        }
+    }
+    let status = json!({
+        "search": serde_json::to_value(state.search_status).map_err(serde_error)?,
+        "missing_claims": serde_json::to_value(state.missing_status).map_err(serde_error)?,
+        "sources_disagree": serde_json::to_value(state.disagree_status).map_err(serde_error)?,
+    });
+    Ok(RunManifest {
+        run: run.dir.id().clone(),
+        revision: run.revision.clone(),
+        package: Text::new(package.as_str())
+            .map_err(|error| BuildError::Invariant(error.to_string()))?,
+        build: Digest::from_hex(key).map_err(|error| BuildError::Invariant(error.to_string()))?,
+        snapshot: inventory.snapshot.digest(),
+        network,
+        harness_sha256,
+        image_id: image.to_owned(),
+        models: models.into_iter().collect(),
+        spent: ledger.spent,
+        calls: RunCalls {
+            attempted: ledger.attempted,
+            billed: ledger.billed,
+            failed: ledger.failed,
+        },
+        search: search_setting(run.search),
+        status,
+    })
+}
+
+fn serde_error(error: serde_json::Error) -> BuildError {
+    BuildError::Invariant(error.to_string())
 }
 
 /// Refuses a build of a revision that has a head, unless it is a resume that can finish at that head. A resume of a run
@@ -289,6 +405,15 @@ fn refuse_over_head(
 /// the stop is in the store, and running the same build again resumes it.
 pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let package = package_name(input.package)?;
+    // A run whose `run` line records no environment was started before the environment was recorded. Its checks cannot be
+    // shown to have run under an environment its manifest would name, so it is refused before any call, check or write.
+    if let Some(run) = input.resume {
+        let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
+        let index = Index::open(&dir).map_err(into_error)?;
+        if index.environment().is_none() {
+            return Err(BuildError::LegacyRun { run: run.clone() });
+        }
+    }
     let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
     let key = build_key(&inventory.revision, &package)?;
     refuse_over_head(input, &inventory.revision, &key)?;
@@ -302,6 +427,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let dir = input.store.run_dir(&run_id).map_err(BuildError::Store)?;
     let mut index = Index::open(&dir).map_err(into_error)?;
     let setting = search_setting(input.search);
+    let environment = input.checks.environment();
+    let harness = environment.harness_sha256.to_string();
     if input.resume.is_some() {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
@@ -320,10 +447,33 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         index
             .append(
                 &dir,
-                &json!({"kind": "run", "run": run_id.as_str(), "build": key, "search": setting}),
+                &json!({
+                    "kind": "run",
+                    "run": run_id.as_str(),
+                    "build": key,
+                    "search": setting,
+                    "environment": {"harness": harness, "image": environment.image_id},
+                }),
             )
             .map_err(into_error)?;
     }
+    // The checks' results are made under the harness and the image the run was started with, and its manifest records
+    // them. A runner under another environment is refused at its first check or stub run (`Run::environment_ready`).
+    // A resume's `run` line always records an environment: a run without one is refused above.
+    let mismatch = match index.environment() {
+        Some((recorded_harness, recorded_image))
+            if input.resume.is_some()
+                && (recorded_harness, recorded_image)
+                    != (harness.as_str(), environment.image_id.as_str()) =>
+        {
+            Some(Mismatch {
+                run: run_id.clone(),
+                recorded: (recorded_harness.to_owned(), recorded_image.to_owned()),
+                current: (harness.clone(), environment.image_id.clone()),
+            })
+        }
+        _ => None,
+    };
     let mut run = Run {
         store: input.store,
         models: input.models,
@@ -334,6 +484,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         index,
         replayed: 0,
         search: input.search,
+        mismatch,
     };
     let mut state = State::default();
     for (path, reason) in &inventory.skipped {
@@ -349,11 +500,22 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     match outcome {
         Ok(network) => {
             // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
+            // The manifest is stored before the entry that names it, so a completed run always has one.
             if let (None, Some(digest)) = (run.index.complete(), network) {
+                let manifest =
+                    manifest_of(&run, &key, &package, &inventory, &state, &ledger, digest)?;
+                let stored = input
+                    .store
+                    .put_run_manifest(&manifest)
+                    .map_err(BuildError::Store)?;
                 run.index
                     .append(
                         &run.dir,
-                        &json!({"kind": "complete", "network": digest.to_string()}),
+                        &json!({
+                            "kind": "complete",
+                            "network": digest.to_string(),
+                            "manifest": stored.to_string(),
+                        }),
                     )
                     .map_err(into_error)?;
             }
@@ -451,7 +613,8 @@ impl<'a> Run<'a> {
                 out
             }
         };
-        self.put_records(&out.written)?;
+        // A stage's records are stored when the network is committed, and not here: a claim is written `observed` by its
+        // stage and corroborated at commit, so storing it here would leave a superseded object that no network names.
         state.absorb(out)?;
         Ok(())
     }
