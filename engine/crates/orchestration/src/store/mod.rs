@@ -733,9 +733,11 @@ pub(super) fn complete_lines(bytes: &[u8]) -> (&[u8], bool) {
     (&bytes[..end], end < bytes.len())
 }
 
-/// Prepares the line file at `path` for an append of `line_len` bytes under `limit`. An append that would take the
-/// file over the limit is refused before anything is written. A torn last line is removed first, and the removal is
-/// returned as a notice. An intact file is checked by its last byte alone, so the common append reads one byte.
+/// Prepares the line file at `path` for an append of `line_len` bytes under `limit`. The torn last line, if any, is
+/// found from the end of the file, so an append reads only the bytes it needs. The size check is made after that
+/// repair: the file would be what remains of its complete lines, plus the line. An append that would take it over the
+/// limit is refused before anything is written, including the repair. Otherwise a torn last line is removed and the
+/// removal is returned as a notice.
 pub(super) fn prepare_append(
     root: &Path,
     path: &Path,
@@ -747,46 +749,67 @@ pub(super) fn prepare_append(
         Err(source) if source.kind() == io::ErrorKind::NotFound => 0,
         Err(source) => return Err(io_error(path, source)),
     };
-    if len + line_len > limit {
+    let keep = complete_end(path, len)?;
+    let torn = len - keep;
+    if keep + line_len > limit {
         return Err(Error::Encode {
             reason: format!(
                 "the file would be {} bytes, over the {limit}-byte limit",
-                len + line_len
+                keep + line_len
             ),
         });
     }
-    if len == 0 || ends_with_newline(path)? {
+    if torn == 0 {
         return Ok(None);
     }
-    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
-    let (complete, _) = complete_lines(&bytes);
-    let keep = complete.len();
     let file = fs::OpenOptions::new()
         .write(true)
         .open(path)
         .map_err(|source| io_error(path, source))?;
-    file.set_len(keep as u64)
+    file.set_len(keep)
         .map_err(|source| io_error(path, source))?;
     file.sync_all().map_err(|source| io_error(path, source))?;
     Ok(Some(Notice {
         path: relative(root, path),
-        reason: format!(
-            "removed {} torn bytes from the end of the file",
-            bytes.len() - keep
-        ),
+        reason: format!("removed {torn} torn bytes from the end of the file"),
     }))
 }
 
-/// Whether a non-empty file ends with `\n`, read from its last byte.
-fn ends_with_newline(path: &Path) -> Result<bool, Error> {
-    use std::io::{Seek, SeekFrom};
+/// The length of the file up to and including its last `\n`, which is 0 when it has none. The file is read backwards
+/// in chunks, so a file with a long torn tail is not read whole.
+fn complete_end(path: &Path, len: u64) -> Result<u64, Error> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: u64 = 8 * 1024;
+    if len == 0 {
+        return Ok(0);
+    }
     let mut file = fs::File::open(path).map_err(|source| io_error(path, source))?;
-    file.seek(SeekFrom::End(-1))
-        .map_err(|source| io_error(path, source))?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last)
-        .map_err(|source| io_error(path, source))?;
-    Ok(last[0] == b'\n')
+    let mut end = len;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK);
+        let mut chunk = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .map_err(|source| io_error(path, source))?;
+        if let Some(index) = chunk.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + index as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// Refuses a path that is a symbolic link, or that exists and is not a regular file. A missing path is fine.
+pub(super) fn refuse_non_file(path: &Path) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink {
+            path: path.to_owned(),
+        }),
+        Ok(meta) if !meta.is_file() => Err(corrupt(path, "not a regular file")),
+        Ok(_) => Ok(()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(io_error(path, source)),
+    }
 }
 
 /// Refuses a symbolic link at `path`. A missing path is fine.

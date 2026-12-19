@@ -134,11 +134,13 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   and fails with `ReadOnly` if it does not.
 - **Counters.** `Store::create` writes `ids.json` with zero counters when it is absent. `Store::open` refuses a target that
   holds objects, networks or revisions but has no `ids.json`. It also refuses a counter that is lower than an identifier
-  already issued in a network manifest or a run directory name. It reads each manifest to find those identifiers and
-  reads no object, so its cost is one read per network. Objects are checked by `verify`. An unreadable manifest is also
-  a refusal, because its identifiers are then unknown. The refusal is `Corrupt` on `ids.json`, not a typed variant:
-  `Error` is in `lib.rs`, which this slice does not change (O20). `Store::open_read_only` does not refuse; `verify`
-  faults the same counter (a counter-style `<prefix>-<digits>` with at least four digits, in an object, a network manifest
+  already issued in a network manifest or a run directory name. The refusal is `Error::CounterBehind { kind, counter,
+  issued }`, which names the kind, the counter's value and the highest issued identifier of that kind. The store reads
+  each manifest to find those identifiers and reads no object, so its cost is one read per network. Objects are checked
+  by `verify`. An unreadable manifest is also a refusal, because its identifiers are then unknown. So is an entry in
+  `runs/` that is not a directory named for a run the allocator could issue (see Run directories). That refusal is
+  `Corrupt` on the entry, and it is not blamed on `ids.json`. `Store::open_read_only` does not refuse; `verify` faults
+  the same counter (a counter-style `<prefix>-<digits>` with at least four digits, in an object, a network manifest
   or a run directory name).
 - **Symbolic links.** A symbolic link at any component below the target directory is refused. The state directory itself
   may be a link, because the operating system may place it behind one (macOS `/var`).
@@ -160,6 +162,9 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   | index file (`runs/<run>/index.jsonl`) | 256 MiB |
   | index line, without its newline | 1 MiB |
 
+  A write checks the size of the file after a torn last line is removed: the file would be its complete lines plus the
+  new line. So a torn tail does not count against the limit.
+
 - **Ignored names.** `.DS_Store` files are skipped everywhere, without a notice or a fault.
 - **Identifiers.** `allocate_id` reads `ids.json`, increments the kind's counter, writes the file atomically, and only
   then returns the identifier. A crash after the write leaves a gap, never a reused identifier. Ids are never reused for
@@ -173,10 +178,14 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   Lines split on `\n` only, and a `\r` is refused. A torn last line (no `\n`) is refused on read, and `verify` reports it as
   a notice. An append removes it first, and the removal is returned as a notice. A notice names its file relative to the
   target. A transfer with outcome `not_sent` has zero charge, and the journal refuses a charged one on write and on read.
+  The entries must pair (section 5). A `journal.jsonl` or `index.jsonl` that is not a regular file is a fault in
+  `verify`, and a read or an append of it is refused with `Corrupt`; the store leaves it in place.
 - **Run directories.** `Store::run_dir(&RecordId) -> Result<RunDir, Error>` is the only way the loops reach a run's files.
   The identifier must be `run-NNNN`, and nothing is created until the first write. `RunDir` has four methods:
-  `append_journal` and `journal_entries` for the journal, and `append_index` and `index_lines` for the index. Writes need
-  the exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most 1 MiB. An index
+  `append_journal`, `journal_entries` and `unsettled` for the journal, and `append_index` and `index_lines` for the index.
+  Writes need the exclusive lock. A run identifier is one the allocator could have issued: `run-` and a number of at
+  least one, written with four digits or more with no extra leading zero (`run-0000`, `run-00001` and `run-1` are not).
+  An entry in `runs/` that is not such a directory is a fault in `verify` and a refusal on open for writing. An index line is non-empty, has no line break or carriage return, and is at most 1 MiB. An index
   torn by a crash is removed by the next append, as the journal's is. The journal is not reachable except through a run
   directory, so a write without the store's lock is not possible (O21).
 - **Heads and successors.** `Store::heads()` returns each revision's head, sorted by revision, and skips a revision with no
@@ -193,9 +202,11 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
 - **Faults** make the store invalid. They include symbolic links, unexpected entries and names, corrupt or oversized objects,
   logs and manifests, networks that do not load (every problem of each one, not only the first), a previous network that is
   not stored (reported as the missing file), a head that names a network at another revision, a `HEAD` file that is not 64
-  hex digits, and a counter below an issued identifier. In `runs/`, a directory whose name is not a run identifier or a
-  file in its place is a fault, and so is a journal line that is not a valid entry, an index that is over its limit or has
-  a bad line, and a symbolic link in a run directory. A run's identifier counts as issued.
+  hex digits, and a counter below an issued identifier. In `runs/`, an entry whose name is not an issuable run identifier,
+  or that is not a directory, is a fault, and so is a journal line that is not a valid entry, a journal whose entries do
+  not pair (section 5), an index that is over its limit or has a bad line, a `journal.jsonl` or `index.jsonl` that is not
+  a regular file, and a symbolic link in a run directory. Only a real directory with an issuable run identifier raises
+  the run counter, so a file or a link named like a run is its own fault and no counter fault is blamed on `ids.json`.
 - **Notices** do not make the store invalid. They include temp files, an object or log that no network names (a crash
   between writing objects and writing a manifest leaves these), a revision directory with no `HEAD`, a target with no
   lock file in a read-only check, a torn last line in a run's journal or index, and any file or directory in a run
@@ -340,6 +351,11 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
   write. Its entries are `Intent { call, stage, worst_case }` before a call and `Transfer { call, stage, model, outcome,
   charged }` after it, where `outcome` is `replied`, `refused`, `failed` or `not_sent`. `not_sent` is a budget stop or a
   refusal before any send, and its charge is zero. The JSON form has one `kind` field per entry kind.
+- **Pairing.** A journal's entries pair by call. A call has at most one intent, and each intent comes before its
+  transfer. A transfer with no intent before it, a second intent for a call, and a second transfer for a call are each a
+  fault, and the journal refuses to write them. An intent with no transfer is valid: it is a call that was interrupted,
+  and `RunDir::unsettled()` returns those intents so that a loop can charge them their worst case on resume. A torn last
+  line is not an entry, so a torn transfer leaves its intent unsettled.
 - The model port is `ModelCalls`. It has two methods: `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>` and
   `call(&ModelRequest) -> Result<ModelReply, ModelCallError>`. A later model adapter implements both, and so does a cache.
   The response is written before it is parsed.
@@ -514,7 +530,7 @@ owner to accept or change.
 | O17 | `ModelCallError::BudgetStop` carries no call. | Built. The journal's `not_sent` transfer takes its call from the request, and the spec's rule is that only errors that report a charge echo the call. | None. |
 | O18 | The gateway has no public worst-case method. The adapter must delegate to the model crate's reservation (D5). | Not built. `Gateway::call` computes the figure privately. A model-crate change adds a public method, and it is out of this slice. | Once the method exists: `worst_case` equals the amount `Budget::reserve` takes for the same request. |
 | O19 | Where a run manifest lives. | Not written. A run directory holds only the journal and the index (section 1), so a run manifest is a notice until its location is decided. | None. |
-| O20 | The counter refusal is `Error::Corrupt` on `ids.json`, not a typed variant. | Built as `Corrupt`, because `Error` is in `lib.rs`, which this slice does not change. A typed `CounterBehind` variant is to be added with the next `lib.rs` change. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest` matches the reason. |
+| O20 | The counter refusal is a typed error. | Built: `Error::CounterBehind { kind, counter, issued }` in `lib.rs`, the one enum change this slice makes. A `runs/` entry that cannot be a run is `Corrupt` on that entry. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest`, `a_file_or_symbolic_link_named_like_a_run_is_its_own_fault_not_a_counter_fault`. |
 | O21 | `Store::run_dir` returns `Result<RunDir, Error>`, and `RunDir` borrows the store. The brief's `journal()` is replaced by `append_journal` and `journal_entries`. `Journal` is not public. | Built. A bare `Journal` could be written without the store's lock, so every write goes through `RunDir`, which requires the exclusive lock. | `writes_need_the_exclusive_lock`. |
 | O22 | What the store checks in `index.jsonl`. | Built: the size limit, UTF-8, non-empty lines with no line break or carriage return, the line limit, and a torn last line as a notice. Replies and stage records are opaque and not parsed. | `index_lines_round_trip_in_order`, `a_torn_index_line_is_a_notice_...`. |
 | O23 | A run directory name counts as an issued identifier. | Built. A loop allocates `run-NNNN` from the counter before it calls `run_dir`, so a run directory with no allocation is a counter fault. | `a_writer_refuses_a_counter_below_a_run_directory_name`, and the CLI test `verify_faults_a_run_counter_below_its_run_directory`. |

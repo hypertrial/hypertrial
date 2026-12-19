@@ -6,7 +6,7 @@
 //! join and have no counter.
 
 use super::manifest::{canonical, expect_keys, parse_canonical, str_field};
-use super::{IDS_FILE, MAX_IDS_BYTES, Store, corrupt, io_error};
+use super::{DS_STORE, IDS_FILE, MAX_IDS_BYTES, Store, corrupt, io_error};
 use crate::Error;
 use crate::ports::{IdKind, IdSource};
 use hypertrial_contracts::RecordId;
@@ -86,8 +86,9 @@ impl Store {
 
 impl Store {
     /// Refuses a counter below an identifier already issued, so that opening for writing cannot hand that identifier
-    /// out again. The issued identifiers are those of the network manifests and the run directory names. A manifest
-    /// that cannot be read is an error, because its identifiers are then unknown. Objects are not read here.
+    /// out again. It also refuses a `runs` entry that is not a run directory, since its identifier is then unknown. The
+    /// issued identifiers are those of the network manifests and the run directories. A manifest that cannot be read
+    /// is an error, for the same reason. Objects and the contents of run directories are not read here.
     pub(super) fn refuse_behind_issued(&self) -> Result<(), Error> {
         let issued = self.issued_ids()?;
         if issued.is_empty() {
@@ -103,22 +104,25 @@ impl Store {
                 }
             }
         }
-        let path = self.root().join(IDS_FILE);
-        for (prefix, (number, id)) in highest {
-            let counter = counters.get(prefix).copied().unwrap_or(0);
-            if counter < number {
-                return Err(corrupt(
-                    &path,
-                    format!(
-                        "the {prefix} counter is {counter}, below the issued id {id}: opening for writing could hand it out again"
-                    ),
-                ));
+        for kind in IdKind::ALL {
+            let Some((number, id)) = highest.get(kind.prefix()) else {
+                continue;
+            };
+            let counter = counters.get(kind.prefix()).copied().unwrap_or(0);
+            if counter < *number {
+                return Err(Error::CounterBehind {
+                    kind,
+                    counter,
+                    issued: (*id).clone(),
+                });
             }
         }
         Ok(())
     }
 
-    /// The identifiers named by the network manifests and by the run directory names.
+    /// The identifiers named by the network manifests and by the run directories. A `runs` entry that is not a
+    /// directory named for a run the allocator could have issued is a [`Error::Corrupt`] on that entry. `.DS_Store` is
+    /// skipped, as `verify` skips it.
     fn issued_ids(&self) -> Result<Vec<RecordId>, Error> {
         let mut ids = Vec::new();
         for (_, manifest) in self.stored_manifests()? {
@@ -128,12 +132,34 @@ impl Store {
         self.check_path(&runs)?;
         for entry in listing(&runs)? {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let (Some(("run", _)), Ok(id)) = (counter_of(&name), RecordId::new(&name)) {
-                ids.push(id);
+            if name == DS_STORE {
+                continue;
+            }
+            let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            match (run_number(&name), RecordId::new(&name)) {
+                (Some(_), Ok(id)) if is_directory => ids.push(id),
+                _ => {
+                    return Err(corrupt(
+                        &runs.join(&name),
+                        "not a run directory: runs holds only directories named run-NNNN",
+                    ));
+                }
             }
         }
         Ok(ids)
     }
+}
+
+/// The number of a run directory name, when the allocator could have issued that name: `run-` and a number of at
+/// least one, written with four digits or more and no leading zero beyond the four-digit padding. `run-0000`,
+/// `run-00001` and `run-+1` are not issued names.
+pub(super) fn run_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("run-")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u64 = digits.parse().ok()?;
+    (number >= 1 && format!("run-{number:04}") == name).then_some(number)
 }
 
 /// The entries of a directory. A missing directory has none.

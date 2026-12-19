@@ -179,16 +179,28 @@ fn refusal_reason<T>(result: Result<T, Error>) -> String {
     }
 }
 
+/// The kind, counter and issued identifier of a counter refusal.
+fn counter_behind<T>(result: Result<T, Error>) -> (IdKind, u64, String) {
+    match result {
+        Err(Error::CounterBehind {
+            kind,
+            counter,
+            issued,
+        }) => (kind, counter, issued.as_str().to_owned()),
+        Err(other) => panic!("expected a counter refusal, got {other}"),
+        Ok(_) => panic!("expected a refusal"),
+    }
+}
+
 #[test]
 fn a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest() {
     let (_dir, state, store) = fresh();
     commit(&store, &fixture_with_counter_claim());
     drop(store);
 
-    let reason = refusal_reason(Store::open(&state, TARGET));
-    assert!(
-        reason.contains("clm counter is 0") && reason.contains("clm-0007"),
-        "{reason}"
+    assert_eq!(
+        counter_behind(Store::open(&state, TARGET)),
+        (IdKind::Claim, 0, "clm-0007".to_owned())
     );
 }
 
@@ -211,8 +223,10 @@ fn a_writer_refuses_a_counter_below_a_run_directory_name() {
     drop(store);
     plant(&run_dir_of(&state, "run-0003").join("index.jsonl"), b"{}");
 
-    let reason = refusal_reason(Store::open(&state, TARGET));
-    assert!(reason.contains("run counter is 0"), "{reason}");
+    assert_eq!(
+        counter_behind(Store::open(&state, TARGET)),
+        (IdKind::Run, 0, "run-0003".to_owned())
+    );
 }
 
 #[test]
@@ -248,4 +262,66 @@ fn a_writer_refuses_a_manifest_whose_ids_it_cannot_read() {
 
     let reason = refusal_reason(Store::open(&state, TARGET));
     assert!(reason.contains("hash"), "{reason}");
+}
+
+#[test]
+fn a_file_or_symbolic_link_named_like_a_run_is_its_own_fault_not_a_counter_fault() {
+    let (dir, state, store) = fresh();
+    drop(store);
+    let runs = target_dir(&state).join("runs");
+    plant(&runs.join("run-0005"), b"a file, not a directory");
+
+    let reason = refusal_reason_at(Store::open(&state, TARGET), &runs.join("run-0005"));
+    assert!(reason.contains("not a run directory"), "{reason}");
+    let report = Store::open_read_only(&state, TARGET)
+        .expect("read only")
+        .verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0005" && fault.reason == "unexpected entry"),
+        "faults: {:?}",
+        report.faults
+    );
+    assert!(
+        !report.faults.iter().any(|fault| fault.path == "ids.json"),
+        "no counter fault is blamed on ids.json: {:?}",
+        report.faults
+    );
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(runs.join("run-0005")).expect("remove");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, runs.join("run-0006")).expect("link");
+        let reason = refusal_reason_at(Store::open(&state, TARGET), &runs.join("run-0006"));
+        assert!(reason.contains("not a run directory"), "{reason}");
+    }
+}
+
+/// The reason and path of a corruption refusal, asserting that the refusal names `path`.
+fn refusal_reason_at<T>(result: Result<T, Error>, path: &Path) -> String {
+    match result {
+        Err(Error::Corrupt {
+            path: named,
+            reason,
+        }) => {
+            assert_eq!(named, path, "the refusal names the entry");
+            reason
+        }
+        Err(other) => panic!("expected a corruption error, got {other}"),
+        Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+#[test]
+fn a_writer_skips_ds_store_in_runs_as_verify_does() {
+    let (_dir, state, store) = fresh();
+    drop(store);
+    plant(&target_dir(&state).join("runs").join(".DS_Store"), b"");
+
+    let writer = Store::open(&state, TARGET).expect("ds_store is not an entry");
+    drop(writer);
 }

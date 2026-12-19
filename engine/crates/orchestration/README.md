@@ -73,6 +73,7 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 
 - `RunDir::append_journal(&JournalEntry) -> Result<Option<Notice>, Error>` and `RunDir::journal_entries() -> Result<Vec<JournalEntry>, Error>`.
 - `RunDir::append_index(&str) -> Result<Option<Notice>, Error>` and `RunDir::index_lines() -> Result<Vec<String>, Error>`.
+- `RunDir::unsettled() -> Result<Vec<JournalEntry>, Error>`: the intents with no transfer, which a loop charges on resume.
 
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
 1 MiB. A torn last line is removed by the next append, which returns a notice naming the file relative to the target. A
@@ -96,13 +97,26 @@ journal refuses one that does.
   `successors(&network)` lists the stored networks that name it as `previous`.
 - `verify` reads a run directory's journal strictly (a torn tail is a notice, a malformed line a fault), checks the
   index's size and line shape, refuses symbolic links, and notices any other file. A run directory name that is not a run
-  identifier is a fault.
+  identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file.
+- A journal's entries pair by call: a transfer needs an intent before it, and a call has one intent and one transfer. An
+  intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
 - Symbolic links are refused at and below the target directory.
 - `verify` returns every fault, and never writes. Temp files, objects and logs that no network names, a revision with no
   HEAD, and a missing lock file are notices, not faults.
 - The journal refuses a torn last line on read. An append removes it and returns a notice. A `\r` in a line is refused.
 - A run's identifier is counter-issued, and `verify` faults a run directory whose counter is behind it.
+
+## Operator recovery
+
+- `Store::open` (for a writer) refuses a target that needs a person to look at it. The cases are a corrupt or unreadable
+  network manifest, an entry in `runs/` that is not a run directory, and a counter below an issued identifier (the
+  refusal is `Error::CounterBehind`, which names the kind, the counter and the issued id). Nothing repairs these
+  automatically, and the store does not lower or raise a counter.
+- `verify` still runs read-only on such a target, and it reports each problem as a fault with the path that caused it.
+  Run it first to see what is wrong.
+- Recovery is manual. Inspect the named file, correct or remove it under your own judgment, and then open again. A
+  counter is never lowered to make a refusal go away, because lowering it lets an id be issued twice.
 
 ## Limits
 

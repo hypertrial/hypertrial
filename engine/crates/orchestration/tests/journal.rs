@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use hypertrial_contracts::{Cost, Text};
 use hypertrial_orchestration::Error;
-use hypertrial_orchestration::store::{JournalEntry, TransferOutcome};
+use hypertrial_orchestration::store::{JournalEntry, Store, TransferOutcome};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -77,9 +77,13 @@ fn intents_and_transfers_round_trip_in_order_as_canonical_lines() {
 fn a_transfer_that_was_not_sent_round_trips_with_no_charge() {
     let (_dir, state, store) = fresh();
     let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_journal(&intent(1)).expect("append");
     run.append_journal(&not_sent(1)).expect("append");
 
-    assert_eq!(run.journal_entries().expect("entries"), vec![not_sent(1)]);
+    assert_eq!(
+        run.journal_entries().expect("entries"),
+        vec![intent(1), not_sent(1)]
+    );
     let text = fs::read_to_string(journal_file(&state)).expect("text");
     assert!(text.contains("\"outcome\":\"not_sent\""), "{text}");
 }
@@ -199,4 +203,159 @@ fn a_line_with_a_malformed_cost_is_refused() {
     plant(&journal_file(&state), &[line, b"\n".to_vec()].concat());
 
     assert!(matches!(run.journal_entries(), Err(Error::Corrupt { .. })));
+}
+
+/// A fresh store whose run 1 is allocated, as a loop allocates it, so that its run directory is not a counter fault.
+fn fresh_with_run() -> (tempfile::TempDir, std::path::PathBuf, Store) {
+    let (dir, state, store) = fresh();
+    store
+        .allocate_id(hypertrial_orchestration::ports::IdKind::Run)
+        .expect("run id");
+    (dir, state, store)
+}
+
+/// Writes an intent and a transfer for call 1 through a run directory, and returns the journal's lines.
+fn paired_lines(state: &Path, store: &Store) -> Vec<Vec<u8>> {
+    let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_journal(&intent(1)).expect("intent");
+    run.append_journal(&transfer(1)).expect("transfer");
+    let bytes = fs::read(journal_file(state)).expect("read");
+    bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn reason_of_journal(result: Result<impl Sized, Error>) -> String {
+    match result {
+        Err(Error::Corrupt { reason, .. }) => reason,
+        Err(other) => panic!("expected a corruption error, got {other}"),
+        Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+#[test]
+fn a_transfer_with_no_intent_before_it_is_refused_on_append_and_read_and_is_a_fault() {
+    let (_dir, state, store) = fresh_with_run();
+    let lines = paired_lines(&state, &store);
+    let path = journal_file(&state);
+    plant(&path, &lines[1]);
+
+    assert!(
+        reason_of_journal(
+            store
+                .run_dir(&run_one())
+                .expect("run dir")
+                .journal_entries()
+        )
+        .contains("has no intent before it")
+    );
+    assert!(
+        store
+            .verify()
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/journal.jsonl"
+                && fault.reason.contains("has no intent before it")),
+        "verify faults the journal"
+    );
+
+    fs::remove_file(&path).expect("remove");
+    let run = store.run_dir(&run_one()).expect("run dir");
+    let before = fs::read(&path).ok();
+    assert!(reason_of_journal(run.append_journal(&transfer(1)).map(|_| ())).contains("no intent"));
+    assert_eq!(fs::read(&path).ok(), before, "nothing was written");
+}
+
+#[test]
+fn a_second_intent_or_a_second_transfer_for_a_call_is_refused_and_a_fault() {
+    let (_dir, state, store) = fresh_with_run();
+    let lines = paired_lines(&state, &store);
+    let path = journal_file(&state);
+
+    let mut doubled_intent = lines[0].clone();
+    doubled_intent.extend_from_slice(&lines[0]);
+    plant(&path, &doubled_intent);
+    assert!(
+        reason_of_journal(
+            store
+                .run_dir(&run_one())
+                .expect("run dir")
+                .journal_entries()
+        )
+        .contains("a second intent for call-run-0001-1")
+    );
+    assert!(
+        store
+            .verify()
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("a second intent")),
+        "verify faults the second intent"
+    );
+
+    let mut doubled_transfer = lines[0].clone();
+    doubled_transfer.extend_from_slice(&lines[1]);
+    doubled_transfer.extend_from_slice(&lines[1]);
+    plant(&path, &doubled_transfer);
+    assert!(
+        reason_of_journal(
+            store
+                .run_dir(&run_one())
+                .expect("run dir")
+                .journal_entries()
+        )
+        .contains("a second transfer for call-run-0001-1")
+    );
+    assert!(
+        store
+            .verify()
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("a second transfer")),
+        "verify faults the second transfer"
+    );
+}
+
+#[test]
+fn an_append_that_would_not_pair_is_refused_and_writes_nothing() {
+    let (_dir, state, store) = fresh_with_run();
+    let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_journal(&intent(1)).expect("intent");
+    let path = journal_file(&state);
+    let before = fs::read(&path).expect("read");
+
+    assert!(
+        reason_of_journal(run.append_journal(&intent(1)).map(|_| ())).contains("second intent")
+    );
+    assert_eq!(fs::read(&path).expect("read"), before);
+}
+
+#[test]
+fn an_intent_with_no_transfer_is_valid_and_is_unsettled_until_its_transfer_is_written() {
+    let (_dir, _state, store) = fresh_with_run();
+    let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_journal(&intent(1)).expect("intent 1");
+    run.append_journal(&intent(2)).expect("intent 2");
+    run.append_journal(&transfer(1)).expect("transfer 1");
+
+    let report = store.verify();
+    assert!(report.ok(), "faults: {:?}", report.faults);
+    assert_eq!(run.unsettled().expect("unsettled"), vec![intent(2)]);
+
+    run.append_journal(&transfer(2)).expect("transfer 2");
+    assert!(run.unsettled().expect("unsettled").is_empty());
+}
+
+#[test]
+fn a_torn_transfer_leaves_its_intent_unsettled() {
+    let (_dir, state, store) = fresh_with_run();
+    let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_journal(&intent(1)).expect("intent");
+    let path = journal_file(&state);
+    let mut bytes = fs::read(&path).expect("read");
+    bytes.extend_from_slice(b"{\"kind\":\"transfer\",\"ca");
+    fs::write(&path, bytes).expect("tear");
+
+    assert_eq!(run.unsettled().expect("unsettled"), vec![intent(1)]);
 }

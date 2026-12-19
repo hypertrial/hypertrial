@@ -9,7 +9,7 @@
 //! directory is a notice, not a fault. Both files are only ever appended to, so a torn last line is repaired by the next
 //! append, which says so in a notice.
 
-use super::ids::counter_of;
+use super::ids::run_number;
 use super::journal::{self, Journal, JournalEntry};
 use super::manifest::{
     array_field, canonical, cost_of, digest_of, expect_keys, parse_canonical, revision_of,
@@ -17,11 +17,12 @@ use super::manifest::{
 };
 use super::{
     MAX_INDEX_BYTES, MAX_INDEX_LINE_BYTES, Notice, Store, StoreReport, Walk, complete_lines,
-    corrupt, io_error, prepare_append,
+    corrupt, io_error, prepare_append, refuse_non_file,
 };
 use crate::Error;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision, Text};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -195,8 +196,32 @@ impl RunDir<'_> {
     pub fn append_journal(&self, entry: &JournalEntry) -> Result<Option<Notice>, Error> {
         self.store.require_exclusive()?;
         let line = journal::encode(entry)?;
-        let directory = self.make_dir()?;
-        Journal::new(self.store.root(), directory.join(JOURNAL_FILE)).append(&line)
+        let journal = Journal::new(self.store.root(), self.file(JOURNAL_FILE)?);
+        journal.check_next(entry)?;
+        self.make_dir()?;
+        journal.append(entry, &line)
+    }
+
+    /// The intents of this run that have no transfer: calls that were started and whose outcome was never written. A
+    /// loop charges these their worst case when it resumes. A torn last line is not an intent, so it is left out. An
+    /// intent with no transfer is valid, so this is not an error.
+    pub fn unsettled(&self) -> Result<Vec<JournalEntry>, Error> {
+        let path = self.file(JOURNAL_FILE)?;
+        let entries = Journal::new(self.store.root(), path).read()?.entries;
+        let settled: BTreeSet<&RecordId> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::Transfer { call, .. } => Some(call),
+                JournalEntry::Intent { .. } => None,
+            })
+            .collect();
+        Ok(entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry, JournalEntry::Intent { call, .. } if !settled.contains(call))
+            })
+            .cloned()
+            .collect())
     }
 
     /// The run's journal entries, read with the strict reader. A torn last line is an error here. [`Store::verify`]
@@ -216,6 +241,7 @@ impl RunDir<'_> {
         let directory = self.make_dir()?;
         let path = directory.join(INDEX_FILE);
         self.store.check_path(&path)?;
+        refuse_non_file(&path)?;
         let existed = path.exists();
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
@@ -307,10 +333,11 @@ impl Store {
             walk.ids.push(id);
             for child in self.entries(&run.path, report) {
                 match child.name.as_str() {
-                    JOURNAL_FILE if child.kind.is_file() => {
-                        self.verify_journal(&child.path, report)
+                    JOURNAL_FILE | INDEX_FILE if !child.kind.is_file() => {
+                        report.fault(self.rel(&child.path), "not a regular file");
                     }
-                    INDEX_FILE if child.kind.is_file() => self.verify_index(&child.path, report),
+                    JOURNAL_FILE => self.verify_journal(&child.path, report),
+                    INDEX_FILE => self.verify_index(&child.path, report),
                     _ => report.notice(
                         self.rel(&child.path),
                         "not a file the store checks in a run directory; left in place",
@@ -346,10 +373,10 @@ impl Store {
     }
 }
 
-/// The run identifier a directory name is, when it is `run-NNNN` with at least four digits.
+/// The run identifier a directory name is, when the allocator could have issued it (see [`run_number`]).
 fn run_id(name: &str) -> Option<RecordId> {
-    let id = RecordId::new(name).ok()?;
-    matches!(counter_of(id.as_str()), Some(("run", _))).then_some(id)
+    run_number(name)?;
+    RecordId::new(name).ok()
 }
 
 /// Checks one index line: non-empty, no line break or carriage return, and within the line limit.
@@ -387,9 +414,16 @@ mod tests {
     #[test]
     fn only_run_names_with_four_digits_are_runs() {
         assert!(run_id("run-0001").is_some());
+        assert!(run_id("run-0010").is_some());
         assert!(run_id("run-12345").is_some());
         for name in [
             "run-1",
+            "run-000",
+            "run-0000",
+            "run-00000",
+            "run-00001",
+            "run-+001",
+            "run-0x01",
             "clm-0001",
             "run-",
             "run-0001x",

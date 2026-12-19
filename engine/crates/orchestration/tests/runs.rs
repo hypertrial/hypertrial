@@ -275,3 +275,64 @@ fn a_run_directory_that_is_a_symbolic_link_is_refused() {
         "nothing written through the link"
     );
 }
+
+#[test]
+fn a_journal_or_index_that_is_not_a_regular_file_is_a_fault_and_refused_on_read_and_append() {
+    let (_dir, state, store) = fresh();
+    let run = run_on(&store);
+    let run_path = run_dir_of(&state, "run-0001");
+    fs::create_dir_all(run_path.join("journal.jsonl")).expect("journal as a directory");
+    fs::create_dir_all(run_path.join("index.jsonl")).expect("index as a directory");
+
+    let report = store.verify();
+    for path in ["runs/run-0001/journal.jsonl", "runs/run-0001/index.jsonl"] {
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == path && fault.reason == "not a regular file"),
+            "{path} is not faulted: {:?}",
+            report.faults
+        );
+    }
+    assert!(matches!(run.journal_entries(), Err(Error::Corrupt { .. })));
+    assert!(matches!(run.index_lines(), Err(Error::Corrupt { .. })));
+    assert!(matches!(
+        run.append_journal(&intent()),
+        Err(Error::Corrupt { .. })
+    ));
+    assert!(matches!(run.append_index("{}"), Err(Error::Corrupt { .. })));
+    assert!(
+        run_path.join("journal.jsonl").is_dir(),
+        "the directory is left in place"
+    );
+}
+
+#[test]
+fn run_names_the_allocator_never_issues_are_faults_and_refused_by_run_dir() {
+    let (_dir, state, store) = fresh();
+    let runs = target_dir(&state).join("runs");
+    for name in ["run-0000", "run-00001", "run-1"] {
+        fs::create_dir_all(runs.join(name)).expect("dir");
+    }
+
+    let report = store.verify();
+    for name in ["run-0000", "run-00001", "run-1"] {
+        let path = format!("runs/{name}");
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == path && fault.reason == "unexpected entry"),
+            "{path} is not faulted: {:?}",
+            report.faults
+        );
+    }
+    for name in ["run-0000", "run-00001", "run-1"] {
+        let id = RecordId::new(name).expect("id");
+        assert!(
+            matches!(store.run_dir(&id), Err(Error::Corrupt { .. })),
+            "{name} is accepted"
+        );
+    }
+}

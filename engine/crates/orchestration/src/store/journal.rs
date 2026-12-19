@@ -14,16 +14,21 @@
 use super::manifest::{
     canonical, cost_of, expect_keys as expect, id_of, parse_canonical, str_field, text_of,
 };
-use super::{MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, Notice, complete_lines, prepare_append};
+use super::{
+    MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, Notice, complete_lines, prepare_append,
+    refuse_non_file,
+};
 use crate::Error;
 use hypertrial_contracts::{Cost, RecordId, Text};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// How a model call ended, as the journal records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferOutcome {
     /// The model replied.
     Replied,
@@ -58,7 +63,11 @@ impl TransferOutcome {
 
 /// One journal entry. An intent is written before a model call is made, and a transfer after it ends in any outcome.
 /// A call with an intent and no transfer was interrupted, and its worst case is counted as spent.
+///
+/// The entries pair. A call has at most one intent, written first, and at most one transfer, written after that
+/// intent. An intent with no transfer is valid: it is a call that was interrupted (see [`super::RunDir::unsettled`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JournalEntry {
     /// Written before the call, with the most the call may cost.
     Intent {
@@ -191,6 +200,36 @@ pub(super) fn encode(entry: &JournalEntry) -> Result<Vec<u8>, Error> {
     Ok(line)
 }
 
+/// The calls a journal has seen, used to check that its entries pair.
+#[derive(Debug, Default)]
+pub(super) struct Pairs {
+    intents: BTreeSet<String>,
+    transfers: BTreeSet<String>,
+}
+
+impl Pairs {
+    /// Admits the next entry, or says why it cannot follow the entries before it: a second intent for a call, a transfer
+    /// with no intent before it, or a second transfer for a call.
+    pub(super) fn admit(&mut self, entry: &JournalEntry) -> Result<(), String> {
+        match entry {
+            JournalEntry::Intent { call, .. } => {
+                if !self.intents.insert(call.as_str().to_owned()) {
+                    return Err(format!("a second intent for {call}"));
+                }
+            }
+            JournalEntry::Transfer { call, .. } => {
+                if !self.intents.contains(call.as_str()) {
+                    return Err(format!("a transfer for {call} has no intent before it"));
+                }
+                if !self.transfers.insert(call.as_str().to_owned()) {
+                    return Err(format!("a second transfer for {call}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What reading a journal found: its entries, and whether the file ends in a torn line that was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Contents {
@@ -198,7 +237,8 @@ pub(super) struct Contents {
     pub(super) torn: bool,
 }
 
-/// A journal file. Its paths in errors are absolute, and its notices are relative to the target directory `root`.
+/// A journal file. Its paths in errors are absolute, and its notices are relative to the target directory `root`. A
+/// journal whose complete lines do not pair is refused by every read and every append.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Journal {
     root: PathBuf,
@@ -214,12 +254,31 @@ impl Journal {
         }
     }
 
+    /// Checks that `entry` may follow the journal as it is: its calls pair. Nothing is written. A journal whose complete
+    /// lines do not pair is a [`Error::Corrupt`] here, as on read.
+    pub(super) fn check_next(&self, entry: &JournalEntry) -> Result<(), Error> {
+        let mut pairs = Pairs::default();
+        for existing in self.read()?.entries {
+            pairs
+                .admit(&existing)
+                .map_err(|reason| self.corrupt(&reason))?;
+        }
+        pairs.admit(entry).map_err(|reason| self.corrupt(&reason))
+    }
+
     /// Appends one encoded line, from [`encode`], and syncs it. Any torn last line is removed first, and the removal is
-    /// returned as a notice.
+    /// returned as a notice. `entry` is the entry `line` encodes: its pairing is checked first, so a refused entry writes
+    /// nothing.
     ///
-    /// Fails when the append would take the file over [`MAX_JOURNAL_BYTES`], before anything is written.
-    pub(super) fn append(&self, line: &[u8]) -> Result<Option<Notice>, Error> {
+    /// Fails when the entry does not pair, or when the append would take the file over [`MAX_JOURNAL_BYTES`], before
+    /// anything is written.
+    pub(super) fn append(
+        &self,
+        entry: &JournalEntry,
+        line: &[u8],
+    ) -> Result<Option<Notice>, Error> {
         self.refuse_symlink()?;
+        self.check_next(entry)?;
         let notice = prepare_append(&self.root, &self.path, line.len() as u64, MAX_JOURNAL_BYTES)?;
         let created = !self.path.exists();
         let mut file = OpenOptions::new()
@@ -251,8 +310,8 @@ impl Journal {
     }
 
     /// Reads the complete lines and reports whether a torn last line was left out. Each complete line must be a valid
-    /// entry, so a malformed line is a [`Error::Corrupt`] even when a torn line follows it. Reading never repairs the
-    /// file.
+    /// entry, so a malformed line is a [`Error::Corrupt`] even when a torn line follows it, and the entries must pair.
+    /// Reading never repairs the file.
     pub(super) fn read(&self) -> Result<Contents, Error> {
         let Some(bytes) = self.read_capped()? else {
             return Ok(Contents {
@@ -266,6 +325,10 @@ impl Journal {
             .split_terminator('\n')
             .map(|line| self.parse_line(line))
             .collect::<Result<Vec<_>, Error>>()?;
+        let mut pairs = Pairs::default();
+        for entry in &entries {
+            pairs.admit(entry).map_err(|reason| self.corrupt(&reason))?;
+        }
         Ok(Contents { entries, torn })
     }
 
@@ -302,13 +365,9 @@ impl Journal {
             .map_err(|source| self.io(source))
     }
 
+    /// Refuses a symbolic link at the file, and a file that exists but is not a regular file.
     fn refuse_symlink(&self) -> Result<(), Error> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink {
-                path: self.path.clone(),
-            }),
-            _ => Ok(()),
-        }
+        refuse_non_file(&self.path)
     }
 
     fn io(&self, source: std::io::Error) -> Error {
