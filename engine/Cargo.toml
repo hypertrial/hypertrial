@@ -41,3 +41,7 @@ tempfile = "3"
 # Shared engine contracts: record types, revisions, paths and digests.
 hypertrial-contracts = { path = "crates/contracts" }
 hypertrial-evidence = { path = "crates/evidence" }
+# Blocking HTTPS client for the model provider. rustls only, no gzip, no async runtime.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# Shell-style path patterns for the transfer allow rule. No dependencies of its own.
+glob = "0.3"
