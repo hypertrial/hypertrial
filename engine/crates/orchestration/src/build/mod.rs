@@ -253,8 +253,12 @@ fn search_setting(search: Search) -> String {
     }
 }
 
-/// Refuses a build of a revision that has a head, unless it resumes the complete run that made the head. The check reads
-/// the store and the run's index only, so a refusal writes nothing: no run is allocated, and no directory or counter changes.
+/// Refuses a build of a revision that has a head, unless it is a resume that can finish at that head. A resume of a run
+/// marked complete at the head finishes as it did. A resume of a run that is not marked complete finishes only when its
+/// last stage (Sources Disagree) is logged: the replay then makes no call, and `commit` checks that its network is the
+/// head, so a crash after the head moved and before the complete entry is recovered. Any other build is refused here.
+/// The check reads the store and the run's index only, so a refusal writes nothing: no run is allocated, and no directory
+/// or counter changes.
 fn refuse_over_head(
     input: &BuildInput<'_>,
     revision: &Revision,
@@ -266,7 +270,11 @@ fn refuse_over_head(
     if let Some(run) = input.resume {
         let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
         let index = Index::open(&dir).map_err(into_error)?;
-        if index.complete() == Some(head) && index.build() == Some((run, key)) {
+        let finishes = match index.complete() {
+            Some(done) => done == head,
+            None => index.stage(prompt::sources_disagree::STAGE).is_some(),
+        };
+        if finishes && index.build() == Some((run, key)) {
             return Ok(());
         }
     }

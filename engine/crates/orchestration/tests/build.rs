@@ -3975,6 +3975,93 @@ fn an_unavailable_runner_during_the_search_stops_it_and_a_resume_reaches_the_sam
     assert_verifies(uninterrupted);
 }
 
+/// The file that holds the head of the fixture's revision.
+fn head_file(fixture: &Fixture) -> PathBuf {
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("revisions")
+        .join(&fixture.revision)
+        .join("HEAD")
+}
+
+#[test]
+fn a_run_stopped_after_its_head_moved_finishes_at_the_head_on_resume() {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run(&uninterrupted, &happy_model(), &Runner::default()).expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    // A crash after HEAD moved and before the run's complete entry leaves every file as it was, but no complete entry.
+    remove_first_line(&fixture, &first.run, "complete");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        first.network
+    );
+
+    let resumed = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect("the resume finishes at the head");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, expected.network);
+    assert_eq!(resumed.network, first.network);
+
+    let before = tree_bytes(&fixture.state);
+    let again = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect("a second resume");
+    assert_eq!(again.network, first.network);
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "a second resume writes nothing"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_run_stopped_after_its_head_moved_is_refused_when_the_head_names_another_network() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    remove_first_line(&fixture, &first.run, "complete");
+    // The head names a network this run does not make. The refusal is at commit, after the replay, and the replay
+    // writes nothing here, because every record and log of the run is already stored.
+    fs::write(head_file(&fixture), "0".repeat(64)).expect("the head is rewritten");
+
+    let before = tree_bytes(&fixture.state);
+    let error = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect_err("the resume is refused");
+    assert!(
+        matches!(
+            error,
+            BuildError::HeadMoved {
+                network: Some(_),
+                ..
+            }
+        ),
+        "got {error}"
+    );
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused resume leaves the whole store as it was"
+    );
+}
+
 /// Removes the first index line of `kind` from a run's index, and returns the 1-based line that was removed.
 fn remove_first_line(fixture: &Fixture, run: &RecordId, kind: &str) -> usize {
     let path = index_path(fixture, run);
