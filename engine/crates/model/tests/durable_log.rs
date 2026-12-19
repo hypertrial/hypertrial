@@ -289,3 +289,46 @@ fn an_unknown_key_at_any_object_in_a_logged_entry_is_refused() {
     }
     assert!(checked >= 10, "only {checked} objects were checked");
 }
+
+#[test]
+fn a_log_renamed_while_held_stops_the_holders_next_call_before_anything_is_sent() {
+    let file = log_file("renamed");
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
+    gateway.call(&request_with("call-1")).expect("first call");
+    let moved = file.with_file_name("moved.jsonl");
+    std::fs::rename(&file, &moved).expect("rename");
+    let before = lines(&moved);
+    assert!(matches!(
+        gateway.call(&request_with("call-2")),
+        Err(CallError::Log { .. })
+    ));
+    assert_eq!(
+        lines(&moved),
+        before,
+        "nothing was written to the moved log"
+    );
+}
+
+#[test]
+fn a_log_moved_between_runs_starts_a_new_ledger() {
+    let file = log_file("moved-between-runs");
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
+    gateway.call(&request_with("call-1")).expect("first call");
+    drop(gateway);
+    std::fs::rename(&file, file.with_file_name("moved.jsonl")).expect("rename");
+    let fresh = open(&file, 10 * ONE_DOLLAR, vec![]).expect("a new log");
+    assert_eq!(fresh.budget().spent().micro_dollars(), 0);
+}
+
+#[test]
+fn a_symbolic_link_to_the_log_is_refused_without_creating_its_target() {
+    let file = log_file("symlink");
+    let link = file.with_file_name("link.jsonl");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&file, &link).expect("symlink");
+    assert!(matches!(
+        open(&link, 10 * ONE_DOLLAR, vec![]),
+        Err(OpenError::Replaced)
+    ));
+    assert!(!file.exists(), "the target was created through the link");
+}

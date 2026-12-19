@@ -201,9 +201,9 @@ fn message_value(message: &Message) -> Value {
     json!({ "role": role, "content": message.content() })
 }
 
-/// A header value kept only when it is short visible ASCII. Anything else is not a request id.
-/// The request id, kept only when it is short and made of letters, digits, `_` and `-`, and does not contain the key
-/// or the `sk-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log as written.
+/// The request id, kept only when it is at most 128 characters of ASCII letters, digits, `_`, `-`, `.` and `:`, and does
+/// not contain the key or the `sk-ant-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log
+/// as written.
 fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
     value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }

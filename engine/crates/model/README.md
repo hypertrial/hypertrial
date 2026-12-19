@@ -40,7 +40,7 @@ provider's HTTPS call, which tests never make.
 - **Nothing is sent before its intent is synced.** Each attempt first writes an intent with the request's digest and
   length, the destination, the system text and schema declared by digest and length, the reserved worst case and the
   sources. If that write fails, nothing is sent.
-- **Every refusal before a send writes one entry.** Refusals are an invalid request (including an unsupported schema
+- **Every refusal before a send writes one entry, except a reused call id, which writes nothing.** Refusals are an invalid request (including an unsupported schema
   keyword), a call id already in the log or used by this gateway (a refused duplicate writes nothing, since the id's first use is already logged), a source the allow rule does not permit, an unknown
   model, a price that cannot be computed, and a worst case above the remaining budget. Each writes one outcome with
   attempt 0 and the reason. Nothing is sent. Once a log write has failed, the gateway refuses every later call without
@@ -53,7 +53,7 @@ provider's HTTPS call, which tests never make.
   with no intent, or an attempt recorded twice, is an error. The sums saturate rather than wrap.
 - **Exact bytes.** The intent and outcome record the SHA-256 and length of the exact request body. Encoding is
   deterministic: JSON objects are written with sorted keys, and a golden test pins the bytes.
-- **Budget.** Spent plus reserved never exceeds the cap, even under concurrent calls. A reservation that is dropped
+- **Budget.** Spent plus reserved never exceeds the cap, even under concurrent calls, except that a `BoundExceeded` call charges its actual cost, which can take spend past the cap (see below). A reservation that is dropped
   unsettled is charged in full, so a panic inside a provider is charged its worst case.
 - **The cap bounds reservations, not bills.** A provider that reports more input or output tokens than the reservation
   allowed has already billed them. The call then charges that actual cost, writes a `BoundExceeded` outcome, and returns
@@ -74,11 +74,12 @@ provider's HTTPS call, which tests never make.
   bound from the time limits, not a measurement.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
-  errors, and nothing is parsed from them. No input panics the parser.
+  errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
+  panics the parser.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key, and an error body that contains the key is replaced by `invalid`. A 2xx reply that contains the key anywhere (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key, and an error body that contains the key is replaced by `invalid`. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Response headers are not read at all, except `request-id`, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
@@ -126,6 +127,7 @@ provider's HTTPS call, which tests never make.
 - **Allow rule.** It is lexical. It reads path text and does not resolve symbolic links, so a link inside an allowed
   directory can name a file outside it. Callers must open declared sources without following symbolic links. A `*` or
   `**` does not match a component that starts with `.` unless the pattern writes the dot.
+- **Log identity.** The log file is locked for the gateway's life, and the path must name that file (its device and inode) when the gateway opens and before every write. A symbolic link at the log path is refused. A log moved, replaced or deleted while a gateway holds it fails that gateway's next write, before anything is sent, and the gateway refuses later calls. Moving, replacing or deleting the log between runs resets the ledger: a new file starts at zero spend, and the cap then holds only for that file. The operator must keep the log in place. The identity check and the write are not atomic, so a rename in the instant between them is not caught.
 - **Call ids.** The gateway holds one id per call, and the set grows with the log it was built from and with each call
   it makes. Nothing bounds it. The set is the size of the log, which is small for a run.
 - **Tests.** The tests that send a truncated reply use raw sockets, and they are platform-dependent.

@@ -12,6 +12,7 @@ use crate::provider::{Attempt, Billing, Provider, ProviderError, Retry};
 use crate::request::{Included, InvalidRequest, Request};
 use crate::response::{Response, Usage};
 use crate::schema;
+use crate::transfer::SyncWrite;
 use crate::transfer::{
     CapOverride, Declared, FailureClass, LedgerError, LogEvent, MAX_ATTEMPTS, Outcome,
     RefusalReason, SinkError, TransferEntry, TransferIntent, TransferSink, spend_so_far,
@@ -19,6 +20,9 @@ use crate::transfer::{
 use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use std::collections::HashSet;
 use std::fmt;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -143,14 +147,14 @@ pub enum CallError {
         cost: Cost,
     },
     /// The provider reported more tokens than the reservation bound allowed. The actual cost is charged and recorded,
-    /// and the budget is exhausted, so no further call is reserved. The answer is in `completion`. The caller must
-    /// treat this as a stop.
+    /// and the budget is exhausted, so no further call is reserved. The answer is in `completion` for a successful reply,
+    /// and `completion` is `None` for a failed reply, which has no answer. The caller must treat this as a stop.
     BoundExceeded {
         /// The worst case the call reserved.
         reserved: Cost,
         /// The cost the provider's report gives.
         actual: Cost,
-        /// The answer the provider returned, with the usual fields.
+        /// The answer the provider returned, with the usual fields. `None` when a failed reply exceeded the bound.
         completion: Option<Box<Completion>>,
     },
 }
@@ -196,11 +200,60 @@ struct State {
     poisoned: bool,
 }
 
+/// Whether the path names a regular file with this device and inode. A symbolic link does not.
+fn still_named(path: &Path, identity: (u64, u64)) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file() && (meta.dev(), meta.ino()) == identity,
+        Err(_) => false,
+    }
+}
+
+/// The log file as the gateway holds it. Every write and every sync first checks that the path still names the locked
+/// file, so a log moved or replaced while the gateway runs fails the write, and the gateway refuses later calls.
+struct LockedLog {
+    file: std::fs::File,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl LockedLog {
+    fn check(&self) -> std::io::Result<()> {
+        if still_named(&self.path, self.identity) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "the transfer log no longer names the file the gateway locked",
+            ))
+        }
+    }
+}
+
+impl Write for LockedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.file.flush()
+    }
+}
+
+impl SyncWrite for LockedLog {
+    fn sync_to_disk(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.file.sync_all()
+    }
+}
+
 /// Why a gateway could not be opened on its log.
 #[derive(Debug)]
 pub enum OpenError {
     /// Another gateway holds the log, in this process or another. Nothing was read or sent.
     Locked,
+    /// The log path is a symbolic link, or does not name the file that was locked. Nothing was read or sent.
+    Replaced,
     /// The log cannot be opened, or does not read as a ledger.
     Ledger(LedgerError),
 }
@@ -209,6 +262,9 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Locked => f.write_str("the transfer log is held by another gateway"),
+            Self::Replaced => f.write_str(
+                "the transfer log path is a symbolic link, or no longer names the locked file",
+            ),
             Self::Ledger(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -231,16 +287,25 @@ pub struct Gateway {
 impl Gateway {
     /// A gateway over the transfer log at `path`, created when it does not exist. The file is locked for the life of the
     /// gateway: another open of the same log, in this process or another, is refused with [`OpenError::Locked`] and makes
-    /// no call. The log is read with the strict reader. The budget starts with the spend it records, its call ids are
-    /// refused, and every event is appended to the same file. An exhausted log leaves the gateway exhausted until
-    /// [`Gateway::override_cap`] is called. The cap given here applies until the first override in the log.
+    /// no call. The path must name the locked file: a symbolic link, or a path that names another file once the lock is
+    /// taken, is refused with [`OpenError::Replaced`]. Every write checks the path again, and a log that has been moved or
+    /// replaced stops the gateway before anything is sent. The log is read with the strict reader. The budget starts with
+    /// the spend it records, its call ids are refused, and every event is appended to the same file. An exhausted log
+    /// leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap given here applies until the first
+    /// override in the log.
     pub fn open(
         provider: Box<dyn Provider>,
         prices: Arc<PriceTable>,
         cap: Cost,
         allow: AllowRule,
-        path: &std::path::Path,
+        path: &Path,
     ) -> Result<Self, OpenError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(OpenError::Replaced),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(OpenError::Ledger(LedgerError::unreadable())),
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
@@ -254,12 +319,24 @@ impl Gateway {
                 return Err(OpenError::Ledger(LedgerError::unreadable()));
             }
         }
+        let metadata = file
+            .metadata()
+            .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
+        let identity = (metadata.dev(), metadata.ino());
+        if !still_named(path, identity) {
+            return Err(OpenError::Replaced);
+        }
         let mut text = String::new();
         std::io::Read::read_to_string(&mut &file, &mut text)
             .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
         let events = crate::transfer::read_log(&text)
             .map_err(|_| OpenError::Ledger(LedgerError::invalid_line()))?;
-        let sink: Arc<dyn TransferSink> = Arc::new(crate::transfer::JsonLinesSink::new(file));
+        let log = LockedLog {
+            file,
+            path: path.to_path_buf(),
+            identity,
+        };
+        let sink: Arc<dyn TransferSink> = Arc::new(crate::transfer::JsonLinesSink::new(log));
         Self::resume(provider, prices, cap, allow, sink, &events).map_err(OpenError::Ledger)
     }
 
