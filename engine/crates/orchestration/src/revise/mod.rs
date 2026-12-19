@@ -132,10 +132,13 @@ pub fn check(
     commit(
         ledger,
         records,
-        revision,
-        manifest.origin,
-        manifest.snapshot_digest,
-        manifest.previous,
+        NetworkManifest {
+            revision: revision.clone(),
+            origin: manifest.origin,
+            snapshot_digest: manifest.snapshot_digest,
+            previous: manifest.previous,
+            records: Vec::new(),
+        },
         Head::Replace,
         |network| {
             let report = CheckReport {
@@ -308,10 +311,13 @@ pub fn revise(
     commit(
         ledger,
         assembled.records,
-        &revision,
-        origin,
-        changed.changed.digest(),
-        Some(from_base),
+        NetworkManifest {
+            revision: revision.clone(),
+            origin,
+            snapshot_digest: changed.changed.digest(),
+            previous: Some(from_base),
+            records: Vec::new(),
+        },
         Head::Fresh,
         |network| {
             let report = ReviseReport {
@@ -771,17 +777,17 @@ enum Head {
 /// Stores the records and the manifest that names them, then moves the head of `revision` to it. Every record is stored
 /// before the manifest, and the manifest before the head. With [`Head::Fresh`], a head that exists when the commit starts
 /// is refused before anything is written.
+///
+/// `manifest` names the network's revision, origin, snapshot and previous network; its `records` are filled in here.
 fn commit<R>(
     ledger: &dyn Ledger,
     records: Vec<Record>,
-    revision: &Revision,
-    origin: NetworkOrigin,
-    snapshot_digest: Digest,
-    previous: Option<Previous>,
+    mut manifest: NetworkManifest,
     head: Head,
     report: impl FnOnce(&Digest) -> Result<(R, Vec<u8>), ReviseError>,
 ) -> Result<R, ReviseError> {
-    if head == Head::Fresh && ledger.head(revision)?.is_some() {
+    let revision = manifest.revision.clone();
+    if head == Head::Fresh && ledger.head(&revision)?.is_some() {
         return Err(ReviseError::Base {
             reason: format!("revision {revision} already has a head; it is not replaced"),
         });
@@ -795,18 +801,12 @@ fn commit<R>(
         });
     }
     refs.sort_by(|a, b| a.id.cmp(&b.id));
-    let manifest = NetworkManifest {
-        revision: revision.clone(),
-        origin,
-        snapshot_digest,
-        previous,
-        records: refs,
-    };
+    manifest.records = refs;
     let digest = ledger.write_network(&manifest)?;
     // The report is stored before the head moves, so a head never names a network with no report.
     let (value, bytes) = report(&digest)?;
     ledger.put_report(&digest, &bytes)?;
-    ledger.set_head(revision, &digest)?;
+    ledger.set_head(&revision, &digest)?;
     Ok(value)
 }
 

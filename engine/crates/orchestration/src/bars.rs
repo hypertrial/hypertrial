@@ -4,7 +4,7 @@
 //! or a pooled percentage) and compares them. No verdict is minted here.
 //!
 //! The readings that are not the only possible ones are the stricter ones, and each is named where it is made. They are
-//! open decisions for the owner (O56 to O58 in `docs/v2-orchestration.md`).
+//! open decisions for the owner (O57 and O58 in `docs/v2-orchestration.md`).
 
 use crate::build::{InconclusiveReason, Suspected};
 use crate::report::EngineReport;

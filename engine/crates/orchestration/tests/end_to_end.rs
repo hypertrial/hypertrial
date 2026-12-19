@@ -489,8 +489,6 @@ impl CheckRunner for Stubs {
     }
 }
 
-/// Runs the build with the search on or off, over the given ports.
-
 const ENQUEUE_SUBJECT: &str = "waiting_queue.WaitingQueue.enqueue";
 
 fn missing_reply(subject: &str, guarantee: &str) -> Value {
