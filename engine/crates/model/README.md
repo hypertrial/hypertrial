@@ -29,7 +29,8 @@ provider's HTTPS call, which tests never make.
 - `Gateway::worst_case` runs the checks `call` runs before its reservation, through the same code, and returns the amount
   `call` would reserve for one attempt of the request. It refuses what `call` refuses, with the same error. It sends
   nothing, logs nothing, claims no call id and reserves no budget. It does not check the budget itself.
-- `spend_so_far` reads a log's events and returns the spend they record. `read_log` reads a JSON-lines log strictly.
+- `spend_so_far` reads a log's events and returns the spend they record. `read_log` reads a JSON-lines log strictly, with
+  the strict JSON rules below.
 - `Completion::provenance` gives the `hypertrial_contracts::Provenance` for records the call wrote. `total_cost` sums
   several records and counts each call once.
 - `fake` (feature `fake`) is a scripted provider for other crates' tests. It still goes through `Gateway`.
@@ -50,7 +51,7 @@ provider's HTTPS call, which tests never make.
   writing, because the log cannot be written.
 - **The sink is strict.** `JsonLinesSink` syncs each line to disk after writing it. After the first failed write it
   refuses every later write, since a partial line may have reached the file. `read_log` refuses a line that is not a
-  complete event with no unknown field at any level. An attempt number above `MAX_ATTEMPTS` is refused. A final line with no newline is reported as torn, not skipped.
+  complete event with no unknown field at any level and no object key repeated at any depth. An attempt number above `MAX_ATTEMPTS` is refused. A final line with no newline is reported as torn, not skipped.
 - **The ledger.** `spend_so_far` charges each attempt its outcome's cost. An attempt with an intent and no outcome costs
   its reserved amount. An attempt number missing from a call's sequence costs that call's largest reservation. This is a deliberate conservative choice: a gap is charged at the worst case rather than refused, because a missing record may still have been sent. An outcome
   with no intent, or an attempt recorded twice, is an error. The sums saturate rather than wrap.
@@ -79,8 +80,8 @@ provider's HTTPS call, which tests never make.
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
   panics the parser.
-- **Strict JSON.** Every provider reply body and every structured answer is read by one strict parser (`src/strict.rs`),
-  and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
+- **Strict JSON.** Every provider reply body, every structured answer, every transfer-log line and the price table is read
+  by one strict parser (`src/strict.rs`), and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
   escapes are decoded, so `"a"` and `"\u0061"` are one key. A parser that keeps the last of two keys would read the same
   bytes two ways. Nesting is bounded at 64 levels of arrays and objects, and the outermost one is level 1. A refused reply
   is malformed. Its usage is charged when the usage is readable under the same strict parse, and otherwise the attempt is
@@ -215,3 +216,5 @@ claude-api skill model table. **Cache prices are not in v1.** They are set at 1.
 input for reads, and are unconfirmed, so every model's `cache_confirmed` is false. A caller may load another table with
 `PriceTable::from_json`, may set `cache_confirmed` to true for a model whose cache prices it has checked, and may list
 accepted echo ids in `accepted_model_ids`. Rates are micro-dollars per million tokens, and every rate must be positive.
+`PriceTable::from_json` reads the table strictly. A key repeated at any depth, an unknown field, or nesting past 64 levels
+is an error, so a duplicated rate or flag is never the one that counts.
