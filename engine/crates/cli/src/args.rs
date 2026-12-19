@@ -32,6 +32,15 @@ pub enum ModelMode {
     Replay,
 }
 
+/// The credential a live build's model calls are signed with. Named on the command line, so the operator always chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credentials {
+    /// The API key in the macOS Keychain item `org.hypertrial.anthropic` / `api-key`.
+    Keychain,
+    /// The owner's `ant auth login` sign-in, read by running `ant` at call time.
+    Ant,
+}
+
 /// The arguments of `verify`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Verify {
@@ -73,6 +82,10 @@ pub struct Build {
     pub max_cost: Cost,
     /// Live or replay.
     pub mode: ModelMode,
+    /// The credential of a live build. `Some` exactly when `mode` is live.
+    pub credentials: Option<Credentials>,
+    /// The `ant` profile, given with `Credentials::Ant` only. Its name is checked when the sign-in is resolved.
+    pub ant_profile: Option<String>,
     /// The run to resume, when given.
     pub resume: Option<RecordId>,
     /// Whether the search for useless implementations is asked off. It skips the search and the missing-claim stage, and
@@ -132,7 +145,7 @@ pub struct Check {
 
 const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
-const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search | --max-stub-runs <n>]";
+const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
 const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 const USAGE_REPORT: &str =
@@ -217,6 +230,8 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
             "--model",
             "--max-dollars",
             "--model-mode",
+            "--credentials",
+            "--ant-profile",
             "--resume",
             "--max-stub-runs",
         ],
@@ -249,6 +264,41 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
             ));
         }
     };
+    let credentials = match flags.optional("--credentials").as_deref() {
+        None => None,
+        Some("keychain") => Some(Credentials::Keychain),
+        Some("ant") => Some(Credentials::Ant),
+        Some(other) => {
+            return Err(format!(
+                "--credentials is keychain or ant, not {other:?}; {USAGE_BUILD}"
+            ));
+        }
+    };
+    match (mode, credentials) {
+        (ModelMode::Live, None) => {
+            return Err(format!(
+                "--model-mode live needs --credentials keychain or ant; {USAGE_BUILD}"
+            ));
+        }
+        (ModelMode::Replay, Some(_)) => {
+            return Err(format!(
+                "--credentials is used only with --model-mode live; {USAGE_BUILD}"
+            ));
+        }
+        _ => {}
+    }
+    let ant_profile = match flags.optional("--ant-profile") {
+        None => None,
+        Some(name) if name.is_empty() => {
+            return Err(format!("--ant-profile needs a value; {USAGE_BUILD}"));
+        }
+        Some(_) if credentials != Some(Credentials::Ant) => {
+            return Err(format!(
+                "--ant-profile is used only with --credentials ant; {USAGE_BUILD}"
+            ));
+        }
+        Some(name) => Some(name),
+    };
     let resume = flags
         .optional("--resume")
         .map(|run| RecordId::new(&run).map_err(|error| format!("--resume {run:?}: {error}")))
@@ -263,6 +313,8 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
         model: flags.text("--model")?,
         max_cost: flags.dollars("--max-dollars")?,
         mode,
+        credentials,
+        ant_profile,
         resume,
         no_search,
         max_stub_runs,
@@ -419,8 +471,8 @@ pub fn parse_dollars(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Build, Change, Check, Command, DEFAULT_MAX_STUB_RUNS, ModelMode, Report, Revise, Verify,
-        parse, parse_dollars,
+        Build, Change, Check, Command, Credentials, DEFAULT_MAX_STUB_RUNS, ModelMode, Report,
+        Revise, Verify, parse, parse_dollars,
     };
     use hypertrial_contracts::{Cost, RecordId};
     use std::ffi::OsString;
@@ -512,6 +564,8 @@ mod tests {
         words.extend([
             "--model-mode",
             "live",
+            "--credentials",
+            "keychain",
             "--no-search",
             "--resume",
             "run-0001",
@@ -522,6 +576,98 @@ mod tests {
         assert_eq!(build.mode, ModelMode::Live);
         assert!(build.no_search);
         assert_eq!(build.resume, Some(RecordId::new("run-0001").expect("run")));
+    }
+
+    /// The build's arguments with `extra` added after the required flags.
+    fn build_with(extra: &[&str]) -> Vec<OsString> {
+        let mut words = build_words();
+        words.extend_from_slice(extra);
+        args(&words)
+    }
+
+    #[test]
+    fn a_live_build_names_its_credential_and_the_others_refuse_the_flags() {
+        let Ok(Command::Build(live)) = parse(&build_with(&[
+            "--model-mode",
+            "live",
+            "--credentials",
+            "keychain",
+        ])) else {
+            panic!("a live keychain build");
+        };
+        assert_eq!(live.mode, ModelMode::Live);
+        assert_eq!(live.credentials, Some(Credentials::Keychain));
+        assert_eq!(live.ant_profile, None);
+
+        let Ok(Command::Build(ant)) = parse(&build_with(&[
+            "--model-mode",
+            "live",
+            "--credentials",
+            "ant",
+            "--ant-profile",
+            "console",
+        ])) else {
+            panic!("a live ant build");
+        };
+        assert_eq!(ant.credentials, Some(Credentials::Ant));
+        assert_eq!(ant.ant_profile.as_deref(), Some("console"));
+
+        let Ok(Command::Build(ant_default)) = parse(&build_with(&[
+            "--model-mode",
+            "live",
+            "--credentials",
+            "ant",
+        ])) else {
+            panic!("a live ant build with the default profile");
+        };
+        assert_eq!(ant_default.ant_profile, None);
+
+        let Ok(Command::Build(replay)) = parse(&build_with(&[])) else {
+            panic!("a replay build");
+        };
+        assert_eq!(replay.credentials, None);
+        assert_eq!(replay.ant_profile, None);
+
+        let usage: &[&[&str]] = &[
+            // Live needs a credential, whichever the profile is.
+            &["--model-mode", "live"],
+            &["--model-mode", "live", "--ant-profile", "console"],
+            // A credential is for live mode only, in replay or by default.
+            &["--credentials", "ant"],
+            &["--credentials", "keychain"],
+            &["--model-mode", "replay", "--credentials", "ant"],
+            // A profile is for ant only.
+            &[
+                "--model-mode",
+                "live",
+                "--credentials",
+                "keychain",
+                "--ant-profile",
+                "console",
+            ],
+            &["--model-mode", "live", "--ant-profile", "console"],
+            &["--ant-profile", "console"],
+            // A value that is not a choice, or is empty.
+            &["--model-mode", "live", "--credentials", "password"],
+            &["--model-mode", "live", "--credentials", ""],
+            &[
+                "--model-mode",
+                "live",
+                "--credentials",
+                "ant",
+                "--ant-profile",
+                "",
+            ],
+        ];
+        for extra in usage {
+            let refused = parse(&build_with(extra));
+            assert!(refused.is_err(), "{extra:?} is a usage error");
+            assert!(
+                refused.is_err_and(|message| message.starts_with("--")
+                    || message.starts_with("usage: hypertrial build")),
+                "{extra:?}"
+            );
+        }
     }
 
     #[test]

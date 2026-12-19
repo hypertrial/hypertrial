@@ -34,6 +34,10 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId) -> String {
     )
 }
 
+/// The stderr line after a build that stopped because a call could not read its `ant` sign-in. Nothing was sent for that
+/// call. The line is fixed, so the operator always sees what to run.
+pub const SIGN_IN_HINT: &str = "hint: the ant sign-in could not be read, so the call was not sent; run `ant auth login`, then resume the build";
+
 /// The stdout object of a revision, and its stderr lines. `faults` holds the places the repository could not read and the
 /// checks that did not run, so a fault is never silent.
 pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json::Error> {

@@ -2,14 +2,17 @@
 //! their own [`Environment`], so no code path reads a variable or a file that a test sets: a shipped binary has no switch
 //! that replaces a port.
 
-use crate::args::ModelMode;
+use crate::args::{Credentials, ModelMode};
 use crate::checks::DockerChecks;
 use crate::commands;
 use crate::model::ReplayModels;
 use hypertrial_contracts::Cost;
+use hypertrial_model::AntProfile;
 use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
 use hypertrial_runner::{DockerRunner, Runner};
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 /// What a build needs to make its model port.
 pub struct ModelSetup<'a> {
@@ -23,6 +26,13 @@ pub struct ModelSetup<'a> {
     pub state: &'a Path,
     /// The target's name, already checked.
     pub target: &'a str,
+    /// The credential of a live build. `None` in replay mode.
+    pub credentials: Option<Credentials>,
+    /// The `ant` profile, when the credential is `ant` and one is named.
+    pub ant_profile: Option<&'a str>,
+    /// Set by the live port when a call could not read its `ant` sign-in, so nothing was sent. The command reads it after
+    /// the build stops, and prints the hint to run `ant auth login`.
+    pub sign_in_failed: Rc<Cell<bool>>,
 }
 
 /// The ports a command calls.
@@ -31,13 +41,19 @@ pub trait Environment {
     fn runner_gate(&self) -> Result<(), String>;
 
     /// Whether the model port of a build can be made, without writing anything. A live build reads its key here, before
-    /// the store is created, so a missing key leaves nothing behind.
-    fn model_preflight(&self, _setup: &ModelSetup<'_>) -> Result<(), String> {
-        Ok(())
+    /// the store is created, so a missing key leaves nothing behind. An `ant` sign-in is found here too, once, and the
+    /// result is returned for `models`, so `ant` is looked up only before anything is written.
+    fn model_preflight(&self, _setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+        Ok(None)
     }
 
-    /// The model port of a build. Called once the store is open, so a live transfer log can sit in the target directory.
-    fn models(&self, setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String>;
+    /// The model port of a build, with the `ant` sign-in that `model_preflight` found, if any. Called once the store is
+    /// open, so a live transfer log can sit in the target directory.
+    fn models(
+        &self,
+        setup: &ModelSetup<'_>,
+        sign_in: Option<AntProfile>,
+    ) -> Result<Box<dyn ModelCalls>, String>;
 
     /// The check runner of a command, with the scratch directory it may use for work.
     fn checks(
@@ -58,19 +74,21 @@ impl Environment for Production {
             .map_err(|error| error.to_string())
     }
 
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<(), String> {
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
         match setup.mode {
-            ModelMode::Replay => Ok(()),
-            ModelMode::Live => commands::live_preflight(),
+            ModelMode::Replay => Ok(None),
+            ModelMode::Live => commands::live_preflight(setup),
         }
     }
 
-    fn models(&self, setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String> {
+    fn models(
+        &self,
+        setup: &ModelSetup<'_>,
+        sign_in: Option<AntProfile>,
+    ) -> Result<Box<dyn ModelCalls>, String> {
         match setup.mode {
             ModelMode::Replay => Ok(Box::new(ReplayModels)),
-            ModelMode::Live => {
-                commands::live_models(setup.model, setup.max_cost, setup.state, setup.target)
-            }
+            ModelMode::Live => commands::live_models(setup, sign_in),
         }
     }
 

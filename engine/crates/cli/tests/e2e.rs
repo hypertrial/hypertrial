@@ -5,11 +5,13 @@
 //! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
 //! runner or the model, because they are refused while the arguments are checked.
 
-use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with};
+use hypertrial_cli::args::{Credentials, ModelMode};
+use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, Production, execute_with};
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, Provenance, RecordId, RunOutcome, Text,
 };
+use hypertrial_model::AntProfile;
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
@@ -22,6 +24,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -89,6 +92,17 @@ struct Fakes {
     weak_check: bool,
     /// The stub call (counted from 1) at which the runner becomes unavailable during the search, and stays so.
     stub_outage_at: Option<usize>,
+    /// Where the `ant` sign-in is found at preflight. Only a live build with `--credentials ant` looks.
+    ant: Ant,
+}
+
+/// Where the test's `ant` is. `At` is a stand-in at an absolute path. `Missing` is a `PATH` with no `ant` on it, which the
+/// production lookup refuses the same way. No test puts the real `ant` on the path.
+#[derive(Clone, Default)]
+enum Ant {
+    #[default]
+    Missing,
+    At(PathBuf),
 }
 
 impl Fakes {
@@ -218,8 +232,31 @@ impl Environment for Fakes {
         }
     }
 
-    fn models(&self, _setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String> {
-        Ok(Box::new(self.model()))
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+        if setup.mode != ModelMode::Live || setup.credentials != Some(Credentials::Ant) {
+            return Ok(None);
+        }
+        match &self.ant {
+            Ant::Missing => Err(
+                "the ant sign-in cannot be used: the ant program was not found on PATH".to_owned(),
+            ),
+            Ant::At(program) => AntProfile::at(program.clone(), setup.ant_profile)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn models(
+        &self,
+        setup: &ModelSetup<'_>,
+        sign_in: Option<AntProfile>,
+    ) -> Result<Box<dyn ModelCalls>, String> {
+        match sign_in {
+            // An `ant` sign-in runs the real live port, which calls the stand-in and sends nothing.
+            Some(_) => Production.models(setup, sign_in),
+            // A keychain key is never read here: the scripted model answers.
+            None => Ok(Box::new(self.model())),
+        }
     }
 
     fn checks(
@@ -1108,19 +1145,24 @@ fn a_live_build_refuses_to_start_a_store_over_an_earlier_transfer_log_and_writes
     fs::create_dir_all(log.parent().expect("parent")).expect("dir");
     fs::write(&log, b"").expect("log");
     let before = tree(&sandbox.state);
+    let ant = stand_in_ant(&sandbox.root, 0);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        ..Fakes::first_run()
+    };
 
-    let run = call(
-        &sandbox.build_args_in_mode("live", &[]),
-        &Fakes::first_run(),
-    );
+    // Both credentials pass the preflight, and the log refuses the build after it.
+    for credentials in [["--credentials", "keychain"], ["--credentials", "ant"]] {
+        let run = call(&sandbox.build_args_in_mode("live", &credentials), &env);
 
-    assert_eq!(run.code, 1, "{:?}", run.stderr);
-    assert!(run.stdout.is_none());
-    assert_eq!(
-        tree(&sandbox.state),
-        before,
-        "no store is created over the log"
-    );
+        assert_eq!(run.code, 1, "{credentials:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none());
+        assert_eq!(
+            tree(&sandbox.state),
+            before,
+            "no store is created over the log"
+        );
+    }
 }
 
 #[test]
@@ -1863,6 +1905,148 @@ fn report_on_no_store_or_on_a_store_held_by_a_writer_exits_1_and_writes_nothing(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The credentials of a live build: the flags, the preflight of `ant`, and the sign-in at the first call.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A stand-in `ant` at an absolute path in `dir`. Each run appends its arguments as one line to `runs.txt` in `dir`, then it
+/// exits with `status`. It is a shell script, never the real `ant`, and it prints no token, so no test can send a request
+/// with it.
+fn stand_in_ant(dir: &Path, status: u8) -> PathBuf {
+    let program = dir.join("ant-stand-in");
+    let runs = dir.join("runs.txt");
+    let script = format!(
+        "#!/bin/sh\necho \"run $*\" >> '{}'\nexit {status}\n",
+        runs.display()
+    );
+    fs::write(&program, script).expect("stand-in");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+    program
+}
+
+/// The argument lines the stand-in has recorded, one per run.
+fn stand_in_runs(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_credential_flags_are_usage_errors_outside_their_combinations() {
+    let sandbox = Sandbox::new();
+    let cases: [(&str, &[&str]); 9] = [
+        // A live build names its credential.
+        ("live", &[]),
+        ("live", &["--ant-profile", "console"]),
+        ("live", &["--credentials"]),
+        ("live", &["--credentials", "password"]),
+        // A profile is for `ant` only, and a name must not be empty.
+        (
+            "live",
+            &["--credentials", "keychain", "--ant-profile", "console"],
+        ),
+        ("live", &["--credentials", "ant", "--ant-profile", ""]),
+        // A credential is for live mode only, by default or in replay.
+        ("replay", &["--credentials", "ant"]),
+        ("replay", &["--credentials", "keychain"]),
+        ("replay", &["--ant-profile", "console"]),
+    ];
+    for (mode, extra) in cases {
+        let run = call(&sandbox.build_args_in_mode(mode, extra), &Fakes::default());
+        assert_eq!(run.code, 2, "{mode} {extra:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none(), "{mode} {extra:?}");
+        assert_eq!(run.stderr.len(), 1, "{mode} {extra:?}");
+        assert!(run.stderr[0].starts_with("error: "), "{mode} {extra:?}");
+    }
+    let default_mode = call(
+        &sandbox.build_args(&["--credentials", "ant"]),
+        &Fakes::default(),
+    );
+    assert_eq!(default_mode.code, 2, "{:?}", default_mode.stderr);
+    assert!(!sandbox.state.exists(), "a usage error creates nothing");
+}
+
+#[test]
+fn a_missing_ant_or_an_invalid_profile_is_exit_1_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let ant = stand_in_ant(&sandbox.root, 0);
+    let cases = [
+        (Fakes::default(), vec!["--credentials", "ant"]),
+        (
+            Fakes {
+                ant: Ant::At(ant.clone()),
+                ..Fakes::default()
+            },
+            vec!["--credentials", "ant", "--ant-profile", "-console"],
+        ),
+        (
+            Fakes {
+                ant: Ant::At(ant),
+                ..Fakes::default()
+            },
+            vec!["--credentials", "ant", "--ant-profile", "my console"],
+        ),
+    ];
+    for (env, extra) in cases {
+        let run = call(&sandbox.build_args_in_mode("live", &extra), &env);
+        assert_eq!(run.code, 1, "{extra:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none(), "{extra:?}");
+        assert_eq!(run.stderr.len(), 1, "{extra:?}");
+        assert!(
+            run.stderr[0].starts_with("error: the ant sign-in cannot be used: "),
+            "{extra:?}: {:?}",
+            run.stderr
+        );
+    }
+    assert!(
+        !sandbox.state.exists(),
+        "nothing is created before the sign-in is found"
+    );
+    assert!(stand_in_runs(&sandbox.root).is_empty(), "ant never ran");
+}
+
+#[test]
+fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing() {
+    let sandbox = Sandbox::new();
+    let ant = stand_in_ant(&sandbox.root, 1);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("stopped claims-stated: ")
+            && run.stderr[0].ends_with("; resume with --resume run-0001"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[1].contains("run `ant auth login`"),
+        "{:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "claims-stated");
+    assert_eq!(report["error"]["spent"], "0.000000", "nothing was charged");
+    assert_eq!(
+        stand_in_runs(&sandbox.root),
+        ["run auth print-credentials --access-token --profile console"],
+        "the sign-in ran once, at the call, for the named profile"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The binary: usage, the version and the refusals that happen before any port is touched.
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -1978,7 +2162,8 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
 }
 
 #[test]
-fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_read_or_written() {
+fn a_live_build_refuses_a_missing_or_zero_budget_model_or_credential_before_anything_is_read_or_written()
+ {
     let sandbox = Sandbox::new();
     let base = sandbox.build_args(&[]);
     let without = |flag: &str| {
@@ -1993,7 +2178,12 @@ fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_rea
         .position(|word| word == "--max-dollars")
         .expect("flag");
     zero[at + 1] = "0".to_owned();
-    let cases = [without("--max-dollars"), zero, without("--model")];
+    let cases = [
+        without("--max-dollars"),
+        zero,
+        without("--model"),
+        base.clone(),
+    ];
     for mut args in cases {
         args.extend(["--model-mode".to_owned(), "live".to_owned()]);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();

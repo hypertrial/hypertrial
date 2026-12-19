@@ -12,6 +12,8 @@ use hypertrial_model::{
 use hypertrial_orchestration::ports::{
     Clock, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, Part,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// The globs of the files the build may send: documents, and Python files, wherever they are. The stage that picks the
 /// files has already applied the role rules, so these only stop a path the engine did not choose.
@@ -130,6 +132,21 @@ pub fn map_call_error(
     }
 }
 
+/// Whether a call failed because its credential could not be read, so nothing was sent and nothing was charged. The `ant`
+/// sign-in fails this way: the provider reports an invalid request with no status, after its one attempt, which cost
+/// nothing. A request that did not encode also reports no status, but it makes no attempt, so it is not this.
+pub fn is_sign_in_failure(error: &CallError) -> bool {
+    matches!(
+        error,
+        CallError::Provider {
+            error: ProviderError::InvalidRequest { status: None, .. },
+            attempts: 1,
+            cost,
+            ..
+        } if cost.micro_dollars() == 0
+    )
+}
+
 /// The port's reply for a completed call. The reply must answer `call`, carry its structured answer and name a model the
 /// text can hold. Anything else is a failed call, charged what the gateway charged.
 pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, ModelCallError> {
@@ -151,20 +168,28 @@ pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, M
     })
 }
 
-/// The live port: the gateway, with the model it sends to and the clock that stamps its transfer log.
+/// The live port: the gateway, with the model it sends to, the clock that stamps its transfer log, and the flag that
+/// records a call whose sign-in could not be read.
 pub struct LiveModels {
     gateway: Gateway,
     model: Text,
     clock: Box<dyn Clock>,
+    sign_in_failed: Rc<Cell<bool>>,
 }
 
 impl LiveModels {
-    /// A port over `gateway`, which sends every call to `model`.
-    pub fn new(gateway: Gateway, model: Text, clock: Box<dyn Clock>) -> Self {
+    /// A port over `gateway`, which sends every call to `model`. A call that fails on its sign-in sets `sign_in_failed`.
+    pub fn new(
+        gateway: Gateway,
+        model: Text,
+        clock: Box<dyn Clock>,
+        sign_in_failed: Rc<Cell<bool>>,
+    ) -> Self {
         Self {
             gateway,
             model,
             clock,
+            sign_in_failed,
         }
     }
 
@@ -194,7 +219,12 @@ impl ModelCalls for LiveModels {
         let built = self.request(request)?;
         match self.gateway.call(&built) {
             Ok(completion) => reply_of(completion, &request.call),
-            Err(error) => Err(map_call_error(error, &request.call, || self.spent())),
+            Err(error) => {
+                if is_sign_in_failure(&error) {
+                    self.sign_in_failed.set(true);
+                }
+                Err(map_call_error(error, &request.call, || self.spent()))
+            }
         }
     }
 }
@@ -221,7 +251,10 @@ impl ModelCalls for ReplayModels {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveModels, ReplayModels, allow_rule, map_call_error, reply_of, to_request};
+    use super::{
+        LiveModels, ReplayModels, allow_rule, is_sign_in_failure, map_call_error, reply_of,
+        to_request,
+    };
     use hypertrial_contracts::{Cost, RecordId, RelPath, Text};
     use hypertrial_model::fake::{FakeProvider, Step};
     use hypertrial_model::{
@@ -232,7 +265,9 @@ mod tests {
         Clock, Included, ModelCallError, ModelCalls, ModelRequest, Part, Timestamp,
     };
     use serde_json::json;
+    use std::cell::Cell;
     use std::io;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -316,7 +351,12 @@ mod tests {
     }
 
     fn live(gateway: Gateway, model: &str) -> LiveModels {
-        LiveModels::new(gateway, Text::new(model).expect("model"), Box::new(Fixed))
+        LiveModels::new(
+            gateway,
+            Text::new(model).expect("model"),
+            Box::new(Fixed),
+            Rc::default(),
+        )
     }
 
     /// The port's error, with the charge or stop it carries, so a table can compare them.
@@ -594,6 +634,83 @@ mod tests {
             .call(&request("call-run-0001-1"))
             .expect_err("malformed");
         assert!(matches!(error, ModelCallError::Failed { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_sign_in_that_cannot_be_read_sets_the_flag_and_charges_nothing() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::InvalidRequest {
+            status: None,
+            message: "the ant sign-in cannot be used".to_owned(),
+        }));
+        let flag: Rc<Cell<bool>> = Rc::default();
+        let models = LiveModels::new(
+            gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
+            Text::new(MODEL).expect("model"),
+            Box::new(Fixed),
+            Rc::clone(&flag),
+        );
+        let error = models
+            .call(&request("call-run-0001-1"))
+            .expect_err("the sign-in fails");
+        assert_eq!(
+            error,
+            ModelCallError::Failed {
+                call: call("call-run-0001-1"),
+                charged: Cost::from_micro_dollars(0),
+            }
+        );
+        assert!(flag.get(), "the stop names the sign-in to run");
+    }
+
+    #[test]
+    fn a_provider_rejection_with_a_status_does_not_set_the_sign_in_flag() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::InvalidRequest {
+            status: Some(400),
+            message: "bad request".to_owned(),
+        }));
+        let flag: Rc<Cell<bool>> = Rc::default();
+        let models = LiveModels::new(
+            gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
+            Text::new(MODEL).expect("model"),
+            Box::new(Fixed),
+            Rc::clone(&flag),
+        );
+        assert!(models.call(&request("call-run-0001-1")).is_err());
+        assert!(!flag.get());
+    }
+
+    #[test]
+    fn only_a_sign_in_failure_after_one_free_attempt_is_classed_as_one() {
+        let failure = |status, attempts, micro| CallError::Provider {
+            error: ProviderError::InvalidRequest {
+                status,
+                message: String::new(),
+            },
+            attempts,
+            waits: Vec::new(),
+            cost: Cost::from_micro_dollars(micro),
+        };
+        assert!(is_sign_in_failure(&failure(None, 1, 0)));
+        assert!(
+            !is_sign_in_failure(&failure(None, 0, 0)),
+            "an encode failure"
+        );
+        assert!(
+            !is_sign_in_failure(&failure(None, 1, 5)),
+            "a charged attempt"
+        );
+        assert!(
+            !is_sign_in_failure(&failure(Some(400), 1, 0)),
+            "a rejection"
+        );
+        assert!(!is_sign_in_failure(&CallError::Provider {
+            error: ProviderError::Timeout,
+            attempts: 1,
+            waits: Vec::new(),
+            cost: Cost::from_micro_dollars(0),
+        }));
     }
 
     #[test]

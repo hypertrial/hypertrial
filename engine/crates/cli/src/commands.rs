@@ -4,15 +4,16 @@
 //! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
 //! unavailable, and 5 a store fault the command reads: `verify` reads the whole store, and `report` the files on its path.
 
-use crate::args::{Build, Change, Check, ModelMode, Report, Revise, Verify};
+use crate::args::{Build, Change, Check, Credentials, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
 use crate::model::{LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
-use hypertrial_contracts::{Cost, Revision, Text};
+use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
-    ClaudeProvider, Gateway, PriceTable, SecretSource, SystemStore, load_api_key,
+    AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, SecretSource, SystemStore,
+    load_api_key,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
@@ -24,6 +25,7 @@ use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
 };
 use serde_json::Value;
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -236,45 +238,65 @@ fn export(
     repository.export(revision, dir).map_err(repository_failure)
 }
 
-/// The model setup of a build, from its arguments.
-fn model_setup(args: &Build) -> ModelSetup<'_> {
+/// The model setup of a build, from its arguments. `sign_in_failed` is the flag the live port sets.
+fn model_setup(args: &Build, sign_in_failed: Rc<Cell<bool>>) -> ModelSetup<'_> {
     ModelSetup {
         mode: args.mode,
         model: &args.model,
         max_cost: args.max_cost,
         state: &args.state,
         target: &args.target,
+        credentials: args.credentials,
+        ant_profile: args.ant_profile.as_deref(),
+        sign_in_failed,
     }
 }
 
-/// The live model's preflight: the key is read and the prices load, and nothing is written.
-pub fn live_preflight() -> Result<(), String> {
+/// The live model's preflight: the prices load, and the credential is checked before anything is written. A key is read
+/// from the Keychain and nothing is kept. An `ant` sign-in is found on `PATH` once, and the profile is returned for the
+/// port. Nothing is sent.
+pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
     PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
-    load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-        .map_err(|error| format!("the API key: {error}"))?;
-    Ok(())
+    match setup.credentials {
+        Some(Credentials::Keychain) => {
+            load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
+                .map_err(|error| format!("the API key: {error}"))?;
+            Ok(None)
+        }
+        Some(Credentials::Ant) => AntProfile::on_path(setup.ant_profile)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        None => Err("a live build needs --credentials keychain or ant".to_owned()),
+    }
 }
 
-/// The live model port. The key comes from the Keychain item through the model crate. The budget is the transfer log of
-/// the target, so the spend it records counts against `max_cost` on every run.
+/// The live model port. The credential is the Keychain key, or the `ant` sign-in that the preflight found. The budget is
+/// the transfer log of the target, so the spend it records counts against `max_cost` on every run.
 pub fn live_models(
-    model: &str,
-    max_cost: Cost,
-    state: &Path,
-    target: &str,
+    setup: &ModelSetup<'_>,
+    sign_in: Option<AntProfile>,
 ) -> Result<Box<dyn ModelCalls>, String> {
-    let model = Text::new(model).map_err(|error| format!("--model: {error}"))?;
+    let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
-    let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-        .map_err(|error| format!("the API key: {error}"))?;
-    let log = transfer_log(state, target);
+    let provider = match (setup.credentials, sign_in) {
+        (Some(Credentials::Keychain), _) => {
+            let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
+                .map_err(|error| format!("the API key: {error}"))?;
+            ClaudeProvider::new(key)
+        }
+        (Some(Credentials::Ant), Some(profile)) => {
+            ClaudeProvider::with_credential(Credential::Ant(profile))
+        }
+        _ => return Err("the live model's sign-in was not resolved at preflight".to_owned()),
+    };
+    let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
     let gateway = Gateway::open(
-        Box::new(ClaudeProvider::new(key)),
+        Box::new(provider),
         Arc::new(prices),
-        max_cost,
+        setup.max_cost,
         allow_rule(),
         &log,
     )
@@ -283,6 +305,7 @@ pub fn live_models(
         gateway,
         model,
         Box::new(SystemClock),
+        Rc::clone(&setup.sign_in_failed),
     )))
 }
 
@@ -327,8 +350,9 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         )));
     }
     env.runner_gate().map_err(unavailable)?;
-    let setup = model_setup(args);
-    env.model_preflight(&setup).map_err(cannot_run)?;
+    let sign_in_failed: Rc<Cell<bool>> = Rc::default();
+    let setup = model_setup(args, Rc::clone(&sign_in_failed));
+    let sign_in = env.model_preflight(&setup).map_err(cannot_run)?;
     let log = transfer_log(&args.state, &args.target);
     if args.mode == ModelMode::Live
         && !args.state.join("targets").join(&args.target).exists()
@@ -344,7 +368,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         None => Store::create(&args.state, &args.target),
     }
     .map_err(store_failure)?;
-    let models = env.models(&setup).map_err(cannot_run)?;
+    let models = env.models(&setup, sign_in).map_err(cannot_run)?;
     let scratch = scratch_dir(&args.state, &args.target);
     let _scratch = ScratchGuard::new(&args.state, &args.target);
     let checks = env
@@ -390,11 +414,17 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     let stdout = output::build(&report)
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     match &report.stopped {
-        Some(stopped) => Ok(Finish {
-            code: 3,
-            stdout: Some(stdout),
-            stderr: vec![output::build_stop_line(stopped, &report.run)],
-        }),
+        Some(stopped) => {
+            let mut stderr = vec![output::build_stop_line(stopped, &report.run)];
+            if sign_in_failed.get() {
+                stderr.push(output::SIGN_IN_HINT.to_owned());
+            }
+            Ok(Finish {
+                code: 3,
+                stdout: Some(stdout),
+                stderr,
+            })
+        }
         None => Ok(Finish {
             code: 0,
             stdout: Some(stdout),
