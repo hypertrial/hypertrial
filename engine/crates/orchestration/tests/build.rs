@@ -2,21 +2,26 @@
 //! fixture built as a temporary Git repository: one package module with a bounded queue, a README, and one test file.
 
 use hypertrial_contracts::{
-    Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,
-    Provenance, Record, RecordId, Revision, RunOutcome, Text,
+    Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
+    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
+    Text,
 };
 use hypertrial_orchestration::Error as StoreError;
-use hypertrial_orchestration::build::{BuildError, BuildInput, BuildReport, build};
+use hypertrial_orchestration::build::{
+    BuildError, BuildInput, BuildReport, InconclusiveReason, Search, SearchStatus, StageStatus,
+    Suspected, build,
+};
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    NonceSource, Part, RunEnvironment,
+    NonceSource, Part, RunEnvironment, Stub, StubKind, StubOutcome,
 };
-use hypertrial_orchestration::store::Store;
+use hypertrial_orchestration::report::EngineReport;
+use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
@@ -130,6 +135,7 @@ impl Fixture {
             models,
             checks,
             nonces,
+            search: Search::Off,
         }
     }
 
@@ -227,6 +233,7 @@ impl CheckRunner for Runner {
             Plan::Error => {
                 return Err(CheckRunError {
                     reason: "the harness did not start".to_owned(),
+                    unavailable: false,
                 });
             }
             Plan::Pass | Plan::WrongId => (RunOutcome::Passed, RunOutcome::Failed, true),
@@ -235,6 +242,10 @@ impl CheckRunner for Runner {
             Plan::WitnessMissed => (RunOutcome::Passed, RunOutcome::Failed, false),
         };
         let log = format!("log of {}\n", check.common.id).into_bytes();
+        // The run reaches the subjects it was asked about, as a real run of the check does.
+        let mut reached = inputs.subjects.clone();
+        reached.sort();
+        reached.dedup();
         let result = CheckResult {
             common: Common {
                 id: if plan == Plan::WrongId {
@@ -250,7 +261,7 @@ impl CheckRunner for Runner {
             witness_reached: witness,
             artifact: Artifact::Source,
             method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new())
+            coverage: Coverage::new(CoverageDegree::Sampled, reached, Vec::new())
                 .expect("coverage"),
             correspondence: Correspondence::Tested,
             log_digest: Digest::of_bytes(&log),
@@ -519,6 +530,7 @@ fn run_on(
         models,
         checks,
         nonces,
+        search: Search::Off,
     })
 }
 
@@ -610,7 +622,7 @@ fn happy_path_writes_a_valid_network_with_the_expected_counts() {
     assert_eq!(report.claims.inferred, 1);
     assert_eq!(report.claims.refused, 0);
     assert_eq!(report.limits.len(), 3, "{:?}", report.limits);
-    assert!(report.limits[1].contains("path and extension"));
+    assert!(report.limits[2].contains("path and extension"));
     assert_eq!(report.obligations.written, 2);
     assert_eq!(
         report.obligations.dropped, 1,
@@ -2072,4 +2084,2061 @@ fn a_symbolic_link_in_the_target_is_refused_with_its_path() {
         }
         other => panic!("expected an unsupported entry, got {other}"),
     }
+}
+
+/// The index file of a run, which a test rewrites to forge an entry.
+fn index_path(fixture: &Fixture, run: &RecordId) -> PathBuf {
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("index.jsonl")
+}
+
+/// Forges the completed entry of kind `kind` in a run's index: its line is rewritten to name a fresh log, which is the
+/// stored log after `edit`. Returns the line that was rewritten, counting from 1.
+fn forge_line(
+    fixture: &Fixture,
+    run: &RecordId,
+    kind: &str,
+    edit: impl FnOnce(&mut Value),
+) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+        .expect("the killed run completed an entry of that kind");
+    let mut entry: Value = serde_json::from_str(&lines[position]).expect("an index line");
+    let digest = Digest::from_hex(entry["log"].as_str().expect("a log")).expect("digest");
+    let mut stored: Value =
+        serde_json::from_slice(&fixture.store.get_log(&digest).expect("the stored log"))
+            .expect("a check log");
+    edit(&mut stored);
+    let forged = serde_json_canonicalizer::to_vec(&stored).expect("canonical");
+    let forged_digest = fixture.store.put_log(&forged).expect("a fresh log");
+    entry["log"] = json!(forged_digest.to_string());
+    lines[position] = serde_json_canonicalizer::to_string(&entry).expect("canonical line");
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
+/// A killed build whose one completed check is forged, then resumed: the resume is refused, and the refusal names the
+/// forged line.
+fn resume_after_forging(edit: impl FnOnce(&mut Value)) -> (usize, Result<BuildReport, BuildError>) {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(&fixture, &happy_model(), &killer, &nonces, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let line = forge_line(&fixture, &run, "check", edit);
+    let resumer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let resumed = run_on(&fixture, &happy_model(), &resumer, &nonces, Some(&run));
+    (line, resumed)
+}
+
+#[test]
+fn a_forged_index_line_naming_a_result_of_another_identifier_is_refused_with_its_line() {
+    let (line, resumed) = resume_after_forging(|stored| {
+        stored["result"]["id"] = json!("res-9999");
+    });
+    match resumed {
+        Err(BuildError::Index {
+            line: named,
+            reason,
+        }) => {
+            assert_eq!(named, line, "the refusal names the forged line");
+            assert!(reason.contains("does not match"), "{reason}");
+        }
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_forged_index_line_naming_a_log_of_another_check_is_refused_with_its_line() {
+    let (line, resumed) = resume_after_forging(|stored| {
+        stored["check"] = json!("chk-9999");
+    });
+    match resumed {
+        Err(BuildError::Index {
+            line: named,
+            reason,
+        }) => {
+            assert_eq!(named, line, "the refusal names the forged line");
+            assert!(reason.contains("not the log of check"), "{reason}");
+        }
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}
+
+/// A stub runner for the search. The stub of kind `survivor` lets every check's body pass, and every other kind kills it.
+/// With `silent`, no stub runs.
+struct Stubs {
+    inner: Runner,
+    survivor: Option<StubKind>,
+    silent: bool,
+    unreached: bool,
+    kill_at: Option<usize>,
+    runs: Cell<usize>,
+}
+
+impl Stubs {
+    fn new(survivor: Option<StubKind>) -> Self {
+        Self {
+            inner: Runner::default(),
+            survivor,
+            silent: false,
+            unreached: false,
+            kill_at: None,
+            runs: Cell::new(0),
+        }
+    }
+}
+
+impl CheckRunner for Stubs {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+
+    fn run_stub(
+        &self,
+        _snapshot: &Snapshot,
+        _check: &hypertrial_contracts::Check,
+        stub: &Stub,
+    ) -> Result<StubOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if self.kill_at == Some(number) {
+            panic!("the build was killed during stub run {number}");
+        }
+        if self.silent {
+            return Err(CheckRunError {
+                reason: "the harness did not start".to_owned(),
+                unavailable: false,
+            });
+        }
+        Ok(if self.unreached {
+            StubOutcome::NotReached
+        } else if self.survivor == Some(stub.kind) {
+            StubOutcome::Survives
+        } else {
+            StubOutcome::Killed
+        })
+    }
+}
+
+/// Runs the build with the search on or off, over the given ports.
+fn run_searching(
+    fixture: &Fixture,
+    models: &dyn ModelCalls,
+    checks: &dyn CheckRunner,
+    nonces: &dyn NonceSource,
+    resume: Option<&RecordId>,
+    search: Search,
+) -> Result<BuildReport, BuildError> {
+    build(&BuildInput {
+        repo: &fixture.repo,
+        revision: &fixture.revision,
+        package: PACKAGE,
+        scratch: &fixture.scratch,
+        store: &fixture.store,
+        state: &fixture.state,
+        target: TARGET,
+        resume,
+        models,
+        checks,
+        nonces,
+        search,
+    })
+}
+
+/// The verdict the search gave one implementation, by name.
+fn verdict_of<'a>(report: &'a BuildReport, implementation: &str) -> &'a str {
+    report
+        .search
+        .outcomes
+        .iter()
+        .find(|entry| entry.implementation == implementation)
+        .map(|entry| entry.verdict.as_str())
+        .unwrap_or_else(|| panic!("no verdict for {implementation}"))
+}
+
+const ENQUEUE_SUBJECT: &str = "waiting_queue.WaitingQueue.enqueue";
+const CLASS_SUBJECT: &str = "waiting_queue.WaitingQueue";
+
+#[test]
+fn the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivor() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    assert_eq!(
+        report.model_cost.to_string(),
+        "0.037000",
+        "the search costs no model spend"
+    );
+    assert_eq!(
+        report.search.status,
+        Some(SearchStatus::Ran { runs: 10 }),
+        "five kinds, two subjects, one check each"
+    );
+    assert_eq!(stubs.runs.get(), 10);
+    assert_eq!(
+        report.search.outcomes.len(),
+        10,
+        "one verdict per implementation"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("empty@{ENQUEUE_SUBJECT}")),
+        "survives"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("constant@{ENQUEUE_SUBJECT}")),
+        "fails"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("empty@{CLASS_SUBJECT}")),
+        "inconclusive",
+        "the inferred claim's survivor is held back by the V2-004 gate"
+    );
+    let class = report
+        .search
+        .outcomes
+        .iter()
+        .find(|entry| entry.implementation == format!("empty@{CLASS_SUBJECT}"))
+        .expect("the class verdict");
+    assert_eq!(class.reasons, vec![InconclusiveReason::HeldByGate]);
+    assert_eq!(
+        report.search.survivors.len(),
+        1,
+        "{:?}",
+        report.search.survivors
+    );
+    assert_eq!(
+        report.search.survivors[0].implementation,
+        format!("empty@{ENQUEUE_SUBJECT}"),
+        "the inferred claim's survivor is not raised: V2-004"
+    );
+    let object = report.search.object.expect("the search object");
+    let bytes = fixture
+        .store
+        .get_search(&object)
+        .expect("the object reads back");
+    let value: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["format"], "hypertrial-search/1");
+    assert_eq!(value["stubs"].as_array().map(Vec::len), Some(10));
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 9 },
+    )
+    .expect("build");
+    assert_eq!(
+        report.search.status,
+        Some(SearchStatus::Skipped {
+            planned: 10,
+            cap: 9
+        })
+    );
+    assert_eq!(stubs.runs.get(), 0, "no stub runs");
+    assert!(report.search.outcomes.is_empty());
+    assert!(report.gaps.is_empty(), "a skipped search raises no gap");
+    assert_eq!(report.search.object, None);
+    assert_eq!(report.model_cost.to_string(), "0.037000");
+}
+
+#[test]
+fn a_search_turned_off_runs_no_stub() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.search.status, Some(SearchStatus::Off));
+    assert_eq!(stubs.runs.get(), 0);
+    assert!(report.search.survivors.is_empty());
+}
+
+#[test]
+fn a_stub_that_does_not_run_leaves_its_claims_inconclusive_and_raises_nothing() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs {
+        silent: true,
+        ..Stubs::new(None)
+    };
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(stubs.runs.get(), 10, "every stub run is asked for");
+    assert!(
+        report
+            .search
+            .outcomes
+            .iter()
+            .all(|entry| entry.verdict == "inconclusive"),
+        "{:?}",
+        report.search.outcomes
+    );
+    assert!(report.search.survivors.is_empty());
+    assert!(
+        report.rejected.is_empty(),
+        "a stub that does not run is not a refusal"
+    );
+}
+
+#[test]
+fn a_search_killed_mid_way_resumes_the_rest_to_the_same_search_object() {
+    let uninterrupted = Fixture::new(&[]);
+    let clean = Stubs::new(Some(StubKind::Empty));
+    let expected = run_searching(
+        &uninterrupted,
+        &happy_model(),
+        &clean,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Stubs {
+        kill_at: Some(3),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &happy_model(),
+            &killer,
+            &nonces,
+            None,
+            Search::On { max_stub_runs: 10 },
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumer = Stubs::new(Some(StubKind::Empty));
+    let resumed = run_searching(
+        &fixture,
+        &happy_model(),
+        &resumer,
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("resumed");
+    assert_eq!(
+        resumer.runs.get(),
+        8,
+        "the two completed stub runs are restored, and the begun one runs again"
+    );
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(resumed.search.outcomes, expected.search.outcomes);
+    assert_eq!(resumed.network, expected.network);
+}
+
+/// Rewrites the outcome of the first completed stub line of a run to `outcome`, and returns that line's number. A stub
+/// outcome has no log, so the line itself is the record.
+fn forge_stub_outcome(fixture: &Fixture, run: &RecordId, outcome: &str) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"stub\""))
+        .expect("the killed run completed a stub run");
+    let mut entry: Value = serde_json::from_str(&lines[position]).expect("an index line");
+    entry["outcome"] = json!(outcome);
+    lines[position] = serde_json_canonicalizer::to_string(&entry).expect("canonical line");
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
+#[test]
+fn a_stub_line_with_an_unknown_outcome_is_refused_with_its_line() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Stubs {
+        kill_at: Some(2),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &happy_model(),
+            &killer,
+            &nonces,
+            None,
+            Search::On { max_stub_runs: 10 },
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let line = forge_stub_outcome(&fixture, &run, "maybe");
+    let resumer = Stubs::new(Some(StubKind::Empty));
+    match run_searching(
+        &fixture,
+        &happy_model(),
+        &resumer,
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    ) {
+        Err(BuildError::Index { line: named, .. }) => assert_eq!(named, line),
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_changed_search_object_is_a_fault_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    let object = report.search.object.expect("the search object");
+    let hex = object.to_string();
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("search")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"));
+    assert!(path.is_file(), "the search object is stored under search/");
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    fs::write(&path, b"{\"format\":\"forged\"}").expect("tamper");
+    let verdict = open_read_only_after_release(&state).verify();
+    assert!(!verdict.ok(), "a changed search object is a fault");
+    assert!(
+        verdict
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains("search/")),
+        "{:?}",
+        verdict.faults
+    );
+}
+
+/// A missing claim about `subject`, citing the README sentence the stated claim cites.
+fn missing_reply(subject: &str, guarantee: &str) -> Value {
+    json!({"claims": [{
+        "subject": subject,
+        "condition": "the queue is full",
+        "guarantee": guarantee,
+        "citations": [{
+            "path": "README.md",
+            "start": 3,
+            "end": 3,
+            "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+        }],
+        "assumptions": [],
+    }]})
+}
+
+const NOT_STORED: &str = "the item is not stored when the queue is full";
+
+#[test]
+fn a_survivor_yields_one_gap_and_one_proposed_claim() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &model,
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.gaps.len(), 1, "{:?}", report.gaps);
+    assert_eq!(
+        report.gaps[0].implementation,
+        format!("empty@{ENQUEUE_SUBJECT}")
+    );
+    assert_eq!(report.gaps[0].proposed.len(), 1);
+    assert_eq!(report.claims.proposed, 1);
+    assert_eq!(report.model_cost.to_string(), "0.041000");
+    assert_eq!(
+        report.calls.attempted, 8,
+        "seven stages' calls and the missing-claim call"
+    );
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("the network loads");
+    match network.get(&report.gaps[0].proposed[0]) {
+        Some(Record::Claim(claim)) => {
+            assert_eq!(claim.status(), ClaimStatus::Proposed);
+            assert_eq!(claim.subject().as_str(), ENQUEUE_SUBJECT);
+            assert_eq!(claim.basis(), Basis::Stated);
+        }
+        other => panic!("expected the proposed claim, got {other:?}"),
+    }
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    // The first reply names another symbol, so it is refused and repaired. The repair names the survivor's subject.
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(CLASS_SUBJECT, NOT_STORED),
+        ),
+    );
+    model.script(
+        "missing-claim",
+        ok(
+            "call-repair",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &model,
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let refused = rejected_in(&report, "missing-claim");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("not the survivor's subject"),
+        "{refused:?}"
+    );
+    assert_eq!(report.gaps.len(), 1);
+    assert_eq!(
+        report.gaps[0].proposed.len(),
+        1,
+        "the repaired claim is proposed"
+    );
+    assert_eq!(report.claims.proposed, 1);
+    assert_eq!(
+        report.claims.refused, 1,
+        "the refused missing claim is counted"
+    );
+    assert_eq!(report.calls.attempted, 9, "the repair is a second call");
+}
+
+#[test]
+fn a_refused_missing_claim_call_stops_the_stage_and_a_resume_asks_again_to_the_same_network() {
+    let clean_fixture = Fixture::new(&[]);
+    let clean_model = happy_model();
+    clean_model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let expected = run_searching(
+        &clean_fixture,
+        &clean_model,
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let refusing = happy_model();
+    refusing.script(
+        "missing-claim",
+        Err(ModelCallError::Refused {
+            call: RecordId::new("call-run-0001-8").expect("call"),
+            charged: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let stopped = run_searching(
+        &fixture,
+        &refusing,
+        &Stubs::new(Some(StubKind::Empty)),
+        &nonces,
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("the refusal is a stop, not an error");
+    assert_eq!(
+        stopped.stopped.as_ref().map(|stop| stop.stage.as_str()),
+        Some("missing-claim")
+    );
+    assert_eq!(stopped.network, None);
+
+    let run = only_run(&fixture);
+    let resuming = happy_model();
+    resuming.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let resumed = run_searching(
+        &fixture,
+        &resuming,
+        &Stubs::new(Some(StubKind::Empty)),
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    // A resumed call takes a new call identifier, which the proposed claim's provenance holds (open decision O28), so the
+    // digests of the two networks differ. Their records do not.
+    assert_eq!(resumed.gaps, expected.gaps);
+    assert_eq!(resumed.claims, expected.claims);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(
+        resumed.model_cost.to_string(),
+        "0.042000",
+        "the refused attempt is charged once, and the answer once"
+    );
+}
+
+#[test]
+fn a_stated_claim_that_derives_no_obligation_is_listed_as_suspected() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok(
+            "call-obligations",
+            6_000,
+            json!({"obligations": [
+                {"claim": 2, "subject": "waiting_queue.WaitingQueue", "condition": "an item is enqueued", "guarantee": "the size is at most the capacity"},
+            ]}),
+        ),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    model.script(
+        "checks",
+        ok(
+            "call-checks",
+            5_000,
+            json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]}),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.obligations.uncovered, vec!["clm-0001".to_owned()]);
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert_eq!(report.suspected[0].claims[0].as_str(), "clm-0001");
+    assert!(report.suspected[0].reasons[0].contains("derives no obligation"));
+    assert_eq!(
+        report.claims.observed, 1,
+        "the claim without an obligation is not corroborated"
+    );
+    assert_eq!(report.claims.corroborated, 1);
+}
+
+#[test]
+fn two_stated_claims_citing_different_documents_are_judged_as_sources_disagree() {
+    let fixture = Fixture::new(&[(
+        "CHANGELOG.md",
+        "# Changelog\n\nThe queue keeps the new item when it is full.\n",
+    )]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [{
+                        "path": "CHANGELOG.md",
+                        "start": 3,
+                        "end": 3,
+                        "quote": "The queue keeps the new item when it is full.",
+                    }],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    model.script(
+        "obligations",
+        ok("call-derive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-derive-2", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-2", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree",
+            2_000,
+            json!({
+                "disagree": true,
+                "statement": "should a full queue keep or reject the new item",
+                // The first passage is of the file of the first claim in the candidate, clm-0001, which cites CHANGELOG.md.
+                "first": {
+                    "path": "CHANGELOG.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "The queue keeps the new item when it is full.",
+                },
+                "second": {
+                    "path": "README.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+                },
+            }),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    let disagreements: Vec<&Suspected> = report
+        .suspected
+        .iter()
+        .filter(|item| item.sources.len() == 2)
+        .collect();
+    assert_eq!(disagreements.len(), 1, "{:?}", report.suspected);
+    assert_eq!(
+        disagreements[0].sources,
+        vec!["CHANGELOG.md".to_owned(), "README.md".to_owned()]
+    );
+    assert_eq!(disagreements[0].claims.len(), 2);
+    assert_eq!(
+        disagreements[0].question,
+        "should a full queue keep or reject the new item"
+    );
+    assert_eq!(report.calls.failed, 0);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(CLASS_SUBJECT, NOT_STORED),
+        ),
+    );
+    model.script(
+        "missing-claim",
+        ok(
+            "call-repair",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let refused: Vec<_> = report
+        .rejected
+        .iter()
+        .filter(|item| item.stage == "missing-claim")
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", report.rejected);
+    let hex = refused[0]
+        .record
+        .clone()
+        .expect("the refusal names its record");
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("rejected")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"));
+    let bytes = fs::read(&path).expect("the record is stored under rejected/");
+    let value: Value = serde_json::from_slice(&bytes).expect("the record is JSON");
+    assert_eq!(value["format"], "hypertrial-rejected/1");
+    assert_eq!(value["stage"], "missing-claim");
+    assert_eq!(value["item"], refused[0].item);
+    assert_eq!(value["reason"], refused[0].reason);
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["format", "item", "reason", "reply", "stage"]);
+    assert_eq!(
+        value["reply"].as_str().map(str::len),
+        Some(64),
+        "a digest of the reply"
+    );
+    let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+    assert!(!text.contains("call-"), "the record names no call: {text}");
+
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    assert!(open_read_only_after_release(&state).verify().ok());
+    fs::write(&path, b"{\"format\":\"forged\"}").expect("tamper");
+    let verdict = open_read_only_after_release(&state).verify();
+    assert!(!verdict.ok(), "a changed rejected record is a fault");
+    assert!(
+        verdict
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains("rejected/")),
+        "{:?}",
+        verdict.faults
+    );
+}
+
+#[test]
+fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_resumed() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let resumed = run_on(
+        &fixture,
+        &FakeModel::new(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("resumed");
+
+    let report = EngineReport::from_build(&first).expect("report");
+    let bytes = report.canonical_json().expect("canonical");
+    assert_eq!(
+        bytes,
+        EngineReport::from_build(&resumed)
+            .expect("report")
+            .canonical_json()
+            .expect("canonical"),
+        "a resumed completed run gives the loop's report"
+    );
+    let value: Value = serde_json::from_slice(&bytes).expect("JSON");
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "error",
+            "findings",
+            "format",
+            "gaps",
+            "identity",
+            "limits",
+            "missing_claims",
+            "network",
+            "revision",
+            "run",
+            "search",
+            "sources_disagree",
+            "spent_usd",
+            "suspected",
+        ]
+    );
+    assert_eq!(value["format"], "hypertrial-engine-report/1");
+    assert_eq!(value["spent_usd"], "0.037000");
+    assert_eq!(value["error"], Value::Null);
+    assert_eq!(
+        value["limits"].as_array().map(Vec::len),
+        Some(3),
+        "the inherent limits"
+    );
+    assert_eq!(value["identity"], Value::Null, "a build has no identity");
+}
+
+// End to end: the build path, offline, from an empty store to the engine report.
+
+/// The scripted build with the search on, and a missing claim for the implementation that survives it.
+fn search_model() -> FakeModel {
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    model
+}
+
+/// The scripted build of two stated claims that cite different documents, so that Sources Disagree asks once.
+fn sources_fixture() -> Fixture {
+    Fixture::new(&[(
+        "CHANGELOG.md",
+        "# Changelog\n\nThe queue keeps the new item when it is full.\n",
+    )])
+}
+
+fn sources_model() -> FakeModel {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [{
+                        "path": "CHANGELOG.md",
+                        "start": 3,
+                        "end": 3,
+                        "quote": "The queue keeps the new item when it is full.",
+                    }],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree",
+            2_000,
+            json!({
+                "disagree": true,
+                "statement": "should a full queue keep or reject the new item",
+                "first": {
+                    "path": "CHANGELOG.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "The queue keeps the new item when it is full.",
+                },
+                "second": {
+                    "path": "README.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+                },
+            }),
+        ),
+    );
+    model
+}
+
+/// A model that crashes when it is asked for a call of `stage`, before the call is sent, as a process killed there would.
+struct CrashAt<'m> {
+    inner: &'m FakeModel,
+    stage: &'static str,
+}
+
+impl ModelCalls for CrashAt<'_> {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        self.inner.worst_case(request)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        assert!(
+            request.stage.as_str() != self.stage,
+            "crash at {}",
+            self.stage
+        );
+        self.inner.call(request)
+    }
+}
+
+/// The micro-dollars the run's journal charged, summed over its transfers.
+fn journal_spent(fixture: &Fixture, run: &RecordId) -> u64 {
+    fixture
+        .store
+        .run_dir(run)
+        .expect("run directory")
+        .journal_entries()
+        .expect("journal")
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Transfer { charged, .. } => charged.micro_dollars(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn search_build(
+    fixture: &Fixture,
+    model: &dyn ModelCalls,
+    checks: &dyn CheckRunner,
+    resume: Option<&RecordId>,
+) -> Result<BuildReport, BuildError> {
+    run_searching(
+        fixture,
+        model,
+        checks,
+        &CounterNonce::default(),
+        resume,
+        Search::On { max_stub_runs: 10 },
+    )
+}
+
+#[test]
+fn end_to_end_build_matches_the_golden_report_and_is_identical_in_a_fresh_store() {
+    let first = Fixture::new(&[]);
+    let report = search_build(
+        &first,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    let bytes = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        bytes,
+        include_bytes!("fixtures/build/golden/engine_report.json").as_slice(),
+        "the golden report"
+    );
+    assert_eq!(
+        journal_spent(&first, &report.run),
+        report.model_cost.micro_dollars(),
+        "the budget is the sum of the journal's transfers"
+    );
+
+    let second = Fixture::new(&[]);
+    let again = search_build(
+        &second,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    assert_eq!(
+        EngineReport::from_build(&again)
+            .expect("report")
+            .canonical_json()
+            .expect("canonical"),
+        bytes,
+        "two fresh builds give the same bytes"
+    );
+    assert_eq!(again.network, report.network);
+    assert_verifies(first);
+    assert_verifies(second);
+}
+
+#[test]
+fn end_to_end_a_crash_inside_the_search_resumes_to_the_same_network() {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = search_build(
+        &uninterrupted,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let killer = Stubs {
+        kill_at: Some(3),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        search_build(&fixture, &search_model(), &killer, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumed = search_build(
+        &fixture,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        Some(&run),
+    )
+    .expect("resumed");
+    assert_eq!(resumed.network, expected.network, "the same network");
+    assert_eq!(resumed.gaps, expected.gaps);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
+}
+
+#[test]
+fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_network() {
+    let uninterrupted = sources_fixture();
+    let expected = run_searching(
+        &uninterrupted,
+        &sources_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(
+        expected.suspected.len(),
+        1,
+        "the disagreement; the missing-claim stage, which lists the claims without an obligation, is off under --no-search"
+    );
+
+    let fixture = sources_fixture();
+    let model = sources_model();
+    let nonces = CounterNonce::default();
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &CrashAt {
+                inner: &model,
+                stage: "sources-disagree",
+            },
+            &Runner::default(),
+            &nonces,
+            None,
+            Search::Off,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumed = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &nonces,
+        Some(&run),
+        Search::Off,
+    )
+    .expect("resumed");
+    assert_eq!(resumed.network, expected.network, "the same network");
+    assert_eq!(
+        resumed.suspected, expected.suspected,
+        "the same suspected items"
+    );
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
+}
+
+#[test]
+fn a_stub_the_body_never_reaches_leaves_its_claims_inconclusive_and_raises_nothing() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs {
+        unreached: true,
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let report = search_build(&fixture, &search_model(), &stubs, None).expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(stubs.runs.get(), 10, "every stub still runs");
+    assert!(
+        report.search.survivors.is_empty(),
+        "{:?}",
+        report.search.survivors
+    );
+    assert!(report.gaps.is_empty());
+    assert_eq!(report.claims.proposed, 0);
+    assert!(
+        report
+            .search
+            .outcomes
+            .iter()
+            .all(|entry| entry.verdict == "inconclusive"),
+        "{:?}",
+        report.search.outcomes
+    );
+    assert_verifies(fixture);
+}
+
+/// A runner that passes each check's inputs on to the runner it wraps, and keeps the subjects of each run in order.
+struct Recording<'r> {
+    inner: &'r dyn CheckRunner,
+    subjects: RefCell<Vec<(String, Vec<Symbol>)>>,
+}
+
+impl CheckRunner for Recording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.subjects
+            .borrow_mut()
+            .push((check.common.id.as_str().to_owned(), inputs.subjects.clone()));
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn each_check_is_run_with_the_subject_of_the_claim_it_discharges() {
+    let fixture = Fixture::new(&[]);
+    let recording = Recording {
+        inner: &Runner::default(),
+        subjects: RefCell::new(Vec::new()),
+    };
+    run_searching(
+        &fixture,
+        &happy_model(),
+        &recording,
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    let seen = recording.subjects.borrow();
+    let subject = |check: &str| {
+        seen.iter()
+            .find(|(id, _)| id == check)
+            .map(|(_, subjects)| {
+                subjects
+                    .iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .expect("the check ran")
+    };
+    assert_eq!(subject("chk-0001"), vec![ENQUEUE_SUBJECT.to_owned()]);
+    assert_eq!(subject("chk-0002"), vec![CLASS_SUBJECT.to_owned()]);
+    assert_verifies(fixture);
+}
+
+/// A runner that is unavailable at the `at`th check run, and at every run after it, as a runner that went down would be.
+struct Outage<'r> {
+    inner: &'r dyn CheckRunner,
+    at: usize,
+    runs: Cell<usize>,
+}
+
+impl CheckRunner for Outage<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if number >= self.at {
+            return Err(CheckRunError::unavailable("the harness is down"));
+        }
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn an_unavailable_runner_at_the_first_or_last_check_stops_the_build_and_a_resume_reaches_the_same_network()
+ {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run(&uninterrupted, &happy_model(), &Runner::default()).expect("build");
+    for at in [1, 2] {
+        let fixture = Fixture::new(&[]);
+        let nonces = CounterNonce::default();
+        let inner = Runner::default();
+        let outage = Outage {
+            inner: &inner,
+            at,
+            runs: Cell::new(0),
+        };
+        let stopped = run_on(&fixture, &happy_model(), &outage, &nonces, None)
+            .expect("a stop is a report, not an error");
+        let stop = stopped.stopped.clone().expect("the build stopped");
+        assert_eq!(stop.stage, "execute");
+        assert!(stop.reason.contains("unavailable"), "{}", stop.reason);
+        assert_eq!(stopped.network, None, "no network at check {at}");
+        assert_eq!(
+            fixture.store.head(&fixture.revision()).expect("head"),
+            None,
+            "no head moved at check {at}"
+        );
+        let stopped_run = stopped.run.clone();
+        let resumed = run_on(
+            &fixture,
+            &happy_model(),
+            &Runner::default(),
+            &nonces,
+            Some(&stopped_run),
+        )
+        .expect("resumed");
+        assert_eq!(resumed.stopped, None, "the resume completes at check {at}");
+        assert_eq!(
+            resumed.network, expected.network,
+            "the same network as an uninterrupted build, after an outage at check {at}"
+        );
+        assert_verifies(fixture);
+    }
+    assert_verifies(uninterrupted);
+}
+
+#[test]
+fn a_claim_that_cites_one_source_twice_is_built_and_resumes_to_the_same_network() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    let mut reply = stated_reply();
+    let citation = reply["claims"][0]["citations"][0].clone();
+    reply["claims"][0]["citations"] = json!([citation.clone(), citation]);
+    model.script("claims-stated", ok("call-stated", 10_000, reply));
+    happy_rest(&model);
+    let first = run(&fixture, &model, &Runner::default()).expect("the build completes");
+    assert_eq!(first.stopped, None);
+    let resumed = run_on(
+        &fixture,
+        &FakeModel::new(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("the completed build resumes");
+    assert_eq!(resumed.network, first.network);
+    assert_verifies(fixture);
+}
+
+/// Removes the first transfer from a run's journal, as a run killed after a reply was indexed and before it was settled
+/// would leave the journal.
+fn drop_first_transfer(fixture: &Fixture, run: &RecordId) {
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("journal.jsonl");
+    let text = fs::read_to_string(&path).expect("journal");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"transfer\""))
+        .expect("a transfer");
+    lines.remove(position);
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the journal");
+}
+
+#[test]
+fn a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_on_resume() {
+    let refused = json!({"claims": [{
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": "enqueue rejects the new item and leaves the size unchanged",
+        "citations": [readme_citation(3, 3, "a quote that is not in the file")],
+        "assumptions": [],
+    }]});
+    let clean = Fixture::new(&[]);
+    let clean_model = FakeModel::new();
+    clean_model.set_worst_case(Cost::from_micro_dollars(50_000));
+    clean_model.script("claims-stated", ok("call-refused", 10_000, refused.clone()));
+    clean_model.script("claims-stated", ok("call-repaired", 10_000, stated_reply()));
+    happy_rest(&clean_model);
+    let uninterrupted = run(&clean, &clean_model, &Runner::default()).expect("build");
+    assert_eq!(uninterrupted.stopped, None);
+
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_worst_case(Cost::from_micro_dollars(50_000));
+    first.script("claims-stated", ok("call-refused", 10_000, refused));
+    first.script(
+        "claims-stated",
+        Err(ModelCallError::Failed {
+            call: RecordId::new("call-repaired").expect("call id"),
+            charged: Cost::from_micro_dollars(0),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+    assert!(stopped.stopped.is_some(), "the repaired call failed");
+    drop_first_transfer(&fixture, &stopped.run);
+
+    let second = FakeModel::new();
+    second.script("claims-stated", ok("call-again", 10_000, stated_reply()));
+    happy_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(
+        resumed.model_cost, uninterrupted.model_cost,
+        "the replayed reply is charged its recorded cost, not its worst case"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree() {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [readme_citation(1, 1, "# waiting-queue")],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "no call is made for the pair");
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|request| request.stage.as_str() != "sources-disagree"),
+        "two passages of one file are not a disagreement between sources"
+    );
+}
+
+#[test]
+fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_nothing() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let outage = Outage {
+        inner: &inner,
+        at: 2,
+        runs: Cell::new(0),
+    };
+    let older = run_on(
+        &fixture,
+        &happy_model(),
+        &outage,
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    assert!(older.stopped.is_some(), "the older run stopped");
+
+    let newer = run(&fixture, &happy_model(), &Runner::default()).expect("the newer build");
+    let head = newer.network.expect("the newer build has a network");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        Some(head)
+    );
+
+    let before = tree_bytes(&fixture.state);
+    let error = run_on(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&older.run),
+    )
+    .expect_err("the older run is refused");
+    assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused resume leaves the whole store as it was"
+    );
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        Some(head),
+        "the head is not moved back"
+    );
+    assert_verifies(fixture);
+}
+
+/// A runner that reaches none of the subjects it is asked about, whatever its own run reached.
+struct Blind<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for Blind<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn a_runner_that_reaches_none_of_the_subjects_corroborates_nothing() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let report = run_on(
+        &fixture,
+        &happy_model(),
+        &Blind { inner: &inner },
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a refusal is a report");
+    assert_eq!(report.claims.corroborated, 0, "no claim is corroborated");
+    assert!(report.checks.errored > 0, "each check is refused");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn no_search_skips_the_search_and_the_missing_claims_and_still_runs_sources_disagree() {
+    let fixture = sources_fixture();
+    let model = sources_model();
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.search.status, Some(SearchStatus::Off));
+    assert!(
+        report.search.outcomes.is_empty(),
+        "the search made no verdicts"
+    );
+    assert_eq!(report.missing_claims, Some(StageStatus::Off));
+    assert_eq!(report.sources_disagree, Some(StageStatus::Ran));
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|request| request.stage.as_str() != "missing-claim"),
+        "the missing-claim stage makes no call under --no-search"
+    );
+    assert!(
+        model
+            .requests()
+            .iter()
+            .any(|request| request.stage.as_str() == "sources-disagree"),
+        "Sources Disagree runs under --no-search"
+    );
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_resume_with_another_search_setting_is_refused_and_writes_nothing() {
+    let fixture = Fixture::new(&[]);
+    let first = run_searching(
+        &fixture,
+        &search_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(first.stopped, None);
+    let head = fixture.store.head(&fixture.revision()).expect("head");
+    let error = run_searching(
+        &fixture,
+        &search_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+        Search::Off,
+    )
+    .expect_err("the resume is refused");
+    assert!(
+        matches!(&error, BuildError::Input(reason) if reason.contains("was started with search on:10")),
+        "got {error}"
+    );
+    assert_eq!(fixture.store.head(&fixture.revision()).expect("head"), head);
+    assert_verifies(fixture);
+}
+
+/// A runner whose every check fails its body. A check of a stated claim is kept as a failing check, which the search does
+/// not run; a check of an inferred claim is refused.
+struct Failing<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for Failing<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.outcome = RunOutcome::Failed;
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn a_failing_check_is_inconclusive_for_every_implementation_and_raises_no_gap() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let report = run_searching(
+        &fixture,
+        &search_model(),
+        &Failing { inner: &inner },
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        !report.search.outcomes.is_empty(),
+        "every claim has verdicts"
+    );
+    let mut stated = false;
+    for entry in &report.search.outcomes {
+        assert_eq!(entry.verdict, "inconclusive", "{}", entry.implementation);
+        assert!(
+            entry.reasons.iter().all(|reason| matches!(
+                reason,
+                InconclusiveReason::NoCheck | InconclusiveReason::NormalNotCounting
+            )),
+            "{}: {:?}",
+            entry.implementation,
+            entry.reasons
+        );
+        stated |= entry.reasons == [InconclusiveReason::NormalNotCounting];
+    }
+    assert!(stated, "the stated claim's failing check does not count");
+    assert!(
+        report.gaps.is_empty(),
+        "an inconclusive verdict is not a gap"
+    );
+    assert_verifies(fixture);
+}
+
+/// A runner whose stub runs are unavailable from the `at`th one on, as a harness that went down during the search would be.
+struct StubOutage<'r> {
+    inner: &'r dyn CheckRunner,
+    at: usize,
+    runs: Cell<usize>,
+}
+
+impl CheckRunner for StubOutage<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+
+    fn run_stub(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        stub: &Stub,
+    ) -> Result<StubOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if number >= self.at {
+            return Err(CheckRunError::unavailable("the harness is down"));
+        }
+        self.inner.run_stub(snapshot, check, stub)
+    }
+}
+
+#[test]
+fn an_unavailable_runner_during_the_search_stops_it_and_a_resume_reaches_the_same_search() {
+    let search = Search::On { max_stub_runs: 10 };
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run_searching(
+        &uninterrupted,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        search,
+    )
+    .expect("build");
+    assert_eq!(expected.stopped, None);
+
+    let fixture = Fixture::new(&[]);
+    let inner = Stubs::new(Some(StubKind::Empty));
+    let outage = StubOutage {
+        inner: &inner,
+        at: 3,
+        runs: Cell::new(0),
+    };
+    let stopped = run_searching(
+        &fixture,
+        &search_model(),
+        &outage,
+        &CounterNonce::default(),
+        None,
+        search,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("the search stopped");
+    assert_eq!(stop.stage, "search");
+    assert!(stop.reason.contains("unavailable"), "{}", stop.reason);
+    assert_eq!(stopped.network, None);
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        None,
+        "no head moved"
+    );
+
+    let resumed = run_searching(
+        &fixture,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+        search,
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(resumed.search.outcomes, expected.search.outcomes);
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
+}
+
+/// The file that holds the head of the fixture's revision.
+fn head_file(fixture: &Fixture) -> PathBuf {
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("revisions")
+        .join(&fixture.revision)
+        .join("HEAD")
+}
+
+#[test]
+fn a_run_stopped_after_its_head_moved_finishes_at_the_head_on_resume() {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run(&uninterrupted, &happy_model(), &Runner::default()).expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    // A crash after HEAD moved and before the run's complete entry leaves every file as it was, but no complete entry.
+    remove_first_line(&fixture, &first.run, "complete");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        first.network
+    );
+
+    let resumed = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect("the resume finishes at the head");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, expected.network);
+    assert_eq!(resumed.network, first.network);
+
+    let before = tree_bytes(&fixture.state);
+    let again = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect("a second resume");
+    assert_eq!(again.network, first.network);
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "a second resume writes nothing"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_run_stopped_after_its_head_moved_is_refused_when_the_head_names_another_network() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    remove_first_line(&fixture, &first.run, "complete");
+    // The head names a network this run does not make. The refusal is at commit, after the replay, and the replay
+    // writes nothing here, because every record and log of the run is already stored.
+    fs::write(head_file(&fixture), "0".repeat(64)).expect("the head is rewritten");
+
+    let before = tree_bytes(&fixture.state);
+    let error = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect_err("the resume is refused");
+    assert!(
+        matches!(
+            error,
+            BuildError::HeadMoved {
+                network: Some(_),
+                ..
+            }
+        ),
+        "got {error}"
+    );
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused resume leaves the whole store as it was"
+    );
+}
+
+/// Removes the first index line of `kind` from a run's index, and returns the 1-based line that was removed.
+fn remove_first_line(fixture: &Fixture, run: &RecordId, kind: &str) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+        .expect("a line of that kind");
+    lines.remove(position);
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
+#[test]
+fn a_forged_errored_line_without_its_begun_entry_is_refused_with_its_line() {
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(checks_reply());
+    let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::Error), (CAPACITY_STEPS, Plan::Error)]);
+    let first = run(&fixture, &model, &runner).expect("build");
+    assert_eq!(first.checks.errored, 2);
+    remove_first_line(&fixture, &first.run, "check_begun");
+    let check_line = fs::read_to_string(index_path(&fixture, &first.run))
+        .expect("index")
+        .lines()
+        .position(|line| line.contains("\"kind\":\"check\""))
+        .expect("a check line")
+        + 1;
+
+    let error = run_with(&fixture, &model, &runner, Some(&first.run))
+        .expect_err("the errored check's line has no begun entry, so it is refused");
+    assert!(
+        matches!(
+            &error,
+            BuildError::Index { line, reason }
+                if *line == check_line && reason.contains("not the refusal of an errored run")
+        ),
+        "got {error}"
+    );
+}
+
+#[test]
+fn a_fresh_build_over_a_head_is_refused_and_the_head_stays() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let head = fixture.store.head(&fixture.revision()).expect("head");
+    assert_eq!(head, first.network);
+
+    // A fresh build is refused before it allocates a run, so the store is byte-identical: no run directory, counter or log.
+    let before = tree_bytes(&fixture.state);
+    let error =
+        run(&fixture, &happy_model(), &Runner::default()).expect_err("a second build is refused");
+    assert!(
+        matches!(error, BuildError::HeadMoved { network: None, .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused build leaves the whole store as it was"
+    );
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        head,
+        "the head is not moved"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn the_build_report_states_the_engine_limits_and_no_other() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let engine: Vec<String> = hypertrial_orchestration::report::LIMITS
+        .iter()
+        .map(|limit| (*limit).to_owned())
+        .collect();
+    assert_eq!(report.limits, engine);
+    assert_verifies(fixture);
 }

@@ -123,10 +123,20 @@ impl Ledger {
 #[derive(Debug)]
 pub struct Index {
     build: Option<(RecordId, String)>,
+    /// The search setting the run was started with, as the run's first line records it.
+    search: Option<String>,
     replies: BTreeMap<String, (RecordId, Digest)>,
     stages: BTreeMap<String, Digest>,
     begun: BTreeMap<String, (RecordId, String)>,
     checks: BTreeMap<String, Digest>,
+    /// The 1-based index line of each completed check, for a refusal that names the line.
+    check_lines: BTreeMap<String, usize>,
+    /// The outcome of each completed stub run, by name, with its reason when it has one.
+    stubs: BTreeMap<String, (String, Option<String>)>,
+    /// The 1-based index line of each completed stub run.
+    stub_lines: BTreeMap<String, usize>,
+    /// How many index lines have been loaded.
+    lines: usize,
     complete: Option<Digest>,
 }
 
@@ -135,10 +145,15 @@ impl Index {
     pub fn open(run: &RunDir<'_>) -> Step<Self> {
         let mut index = Self {
             build: None,
+            search: None,
             replies: BTreeMap::new(),
             stages: BTreeMap::new(),
             begun: BTreeMap::new(),
             checks: BTreeMap::new(),
+            check_lines: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            stub_lines: BTreeMap::new(),
+            lines: 0,
             complete: None,
         };
         for line in run.index_lines()? {
@@ -150,14 +165,17 @@ impl Index {
     }
 
     fn load(&mut self, entry: &Value) -> Step<()> {
+        self.lines += 1;
         match field(entry, "kind")? {
             "run" => {
                 let run =
                     RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
                 let key = field(entry, "build")?.to_owned();
+                let search = field(entry, "search")?.to_owned();
                 if self.build.replace((run, key)).is_some() {
                     return Err(corrupt("the index names two runs"));
                 }
+                self.search = Some(search);
             }
             "reply" => {
                 let key = field(entry, "key")?.to_owned();
@@ -191,6 +209,18 @@ impl Index {
                     return Err(corrupt(&format!("check {check} began twice")));
                 }
             }
+            "stub" => {
+                let key = field(entry, "key")?.to_owned();
+                let outcome = field(entry, "outcome")?.to_owned();
+                let reason = entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if self.stubs.insert(key.clone(), (outcome, reason)).is_some() {
+                    return Err(corrupt(&format!("stub run {key} is complete twice")));
+                }
+                self.stub_lines.insert(key, self.lines);
+            }
             "check" => {
                 let check = field(entry, "check")?.to_owned();
                 let log =
@@ -198,6 +228,7 @@ impl Index {
                 if self.checks.insert(check.clone(), log).is_some() {
                     return Err(corrupt(&format!("check {check} is complete twice")));
                 }
+                self.check_lines.insert(check, self.lines);
             }
             "complete" => {
                 let network = Digest::from_hex(field(entry, "network")?)
@@ -219,6 +250,11 @@ impl Index {
             String::from_utf8(bytes).map_err(|error| BuildError::Invariant(error.to_string()))?;
         run.append_index(&line)?;
         self.load(entry)
+    }
+
+    /// The search setting the run was started with, once the index names it.
+    pub fn search(&self) -> Option<&str> {
+        self.search.as_deref()
     }
 
     /// The run this build was started as, and the build key it belongs to, once the index names them.
@@ -252,6 +288,21 @@ impl Index {
     /// The log of a completed check: what it added to the build.
     pub fn check(&self, check: &str) -> Option<Digest> {
         self.checks.get(check).copied()
+    }
+
+    /// The index line that completed the check `check`, counting from 1.
+    pub fn check_line(&self, check: &str) -> Option<usize> {
+        self.check_lines.get(check).copied()
+    }
+
+    /// The outcome name and reason of the completed stub run `key`.
+    pub fn stub(&self, key: &str) -> Option<(String, Option<String>)> {
+        self.stubs.get(key).cloned()
+    }
+
+    /// The index line that completed the stub run `key`, counting from 1.
+    pub fn stub_line(&self, key: &str) -> Option<usize> {
+        self.stub_lines.get(key).copied()
     }
 
     /// The network digest of a run that completed, which is recorded when its build finished.
@@ -306,6 +357,17 @@ pub fn transfer(
     })
 }
 
+/// A list a stage log holds under `name`, which is empty when the log has none.
+fn list_from<T: serde::de::DeserializeOwned>(entry: &Value, name: &str) -> Step<Vec<T>> {
+    serde_json::from_value(entry.get(name).cloned().unwrap_or_else(|| json!([])))
+        .map_err(|_| corrupt(&format!("a stage's {name} is not valid")))
+}
+
+/// A value as JSON, for a stage log.
+fn json_value<T: serde::Serialize>(value: &T) -> Step<Value> {
+    serde_json::to_value(value).map_err(|_| corrupt("a stage's output cannot be encoded"))
+}
+
 fn field<'a>(entry: &'a Value, name: &str) -> Step<&'a str> {
     entry
         .get(name)
@@ -358,6 +420,15 @@ pub fn stage_to_json(stage: &str, out: &StageOut) -> Step<Value> {
         serde_json::to_value(&out.counts).map_err(|_| corrupt("a count cannot be encoded"))?,
     );
     entry.insert("uncovered".to_owned(), json!(out.uncovered));
+    entry.insert("search".to_owned(), json_value(&out.search)?);
+    entry.insert("survivors".to_owned(), json_value(&out.survivors)?);
+    entry.insert(
+        "search_object".to_owned(),
+        out.search_object
+            .map_or(Value::Null, |digest| json!(digest.to_string())),
+    );
+    entry.insert("gaps".to_owned(), json_value(&out.gaps)?);
+    entry.insert("suspected".to_owned(), json_value(&out.suspected)?);
     Ok(Value::Object(entry))
 }
 
@@ -373,11 +444,23 @@ pub fn stage_from_json(bytes: &[u8]) -> Step<StageOut> {
     let uncovered: Vec<String> =
         serde_json::from_value(entry.get("uncovered").cloned().unwrap_or(Value::Null))
             .map_err(|_| corrupt("a stage's uncovered claims are not valid"))?;
+    let search_object = match entry.get("search_object") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            Some(Digest::from_hex(text).map_err(|_| corrupt("a search digest is not valid"))?)
+        }
+        Some(_) => return Err(corrupt("a search digest is not text")),
+    };
     Ok(StageOut {
         written: records_from(entry.get("written"))?,
         held: records_from(entry.get("held"))?,
         rejected,
         counts,
         uncovered,
+        search: list_from(&entry, "search")?,
+        survivors: list_from(&entry, "survivors")?,
+        search_object,
+        gaps: list_from(&entry, "gaps")?,
+        suspected: list_from(&entry, "suspected")?,
     })
 }

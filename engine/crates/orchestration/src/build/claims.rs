@@ -17,13 +17,13 @@ use hypertrial_contracts::{
     SourceRef, SourceRole, Statement, Symbol, Text,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A claim the model proposed, validated and not yet written.
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     basis: Basis,
-    subject: Symbol,
+    pub(crate) subject: Symbol,
     condition: Text,
     guarantee: Text,
     cites: Vec<Cite>,
@@ -59,7 +59,15 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
     let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
         validate_reply(inventory, Basis::Stated, value, info)
     })?;
-    write(run, inventory, state, Basis::Stated, items, &mut out)?;
+    write(
+        run,
+        inventory,
+        state,
+        Basis::Stated,
+        ClaimStatus::Observed,
+        items,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -80,12 +88,20 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             })?,
         );
     }
-    write(run, inventory, state, Basis::Inferred, items, &mut out)?;
+    write(
+        run,
+        inventory,
+        state,
+        Basis::Inferred,
+        ClaimStatus::Observed,
+        items,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 /// The shape of a reply: a list of claims.
-fn validate_reply(
+pub(crate) fn validate_reply(
     inventory: &Inventory,
     basis: Basis,
     value: &Value,
@@ -161,21 +177,22 @@ fn check_assumption(value: &Value) -> Result<(Text, Text), String> {
     ))
 }
 
-/// Builds the records of the accepted candidates. Identifiers are allocated after validation. New sources come first, in
-/// path and line order; then the claims, in the order of their candidate keys; then their assumptions. A source that an
-/// earlier stage wrote is reused, not written again.
-fn write(
+/// Builds the records of the accepted candidates, each with `status`. Identifiers are allocated after validation. New
+/// sources come first, in path and line order; then the claims, in the order of their candidate keys; then their
+/// assumptions. A source that an earlier stage wrote is reused, not written again. Returns the claims written, in order.
+pub(crate) fn write(
     run: &mut Run<'_>,
     inventory: &Inventory,
     state: &State,
     basis: Basis,
+    status: ClaimStatus,
     mut candidates: Vec<Candidate>,
     out: &mut StageOut,
-) -> Step<()> {
+) -> Step<Vec<RecordId>> {
     candidates.sort_by_key(|candidate| candidate.key());
     candidates.dedup_by(|a, b| a.key() == b.key());
     let revision = inventory.revision.clone();
-    let mut sources = known_sources(state);
+    let mut sources = known_sources(state, &out.written);
     let mut missing: BTreeMap<SourceKey, (RelPath, LineRange, SourceRole, Digest)> =
         BTreeMap::new();
     for candidate in &candidates {
@@ -204,9 +221,11 @@ fn write(
         sources.insert(key, id);
     }
     let mut counted = 0_u64;
+    let mut written_claims = Vec::new();
     for candidate in &candidates {
         let provenance = model(&candidate.info);
         let claim_id = run.store.allocate_id(IdKind::Claim)?;
+        written_claims.push(claim_id.clone());
         let statement = Statement {
             subject: candidate.subject.clone(),
             condition: candidate.condition.clone(),
@@ -216,10 +235,12 @@ fn write(
             common(claim_id.clone(), &revision, provenance.clone()),
             candidate.subject.clone(),
             candidate.basis,
-            ClaimStatus::Observed,
+            status,
             statement,
         )?;
         out.written.push(Record::Claim(claim));
+        // A claim that cites one source twice, or two quotes that locate to the same lines, has one edge to that source.
+        let mut cited: BTreeSet<RecordId> = BTreeSet::new();
         for cite in &candidate.cites {
             let source_id = sources
                 .get(&source_key(&cite.path, cite.lines))
@@ -227,6 +248,9 @@ fn write(
                 .ok_or_else(|| {
                     super::BuildError::Invariant("a citation has no source".to_owned())
                 })?;
+            if !cited.insert(source_id.clone()) {
+                continue;
+            }
             let edge = Cites {
                 common: common(
                     RecordId::new(&format!("cites-{claim_id}-{source_id}"))?,
@@ -262,14 +286,15 @@ fn write(
         }
         counted += 1;
     }
-    let name = match basis {
-        Basis::Inferred => "claims.inferred",
+    let name = match (status, basis) {
+        (ClaimStatus::Proposed, _) => "claims.proposed",
+        (_, Basis::Inferred) => "claims.inferred",
         _ => "claims.stated",
     };
     if counted > 0 {
         out.counts.insert(name.to_owned(), counted);
     }
-    Ok(())
+    Ok(written_claims)
 }
 
 /// A source is one file and one line range.
@@ -279,11 +304,12 @@ fn source_key(path: &RelPath, lines: LineRange) -> SourceKey {
     (path.as_str().to_owned(), lines.start(), lines.end())
 }
 
-/// The sources the state already holds, by file and line range.
-fn known_sources(state: &State) -> BTreeMap<SourceKey, RecordId> {
+/// The sources the state and the stage's own output already hold, by file and line range.
+fn known_sources(state: &State, written: &[Record]) -> BTreeMap<SourceKey, RecordId> {
     state
         .records
         .values()
+        .chain(written)
         .filter_map(|record| match record {
             Record::Source(source) => Some((
                 source_key(&source.path, source.lines),
