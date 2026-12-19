@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// The Keychain service name v1 stores the key under.
 pub const KEYCHAIN_SERVICE: &str = "org.hypertrial.anthropic";
@@ -25,22 +26,10 @@ const DIAGNOSTIC: &str = "security:";
 /// An Anthropic API key. It is shaped like `sk-ant-` followed by 20 to 300 letters, digits, `-` or `_`.
 ///
 /// `Debug` and `Display` print a placeholder, so the key cannot reach a log or an error through formatting. The only
-/// way to read it is inside this crate, to set a request header. It is not `Clone`, so there is one copy to manage.
-///
-/// On drop the buffer is overwritten with zeros before it is freed. This is best effort: it does not reach copies the
-/// operating system or the HTTP client may have made.
+/// way to read it is inside this crate, to set a request header. It is not `Clone`, so there is one copy to manage. Its
+/// text is held in a buffer that is zeroed when the key is dropped.
 #[derive(PartialEq, Eq)]
-pub struct ApiKey(String);
-
-impl Drop for ApiKey {
-    fn drop(&mut self) {
-        let length = self.0.len();
-        self.0.clear();
-        // Writes zeros over the bytes that held the key, within the same allocation.
-        self.0.extend(std::iter::repeat_n('\0', length));
-        self.0.clear();
-    }
-}
+pub struct ApiKey(Zeroizing<String>);
 
 impl ApiKey {
     /// Accepts `value` if it has the key shape. The value is not echoed in any error.
@@ -50,12 +39,12 @@ impl ApiKey {
             && body
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        valid.then(|| Self(value.to_owned()))
+        valid.then(|| Self(Zeroizing::new(value.to_owned())))
     }
 
     /// The key text, for the request header only.
     pub(crate) fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -135,7 +124,7 @@ impl std::error::Error for CredentialError {}
 /// Reads secrets from their sources. The real store is [`SystemStore`]; tests inject their own.
 pub trait SecretStore: Send + Sync {
     /// The secret at `source`, or `None` when it is not set.
-    fn read(&self, source: &SecretSource) -> Result<Option<String>, CredentialError>;
+    fn read(&self, source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError>;
 }
 
 /// The real stores: the macOS Keychain through `security`, and environment variables.
@@ -164,7 +153,11 @@ impl SystemStore {
         }
     }
 
-    fn keychain(&self, service: &str, account: &str) -> Result<Option<String>, CredentialError> {
+    fn keychain(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         let mut child = Command::new(&self.security)
             .args(["find-generic-password", "-s", service, "-a", account, "-w"])
             .stdin(Stdio::null())
@@ -175,7 +168,7 @@ impl SystemStore {
         let stdout = read_in_background(child.stdout.take());
         let stderr = read_in_background(child.stderr.take());
         let status = wait_with_limit(&mut child, self.timeout)?;
-        let out = stdout.join().unwrap_or_default();
+        let out = Zeroizing::new(stdout.join().unwrap_or_default());
         let err = stderr.join().unwrap_or_default();
         if status.code() == Some(NOT_FOUND) {
             return Ok(None);
@@ -185,10 +178,10 @@ impl SystemStore {
                 "macOS Keychain access failed; unlock your login keychain",
             ));
         }
-        let text = String::from_utf8(out)
+        let text = std::str::from_utf8(&out)
             .map_err(|_| CredentialError::Store("the Keychain item is not text"))?;
         let value = text.trim_end_matches('\n');
-        Ok((!value.is_empty()).then(|| value.to_owned()))
+        Ok((!value.is_empty()).then(|| Zeroizing::new(value.to_owned())))
     }
 }
 
@@ -199,7 +192,7 @@ impl Default for SystemStore {
 }
 
 impl SecretStore for SystemStore {
-    fn read(&self, source: &SecretSource) -> Result<Option<String>, CredentialError> {
+    fn read(&self, source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match source {
             SecretSource::Keychain { service, account } => self.keychain(service, account),
             SecretSource::Environment(name) => {
@@ -214,9 +207,12 @@ impl SecretStore for SystemStore {
                 }
                 match std::env::var_os(name) {
                     None => Ok(None),
-                    Some(value) => value.into_string().map(Some).map_err(|_| {
-                        CredentialError::Store("the environment variable is not text")
-                    }),
+                    Some(value) => value
+                        .into_string()
+                        .map(|text| Some(Zeroizing::new(text)))
+                        .map_err(|_| {
+                            CredentialError::Store("the environment variable is not text")
+                        }),
                 }
             }
         }

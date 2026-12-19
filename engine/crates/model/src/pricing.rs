@@ -68,6 +68,14 @@ struct RawPrice {
     /// reply that reports cache tokens is charged the worst case.
     #[serde(default)]
     cache_confirmed: bool,
+    /// Whether an answer with an HTTP status and no usage (400, 401, 403, 404, 413, 422, 429, 503 or 529) is confirmed
+    /// to cost nothing. Until it is, such a status is charged the worst case.
+    #[serde(default)]
+    zero_status_confirmed: bool,
+    /// Model ids the provider may echo in a reply for this model, besides the id requested. An alias may come back as a
+    /// dated id. Each entry is configuration that the live call must confirm. Empty means the echo must match exactly.
+    #[serde(default)]
+    accepted_model_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,9 +93,26 @@ pub struct Price {
     standard: Rates,
     long_prompt: Option<LongPrompt>,
     cache_confirmed: bool,
+    zero_status_confirmed: bool,
+    accepted_model_ids: Vec<String>,
 }
 
 impl Price {
+    /// Whether a reply may name `echo` when the request named this model. An exact match is always accepted; any other
+    /// id must be listed in the table.
+    pub fn accepts_echo(&self, requested: &str, echo: &str) -> bool {
+        echo == requested
+            || self
+                .accepted_model_ids
+                .iter()
+                .any(|accepted| accepted == echo)
+    }
+
+    /// Whether the price table confirms that an answer with a status and no usage costs nothing.
+    pub fn zero_status_confirmed(&self) -> bool {
+        self.zero_status_confirmed
+    }
+
     /// The rates that apply to a call with this usage. A prompt above the long-prompt threshold uses the long tier.
     fn tier(&self, usage: &Usage) -> &Rates {
         match &self.long_prompt {
@@ -139,7 +164,7 @@ impl Price {
                     ..Usage::default()
                 },
             ] {
-                worst = worst.max(numerator(rates, &usage));
+                worst = worst.max(numerator(rates, &usage)?);
             }
         }
         to_cost(worst)
@@ -154,15 +179,24 @@ fn prompt_tokens(usage: &Usage) -> u128 {
 }
 
 /// The exact cost in micro-dollars times one million, before rounding.
-fn numerator(rates: &Rates, usage: &Usage) -> u128 {
-    u128::from(usage.input_tokens) * u128::from(rates.input)
-        + u128::from(usage.output_tokens) * u128::from(rates.output)
-        + u128::from(usage.cache_write_tokens) * u128::from(rates.cache_write)
-        + u128::from(usage.cache_read_tokens) * u128::from(rates.cache_read)
+/// The rate-weighted token sum, in micro-dollars times a million. Every step is checked, so no input can wrap.
+fn numerator(rates: &Rates, usage: &Usage) -> Result<u128, PriceError> {
+    [
+        (usage.input_tokens, rates.input),
+        (usage.output_tokens, rates.output),
+        (usage.cache_write_tokens, rates.cache_write),
+        (usage.cache_read_tokens, rates.cache_read),
+    ]
+    .into_iter()
+    .try_fold(0u128, |sum, (tokens, rate)| {
+        // Two u64 values multiply within u128, so only the running sum can overflow.
+        sum.checked_add(u128::from(tokens) * u128::from(rate))
+            .ok_or(PriceError::Overflow)
+    })
 }
 
 fn charge(rates: &Rates, usage: &Usage) -> Result<Cost, PriceError> {
-    to_cost(numerator(rates, usage))
+    to_cost(numerator(rates, usage)?)
 }
 
 /// Rounds a numerator up to whole micro-dollars.
@@ -206,12 +240,27 @@ impl PriceTable {
             if price.long_prompt.is_some_and(|long| long.above_tokens == 0) {
                 return Err(PriceError::Malformed("a long-prompt threshold is zero"));
             }
+            let rates_all =
+                std::iter::once(price.standard).chain(price.long_prompt.map(|long| long.rates));
+            if rates_all.into_iter().any(|rates| {
+                [
+                    rates.input,
+                    rates.output,
+                    rates.cache_write,
+                    rates.cache_read,
+                ]
+                .contains(&0)
+            }) {
+                return Err(PriceError::Malformed("a rate is zero"));
+            }
             models.insert(
                 model,
                 Price {
                     standard: price.standard,
                     long_prompt: price.long_prompt,
                     cache_confirmed: price.cache_confirmed,
+                    zero_status_confirmed: price.zero_status_confirmed,
+                    accepted_model_ids: price.accepted_model_ids,
                 },
             );
         }

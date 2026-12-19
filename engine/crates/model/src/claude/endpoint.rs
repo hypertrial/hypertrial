@@ -131,6 +131,7 @@ impl Endpoint {
     }
 
     /// A loopback host, for tests against a local stub: `127.0.0.1`, `::1` or `localhost`, over http or https.
+    #[cfg(feature = "loopback-test")]
     pub(crate) fn is_loopback(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
     }

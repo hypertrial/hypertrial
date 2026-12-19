@@ -32,7 +32,7 @@ pub trait Provider: Send + Sync {
 }
 
 /// One attempt at sending a request. Only the gateway creates one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Attempt<'a> {
     request: &'a Request,
     body: &'a [u8],
@@ -61,6 +61,19 @@ impl<'a> Attempt<'a> {
     /// The attempt's number within its call: 1 for the first attempt, 2 for the first retry, and so on.
     pub fn number(&self) -> u32 {
         self.number
+    }
+}
+
+impl std::fmt::Debug for Attempt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attempt")
+            .field("number", &self.number)
+            .field("body_bytes", &self.body.len())
+            .field(
+                "body_digest",
+                &hypertrial_contracts::Digest::of_bytes(self.body),
+            )
+            .finish()
     }
 }
 
@@ -106,11 +119,15 @@ pub enum ProviderError {
     Refused {
         /// The usage the reply reported.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`.
+        model: Option<String>,
     },
     /// The answer reached the output limit before it ended. `usage` is what the reply reported, if readable.
     Truncated {
         /// The usage the reply reported.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`.
+        model: Option<String>,
     },
     /// The reply cannot be used: not JSON, not the expected shape, from another model, or cut short.
     Malformed {
@@ -118,6 +135,8 @@ pub enum ProviderError {
         reason: &'static str,
         /// The usage the reply reported, if it could be read.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`, if it could be read.
+        model: Option<String>,
     },
     /// The attempt exceeded its time limit. Never retried, and assumed to have cost the worst case.
     Timeout,
@@ -132,12 +151,36 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// The model the reply named, when the error came from a reply that named one.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Refused { model, .. }
+            | Self::Truncated { model, .. }
+            | Self::Malformed { model, .. } => model.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the provider answered with an HTTP status, as opposed to failing before any request was sent.
+    pub fn answered(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidRequest {
+                status: Some(_),
+                ..
+            } | Self::Auth { .. }
+                | Self::RateLimited { .. }
+                | Self::Overloaded { .. }
+                | Self::Api { .. }
+        )
+    }
+
     /// The usage the reply reported with this error, if it reported any.
     pub fn usage(&self) -> Option<Usage> {
         match self {
-            Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
-                *usage
-            }
+            Self::Refused { usage, .. }
+            | Self::Truncated { usage, .. }
+            | Self::Malformed { usage, .. } => *usage,
             _ => None,
         }
     }
@@ -161,6 +204,9 @@ impl ProviderError {
 
     /// What a failed attempt may have cost. Only an HTTP error status or a connection that never opened is assumed
     /// unbilled; anything else that may have reached the provider is charged the worst case unless it reported usage.
+    /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
+    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), and a connection that
+    /// was refused before any byte was written. Every other failure is charged the worst case, unless it reported usage.
     pub(crate) fn billing(&self) -> Billing {
         match self {
             Self::InvalidRequest { .. }
@@ -170,14 +216,11 @@ impl ProviderError {
             | Self::Transport {
                 before_send: true, ..
             } => Billing::Nothing,
-            // A server error may have been raised after the work was done, so it is charged at the worst case. Only 503
-            // (overload) is known to have done no work.
-            Self::Api { status, .. } if *status >= 500 => Billing::WorstCase,
-            Self::Api { .. } => Billing::Nothing,
-            Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
-                usage.map_or(Billing::WorstCase, Billing::Reported)
-            }
-            Self::Timeout
+            Self::Refused { usage, .. }
+            | Self::Truncated { usage, .. }
+            | Self::Malformed { usage, .. } => usage.map_or(Billing::WorstCase, Billing::Reported),
+            Self::Api { .. }
+            | Self::Timeout
             | Self::Transport {
                 before_send: false, ..
             } => Billing::WorstCase,

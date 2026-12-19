@@ -1,6 +1,6 @@
 //! The request a caller makes of a provider.
 
-use hypertrial_contracts::{RecordId, Text};
+use hypertrial_contracts::{Digest, RecordId, Text};
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
@@ -17,7 +17,7 @@ pub enum Role {
 
 /// A piece of a turn. Free text and included sources are different kinds, so the request can name every source it
 /// sends: the declared inclusions are derived from these parts, not written beside them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Part {
     /// Free prompt text written by the caller. It names no source.
@@ -29,6 +29,21 @@ pub enum Part {
         /// The bytes sent. They are encoded after a header that names the source.
         bytes: String,
     },
+}
+
+/// Prints lengths and digests, never the text, so a debug print cannot leak a prompt or a source.
+impl fmt::Debug for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f.debug_struct("Text").field("bytes", &text.len()).finish(),
+            Self::Source { source, bytes } => f
+                .debug_struct("Source")
+                .field("source", source)
+                .field("bytes", &bytes.len())
+                .field("digest", &Digest::of_bytes(bytes.as_bytes()))
+                .finish(),
+        }
+    }
 }
 
 impl Part {
@@ -74,7 +89,7 @@ pub enum Included {
 }
 
 /// A request the caller wants answered.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Request {
     /// The caller's identifier for this call. Records the call writes name it in their provenance.
     pub call_id: RecordId,
@@ -97,6 +112,27 @@ pub struct Request {
 /// The largest output limit for a non-streaming request. The API refuses longer non-streaming calls, and a call this
 /// long could run past the per-attempt limit. The value is a cap this crate sets, not a figure the API documents.
 pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
+
+/// Prints lengths and digests for the system text and the schema, never their contents.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("call_id", &self.call_id)
+            .field("model", &self.model)
+            .field("prompt_version", &self.prompt_version)
+            .field("system_bytes", &self.system.len())
+            .field("messages", &self.messages)
+            .field(
+                "schema_digest",
+                &self.schema.as_ref().map(|schema| {
+                    Digest::of_bytes(&serde_json::to_vec(schema).unwrap_or_default())
+                }),
+            )
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("recorded_at", &self.recorded_at)
+            .finish()
+    }
+}
 
 /// A request that cannot be sent as written. The reason is a fixed phrase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

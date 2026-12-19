@@ -60,8 +60,10 @@ impl ClaudeProvider {
         )
     }
 
-    /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests. It refuses any
-    /// host other than `127.0.0.1`, `::1` or `localhost`, so the key cannot leave the machine through it.
+    /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests, and it is compiled
+    /// only with the `loopback-test` feature, which only this crate's own dev-dependency enables. It refuses any host
+    /// other than `127.0.0.1`, `::1` or `localhost`, so the key cannot leave the machine through it.
+    #[cfg(feature = "loopback-test")]
     pub fn with_loopback_base_url_for_tests(
         key: ApiKey,
         base_url: &str,
@@ -160,7 +162,7 @@ impl Provider for ClaudeProvider {
             .map_err(transport_error)?;
         // The status is read before the body, so a cut or oversized body keeps the status and its billing rule.
         let status = response.status().as_u16();
-        let request_id = text_header(response.headers().get("request-id"));
+        let request_id = request_id(response.headers().get("request-id"), self.key.expose());
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -175,9 +177,9 @@ impl Provider for ClaudeProvider {
         match (status, read) {
             (200, Ok(body)) => reply::success(
                 &body,
-                request.model.as_str(),
                 request.schema.is_some(),
                 request_id,
+                self.key.expose(),
             ),
             (200, Err(error)) => Err(body_error(error)),
             (_, Ok(body)) => Err(reply::failure(
@@ -199,12 +201,11 @@ fn message_value(message: &Message) -> Value {
     json!({ "role": role, "content": message.content() })
 }
 
-/// A header value kept only when it is short visible ASCII. Anything else is not a request id.
-fn text_header(value: Option<&HeaderValue>) -> Option<String> {
-    let text = value?.to_str().ok()?;
-    let plausible =
-        !text.is_empty() && text.len() <= 256 && text.bytes().all(|b| b.is_ascii_graphic());
-    plausible.then(|| text.to_owned())
+/// The request id, kept only when it is at most 128 characters of ASCII letters, digits, `_`, `-`, `.` and `:`, and does
+/// not contain the key or the `sk-ant-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log
+/// as written.
+fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
+    value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }
 
 /// Connection failures. Only a refused connection or a failed name lookup is known to have sent nothing.
@@ -240,10 +241,12 @@ fn body_error(error: ureq::Error) -> ProviderError {
         ureq::Error::BodyExceedsLimit(_) => ProviderError::Malformed {
             reason: "the reply is larger than the limit",
             usage: None,
+            model: None,
         },
         _ => ProviderError::Malformed {
             reason: "the reply was cut short",
             usage: None,
+            model: None,
         },
     }
 }

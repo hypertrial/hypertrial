@@ -32,13 +32,14 @@ pub use credentials::{
     ApiKey, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, SecretSource, SecretStore,
     SystemStore, load_api_key, load_api_key_from_any,
 };
-pub use gateway::{CallError, Completion, Gateway, RetryPolicy, Sleeper, ThreadSleeper};
+pub use gateway::{CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper};
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
 pub use provider::{Attempt, Provider, ProviderError};
 pub use request::{Included, InvalidRequest, MAX_OUTPUT_TOKENS, Message, Part, Request, Role};
 pub use response::{Response, StopReason, Usage};
 pub use transfer::{
-    FailureClass, JsonLinesSink, LedgerError, LogEvent, MemorySink, Outcome, RefusalReason,
-    SinkError, TransferEntry, TransferIntent, TransferSink, spend_so_far,
+    Declared, FailureClass, JsonLinesSink, LedgerError, LogEvent, LogReadError, MemorySink,
+    Outcome, RefusalReason, SinkError, SyncWrite, TransferEntry, TransferIntent, TransferSink,
+    read_log, spend_so_far,
 };

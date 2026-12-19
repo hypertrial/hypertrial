@@ -75,12 +75,15 @@ fn key_shape_is_checked_and_the_value_is_never_shown() {
 struct Holding(Vec<(SecretSource, String)>);
 
 impl SecretStore for Holding {
-    fn read(&self, source: &SecretSource) -> Result<Option<String>, CredentialError> {
+    fn read(
+        &self,
+        source: &SecretSource,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, CredentialError> {
         Ok(self
             .0
             .iter()
             .find(|(held, _)| held == source)
-            .map(|(_, value)| value.clone()))
+            .map(|(_, value)| zeroize::Zeroizing::new(value.clone())))
     }
 }
 

@@ -30,14 +30,14 @@ impl Provider for Canned {
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
         Ok(Response {
-            text: "{}".to_owned(),
-            json: None,
+            text: "{\"answer\": true}".to_owned(),
+            json: Some(serde_json::json!({"answer": true})),
             stop_reason: StopReason::EndTurn,
             usage: self.usage,
             provider_request_id: None,
             message_id: format!("msg-{}", attempt.number()),
             model: attempt.request().model.to_string(),
-            response_digest: Digest::of_bytes(b"{}"),
+            response_digest: Digest::of_bytes(b"{\"answer\": true}"),
         })
     }
 }
@@ -52,17 +52,20 @@ fn stub_gateway(
     sink: Arc<dyn TransferSink>,
     sleeper: Arc<Recorder>,
 ) -> (Gateway, Arc<Budget>) {
-    let budget = Arc::new(Budget::new(Cost::from_micro_dollars(budget_micro)));
+    let cap = Cost::from_micro_dollars(budget_micro);
     let provider =
         ClaudeProvider::with_loopback_base_url_for_tests(key(), base_url).expect("loopback");
     let gateway = Gateway::new(
         Box::new(provider),
         prices(),
-        budget.clone(),
+        cap,
         AllowRule::with_globs(&["src/**"]).expect("glob"),
         sink,
+        &[],
     )
+    .expect("a new log")
     .with_sleeper(sleeper);
+    let budget = gateway.budget_handle();
     (gateway, budget)
 }
 
@@ -165,7 +168,7 @@ fn a_success_entry_records_what_was_sent_and_what_came_back() {
 }
 
 #[test]
-fn a_400_writes_a_failed_entry_with_no_cost() {
+fn a_400_is_charged_the_worst_case_until_zero_charge_statuses_are_confirmed() {
     let stub = Stub::start(vec![Reply::json(400, r#"{"error":{"message":"bad"}}"#)]);
     let sink = Arc::new(MemorySink::new());
     let (gateway, budget) = stub_gateway(
@@ -185,9 +188,12 @@ fn a_400_writes_a_failed_entry_with_no_cost() {
         entries[0].outcome,
         Outcome::Failed(FailureClass::InvalidRequest)
     );
-    assert_eq!(entries[0].cost.micro_dollars(), 0);
+    assert!(entries[0].cost.micro_dollars() > 0);
     assert_eq!(entries[0].usage, None);
-    assert_eq!(budget.spent().micro_dollars(), 0);
+    assert_eq!(
+        budget.spent().micro_dollars(),
+        entries[0].cost.micro_dollars()
+    );
 }
 
 #[test]
@@ -230,15 +236,18 @@ fn a_timeout_writes_a_failed_entry_charged_its_worst_case() {
     let provider = ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url)
         .expect("loopback")
         .with_timeout(Duration::from_millis(300));
-    let budget = Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR)));
+    let cap = Cost::from_micro_dollars(ONE_DOLLAR);
     let gateway = Gateway::new(
         Box::new(provider),
         prices(),
-        budget.clone(),
+        cap,
         AllowRule::with_globs(&["src/**"]).expect("glob"),
         sink.clone(),
+        &[],
     )
+    .expect("a new log")
     .with_sleeper(Arc::new(Recorder::default()));
+    let budget = gateway.budget_handle();
     let result = gateway.call(&request());
     assert!(
         matches!(
@@ -312,10 +321,12 @@ fn a_path_with_dot_dot_is_refused_even_under_a_matching_glob() {
             usage: Usage::default(),
         }),
         prices(),
-        Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR))),
+        Cost::from_micro_dollars(ONE_DOLLAR),
         AllowRule::with_globs(&["**"]).expect("glob"),
         sink.clone(),
-    );
+        &[],
+    )
+    .expect("a new log");
     assert!(matches!(
         gateway.call(&escaping),
         Err(CallError::NotAllowed(_))
@@ -346,12 +357,14 @@ fn a_predicate_can_allow_records_that_no_glob_matches() {
             },
         }),
         prices(),
-        Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR))),
+        Cost::from_micro_dollars(ONE_DOLLAR),
         AllowRule::with_globs(&[])
             .expect("no globs")
             .with_predicate(|inclusion| matches!(inclusion, Included::Record(_))),
         Arc::new(MemorySink::new()),
-    );
+        &[],
+    )
+    .expect("a new log");
     assert!(gateway.call(&with_record).is_ok());
 }
 
@@ -388,10 +401,12 @@ fn an_invalid_request_is_refused_before_anything_is_encoded_or_logged() {
             usage: Usage::default(),
         }),
         prices(),
-        Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR))),
+        Cost::from_micro_dollars(ONE_DOLLAR),
         AllowRule::default(),
         sink.clone(),
-    );
+        &[],
+    )
+    .expect("a new log");
     let mut no_messages = request();
     no_messages.messages.clear();
     let mut zero_output = request();
@@ -400,16 +415,22 @@ fn an_invalid_request_is_refused_before_anything_is_encoded_or_logged() {
     array_schema.schema = Some(serde_json::json!([1, 2]));
     let mut empty_timestamp = request();
     empty_timestamp.recorded_at = String::new();
-    for bad in [no_messages, zero_output, array_schema, empty_timestamp] {
+    for (i, bad) in [no_messages, zero_output, array_schema, empty_timestamp]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bad = bad;
+        bad.call_id = RecordId::new(&format!("bad-{i}")).expect("id");
         assert!(matches!(
             gateway.call(&bad),
             Err(CallError::InvalidRequest(_))
         ));
     }
-    assert!(
-        sink.entries().is_empty(),
-        "an invalid request is not a transfer"
-    );
+    // Each refusal is logged once, with attempt 0 and the reason, and nothing is sent.
+    let refusals: Vec<_> = sink.entries();
+    assert_eq!(refusals.len(), 4);
+    assert!(refusals.iter().all(|entry| entry.attempt == 0
+        && entry.outcome == Outcome::Refused(RefusalReason::InvalidRequest)));
 }
 
 #[test]
@@ -443,21 +464,26 @@ fn concurrent_calls_never_spend_more_than_the_cap() {
     // Each call costs 150 micro-dollars, so 32 calls would cost 4,800. A cap of 3,000 must refuse some of them, and it
     // must never be passed, however the threads interleave.
     let cap = 3_000;
-    let budget = Arc::new(Budget::new(Cost::from_micro_dollars(cap)));
+    let cap = Cost::from_micro_dollars(cap);
     let sink = Arc::new(MemorySink::new());
-    let gateway = Arc::new(Gateway::new(
-        Box::new(Canned {
-            usage: Usage {
-                input_tokens: 1000,
-                output_tokens: 100,
-                ..Usage::default()
-            },
-        }),
-        prices(),
-        budget.clone(),
-        AllowRule::with_globs(&["src/**"]).expect("glob"),
-        sink.clone(),
-    ));
+    let gateway = Arc::new(
+        Gateway::new(
+            Box::new(Canned {
+                usage: Usage {
+                    input_tokens: 1000,
+                    output_tokens: 100,
+                    ..Usage::default()
+                },
+            }),
+            prices(),
+            cap,
+            AllowRule::with_globs(&["src/**"]).expect("glob"),
+            sink.clone(),
+            &[],
+        )
+        .expect("a new log"),
+    );
+    let budget = gateway.budget_handle();
     let successes = Arc::new(Mutex::new(0_u64));
     let refusals = Arc::new(Mutex::new(0_u64));
     let handles: Vec<_> = (0..32)
@@ -489,7 +515,7 @@ fn concurrent_calls_never_spend_more_than_the_cap() {
         ok * 150,
         "each success spent its actual cost"
     );
-    assert!(budget.spent().micro_dollars() <= cap);
+    assert!(budget.spent().micro_dollars() <= cap.micro_dollars());
     assert_eq!(
         sink.entries().len(),
         32,
@@ -514,16 +540,19 @@ fn a_failed_intent_write_sends_nothing_and_charges_nothing() {
     // The intent is written before the send. When it cannot be written, the request must not reach the provider, and
     // the reservation must not be charged its worst case.
     let stub = Stub::start(vec![Reply::json(200, "{}")]);
-    let budget = Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR)));
+    let cap = Cost::from_micro_dollars(ONE_DOLLAR);
     let provider =
         ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url).expect("loopback");
     let gateway = Gateway::new(
         Box::new(provider),
         prices(),
-        budget.clone(),
+        cap,
         AllowRule::with_globs(&["src/**"]).expect("glob"),
         Arc::new(BrokenSink),
-    );
+        &[],
+    )
+    .expect("a new log");
+    let budget = gateway.budget_handle();
     let result = gateway.call(&request());
     assert!(matches!(result, Err(CallError::Log { .. })), "{result:?}");
     assert!(stub.received().is_empty(), "nothing may be sent");
