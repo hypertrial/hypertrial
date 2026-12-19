@@ -1,6 +1,7 @@
-//! The engine report: one canonical JSON object for a build or a revise, with the fields section 7 of
+//! The engine report: one canonical JSON object for a build, a revise or a check, with the fields section 7 of
 //! `docs/v2-orchestration.md` lists. It is made from the report the loop returned, so a loop and its report agree by
-//! construction. A report made from a store is not built: revise findings and identity are not stored (open decision O35).
+//! construction. [`stored_report`] reads a revision's report back from the store: a check's or a revise's report is the
+//! stored file its head names, and a build's report is read from its run's manifest and stage logs (O35, O64).
 
 use crate::Error;
 use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
