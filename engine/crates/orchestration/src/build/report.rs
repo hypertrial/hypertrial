@@ -57,13 +57,6 @@ pub struct BuildReport {
     pub sources_disagree: Option<StageStatus>,
 }
 
-/// The limits every report states. They are facts about the method, not findings about a target.
-const LIMITS: [&str; 3] = [
-    "A citation shows that its quote is in the cited lines. It does not show that the quote supports the claim.",
-    "A file's role comes from its path and extension. A file under a tests directory is a test, whatever it contains.",
-    "The body, the failing control and the witness are written by the model. A passing check proves the scenario the model chose.",
-];
-
 /// The search for useless implementations (V2-007). Its cost is stated as a formula, since it is harness runs and no model
 /// spend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -137,7 +130,8 @@ pub struct CallCounts {
     pub attempted: u64,
     /// Calls with a positive cost: a charged transfer, or an interrupted call charged its worst case.
     pub billed: u64,
-    /// Calls whose transfer is not a reply: refused, failed, or stopped by the budget before they were sent.
+    /// Calls whose transfer is refused or failed. A call the budget stopped before it was sent is `not_sent`, and is not
+    /// counted here.
     pub failed: u64,
     /// Calls answered from the index in this invocation, which cost nothing.
     pub replayed: u64,
@@ -246,7 +240,10 @@ pub(crate) fn assemble(
             refused_extra: count(state, "checks.refused_extra"),
         },
         rejected: state.rejected.clone(),
-        limits: LIMITS.iter().map(|limit| (*limit).to_owned()).collect(),
+        limits: crate::report::LIMITS
+            .iter()
+            .map(|limit| (*limit).to_owned())
+            .collect(),
         held: state.holds.clone(),
         sources_disagree_inputs: disagree,
         missing_claims: state.missing_status,

@@ -622,7 +622,7 @@ fn happy_path_writes_a_valid_network_with_the_expected_counts() {
     assert_eq!(report.claims.inferred, 1);
     assert_eq!(report.claims.refused, 0);
     assert_eq!(report.limits.len(), 3, "{:?}", report.limits);
-    assert!(report.limits[1].contains("path and extension"));
+    assert!(report.limits[2].contains("path and extension"));
     assert_eq!(report.obligations.written, 2);
     assert_eq!(
         report.obligations.dropped, 1,
@@ -4029,5 +4029,17 @@ fn a_fresh_build_over_a_head_is_refused_and_the_head_stays() {
         head,
         "the head is not moved"
     );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn the_build_report_states_the_engine_limits_and_no_other() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let engine: Vec<String> = hypertrial_orchestration::report::LIMITS
+        .iter()
+        .map(|limit| (*limit).to_owned())
+        .collect();
+    assert_eq!(report.limits, engine);
     assert_verifies(fixture);
 }
