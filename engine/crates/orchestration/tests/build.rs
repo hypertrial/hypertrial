@@ -8,7 +8,7 @@ use hypertrial_contracts::{
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
-    BuildError, BuildInput, BuildReport, Search, SearchStatus, Suspected, build,
+    BuildError, BuildInput, BuildReport, Search, SearchStatus, StageStatus, Suspected, build,
 };
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
@@ -2813,7 +2813,7 @@ fn a_stated_claim_that_derives_no_obligation_is_listed_as_suspected() {
         &Runner::default(),
         &CounterNonce::default(),
         None,
-        Search::Off,
+        Search::On { max_stub_runs: 10 },
     )
     .expect("build");
 
@@ -3058,10 +3058,12 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
             "gaps",
             "identity",
             "limits",
+            "missing_claims",
             "network",
             "revision",
             "run",
             "search",
+            "sources_disagree",
             "spent_usd",
             "suspected",
         ]
@@ -3312,8 +3314,8 @@ fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_netwo
     .expect("build");
     assert_eq!(
         expected.suspected.len(),
-        3,
-        "two claims without an obligation and one disagreement"
+        1,
+        "the disagreement; the missing-claim stage, which lists the claims without an obligation, is off under --no-search"
     );
 
     let fixture = sources_fixture();
@@ -3727,5 +3729,44 @@ fn a_runner_that_reaches_none_of_the_subjects_corroborates_nothing() {
     .expect("a refusal is a report");
     assert_eq!(report.claims.corroborated, 0, "no claim is corroborated");
     assert!(report.checks.errored > 0, "each check is refused");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn no_search_skips_the_search_and_the_missing_claims_and_still_runs_sources_disagree() {
+    let fixture = sources_fixture();
+    let model = sources_model();
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.search.status, Some(SearchStatus::Off));
+    assert!(
+        report.search.outcomes.is_empty(),
+        "the search made no verdicts"
+    );
+    assert_eq!(report.missing_claims, Some(StageStatus::Off));
+    assert_eq!(report.sources_disagree, Some(StageStatus::Ran));
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|request| request.stage.as_str() != "missing-claim"),
+        "the missing-claim stage makes no call under --no-search"
+    );
+    assert!(
+        model
+            .requests()
+            .iter()
+            .any(|request| request.stage.as_str() == "sources-disagree"),
+        "Sources Disagree runs under --no-search"
+    );
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
     assert_verifies(fixture);
 }

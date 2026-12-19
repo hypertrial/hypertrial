@@ -92,6 +92,19 @@ pub struct Suspected {
     pub reasons: Vec<String>,
 }
 
+/// What a stage that depends on the search did in this build. The search (S7) and the missing claims (S8) are `ran`, `off`
+/// (`--no-search`) or `skipped` (the cap). Sources Disagree (S9) does not depend on the search, so it is `ran` or absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStatus {
+    /// The stage ran.
+    Ran,
+    /// The stage was turned off by the input.
+    Off,
+    /// The stage was not run, because the search it depends on was skipped for its cap.
+    Skipped,
+}
+
 /// Whether the search ran, and why not when it did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -171,6 +184,10 @@ pub struct State {
     pub holds: Vec<HeldClaim>,
     /// Whether the search ran, and why not when it did not.
     pub search_status: Option<SearchStatus>,
+    /// What the missing-claim stage did. `None` when the build stopped before it.
+    pub missing_status: Option<StageStatus>,
+    /// What the Sources Disagree stage did. `None` when the build stopped before it.
+    pub disagree_status: Option<StageStatus>,
     /// The search's verdicts.
     pub search: Vec<SearchEntry>,
     /// The survivors the V2-004 gate raises.

@@ -5,7 +5,8 @@
 use super::journal::Ledger;
 use super::search::FORMULA;
 use super::state::{
-    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, State, Survivor, Suspected,
+    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus, State,
+    Survivor, Suspected,
 };
 use super::{BuildError, Run, Search};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
@@ -50,6 +51,10 @@ pub struct BuildReport {
     pub calls: CallCounts,
     /// Set when the build stopped before it finished, with the stage that stopped it and why.
     pub stopped: Option<Stopped>,
+    /// What the missing-claim stage (S8) did: it is off under `--no-search` and skipped when the search is skipped.
+    pub missing_claims: Option<StageStatus>,
+    /// What the Sources Disagree stage (S9) did. It does not depend on the search.
+    pub sources_disagree: Option<StageStatus>,
 }
 
 /// The limits every report states. They are facts about the method, not findings about a target.
@@ -241,6 +246,8 @@ pub(crate) fn assemble(
         limits: LIMITS.iter().map(|limit| (*limit).to_owned()).collect(),
         held: state.holds.clone(),
         sources_disagree_inputs: disagree,
+        missing_claims: state.missing_status,
+        sources_disagree: state.disagree_status,
         model_cost: ledger.spent,
         calls: CallCounts {
             attempted: ledger.attempted,

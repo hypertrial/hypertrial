@@ -24,7 +24,8 @@ pub use report::{
     BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
 };
 pub use state::{
-    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, Survivor, Suspected,
+    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus, Survivor,
+    Suspected,
 };
 
 use crate::Error as StoreError;
@@ -334,25 +335,35 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
     execute::run(run, inventory, state)?;
     status::judge(inventory, state)?;
     let planned = search::planned_runs(state);
-    state.search_status = Some(match run.search {
+    let status = match run.search {
         Search::Off => SearchStatus::Off,
         Search::On { max_stub_runs } if planned > max_stub_runs => SearchStatus::Skipped {
             planned,
             cap: max_stub_runs,
         },
         Search::On { .. } => SearchStatus::Ran { runs: planned },
+    };
+    state.search_status = Some(status);
+    // The search and the missing claims (S8), which proposes claims for the search's survivors, run together or not at
+    // all. Sources Disagree (S9) does not depend on the search, so it runs under `--no-search` too.
+    let searched = matches!(status, SearchStatus::Ran { .. });
+    state.missing_status = Some(match status {
+        SearchStatus::Ran { .. } => StageStatus::Ran,
+        SearchStatus::Off => StageStatus::Off,
+        SearchStatus::Skipped { .. } => StageStatus::Skipped,
     });
-    if matches!(state.search_status, Some(SearchStatus::Ran { .. })) {
+    if searched {
         run.stage(search::STAGE, state, |run, state| {
             search::run(run, inventory, state)
         })?;
+        run.stage(prompt::missing_claim::STAGE, state, |run, state| {
+            missing::run(run, inventory, state)
+        })?;
     }
-    run.stage(prompt::missing_claim::STAGE, state, |run, state| {
-        missing::run(run, inventory, state)
-    })?;
     run.stage(prompt::sources_disagree::STAGE, state, |run, state| {
         disagree::run(run, inventory, state)
     })?;
+    state.disagree_status = Some(StageStatus::Ran);
     status::commit(run, inventory, state).map(Some)
 }
 

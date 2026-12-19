@@ -2,7 +2,7 @@
 //! `docs/v2-orchestration.md` lists. It is made from the report the loop returned, so a loop and its report agree by
 //! construction. A report made from a store is not built: revise findings and identity are not stored (open decision O35).
 
-use crate::build::{BuildReport, SearchReport, Stopped, Suspected};
+use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
 use crate::revise::{FindingEntry, Identity, ReviseReport};
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
 use serde::Serialize;
@@ -32,6 +32,11 @@ pub struct EngineReport {
     pub identity: Option<Identity>,
     /// The search for useless implementations. A revise runs none.
     pub search: Option<SearchReport>,
+    /// What the missing-claim stage did. It is off under `--no-search` and skipped when the search is skipped. A revise
+    /// runs none.
+    pub missing_claims: Option<StageStatus>,
+    /// What the Sources Disagree stage did. It runs under `--no-search` too. A revise runs none.
+    pub sources_disagree: Option<StageStatus>,
     /// The gaps: each survivor and the claims proposed for it, as the loop wrote them.
     pub gaps: Vec<Value>,
     /// Where a build stopped, when it did not complete.
@@ -61,6 +66,8 @@ impl EngineReport {
             suspected: report.suspected.clone(),
             identity: None,
             search: Some(report.search.clone()),
+            missing_claims: report.missing_claims,
+            sources_disagree: report.sources_disagree,
             gaps: entries(&report.gaps)?,
             error: report.stopped.clone(),
             limits: LIMITS,
@@ -79,6 +86,8 @@ impl EngineReport {
             suspected: Vec::new(),
             identity: Some(report.identity.clone()),
             search: None,
+            missing_claims: None,
+            sources_disagree: None,
             gaps: entries(&report.gaps)?,
             error: None,
             limits: LIMITS,
