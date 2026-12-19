@@ -4,7 +4,7 @@
 
 Approved by the owner on 2026-12-18. v2 is approved as a design (Notion: "v2 — A Living, Checked Specification", V2-001 to V2-028) and has a merged step-1 brief (`docs/v2-prototype.md`, #243). Nothing is built: the repo holds only the v1 Python engine and Duke. This plan takes v2 from an empty `engine/` to a replayed-history evaluation on Iceberg-Go, which decides whether 2.0.0 is cut.
 
-Decisions the owner made on 2026-12-18, which the plan follows. "You" below is the owner:
+Decisions the owner made on 2026-12-18, which the plan follows. The last five rows, on how the work is done, were added on 2026-12-19. "You" below is the owner:
 
 | Topic | Decision |
 | --- | --- |
