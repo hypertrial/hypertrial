@@ -81,8 +81,8 @@ Exit 4 has three cases:
   result is numbered before the runner is asked.
 
 Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. The CLI uses
-4 for the runner so that a caller can tell a runner outage from a model stop. The design document's row O47 still gives
-exit 3 to every resumable stop; it is being brought in line with this.
+4 for the runner so that a caller can tell a runner outage from a model stop. The exit codes are decided in section 7 of
+the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".

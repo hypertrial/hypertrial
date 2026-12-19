@@ -8,7 +8,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 - **Build** (`src/build/`). Stages S0 to S9 of the build loop, offline against the ports. A build runs as a run
   (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
   completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
-  (the CLI is to expose it as `--resume RUN`). A completed run is not run again. Its tests are in `tests/build.rs`, with a
+  (the CLI exposes it as `--resume RUN`). A completed run is not run again. Its tests are in `tests/build.rs`, with a
   fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
@@ -39,7 +39,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 - Matching an orphan to a new claim after a change.
 - The controls and records bars as numbers. The engine report carries no check counts, so `bars` does not count them.
-- The `build`, `revise`, `check` and `report` commands.
+- The `report` command, which the CLI reserves.
 - Any use of `hypertrial-runner` in the crate itself. It is a test-only dependency, used to show that the runner's digest
   is not a result's log digest.
 
@@ -110,8 +110,9 @@ journal refuses one that does.
   at `previous.revision`. The manifest has no reuse field.
 - A write never overwrites an object with different bytes. It fails with a conflict.
 - A write needs the exclusive lock. A read-only store fails with `ReadOnly`.
-- A commit is the report, the manifest, then HEAD, which names the report. A crash before HEAD leaves the previous head in
-  force, and the report is a notice.
+- A check's or revise's commit is the network manifest, the report, then HEAD, which names both. A build's commit is the
+  network manifest, then HEAD, which names the network only; the run's manifest and `complete` entry follow. A crash before
+  HEAD leaves the previous head in force, and the report it wrote is a notice.
 - A stored report is returned only when its bytes hash to its name and it names the head's network and revision. A HEAD that
   names no report is a fault when its network has a `previous` (a check or a revise made it). Editing a report and its HEAD
   together is not detected: the store has no signatures.
@@ -128,12 +129,15 @@ journal refuses one that does.
   whose manifest is missing, invalid, names another run or network, or has a spend that is not its journal's, and a
   `complete` entry that names a network that is not stored. An incomplete run has no manifest, and `verify` does not report
   it: a build's HEAD does not name its run (O68).
-- The run's `run` line records the harness digest and the image. A resume under another is refused before anything is
-  written.
+- The run's `run` line records the harness digest and the image. A resume under another is refused with
+  `BuildError::ResumeEnvironment` at the first check or stub run it would make, before that run begins; a resume that only
+  replays and finishes is not refused. To finish a refused run, resume it under the recorded environment.
 - A check's records are stored when the check completes, and its `check` line names them, with its outcome log. The
   network's records are stored at commit. A log, record or report that a run's index names is referenced: `verify` fetches
   each one, faults it when it is missing or fails its digest, and does not notice it. So a clean build, an outage after one
-  check, and a build with a refused check leave no notices, and an orphaned log or object still gives one.
+  check in a build, and a build with a refused check leave no notices, and an orphaned log or object still gives one. A
+  committed revise with an errored check leaves no notice either, since an errored check's log is not stored. A revise that
+  stops before its commit leaves the logs of its finished checks as notices.
 - A journal's entries pair by call: a transfer needs an intent before it, and a call has one intent and one transfer. An
   intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
