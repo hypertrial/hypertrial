@@ -135,7 +135,7 @@ impl EngineReport {
 /// Errors decide the exit code of `report`. [`Error::NoReport`] means the revision has no report yet: it has no head, or its
 /// head is a build's whose run has not completed. A store fault on the path `report` reads is [`Error::Corrupt`] at its
 /// file, for a file that does not hold up, a head that names a network of another revision, a run manifest of another
-/// revision, or a stage log, run manifest or index that does not parse or does not hold what the report needs. A file the
+/// revision, or a stage log or run manifest that does not parse or does not hold what the report needs, or a run index that holds a line which is not a JSON object (a torn last line is skipped, as `verify` skips it). A file the
 /// report needs that is absent, such as the network or the report a head names, is [`Error::Missing`]. An I/O or encoding
 /// error is returned as it is ([`Error::Io`], [`Error::Encode`]), and the CLI exits 1 for it, as for every command.
 ///

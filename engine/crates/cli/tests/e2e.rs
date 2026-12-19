@@ -1626,6 +1626,31 @@ fn a_complete_entry_with_no_manifest_digest_exits_5() {
 }
 
 #[test]
+fn a_torn_complete_entry_after_the_head_moved_exits_1_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    // The crash tore the complete entry after the head moved: its last line is partial and unterminated.
+    let index = index_of(&sandbox, "run-0001");
+    let text = fs::read_to_string(&index).expect("the index");
+    let body = text.strip_suffix('\n').expect("a terminated index");
+    let (rest, last) = body.rsplit_once('\n').expect("more than one line");
+    assert!(last.contains("\"kind\":\"complete\""), "{last}");
+    fs::write(&index, format!("{rest}\n{}", &last[..last.len() / 2])).expect("the torn index");
+    let before = tree(&sandbox.state);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("has not completed"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "report writes nothing");
+}
+
+#[test]
 fn a_run_manifest_that_names_another_revision_exits_5() {
     let sandbox = Sandbox::new();
     built(&sandbox);

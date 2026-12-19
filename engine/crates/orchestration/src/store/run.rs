@@ -319,19 +319,24 @@ impl RunDir<'_> {
         self.path.join(INDEX_FILE)
     }
 
-    /// The index lines without a torn last line, in order: what a lookup in the index may rely on. `verify` reports the
-    /// torn line as a notice, and the next append removes it, so a lookup skips it. A missing index has none. Any other
-    /// fault is an error, as in [`RunDir::index_lines`].
-    pub(crate) fn complete_index_lines(&self) -> Result<Vec<String>, Error> {
+    /// The index entries without a torn last line, in order, each a JSON object: what a lookup in the index may rely on.
+    /// `verify` reports the torn line as a notice, and the next append removes it, so a lookup skips it. A line in the
+    /// middle that is not a JSON object is corrupt, at the index. A missing index has no entries.
+    pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
             Ok(bytes) => bytes,
             Err(Error::Missing { .. }) => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        parse_index(&bytes)
-            .map(|(lines, _)| lines)
-            .map_err(|reason| corrupt(&path, reason))
+        let (lines, _) = parse_index(&bytes).map_err(|reason| corrupt(&path, reason))?;
+        lines
+            .iter()
+            .map(|line| match serde_json::from_str::<Value>(line) {
+                Ok(Value::Object(entry)) => Ok(entry),
+                _ => Err(corrupt(&path, "an index line is not a JSON object")),
+            })
+            .collect()
     }
 
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
@@ -612,10 +617,7 @@ impl Store {
         runs.sort_by_key(|(number, _)| *number);
         for (_, id) in runs {
             let run = self.run_dir(&id)?;
-            for line in run.complete_index_lines()? {
-                let Ok(Value::Object(complete)) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
+            for complete in run.complete_index_entries()? {
                 if complete.get("kind").and_then(Value::as_str) != Some("complete")
                     || complete.get("network").and_then(Value::as_str)
                         != Some(network.to_string().as_str())

@@ -102,10 +102,7 @@ fn stage_logs(store: &Store, manifest: &RunManifest) -> Result<Vec<Digest>, Erro
     };
     let mut logs = Vec::new();
     let mut stages = BTreeSet::new();
-    for line in run.complete_index_lines()? {
-        let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
-            return Err(corrupt("an index line is not a JSON object"));
-        };
+    for entry in run.complete_index_entries()? {
         if entry.get("kind").and_then(Value::as_str) != Some("stage") {
             continue;
         }
