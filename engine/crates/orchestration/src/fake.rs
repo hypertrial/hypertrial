@@ -7,12 +7,10 @@
 use crate::Error;
 use crate::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, Clock, IdKind, IdSource, ModelCallError,
-    ModelCalls, ModelReply, ModelRequest, NonceSource, RunEnvironment, Stub, Timestamp,
+    ModelCalls, ModelReply, ModelRequest, NonceSource, RunEnvironment, Stub, StubOutcome,
+    Timestamp,
 };
-use hypertrial_contracts::{
-    Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
-    Method, Provenance, RecordId, RunOutcome,
-};
+use hypertrial_contracts::{Check, Cost, Digest, RecordId};
 use hypertrial_repository::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -170,23 +168,11 @@ impl CheckRunner for FakeChecks {
     }
 }
 
-/// What a scripted stub run reports. The fake builds the outcome from the inputs it is given, so the result carries the
-/// identifier and revision of that run, as a real runner's does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Verdict {
-    /// The result's outcome.
-    pub outcome: RunOutcome,
-    /// The outcome of the failing control.
-    pub control: RunOutcome,
-    /// Whether the witness reached the case.
-    pub witness_reached: bool,
-}
-
-/// A check runner that returns scripted stub verdicts keyed by check and stub name, and counts the stub runs it was asked
+/// A check runner that returns scripted stub outcomes keyed by check and stub name, and counts the stub runs it was asked
 /// for. A stub with no script does not run.
 #[derive(Debug, Default)]
 pub struct FakeStubs {
-    verdicts: Mutex<HashMap<(String, String), Result<Verdict, CheckRunError>>>,
+    outcomes: Mutex<HashMap<(String, String), Result<StubOutcome, CheckRunError>>>,
     runs: Mutex<Vec<(String, String)>>,
 }
 
@@ -196,9 +182,9 @@ impl FakeStubs {
         Self::default()
     }
 
-    /// Sets what running `check_id` against the stub named `stub` reports.
-    pub fn script(&self, check_id: &str, stub: &str, verdict: Result<Verdict, CheckRunError>) {
-        locked(&self.verdicts).insert((check_id.to_owned(), stub.to_owned()), verdict);
+    /// Scripts the outcome of the stub run of `check_id` under the stub named `stub`.
+    pub fn script(&self, check_id: &str, stub: &str, outcome: Result<StubOutcome, CheckRunError>) {
+        locked(&self.outcomes).insert((check_id.to_owned(), stub.to_owned()), outcome);
     }
 
     /// Every stub run asked for, as (check, stub) names, in order, including those that did not run.
@@ -231,40 +217,18 @@ impl CheckRunner for FakeStubs {
         _snapshot: &Snapshot,
         check: &Check,
         stub: &Stub,
-        inputs: &CheckInputs,
-    ) -> Result<CheckOutcome, CheckRunError> {
+    ) -> Result<StubOutcome, CheckRunError> {
         let check_id = check.common.id.as_str().to_owned();
         let stub_name = stub.name();
         locked(&self.runs).push((check_id.clone(), stub_name.clone()));
-        let verdict = locked(&self.verdicts)
+        locked(&self.outcomes)
             .get(&(check_id.clone(), stub_name.clone()))
             .cloned()
             .unwrap_or_else(|| {
                 Err(CheckRunError {
-                    reason: format!("no scripted verdict for {check_id} under {stub_name}"),
+                    reason: format!("no scripted outcome for {check_id} under {stub_name}"),
                 })
-            })?;
-        let log = format!("stub {stub_name} under {check_id}\n").into_bytes();
-        let result = CheckResult {
-            common: Common {
-                id: inputs.result_id.clone(),
-                revision: inputs.revision.clone(),
-                provenance: Provenance::Engine,
-            },
-            outcome: verdict.outcome,
-            control_outcome: verdict.control,
-            witness_reached: verdict.witness_reached,
-            artifact: Artifact::Source,
-            method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).map_err(
-                |error| CheckRunError {
-                    reason: error.to_string(),
-                },
-            )?,
-            correspondence: Correspondence::Tested,
-            log_digest: Digest::of_bytes(&log),
-        };
-        Ok(CheckOutcome { result, log })
+            })
     }
 }
 

@@ -287,6 +287,24 @@ impl Stub {
     }
 }
 
+/// What a stubbed run of a check found. It is not a check result: the stubbed run executes the check's body under the stub,
+/// and reports no control or witness fact. Those come from the check's normal result at the same revision (open decision
+/// O1), which the search pairs with this outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StubOutcome {
+    /// The body passed, and the stub was called at least once.
+    Survives,
+    /// The body failed, and the stub was called.
+    Killed,
+    /// The stub was never called.
+    NotReached,
+    /// The subject cannot be stubbed, for the reason given.
+    NotApplicable {
+        /// Why the subject cannot be stubbed.
+        reason: String,
+    },
+}
+
 /// Runs checks against a snapshot of the target.
 pub trait CheckRunner {
     /// The harness and image this runner uses. Recorded in the run manifest.
@@ -300,16 +318,15 @@ pub trait CheckRunner {
         inputs: &CheckInputs,
     ) -> Result<CheckOutcome, CheckRunError>;
 
-    /// Runs `check` against `snapshot` with `stub` in place of its subject. The inputs are those of [`Self::run_check`].
-    /// An `Err` means the stub did not run. A runner that applies no stubs refuses every one, so a runner opts in.
+    /// Runs the body of `check` against `snapshot` with `stub` in place of its subject, and reports what the stub saw. An
+    /// `Err` means the stub did not run. A runner that applies no stubs refuses every one, so a runner opts in.
     fn run_stub(
         &self,
         snapshot: &Snapshot,
         check: &Check,
         stub: &Stub,
-        inputs: &CheckInputs,
-    ) -> Result<CheckOutcome, CheckRunError> {
-        let _ = (snapshot, check, inputs);
+    ) -> Result<StubOutcome, CheckRunError> {
+        let _ = (snapshot, check, stub);
         Err(CheckRunError {
             reason: format!(
                 "this runner applies no stubs, so {} did not run",

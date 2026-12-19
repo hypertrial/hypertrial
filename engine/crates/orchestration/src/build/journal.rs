@@ -129,10 +129,8 @@ pub struct Index {
     checks: BTreeMap<String, Digest>,
     /// The 1-based index line of each completed check, for a refusal that names the line.
     check_lines: BTreeMap<String, usize>,
-    /// The identifiers each stub run began with: its result identifier and nonce.
-    stub_begun: BTreeMap<String, (RecordId, String)>,
-    /// The log of each completed stub run.
-    stubs: BTreeMap<String, Digest>,
+    /// The outcome of each completed stub run, by name, with its reason when it has one.
+    stubs: BTreeMap<String, (String, Option<String>)>,
     /// The 1-based index line of each completed stub run.
     stub_lines: BTreeMap<String, usize>,
     /// How many index lines have been loaded.
@@ -150,7 +148,6 @@ impl Index {
             begun: BTreeMap::new(),
             checks: BTreeMap::new(),
             check_lines: BTreeMap::new(),
-            stub_begun: BTreeMap::new(),
             stubs: BTreeMap::new(),
             stub_lines: BTreeMap::new(),
             lines: 0,
@@ -207,24 +204,14 @@ impl Index {
                     return Err(corrupt(&format!("check {check} began twice")));
                 }
             }
-            "stub_begun" => {
-                let key = field(entry, "key")?.to_owned();
-                let result = RecordId::new(field(entry, "result")?)
-                    .map_err(|_| corrupt("a result identifier"))?;
-                let nonce = field(entry, "nonce")?.to_owned();
-                if self
-                    .stub_begun
-                    .insert(key.clone(), (result, nonce))
-                    .is_some()
-                {
-                    return Err(corrupt(&format!("stub run {key} began twice")));
-                }
-            }
             "stub" => {
                 let key = field(entry, "key")?.to_owned();
-                let log =
-                    Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.stubs.insert(key.clone(), log).is_some() {
+                let outcome = field(entry, "outcome")?.to_owned();
+                let reason = entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if self.stubs.insert(key.clone(), (outcome, reason)).is_some() {
                     return Err(corrupt(&format!("stub run {key} is complete twice")));
                 }
                 self.stub_lines.insert(key, self.lines);
@@ -298,14 +285,9 @@ impl Index {
         self.check_lines.get(check).copied()
     }
 
-    /// The identifiers the stub run `key` began with: its result identifier and nonce.
-    pub fn stub_begun(&self, key: &str) -> Option<(RecordId, String)> {
-        self.stub_begun.get(key).cloned()
-    }
-
-    /// The log of the completed stub run `key`.
-    pub fn stub(&self, key: &str) -> Option<Digest> {
-        self.stubs.get(key).copied()
+    /// The outcome name and reason of the completed stub run `key`.
+    pub fn stub(&self, key: &str) -> Option<(String, Option<String>)> {
+        self.stubs.get(key).cloned()
     }
 
     /// The index line that completed the stub run `key`, counting from 1.

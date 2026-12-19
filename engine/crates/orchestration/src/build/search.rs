@@ -1,82 +1,247 @@
 //! Stage S7: the search for useless implementations (V2-007). No model is called. For each subject of a corroborated claim,
-//! each of the five fixed kinds is applied as a stub, and every check of that subject runs against it. The runs are
-//! judged by `decision::judge_search`, and the survivors that the V2-004 gate raises are listed for stage S8.
+//! each of the five fixed kinds is applied as a stub, and the body of every check of that subject that counts as a pass at
+//! revision 1 runs under it. A stubbed run reports only what the stub saw (`StubOutcome`). Its verdict against a claim is
+//! made here, from that outcome and the check's normal result (open decision O1), and the survivors that the V2-004 gate
+//! raises are listed for stage S8.
 //!
-//! A stub run counts on its own facts: its control must fail and its witness must reach the case under the stub. The
-//! revision-1 run's facts are not reused (open decision O1), because a stub changes what the witness reaches, and no
-//! result is reused (D2). Each stub run is indexed as it completes, as a check is. A resumed search re-derives each indexed
-//! run from its stored result and refuses a line that does not match, as S5 does.
+//! A check whose normal result is not a counting pass is not searched, so a claim with such a check is inconclusive. Each
+//! stub run is indexed as it completes. A resumed search restores an indexed run as the index recorded it, and refuses a
+//! line whose outcome it does not know. A stub outcome has no stored record to re-derive from, so the index is trusted for
+//! it (see the resume trust boundary in `docs/v2-orchestration.md`).
 
-use super::execute::{claim_of, mismatch};
 use super::inventory::Inventory;
 use super::state::{SearchEntry, StageOut, State, Survivor};
 use super::{BuildError, Halt, Run, Step};
-use crate::ports::{CheckInputs, CheckOutcome, CheckRunError, IdKind, Stub, StubKind};
+use crate::ports::{CheckRunError, Stub, StubKind, StubOutcome};
 use hypertrial_contracts::{
-    Check, CheckResult, ClaimStatus, Digest, Network, Record, RecordId, RunOutcome, Symbol,
+    Check, CheckResult, ClaimStatus, Network, Record, RecordId, RunOutcome, Symbol,
 };
-use hypertrial_decision::{
-    Finding, ImplementationRuns, SearchOutcome, SearchVerdict, judge_search, survivor_findings,
-};
+use hypertrial_decision::{Finding, SearchOutcome, SearchVerdict, survivor_findings};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The stage's name, as the index and the report name it.
 pub(crate) const STAGE: &str = "search";
 
 /// The search's cost in stub runs, as the report states it. A stub run is a harness run, and it costs no model spend.
-pub(crate) const FORMULA: &str =
-    "stub runs = 5 kinds x the checks of each subject of a corroborated claim; model calls = 0";
+pub(crate) const FORMULA: &str = "stub runs = 5 kinds x the checks of each subject whose normal result counts as a pass at revision 1; model calls = 0";
 
-/// A subject of a corroborated claim, and the checks of the claims about it, in identifier order.
-struct Subject {
-    symbol: Symbol,
-    checks: Vec<Check>,
+/// What one stub run ended with. A run that did not run ends in an error, which is kept with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ended {
+    Survives,
+    Killed,
+    NotReached,
+    NotApplicable(String),
+    Error(String),
 }
 
-/// The subjects of the corroborated claims, in symbol order, each with its checks.
-fn subjects(state: &State) -> Vec<Subject> {
-    let mut by_symbol: BTreeMap<Symbol, Vec<Check>> = BTreeMap::new();
-    for record in state.records.values() {
-        if let Record::Claim(claim) = record
-            && claim.status() == ClaimStatus::Corroborated
-        {
-            by_symbol.entry(claim.subject().clone()).or_default();
+impl Ended {
+    fn of(outcome: Result<StubOutcome, CheckRunError>) -> Self {
+        match outcome {
+            Ok(StubOutcome::Survives) => Self::Survives,
+            Ok(StubOutcome::Killed) => Self::Killed,
+            Ok(StubOutcome::NotReached) => Self::NotReached,
+            Ok(StubOutcome::NotApplicable { reason }) => Self::NotApplicable(reason),
+            Err(error) => Self::Error(error.reason),
         }
     }
-    let discharges: BTreeMap<&RecordId, &RecordId> = state
-        .records
-        .values()
-        .filter_map(|record| match record {
-            Record::Discharges(edge) => Some((edge.from.id(), edge.to.id())),
+
+    /// The outcome's name, as the index and the search object hold it.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Survives => "survives",
+            Self::Killed => "killed",
+            Self::NotReached => "not_reached",
+            Self::NotApplicable(_) => "not_applicable",
+            Self::Error(_) => "error",
+        }
+    }
+
+    /// The reason the outcome carries, when it carries one.
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::NotApplicable(reason) | Self::Error(reason) => Some(reason),
             _ => None,
-        })
-        .collect();
-    for record in state.records.values() {
-        let Record::Check(check) = record else {
-            continue;
-        };
-        let Some(obligation) = discharges.get(&check.common.id) else {
-            continue;
-        };
-        let Some(claim) = claim_of(state, obligation) else {
-            continue;
-        };
-        if let Some(checks) = by_symbol.get_mut(claim.subject()) {
-            checks.push(check.clone());
         }
     }
-    by_symbol
-        .into_iter()
-        .map(|(symbol, checks)| Subject { symbol, checks })
-        .collect()
+
+    /// The outcome an index line names, or `None` when the name is not one this build knows, or when a reason is missing.
+    fn from_parts(name: &str, reason: Option<String>) -> Option<Self> {
+        match (name, reason) {
+            ("survives", None) => Some(Self::Survives),
+            ("killed", None) => Some(Self::Killed),
+            ("not_reached", None) => Some(Self::NotReached),
+            ("not_applicable", Some(reason)) => Some(Self::NotApplicable(reason)),
+            ("error", Some(reason)) => Some(Self::Error(reason)),
+            _ => None,
+        }
+    }
+
+    /// The entry the index and the search object keep for the run `key`.
+    fn entry(&self, key: &str) -> Value {
+        json!({"key": key, "outcome": self.name(), "reason": self.reason()})
+    }
 }
 
-/// The stub runs the search makes when it runs: each kind, on each subject, against each check of that subject.
+/// The facts the search reads from the state: the subjects, the claims about each, the obligations each claim derives,
+/// the checks that discharge each obligation, and which checks count as a pass at revision 1.
+struct Facts {
+    corroborated: BTreeSet<Symbol>,
+    claims_of: BTreeMap<Symbol, Vec<RecordId>>,
+    derives: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    discharges: BTreeMap<RecordId, BTreeSet<RecordId>>,
+    checks: BTreeMap<RecordId, Check>,
+    passing: BTreeSet<RecordId>,
+}
+
+impl Facts {
+    fn of(state: &State) -> Self {
+        let mut corroborated = BTreeSet::new();
+        let mut claims_of: BTreeMap<Symbol, Vec<RecordId>> = BTreeMap::new();
+        let mut derives: BTreeMap<RecordId, BTreeSet<RecordId>> = BTreeMap::new();
+        let mut discharges: BTreeMap<RecordId, BTreeSet<RecordId>> = BTreeMap::new();
+        let mut checks = BTreeMap::new();
+        let mut results: BTreeMap<&RecordId, &CheckResult> = BTreeMap::new();
+        let mut normal: BTreeMap<RecordId, &CheckResult> = BTreeMap::new();
+        for record in state.records.values() {
+            match record {
+                Record::Claim(claim) => {
+                    if claim.status() == ClaimStatus::Corroborated {
+                        corroborated.insert(claim.subject().clone());
+                    }
+                    claims_of
+                        .entry(claim.subject().clone())
+                        .or_default()
+                        .push(claim.common.id.clone());
+                }
+                Record::Derives(edge) => {
+                    derives
+                        .entry(edge.from.id().clone())
+                        .or_default()
+                        .insert(edge.to.id().clone());
+                }
+                Record::Discharges(edge) => {
+                    discharges
+                        .entry(edge.to.id().clone())
+                        .or_default()
+                        .insert(edge.from.id().clone());
+                }
+                Record::Check(check) => {
+                    checks.insert(check.common.id.clone(), check.clone());
+                }
+                Record::Result(result) => {
+                    results.insert(&result.common.id, result);
+                }
+                _ => {}
+            }
+        }
+        for record in state.records.values() {
+            if let Record::Evidences(edge) = record
+                && let Some(result) = results.get(edge.from.id())
+            {
+                normal.insert(edge.to.id().clone(), result);
+            }
+        }
+        let passing = normal
+            .into_iter()
+            .filter(|(_, result)| {
+                result.outcome == RunOutcome::Passed && result.counts_as_evidence()
+            })
+            .map(|(check, _)| check)
+            .collect();
+        Self {
+            corroborated,
+            claims_of,
+            derives,
+            discharges,
+            checks,
+            passing,
+        }
+    }
+
+    /// The checks that discharge an obligation a claim derives, sorted.
+    fn checks_of_claim(&self, claim: &RecordId) -> BTreeSet<RecordId> {
+        self.derives
+            .get(claim)
+            .into_iter()
+            .flatten()
+            .flat_map(|obligation| self.discharges.get(obligation).into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+
+    /// The checks of a subject that are searched: those that count as a pass at revision 1 and discharge an obligation of
+    /// a claim about the subject. Sorted.
+    fn searched(&self, subject: &Symbol) -> Vec<Check> {
+        self.claims_of
+            .get(subject)
+            .into_iter()
+            .flatten()
+            .flat_map(|claim| self.checks_of_claim(claim))
+            .filter(|check| self.passing.contains(check))
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .filter_map(|check| self.checks.get(check).cloned())
+            .collect()
+    }
+
+    /// The verdict of one implementation against one claim, given the stub outcome of each searched check. A check with no
+    /// outcome, or an outcome other than `Survives`, makes the claim inconclusive. An obligation with no check does too.
+    fn judge(
+        &self,
+        implementation: &str,
+        claim: &RecordId,
+        ended: &BTreeMap<RecordId, Ended>,
+    ) -> SearchOutcome {
+        let obligations = self.derives.get(claim).cloned().unwrap_or_default();
+        let unchecked: Vec<RecordId> = obligations
+            .iter()
+            .filter(|obligation| {
+                self.discharges
+                    .get(*obligation)
+                    .is_none_or(BTreeSet::is_empty)
+            })
+            .cloned()
+            .collect();
+        let (verdict, failing) = if obligations.is_empty() {
+            (SearchVerdict::NoObligation, Vec::new())
+        } else {
+            let mut failing = Vec::new();
+            let mut inconclusive = !unchecked.is_empty();
+            for check in self.checks_of_claim(claim) {
+                match ended.get(&check) {
+                    Some(Ended::Killed) => failing.push(check),
+                    Some(Ended::Survives) => {}
+                    _ => inconclusive = true,
+                }
+            }
+            let verdict = if !failing.is_empty() {
+                SearchVerdict::Fails
+            } else if inconclusive {
+                SearchVerdict::Inconclusive
+            } else {
+                SearchVerdict::Survives
+            };
+            (verdict, failing)
+        };
+        SearchOutcome {
+            implementation: implementation.to_owned(),
+            claim: claim.clone(),
+            verdict,
+            failing,
+            unchecked,
+        }
+    }
+}
+
+/// The stub runs the search makes when it runs: each kind, on each subject, against each searched check of that subject.
 pub(crate) fn planned_runs(state: &State) -> u64 {
-    let checks: usize = subjects(state)
+    let facts = Facts::of(state);
+    let checks: usize = facts
+        .corroborated
         .iter()
-        .map(|subject| subject.checks.len())
+        .map(|subject| facts.searched(subject).len())
         .sum();
     let checks = u64::try_from(checks).unwrap_or(u64::MAX);
     checks.saturating_mul(u64::try_from(StubKind::ALL.len()).unwrap_or(u64::MAX))
@@ -85,51 +250,36 @@ pub(crate) fn planned_runs(state: &State) -> u64 {
 /// Runs the search over the corroborated claims of the state, and returns its verdicts, its survivors and the object that
 /// holds every stub run.
 pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
-    let mut runs: Vec<ImplementationRuns> = Vec::new();
-    let mut subject_of: BTreeMap<String, Symbol> = BTreeMap::new();
+    let facts = Facts::of(state);
+    let mut outcomes: Vec<SearchOutcome> = Vec::new();
     let mut trail: Vec<Value> = Vec::new();
-    for subject in subjects(state) {
+    for subject in &facts.corroborated {
+        let checks = facts.searched(subject);
         for kind in StubKind::ALL {
             let stub = Stub {
-                subject: subject.symbol.clone(),
+                subject: subject.clone(),
                 kind,
             };
             let name = stub.name();
-            let mut results = BTreeMap::new();
-            for check in &subject.checks {
+            let mut ended: BTreeMap<RecordId, Ended> = BTreeMap::new();
+            for check in &checks {
                 let key = format!("{name}|{}", check.common.id);
-                let (result, entry) = stub_run(run, inventory, &stub, check, &key)?;
+                let (outcome, entry) = stub_run(run, inventory, &stub, check, &key)?;
                 trail.push(entry);
-                if let Some(result) = result {
-                    results.insert(check.common.id.clone(), result);
-                }
+                ended.insert(check.common.id.clone(), outcome);
             }
-            subject_of.insert(name.clone(), subject.symbol.clone());
-            runs.push(ImplementationRuns {
-                implementation: name,
-                results,
-            });
+            // An implementation's verdicts are about the claims of its own subject: its stubs touch no other.
+            for claim in facts.claims_of.get(subject).into_iter().flatten() {
+                outcomes.push(facts.judge(&name, claim, &ended));
+            }
         }
     }
     let network = Network::new(state.records.values().cloned().collect())?;
-    let outcomes = judge_search(&network, &runs).map_err(BuildError::Decision)?;
-    let claim_subject: BTreeMap<&RecordId, &Symbol> = state
-        .records
-        .values()
-        .filter_map(|record| match record {
-            Record::Claim(claim) => Some((&claim.common.id, claim.subject())),
-            _ => None,
-        })
-        .collect();
-    let mut out = StageOut::default();
-    for outcome in &outcomes {
-        // An implementation's verdicts are about the claims of its own subject: its results cover no other.
-        if subject_of.get(&outcome.implementation) != claim_subject.get(&outcome.claim).copied() {
-            continue;
-        }
-        out.search.push(entry_of(outcome)?);
-    }
-    out.survivors = survivors(&network, &outcomes)?;
+    let mut out = StageOut {
+        search: outcomes.iter().map(entry_of).collect::<Step<Vec<_>>>()?,
+        survivors: survivors(&network, &outcomes)?,
+        ..StageOut::default()
+    };
     let stub_runs = u64::try_from(trail.len()).unwrap_or(u64::MAX);
     out.counts.insert("search.stub_runs".to_owned(), stub_runs);
     out.counts.insert(
@@ -191,154 +341,33 @@ fn survivors(network: &Network, outcomes: &[SearchOutcome]) -> Step<Vec<Survivor
         .collect()
 }
 
-/// Runs one stub against one check, or restores the run that the index holds. Returns the result the run produced, when it
-/// produced one, and the entry the search object keeps for the run.
+/// Runs one stub against one check, or restores the outcome that the index holds. Returns the outcome and the entry the
+/// search object keeps for the run.
 fn stub_run(
     run: &mut Run<'_>,
     inventory: &Inventory,
     stub: &Stub,
     check: &Check,
     key: &str,
-) -> Step<(Option<CheckResult>, Value)> {
-    if let Some(log) = run.index.stub(key) {
+) -> Step<(Ended, Value)> {
+    if let Some((name, reason)) = run.index.stub(key) {
         let line = run.index.stub_line(key).ok_or_else(|| {
             Halt::Failed(BuildError::Invariant(format!(
                 "stub run {key} is indexed but has no line"
             )))
         })?;
-        return reuse(run, inventory, check, key, line, &log);
+        let ended = Ended::from_parts(&name, reason).ok_or_else(|| {
+            Halt::Failed(BuildError::Index {
+                line,
+                reason: format!("stub run {key} names an outcome this build does not know: {name}"),
+            })
+        })?;
+        return Ok((ended.clone(), ended.entry(key)));
     }
-    let inputs = begin(run, inventory, key)?;
-    let outcome = run
-        .checks
-        .run_stub(&inventory.snapshot, check, stub, &inputs);
-    let (result, entry) = classify(run, key, check, &inputs, outcome)?;
-    let payload = serde_json_canonicalizer::to_vec(&entry)
-        .map_err(|error| BuildError::Invariant(error.to_string()))?;
-    let log = run.store.put_log(&payload)?;
+    let ended = Ended::of(run.checks.run_stub(&inventory.snapshot, check, stub));
     run.index.append(
         &run.dir,
-        &json!({"kind": "stub", "key": key, "log": log.to_string()}),
+        &json!({"kind": "stub", "key": key, "outcome": ended.name(), "reason": ended.reason()}),
     )?;
-    Ok((result, entry))
-}
-
-/// The identifiers of a stub run. A run that began and did not complete keeps them. Otherwise they are new, and they are
-/// recorded in the index before the run starts.
-fn begin(run: &mut Run<'_>, inventory: &Inventory, key: &str) -> Step<CheckInputs> {
-    if let Some((result_id, nonce)) = run.index.stub_begun(key) {
-        return Ok(CheckInputs {
-            result_id,
-            revision: inventory.revision.clone(),
-            nonce,
-        });
-    }
-    let result_id = run
-        .store
-        .allocate_id(IdKind::Result)
-        .map_err(BuildError::Store)?;
-    let nonce = run.nonces.next_nonce();
-    run.index.append(
-        &run.dir,
-        &json!({"kind": "stub_begun", "key": key, "result": result_id.as_str(), "nonce": nonce}),
-    )?;
-    Ok(CheckInputs {
-        result_id,
-        revision: inventory.revision.clone(),
-        nonce,
-    })
-}
-
-/// Decides what a stub run produced. A run that did not run, that does not match its inputs, or that ended in an error
-/// has no result, and its error is kept. Any other run keeps its result and its log, whether or not it counts.
-fn classify(
-    run: &Run<'_>,
-    key: &str,
-    check: &Check,
-    inputs: &CheckInputs,
-    outcome: Result<CheckOutcome, CheckRunError>,
-) -> Step<(Option<CheckResult>, Value)> {
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => return Ok((None, entry(key, None, Some(error.reason)))),
-    };
-    if let Some(problem) = mismatch(&outcome, check, inputs) {
-        return Ok((None, entry(key, None, Some(problem))));
-    }
-    if outcome.result.outcome == RunOutcome::Error {
-        return Ok((
-            None,
-            entry(key, None, Some("the stub run ended in an error".to_owned())),
-        ));
-    }
-    run.store.put_log(&outcome.log)?;
-    let record = serde_json::to_value(Record::Result(outcome.result.clone()))?;
-    Ok((Some(outcome.result.clone()), entry(key, Some(record), None)))
-}
-
-/// A stub run's entry: the run's key, its result record or `null`, and its error or `null`.
-fn entry(key: &str, result: Option<Value>, error: Option<String>) -> Value {
-    json!({
-        "key": key,
-        "result": result.unwrap_or(Value::Null),
-        "error": error.map_or(Value::Null, Value::from),
-    })
-}
-
-/// Re-derives an indexed stub run from its stored log. The stored entry must be what the stored result decides, or the
-/// index line is refused. An errored run has no result to decide again, so its entry is kept only in the shape the engine
-/// writes for an error.
-fn reuse(
-    run: &Run<'_>,
-    inventory: &Inventory,
-    check: &Check,
-    key: &str,
-    line: usize,
-    log: &Digest,
-) -> Step<(Option<CheckResult>, Value)> {
-    let refuse = |reason: String| Halt::Failed(BuildError::Index { line, reason });
-    let bytes = run
-        .store
-        .get_log(log)
-        .map_err(|error| refuse(format!("its log {log} cannot be read: {error}")))?;
-    let stored: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| refuse("its log is not a stub record".to_owned()))?;
-    if stored.get("key").and_then(Value::as_str) != Some(key) {
-        return Err(refuse(format!("its log is not the log of stub run {key}")));
-    }
-    let Some((result_id, nonce)) = run.index.stub_begun(key) else {
-        return Err(refuse(format!("stub run {key} has no begun entry")));
-    };
-    let Some(result_value) = stored.get("result").filter(|value| !value.is_null()) else {
-        return if stored.get("error").is_some_and(Value::is_string) {
-            Ok((None, stored))
-        } else {
-            Err(refuse(
-                "its log records neither a result nor an error".to_owned(),
-            ))
-        };
-    };
-    let Ok(Record::Result(result)) = Record::from_value(result_value) else {
-        return Err(refuse("its result is not a check result".to_owned()));
-    };
-    let outcome_log = run
-        .store
-        .get_log(&result.log_digest)
-        .map_err(|error| refuse(format!("the result's log cannot be read: {error}")))?;
-    let inputs = CheckInputs {
-        result_id,
-        revision: inventory.revision.clone(),
-        nonce,
-    };
-    let outcome = CheckOutcome {
-        result,
-        log: outcome_log,
-    };
-    let (fresh_result, fresh) = classify(run, key, check, &inputs, Ok(outcome))?;
-    if fresh != stored {
-        return Err(refuse(
-            "the stored stub run does not match what its stored result decides".to_owned(),
-        ));
-    }
-    Ok((fresh_result, fresh))
+    Ok((ended.clone(), ended.entry(key)))
 }

@@ -13,7 +13,7 @@ use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    NonceSource, Part, RunEnvironment, Stub, StubKind,
+    NonceSource, Part, RunEnvironment, Stub, StubKind, StubOutcome,
 };
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::store::{JournalEntry, Store};
@@ -2178,12 +2178,13 @@ fn a_forged_index_line_naming_a_log_of_another_check_is_refused_with_its_line() 
     }
 }
 
-/// A stub runner for the search. The stub of kind `survivor` passes every check, and every other kind fails it. With
-/// `silent`, no stub runs. The checks run as [`Runner`] runs them.
+/// A stub runner for the search. The stub of kind `survivor` lets every check's body pass, and every other kind kills it.
+/// With `silent`, no stub runs.
 struct Stubs {
     inner: Runner,
     survivor: Option<StubKind>,
     silent: bool,
+    unreached: bool,
     kill_at: Option<usize>,
     runs: Cell<usize>,
 }
@@ -2194,6 +2195,7 @@ impl Stubs {
             inner: Runner::default(),
             survivor,
             silent: false,
+            unreached: false,
             kill_at: None,
             runs: Cell::new(0),
         }
@@ -2217,10 +2219,9 @@ impl CheckRunner for Stubs {
     fn run_stub(
         &self,
         _snapshot: &Snapshot,
-        check: &hypertrial_contracts::Check,
+        _check: &hypertrial_contracts::Check,
         stub: &Stub,
-        inputs: &CheckInputs,
-    ) -> Result<CheckOutcome, CheckRunError> {
+    ) -> Result<StubOutcome, CheckRunError> {
         let number = self.runs.get() + 1;
         self.runs.set(number);
         if self.kill_at == Some(number) {
@@ -2231,29 +2232,13 @@ impl CheckRunner for Stubs {
                 reason: "the harness did not start".to_owned(),
             });
         }
-        let outcome = if self.survivor == Some(stub.kind) {
-            RunOutcome::Passed
+        Ok(if self.unreached {
+            StubOutcome::NotReached
+        } else if self.survivor == Some(stub.kind) {
+            StubOutcome::Survives
         } else {
-            RunOutcome::Failed
-        };
-        let log = format!("stub log of {}\n", check.common.id).into_bytes();
-        let result = CheckResult {
-            common: Common {
-                id: inputs.result_id.clone(),
-                revision: inputs.revision.clone(),
-                provenance: Provenance::Engine,
-            },
-            outcome,
-            control_outcome: RunOutcome::Failed,
-            witness_reached: true,
-            artifact: Artifact::Source,
-            method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new())
-                .expect("coverage"),
-            correspondence: Correspondence::Tested,
-            log_digest: Digest::of_bytes(&log),
-        };
-        Ok(CheckOutcome { result, log })
+            StubOutcome::Killed
+        })
     }
 }
 
@@ -2489,8 +2474,25 @@ fn a_search_killed_mid_way_resumes_the_rest_to_the_same_search_object() {
     assert_eq!(resumed.network, expected.network);
 }
 
+/// Rewrites the outcome of the first completed stub line of a run to `outcome`, and returns that line's number. A stub
+/// outcome has no log, so the line itself is the record.
+fn forge_stub_outcome(fixture: &Fixture, run: &RecordId, outcome: &str) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"stub\""))
+        .expect("the killed run completed a stub run");
+    let mut entry: Value = serde_json::from_str(&lines[position]).expect("an index line");
+    entry["outcome"] = json!(outcome);
+    lines[position] = serde_json_canonicalizer::to_string(&entry).expect("canonical line");
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
 #[test]
-fn a_forged_stub_line_is_refused_with_its_line() {
+fn a_stub_line_with_an_unknown_outcome_is_refused_with_its_line() {
     let fixture = Fixture::new(&[]);
     let nonces = CounterNonce::default();
     let killer = Stubs {
@@ -2509,9 +2511,7 @@ fn a_forged_stub_line_is_refused_with_its_line() {
     }));
     assert!(crashed.is_err(), "the build was killed");
     let run = only_run(&fixture);
-    let line = forge_line(&fixture, &run, "stub", |stored| {
-        stored["result"]["id"] = json!("res-9999");
-    });
+    let line = forge_stub_outcome(&fixture, &run, "maybe");
     let resumer = Stubs::new(Some(StubKind::Empty));
     match run_searching(
         &fixture,
@@ -3343,4 +3343,34 @@ fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_netwo
     );
     assert_verifies(fixture);
     assert_verifies(uninterrupted);
+}
+
+#[test]
+fn a_stub_the_body_never_reaches_leaves_its_claims_inconclusive_and_raises_nothing() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs {
+        unreached: true,
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let report = search_build(&fixture, &search_model(), &stubs, None).expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(stubs.runs.get(), 10, "every stub still runs");
+    assert!(
+        report.search.survivors.is_empty(),
+        "{:?}",
+        report.search.survivors
+    );
+    assert!(report.gaps.is_empty());
+    assert_eq!(report.claims.proposed, 0);
+    assert!(
+        report
+            .search
+            .outcomes
+            .iter()
+            .all(|entry| entry.verdict == "inconclusive"),
+        "{:?}",
+        report.search.outcomes
+    );
+    assert_verifies(fixture);
 }
