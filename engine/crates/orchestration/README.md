@@ -15,7 +15,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   claims over, and commits the network. Both take the store, a `CheckRunner`, a `NonceSource` and the languages as ports.
   Every verdict, status, finding and gap comes from `hypertrial-decision` and `hypertrial-evidence`; the module arranges
   their inputs. The steps, the held-claim rule and the symbol states are in section 3 of the spec. A change applied to
-  a revision that already has its head from the same base runs nothing and is reported as `already_applied`.
+  a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
+  refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** through the `hypertrial` binary (`engine/crates/cli`), which opens the store read-only.
 

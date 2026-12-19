@@ -33,9 +33,11 @@ pub struct ReviseReport {
     /// is rebuilt from the stored network: `check_runs` is zero and `check_errors` is empty, because runner errors are not
     /// stored.
     pub already_applied: bool,
-    /// Source records whose file is gone, or whose cited lines are not in the new file. Their claims are held observed.
+    /// Source records whose file is gone, or whose cited lines are not in the new file. The status rule decides their
+    /// claims: decision has no hold for a missing source (open decision O24).
     pub missing_sources: Vec<MissingSourceEntry>,
-    /// Claims corroborated at the base that are not corroborated at the new revision, sorted.
+    /// The claims the status rule lapsed: corroborated at the base, observed at the new revision because they no longer
+    /// qualify (decision's `Lapsed`). Orphans are not here; they are in `identity.orphans`, also observed. Sorted.
     pub downgraded: Vec<RecordId>,
     /// Places in the base that the repository could not read, in path order.
     pub base_faults: Vec<FaultEntry>,
@@ -183,10 +185,15 @@ pub struct CheckReport {
     pub check_runs: usize,
     /// The checks that did not run, with the reason given.
     pub check_errors: Vec<CheckError>,
-    /// The claims the status rule corroborated in this run, sorted.
+    /// The claims the status rule corroborated at this revision (decision's `Moved`), including those already corroborated
+    /// that still qualify. Sorted.
     pub corroborated: Vec<RecordId>,
+    /// The claims that were corroborated and are observed in the network now, because the status rule no longer holds for
+    /// them (decision's `Lapsed`), sorted.
+    pub downgraded: Vec<RecordId>,
     /// The gaps in the network's evidence, sorted.
     pub gaps: Vec<GapEntry>,
-    /// Source records whose file is gone, or whose cited lines are not in it. Their claims are held observed.
+    /// Source records whose file is gone, or whose cited lines are not in it. The status rule decides their claims; decision
+    /// has no hold for a missing source (open decision O24).
     pub missing_sources: Vec<MissingSourceEntry>,
 }

@@ -25,6 +25,9 @@ pub trait Ledger: IdSource {
     /// Validates a network manifest against the records it names, then stores it. Returns its digest.
     fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, Error>;
 
+    /// The digests of the stored networks whose `previous` names `network`, sorted. Empty when none does.
+    fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error>;
+
     /// Moves the head of `revision` to `network`. This is the commit point.
     fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), Error>;
 }
@@ -52,5 +55,9 @@ impl Ledger for Store {
 
     fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), Error> {
         Store::set_head(self, revision, network)
+    }
+
+    fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error> {
+        Store::successors(self, network)
     }
 }

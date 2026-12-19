@@ -1,7 +1,7 @@
 //! The errors of the check and revision loops.
 
 use crate::Error as StoreError;
-use hypertrial_contracts::{RecordId, Revision};
+use hypertrial_contracts::{Digest, RecordId, Revision};
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
@@ -41,8 +41,8 @@ pub enum ReviseError {
     Superseded {
         /// The revision that was asked to be checked.
         revision: Revision,
-        /// The revision whose network names it as previous.
-        successor: Revision,
+        /// The digest of the stored network that names it as previous.
+        successor: Digest,
     },
     /// The changed tree is at the revision of the base.
     SameRevision(Revision),
@@ -65,7 +65,7 @@ impl fmt::Display for ReviseError {
                 successor,
             } => write!(
                 f,
-                "revision {revision} is named as the previous revision by {successor}, so its head is not rewritten"
+                "revision {revision} is the previous revision of stored network {successor}, so its head is not rewritten"
             ),
             Self::SameRevision(revision) => {
                 write!(f, "the change is at the base revision {revision}")

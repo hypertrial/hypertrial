@@ -242,8 +242,9 @@ fn all_pass() -> Scripted {
     Scripted::new(|_, check, inputs| Ok(ran(check, inputs, RunOutcome::Passed)))
 }
 
-/// A harness that reads the snapshot. The enqueue check cannot run when `enqueue` is not defined, as a real harness
-/// would fail to call it, and it fails when the capacity test uses `>`, as the regression variant does.
+/// A harness that reads the snapshot. The enqueue check fails when the capacity test uses `>`, as the regression variant
+/// does. It passes otherwise, whether or not `enqueue` is defined: a missing subject is decision's to judge, not the
+/// runner's.
 fn judged_by_source() -> Scripted {
     Scripted::new(|snapshot, check, inputs| {
         let text = snapshot
@@ -252,11 +253,6 @@ fn judged_by_source() -> Scripted {
             .text;
         if check.common.id.as_str() != CHECK_ENQUEUE {
             return Ok(ran(check, inputs, RunOutcome::Passed));
-        }
-        if !text.contains("def enqueue(") {
-            return Err(CheckRunError {
-                reason: "enqueue is not defined".to_owned(),
-            });
         }
         let regressed = text.contains("len(self.items) > self.capacity");
         let outcome = if regressed {
@@ -757,36 +753,23 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
     assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
 }
 
-// The runner errors for the missing symbol, as a real harness does. Decision's `corroborate_all` does not read subject
-// resolution, so the `NotRun` reason below depends on this error: today the loop relies on the runner erroring for a
-// missing symbol. Decision's `Orphaned` classification will name the reason itself; then this comment and the runner
-// can go. The held-claim rule keeps the claim observed either way (see `orphan_whose_check_still_passes...`).
 #[test]
 fn removed_subject_is_listed_as_an_orphan_and_kept_in_the_network() {
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);
 
     let change = change_tree(&ws.scratch("change"), "removed");
-    let runner = judged_by_source();
-    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
 
     assert_eq!(report.identity.orphans.len(), 1);
     let orphan = &report.identity.orphans[0];
     assert_eq!(orphan.claim, id(CLAIM_ENQUEUE));
     assert_eq!(orphan.subject, Symbol::new(ENQUEUE).expect("symbol"));
-    assert_eq!(
-        orphan.reasons,
-        vec![
-            OrphanReasonEntry::SubjectUnresolved,
-            OrphanReasonEntry::NotRun {
-                check: id(CHECK_ENQUEUE),
-            },
-        ]
-    );
+    assert_eq!(orphan.reasons, vec![OrphanReasonEntry::SubjectUnresolved]);
     assert_eq!(report.identity.carried, vec![id(CLAIM_SIZE)]);
     assert!(report.identity.removed.is_empty());
 
-    // The orphan is listed, not dropped: its record is still in the new network, with its checks' results.
+    // The orphan is listed, not dropped, and it is observed although its check passed.
     let network = load(&ws, &report.revision);
     assert!(network.get(&id(CLAIM_ENQUEUE)).is_some());
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
@@ -800,8 +783,7 @@ fn renamed_symbol_is_an_orphan_because_identity_does_not_match_by_name() {
     let (base_revision, base) = bootstrap(&ws);
 
     let change = change_tree(&ws.scratch("change"), "renamed");
-    let runner = judged_by_source();
-    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
 
     let orphans: Vec<_> = report
         .identity
@@ -812,12 +794,7 @@ fn renamed_symbol_is_an_orphan_because_identity_does_not_match_by_name() {
     assert_eq!(orphans, vec![id(CLAIM_ENQUEUE)]);
     assert_eq!(
         report.identity.orphans[0].reasons,
-        vec![
-            OrphanReasonEntry::SubjectUnresolved,
-            OrphanReasonEntry::NotRun {
-                check: id(CHECK_ENQUEUE),
-            },
-        ]
+        vec![OrphanReasonEntry::SubjectUnresolved]
     );
     assert_eq!(report.identity.carried, vec![id(CLAIM_SIZE)]);
     assert!(report.findings.is_empty());
@@ -944,6 +921,10 @@ impl Ledger for Crashing<'_> {
             return Err(injected());
         }
         self.inner.set_head(revision, network)
+    }
+
+    fn successors(&self, network: &Digest) -> Result<Vec<Digest>, StoreError> {
+        self.inner.successors(network)
     }
 }
 
@@ -1317,6 +1298,7 @@ fn orphan_whose_check_still_passes_stays_observed_and_is_listed() {
     let change = change_tree(&ws.scratch("change"), "removed");
     let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
 
+    // Every check passes. The claim's subject does not resolve, so decision orphans it, and writes it observed.
     assert_eq!(report.identity.orphans.len(), 1);
     assert_eq!(report.identity.orphans[0].claim, id(CLAIM_ENQUEUE));
     assert_eq!(
@@ -1325,9 +1307,9 @@ fn orphan_whose_check_still_passes_stays_observed_and_is_listed() {
     );
     let network = load(&ws, &report.revision);
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
-    // Removing the enqueue lines moves the size lines out of their cited range, so the size claim is held too. That is
-    // the source rule at work, not the orphan rule, and it is listed.
-    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Observed);
+    // The size claim's cited lines moved, so its source is missing. Decision has no hold for a missing source, so the
+    // claim is corroborated on its passing check (open decision O24).
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
     assert!(
         report
             .missing_sources
@@ -1335,11 +1317,12 @@ fn orphan_whose_check_still_passes_stays_observed_and_is_listed() {
             .any(|entry| entry.reason == MissingReason::LinesMissing
                 && entry.claims == vec![id(CLAIM_SIZE)])
     );
-    assert_eq!(report.downgraded, claim_ids());
+    // Orphans are not lapsed: decision lists them as orphans, and `downgraded` holds only lapsed claims.
+    assert!(report.downgraded.is_empty());
 }
 
 #[test]
-fn deleted_cited_file_is_listed_and_its_claims_stay_observed() {
+fn deleted_cited_file_is_listed_and_its_claims_are_orphans_observed() {
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);
     let change = change_tree(&ws.scratch("change"), "base");
@@ -1359,10 +1342,43 @@ fn deleted_cited_file_is_listed_and_its_claims_stay_observed() {
         .collect();
     assert!(cited.contains(&id(CLAIM_ENQUEUE)));
     assert!(cited.contains(&id(CLAIM_SIZE)));
+    // The symbols are gone with the file, so both claims are orphans, observed, and not lapsed.
+    let orphans: Vec<RecordId> = report
+        .identity
+        .orphans
+        .iter()
+        .map(|orphan| orphan.claim.clone())
+        .collect();
+    assert_eq!(orphans, claim_ids());
     let network = load(&ws, &report.revision);
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
     assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Observed);
-    assert_eq!(report.downgraded, claim_ids());
+    assert!(report.downgraded.is_empty());
+}
+
+#[test]
+fn deleted_cited_document_is_listed_and_decision_decides_its_claim() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "base");
+    fs::remove_file(change.join("docs/spec.md")).expect("remove the document");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass())
+        .expect("a deleted cited document does not fail the revision");
+
+    assert_eq!(report.missing_sources.len(), 1);
+    assert_eq!(report.missing_sources[0].path, "docs/spec.md");
+    assert_eq!(report.missing_sources[0].reason, MissingReason::FileMissing);
+    assert_eq!(report.missing_sources[0].claims, vec![id(CLAIM_ENQUEUE)]);
+    assert!(report.identity.orphans.is_empty());
+    // Decision has no hold for a missing source. The claim's subject and checks are unchanged, so it stays corroborated
+    // (open decision O24). The loop writes what decision returns.
+    let network = load(&ws, &report.revision);
+    assert_eq!(
+        status_of(&network, CLAIM_ENQUEUE),
+        ClaimStatus::Corroborated
+    );
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+    assert!(report.downgraded.is_empty());
 }
 
 #[test]
@@ -1498,4 +1514,131 @@ fn a_commit_with_the_base_tree_is_a_no_op() {
     assert_eq!(report.check_runs, 0);
     assert_eq!(runner.runs(), 0);
     assert_eq!(ws.store.head(&base_revision).expect("head"), Some(head));
+}
+
+#[test]
+fn check_refuses_a_revision_that_a_later_network_names_as_previous() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    let head = ws.store.head(&base_revision).expect("head");
+
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let error = check(
+        &ws.store,
+        &base_revision,
+        &base,
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect_err("the head of a revision with a successor is not rewritten");
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "revision {base_revision} is the previous revision of stored network {}, so its head is not rewritten",
+            report.network
+        )
+    );
+    assert_eq!(runner.runs(), 0, "no check runs");
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+}
+
+/// Closes the writer and opens the store read-only, as `hypertrial verify` does, and checks that it reports no faults.
+fn verify_read_only(ws: Workspace) {
+    let Workspace { _dir, state, store } = ws;
+    drop(store);
+    let read = Store::open_read_only(&state, TARGET).expect("open read-only");
+    let report = read.verify();
+    assert!(report.ok(), "{report:?}");
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_revise() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    verify_read_only(ws);
+}
+
+#[test]
+fn verify_reports_no_faults_after_an_already_applied_revise() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    for out in ["out-first", "out-second"] {
+        revise(
+            &ws.store,
+            &base_revision,
+            &base,
+            ChangeSource::Directory(&change),
+            &ws.scratch(out),
+            &ports,
+        )
+        .expect("revise");
+    }
+    verify_read_only(ws);
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    // A record write fails: some objects are stored, and no manifest or head is.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: Some(3),
+        fail_set_head: false,
+        puts: Cell::new(0),
+    };
+    revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-put"),
+        &ports,
+    )
+    .expect_err("a record write fails");
+    // The head write fails: the manifest is stored, and no head names it.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: None,
+        fail_set_head: true,
+        puts: Cell::new(0),
+    };
+    revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-head"),
+        &ports,
+    )
+    .expect_err("the head write fails");
+    verify_read_only(ws);
 }

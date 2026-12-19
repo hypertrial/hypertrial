@@ -2,19 +2,16 @@
 //! never re-stamped; they are run again at the new revision.
 
 use super::error::ReviseError;
-use hypertrial_contracts::{
-    Assumption, Claim, ClaimStatus, Common, Obligation, Record, RecordId, Revision,
-};
+use hypertrial_contracts::{Assumption, Claim, Common, Obligation, Record, RecordId, Revision};
 use hypertrial_repository::Snapshot;
 use std::collections::BTreeSet;
 
-/// The record at `revision`, with the same identifier and content. Three things change:
+/// The record at `revision`, with the same identifier and content, except for these:
 ///
-/// - A claim that is `corroborated` is written as `observed`. The status rule then judges it again at the new revision,
-///   so a claim whose checks still pass is corroborated again, and one whose checks no longer pass is not.
+/// - The revision is the new one. A claim keeps its status: the status rule (decision's `corroborate_all`) judges every
+///   claim at the new revision and writes the status it returns, so a corroborated claim is not reset here.
 /// - A source's content digest is the digest of its whole file in `snapshot`. Its lines are kept. A source in `missing`
 ///   keeps the digest it had, because its file or its lines are not in `snapshot`; the report lists it.
-/// - The revision is the new one.
 ///
 /// Fails with [`ReviseError::Internal`] when a source that is not in `missing` has no file in `snapshot`, and for a result,
 /// which is never re-stamped.
@@ -27,22 +24,16 @@ pub(super) fn restamp(
     let mut common: Common = record.common().clone();
     common.revision = revision.clone();
     let stamped = match record {
-        Record::Claim(claim) => {
-            let status = match claim.status() {
-                ClaimStatus::Corroborated => ClaimStatus::Observed,
-                other => other,
-            };
-            Record::Claim(
-                Claim::new(
-                    common,
-                    claim.subject().clone(),
-                    claim.basis(),
-                    status,
-                    claim.statement().clone(),
-                )
-                .map_err(|error| ReviseError::Contracts(error.to_string()))?,
+        Record::Claim(claim) => Record::Claim(
+            Claim::new(
+                common,
+                claim.subject().clone(),
+                claim.basis(),
+                claim.status(),
+                claim.statement().clone(),
             )
-        }
+            .map_err(|error| ReviseError::Contracts(error.to_string()))?,
+        ),
         Record::Assumption(assumption) => Record::Assumption(Assumption::new(
             common,
             assumption.statement().clone(),

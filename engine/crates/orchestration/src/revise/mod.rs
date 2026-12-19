@@ -1,39 +1,44 @@
 //! The check and revision loops of the v2 engine, for one target and without model calls.
 //!
-//! - [`check`] runs every check of the network at one revision against a snapshot of that revision, judges the claims
-//!   again with the status rule, and commits a new network at that revision in place of the old one.
-//! - [`revise`] applies a change to the base revision's snapshot, re-stamps the base network at the changed revision,
-//!   runs every check there, carries the claims over with the decision crate's identity rule, and commits the network.
-//!   A change whose snapshot digest equals the base's runs nothing and writes nothing. So does a change whose revision
-//!   already has a head committed from the same base: its report is rebuilt from the stored network, and it is marked
-//!   `already_applied`. A head is never replaced by `revise`.
+//! - [`check`] runs every check of one network against a snapshot of its own revision, judges its claims with the
+//!   status rule (`corroborate_built`), and commits the network at that revision in place of the old one. It refuses a
+//!   revision that a stored network names as its previous.
+//! - [`revise`] applies a change to the base revision's snapshot, re-stamps the base network at the changed revision, runs
+//!   every check there, carries the claims over, judges them with the status rule (`corroborate_all`), and commits the
+//!   network. A change whose snapshot digest equals the base's runs nothing and writes nothing. A change whose revision
+//!   already has a head from the same base runs nothing either: its report is recomputed from the stored results, and it is
+//!   marked `already_applied`. A head is never replaced by `revise`.
 //!
-//! Every verdict, status, finding, carry-over and gap comes from the `decision` and `evidence` crates. This module only
-//! arranges their inputs and writes their outputs. Every check runs through the [`CheckRunner`] port, every identifier
-//! comes from the store's allocator, and every symbol comes from the repository crate.
+//! Every verdict, status, orphan, finding and gap comes from the `decision` and `evidence` crates. This module arranges
+//! their inputs and writes the records they return, as they return them. Every check runs through the [`CheckRunner`]
+//! port, and every identifier comes from the store's allocator.
 //!
-//! # Which claims are never corroborated
+//! # What decides a status
 //!
-//! A claim is held observed, whatever its checks say, when any of these holds:
+//! Decision's `corroborate_all` and `corroborate_built` return one outcome per claim, and the loop writes it:
 //!
-//! - its subject does not resolve in the snapshot it is judged against (a removed or renamed symbol);
-//! - carry-over reports it as an orphan (the reasons are in the report);
-//! - it cites a source whose file, or whose cited lines, are not in the snapshot (listed in `missing_sources`).
+//! - `Moved`: corroborated at the judged revision.
+//! - `Stays`: not corroborated and left as it was (an `observed` claim held back, or a `proposed` one).
+//! - `Lapsed`: a corroborated claim that no longer qualifies, written `observed`. The report lists these as `downgraded`.
+//! - `Orphaned`: an orphan of carry-over, written `observed` (or with its status unchanged when it was `proposed`). It is
+//!   listed in `identity.orphans` with its reasons, and it is never corroborated.
 //!
-//! A held claim is still in the network and in the report. The first two are checked by this module; the decision crate
-//! does not check them for corroboration, so the module does.
+//! The holds a claim can have are decision's: a failed check, an unresolved subject, an obligation without an accepted
+//! chain, or no obligation. Decision has no hold for a cited source that is missing. Such a claim is judged on its checks
+//! like any other, and `missing_sources` lists it so the owner can see it (open decision O24).
 //!
 //! # Symbols
 //!
-//! The symbols judged at a revision are the inventory of its snapshot, the subject of each claim, and each symbol a result
-//! reached. At the changed revision, a symbol is `Changed` when it does not resolve there, `Same` when it does (only
-//! within [`check`] and the corroboration rule, where the results are made against that snapshot), and `Unknown` when
-//! the repository did not list it in a change that touched its file. See the `symbols` module docs for why `Unknown` is safe.
+//! The change from the base to the new revision is given to `carry_over`, as decision's contract names it: the symbol
+//! states go from the base revision to the new one. The status rule judges the new network against itself, so
+//! `corroborate_all` and the gaps get the states from the new revision to itself. A symbol there is `Same` when it
+//! resolves and `Changed` when it does not. See the `symbols` module docs for why `Unknown` is safe.
 //!
 //! # Commit
 //!
-//! A run commits in the order the store gives: records and logs, then the manifest, then the head. A run that fails
-//! before the head moves leaves the base head in force. [`revise`] refuses to write a head that exists already.
+//! A run commits in the order the store gives: records and logs, then the manifest, then the head. A run that fails before
+//! the head moves leaves the base head in force. [`revise`] refuses to write a head that exists already. [`check`] refuses
+//! a head that a stored network names as its previous.
 
 mod checks;
 mod error;
@@ -52,11 +57,11 @@ pub use report::{
 use crate::ports::{CheckRunner, NonceSource};
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use hypertrial_contracts::{
-    Check, CheckResult, ClaimStatus, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
+    Check, CheckResult, Claim, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
 };
 use hypertrial_decision::{
     CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings, carry_over,
-    check_succeeds, corroborate_all, succeeds_edges,
+    check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
 };
 use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
@@ -75,13 +80,13 @@ pub struct Ports<'a> {
     pub languages: &'a [&'a dyn Language],
 }
 
-/// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims again with the
-/// status rule, and commits a new network at `revision` in place of the old one. The previous run's results are replaced.
-/// The manifest keeps the previous network and origin of the old one.
+/// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
+/// rule, and commits a new network at `revision` in place of the old one. The previous run's results are replaced. The
+/// manifest keeps the previous network and origin of the old one.
 ///
-/// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from. A cited file that is
-/// not in it is listed in `missing_sources`, and its claims are held observed. A check that does not produce a result is
-/// listed in `check_errors`, and its gap is in `gaps`.
+/// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from, and with
+/// [`ReviseError::Superseded`] when a stored network names this network as its previous: rewriting the head would change
+/// the network that one was built from. Nothing is written in either case.
 pub fn check(
     ledger: &dyn Ledger,
     revision: &Revision,
@@ -89,9 +94,18 @@ pub fn check(
     ports: &Ports<'_>,
 ) -> Result<CheckReport, ReviseError> {
     let (network, manifest) = ledger.load_network(revision)?;
+    let head = ledger.head(revision)?.ok_or_else(|| ReviseError::Base {
+        reason: format!("revision {revision} has no head"),
+    })?;
     if snapshot.digest() != manifest.snapshot_digest {
         return Err(ReviseError::Base {
             reason: format!("the snapshot is not the one revision {revision} was made from"),
+        });
+    }
+    if let Some(successor) = ledger.successors(&head)?.into_iter().next() {
+        return Err(ReviseError::Superseded {
+            revision: revision.clone(),
+            successor,
         });
     }
     let index = SymbolIndex::build(snapshot, ports.languages)?;
@@ -108,9 +122,11 @@ pub fn check(
     let checks = checks_of(&records);
     let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
     records.extend(round.records);
-    let held = held_claims(&records, &index, &missing);
+    let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
+    let judged = network_of(&records)?;
+    let outcomes = corroborate_built(&judged, &judged, &resolving)?;
+    let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
-    let (records, corroborated) = corroborate(records, revision, &universe, &index, &held)?;
     let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;
     let digest = commit(
         ledger,
@@ -126,7 +142,8 @@ pub fn check(
         network: digest,
         check_runs: round.check_runs,
         check_errors: round.errors,
-        corroborated,
+        corroborated: applied.moved,
+        downgraded: applied.lapsed,
         gaps,
         missing_sources: missing_entries(missing),
     })
@@ -137,14 +154,14 @@ pub fn check(
 ///
 /// - When the changed snapshot has the same digest as the base, nothing is written, no check runs and no model is called.
 ///   The report then names the base revision and network, and carries every claim.
-/// - When the changed revision already has a head committed from this base, the same is true, and the report is rebuilt
-///   from the stored network with `already_applied` set. Its `check_runs` is zero and its `check_errors` is empty, because
-///   check errors are not stored. A check without a result still shows as a gap and as an orphan reason.
-/// - Otherwise every check of the base network runs at the new revision, and the claims are carried over with the decision
-///   crate's rule. Orphans are listed and kept in the new network.
+/// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
+///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
+///   stored network, the loop refuses with [`ReviseError::Internal`] (the stored network was changed after it was made).
+/// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
+///   status rule judges them. Orphans are kept in the network and listed.
 ///
-/// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, or
-/// an internal invariant fails. A cited file that is gone does not fail: its claims are held and listed.
+/// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, or an
+/// internal invariant fails. A cited file that is gone does not fail the revision.
 pub fn revise(
     ledger: &dyn Ledger,
     base_revision: &Revision,
@@ -165,12 +182,12 @@ pub fn revise(
         });
     }
     let changed = apply_change(base, change, out, ports.languages)?;
+    let base_faults = fault_entries(changed.base_faults.iter());
+    let changed_faults = fault_entries(changed.changed_faults.iter());
     let base_index = SymbolIndex::build(base, ports.languages)?;
     let base_inventory = symbols::inventory(&base_index);
     let base_records: Vec<Record> = base_network.records().cloned().collect();
     let previous = claim_ids(&base_records);
-    let base_faults = fault_entries(changed.base_faults.iter());
-    let changed_faults = fault_entries(changed.changed_faults.iter());
 
     if changed.changed.digest() == base.digest() {
         let universe = symbols::universe(&base_records, &base_inventory);
@@ -219,17 +236,21 @@ pub fn revise(
         &all_symbols,
         &index,
     );
-    let subjects = base_records.iter().filter_map(|record| match record {
-        Record::Claim(claim) => Some(claim.subject()),
-        _ => None,
-    });
-    let resolving = symbols::resolving(&index, subjects);
     let from_base = Previous {
         revision: base_revision.clone(),
         network: base_digest,
     };
     let missing = missing_sources(&base_records, &changed.changed);
     let missing_ids = missing_ids(&missing);
+    let restamped = restamp_base(&base_records, &revision, &changed.changed, &missing_ids)?;
+    let change_view = Transition {
+        base_network: &base_network,
+        from: base_revision,
+        to: &revision,
+        symbol_changes: &symbol_changes,
+        index: &index,
+        inventory: &inventory,
+    };
 
     if let Some(existing) = ledger.head(&revision)? {
         let (stored, stored_manifest) = ledger.load_network(&revision)?;
@@ -240,74 +261,46 @@ pub fn revise(
                 reason: format!("revision {revision} is already committed from another base"),
             });
         }
-        let records: Vec<Record> = stored.records().cloned().collect();
-        let runs = runs_of(&records);
-        let judged = judge(
-            &base_network,
-            records,
-            &symbol_changes,
-            resolving,
-            runs,
-            &[],
-        )?;
-        let universe = symbols::universe(&judged.records, &all_symbols);
-        let gaps = gaps_of(&judged.records, &revision, &universe, &inventory, &index)?;
-        let downgraded = downgraded(&base_records, &judged.records);
+        let per_run: Vec<Record> = stored
+            .records()
+            .filter(|record| is_per_run(record))
+            .cloned()
+            .collect();
+        let assembled = assemble(&change_view, restamped, per_run, &[])?;
+        if network_of(&assembled.records)? != stored {
+            return Err(ReviseError::Internal(format!(
+                "the stored network of revision {revision} is not the one this change makes; it was changed after it was made"
+            )));
+        }
         return Ok(ReviseReport {
             base: base_revision.clone(),
             revision,
             network: existing,
             identity: Identity {
                 previous,
-                carried: judged.carried,
-                orphans: judged.orphans,
-                removed: judged.removed,
+                carried: assembled.carried,
+                orphans: assembled.orphans,
+                removed: assembled.removed,
             },
-            findings: judged.findings,
-            gaps,
+            findings: assembled.findings,
+            gaps: assembled.gaps,
             check_runs: 0,
             check_errors: Vec::new(),
             model_cost: Cost::from_micro_dollars(0),
             already_applied: true,
             missing_sources: missing_entries(missing),
-            downgraded,
+            downgraded: assembled.downgraded,
             base_faults,
             changed_faults,
         });
     }
 
-    let mut records = Vec::new();
-    for record in &base_records {
-        if !is_per_run(record) && !matches!(record, Record::Succeeds(_)) {
-            records.push(restamp::restamp(
-                record,
-                &revision,
-                &changed.changed,
-                &missing_ids,
-            )?);
-        }
-    }
-    let checks = checks_of(&records);
+    let checks = checks_of(&restamped);
     let round = checks::run_all(ledger, &changed.changed, &revision, &checks, ports)?;
-    records.extend(round.records);
-
-    let judged = judge(
-        &base_network,
-        records,
-        &symbol_changes,
-        resolving,
-        round.runs,
-        &round.errors,
-    )?;
-    let mut held = held_claims(&judged.records, &index, &missing);
-    held.extend(judged.orphans.iter().map(|orphan| orphan.claim.clone()));
-    let universe = symbols::universe(&judged.records, &all_symbols);
-    let (records, _moved) = corroborate(judged.records, &revision, &universe, &index, &held)?;
-    let gaps = gaps_of(&records, &revision, &universe, &inventory, &index)?;
-    let downgraded = downgraded(&base_records, &records);
+    let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
     let network = commit(
         ledger,
-        records,
+        assembled.records,
         &revision,
         origin_of(&changed.changed)?,
         changed.changed.digest(),
@@ -320,65 +313,105 @@ pub fn revise(
         network,
         identity: Identity {
             previous,
-            carried: judged.carried,
-            orphans: judged.orphans,
-            removed: judged.removed,
+            carried: assembled.carried,
+            orphans: assembled.orphans,
+            removed: assembled.removed,
         },
-        findings: judged.findings,
-        gaps,
+        findings: assembled.findings,
+        gaps: assembled.gaps,
         check_runs: round.check_runs,
         check_errors: round.errors,
         model_cost: Cost::from_micro_dollars(0),
         already_applied: false,
         missing_sources: missing_entries(missing),
-        downgraded,
+        downgraded: assembled.downgraded,
         base_faults,
         changed_faults,
     })
 }
 
-/// The records of one judgement: the claims carried over, the findings and the orphans, with the `succeeds` edges rebuilt.
-struct Judged {
-    /// The records of the new revision, with the `succeeds` edges that carry the claims over.
+/// The base network and the change to the new revision, as the judgement needs them.
+struct Transition<'a> {
+    /// The network the change starts from.
+    base_network: &'a Network,
+    /// The base revision.
+    from: &'a Revision,
+    /// The new revision.
+    to: &'a Revision,
+    /// The symbol states from `from` to `to`, as `carry_over` takes them.
+    symbol_changes: &'a SymbolChanges,
+    /// The symbol index of the new snapshot.
+    index: &'a SymbolIndex,
+    /// The inventory of the new snapshot.
+    inventory: &'a BTreeSet<Symbol>,
+}
+
+/// The result of one judgement at the new revision.
+struct Assembled {
+    /// The records of the new network, with the `succeeds` edges that carry the claims over.
     records: Vec<Record>,
     /// The claims that carried over with a correct `succeeds` edge, sorted.
     carried: Vec<RecordId>,
     /// The counted findings, from decision.
     findings: Vec<FindingEntry>,
-    /// The orphans, sorted by claim.
+    /// The orphans, sorted by claim, with the status decision gave them.
     orphans: Vec<OrphanEntry>,
     /// The claims absent from the new network with no orphan reason, sorted.
     removed: Vec<RecordId>,
+    /// The claims the status rule lapsed, sorted.
+    downgraded: Vec<RecordId>,
+    /// The gaps of the new network's evidence.
+    gaps: Vec<GapEntry>,
 }
 
-/// Judges the claims of `base_network` against `records` at the new revision, with decision's rules. Any `succeeds`
-/// edges in `records` are replaced by the ones this judgement builds, so a stored network and a fresh one give the same
-/// edges. `errors` are the checks that did not produce a result, and each orphan carries the errors of the checks it
-/// names. Fails when the edges built do not verify, which would be a bug.
-fn judge(
-    base_network: &Network,
-    records: Vec<Record>,
-    symbols: &SymbolChanges,
-    resolving: BTreeSet<Symbol>,
-    runs: BTreeMap<RecordId, CheckResult>,
+/// Judges the change: carries the claims of the base network over, builds the `succeeds` edges, and applies decision's
+/// status rule to the new network. `restamped` holds the base's records at the new revision, without their results and
+/// succeeds edges. `per_run` holds the results and `evidences` edges of the new revision's checks: the fresh ones, or the
+/// stored ones when the revision is already applied. `errors` are the checks that did not produce a result.
+fn assemble(
+    change: &Transition<'_>,
+    mut records: Vec<Record>,
+    per_run: Vec<Record>,
     errors: &[CheckError],
-) -> Result<Judged, ReviseError> {
-    let mut records: Vec<Record> = records
-        .into_iter()
-        .filter(|record| !matches!(record, Record::Succeeds(_)))
-        .collect();
+) -> Result<Assembled, ReviseError> {
+    records.extend(per_run);
+    let base_records: Vec<Record> = change.base_network.records().cloned().collect();
+    let runs = runs_of(&records);
+    let resolving = symbols::resolving(
+        change.index,
+        claim_subjects(&base_records)
+            .iter()
+            .chain(claim_subjects(&records).iter()),
+    );
+    let facts = RevisionFacts::new(change.from.clone(), change.to.clone(), resolving, runs);
     let candidate = network_of(&records)?;
-    let facts = RevisionFacts { resolving, runs };
-    let carry = carry_over(base_network, &candidate, symbols, &facts)?;
-    records.extend(succeeds_edges(base_network, &carry)?);
+    let carry = carry_over(
+        change.base_network,
+        &candidate,
+        change.symbol_changes,
+        &facts,
+    )?;
+    records.extend(succeeds_edges(change.base_network, &carry)?);
     let linked = network_of(&records)?;
-    let success = check_succeeds(&linked, base_network, &carry)?;
+    let success = check_succeeds(&linked, change.base_network, &carry)?;
     if !success.discrepancies.is_empty() {
         return Err(ReviseError::Internal(format!(
             "the succeeds edges do not match the carry-over: {:?}",
             success.discrepancies
         )));
     }
+    let universe = symbols::universe(&records, change.inventory);
+    let same = symbols::same_at(change.to, universe.clone(), change.index);
+    let outcomes = corroborate_all(change.base_network, &linked, &linked, &same, &facts)?;
+    let (records, applied) = apply(records, outcomes)?;
+    let gaps = gaps_of(
+        &records,
+        change.to,
+        &universe,
+        change.inventory,
+        change.index,
+    )?;
+
     let findings = carry_findings(&carry)
         .into_iter()
         .map(|finding| match finding {
@@ -412,23 +445,65 @@ fn judge(
             _ => {}
         }
     }
-    Ok(Judged {
+    Ok(Assembled {
         records,
         carried: success.verified,
         findings,
         orphans,
         removed,
+        downgraded: applied.lapsed,
+        gaps,
     })
 }
 
-/// Whether an orphan reason names `check` as not run or errored.
-fn names_check(reasons: &[OrphanReason], check: &RecordId) -> bool {
-    reasons.iter().any(|reason| {
-        matches!(
-            reason,
-            OrphanReason::NotRun(id) | OrphanReason::Errored(id) if id == check
-        )
-    })
+/// The claims whose outcome was counted, and the lapsed ones. Both are sorted, as decision sorts its outcomes.
+struct Applied {
+    /// The claims corroborated at the judged revision.
+    moved: Vec<RecordId>,
+    /// The claims lapsed at the judged revision.
+    lapsed: Vec<RecordId>,
+}
+
+/// Writes each claim's outcome into `records`: a `Moved`, `Lapsed` or `Orphaned` claim is replaced by the claim decision
+/// returned, and a `Stays` claim is left as it was. Fails on an outcome kind this loop does not know.
+fn apply(
+    mut records: Vec<Record>,
+    outcomes: Vec<(RecordId, Corroboration)>,
+) -> Result<(Vec<Record>, Applied), ReviseError> {
+    let mut replaced: BTreeMap<RecordId, Claim> = BTreeMap::new();
+    let mut applied = Applied {
+        moved: Vec::new(),
+        lapsed: Vec::new(),
+    };
+    for (id, outcome) in outcomes {
+        match outcome {
+            Corroboration::Moved(claim) => {
+                applied.moved.push(id.clone());
+                replaced.insert(id, *claim);
+            }
+            Corroboration::Stays(_) => {}
+            Corroboration::Lapsed { claim, .. } => {
+                applied.lapsed.push(id.clone());
+                replaced.insert(id, *claim);
+            }
+            Corroboration::Orphaned { claim, .. } => {
+                replaced.insert(id, *claim);
+            }
+            _ => {
+                return Err(ReviseError::Internal(
+                    "a corroboration outcome this loop does not know".to_owned(),
+                ));
+            }
+        }
+    }
+    for record in records.iter_mut() {
+        if let Record::Claim(claim) = record
+            && let Some(next) = replaced.remove(&claim.common.id)
+        {
+            *record = Record::Claim(next);
+        }
+    }
+    Ok((records, applied))
 }
 
 /// Whether a record belongs to one run of the checks: a result, or the edge that joins it to its check. Each run writes
@@ -437,7 +512,24 @@ fn is_per_run(record: &Record) -> bool {
     matches!(record, Record::Result(_) | Record::Evidences(_))
 }
 
-/// The result of each check, read from the `evidences` edges of a stored network. A check with no edge has no result.
+/// The base records at `revision`: every record but the results, their edges and the succeeds edges, which the judgement
+/// builds again.
+fn restamp_base(
+    base_records: &[Record],
+    revision: &Revision,
+    snapshot: &Snapshot,
+    missing: &BTreeSet<RecordId>,
+) -> Result<Vec<Record>, ReviseError> {
+    let mut records = Vec::new();
+    for record in base_records {
+        if !is_per_run(record) && !matches!(record, Record::Succeeds(_)) {
+            records.push(restamp::restamp(record, revision, snapshot, missing)?);
+        }
+    }
+    Ok(records)
+}
+
+/// The result of each check, read from the `evidences` edges of a network's records. A check with no edge has no result.
 fn runs_of(records: &[Record]) -> BTreeMap<RecordId, CheckResult> {
     let results: BTreeMap<&RecordId, &CheckResult> = records
         .iter()
@@ -483,31 +575,20 @@ fn claim_ids(records: &[Record]) -> Vec<RecordId> {
     ids
 }
 
-/// The identifiers of the corroborated claims of `records`.
-fn corroborated_ids(records: &[Record]) -> BTreeSet<RecordId> {
-    records
+/// The subjects of the claims of `records`, sorted and without repeats.
+fn claim_subjects(records: &[Record]) -> Vec<Symbol> {
+    let subjects: BTreeSet<Symbol> = records
         .iter()
         .filter_map(|record| match record {
-            Record::Claim(claim) if claim.status() == ClaimStatus::Corroborated => {
-                Some(claim.common.id.clone())
-            }
+            Record::Claim(claim) => Some(claim.subject().clone()),
             _ => None,
         })
-        .collect()
-}
-
-/// The claims corroborated in `before` that are not corroborated in `after`, sorted.
-fn downgraded(before: &[Record], after: &[Record]) -> Vec<RecordId> {
-    let now = corroborated_ids(after);
-    corroborated_ids(before)
-        .into_iter()
-        .filter(|id| !now.contains(id))
-        .collect()
+        .collect();
+    subjects.into_iter().collect()
 }
 
 /// The sources of `records` whose file is not in `snapshot`, or whose cited lines are not in it. Each is returned with its
-/// identifier, and the claims that cite it are named in its entry, sorted. A source that cannot be read for another reason
-/// is `Unreadable`.
+/// identifier, and the claims that cite it are named in its entry, sorted by path.
 fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, MissingSourceEntry)> {
     let mut found = Vec::new();
     for record in records {
@@ -555,27 +636,6 @@ fn missing_entries(missing: Vec<(RecordId, MissingSourceEntry)>) -> Vec<MissingS
     missing.into_iter().map(|(_, entry)| entry).collect()
 }
 
-/// The claims that may not be corroborated: those citing a missing source, and those whose subject does not resolve in
-/// `index`. Orphans from carry-over are added by the caller.
-fn held_claims(
-    records: &[Record],
-    index: &SymbolIndex,
-    missing: &[(RecordId, MissingSourceEntry)],
-) -> BTreeSet<RecordId> {
-    let mut held: BTreeSet<RecordId> = missing
-        .iter()
-        .flat_map(|(_, entry)| entry.claims.iter().cloned())
-        .collect();
-    for record in records {
-        if let Record::Claim(claim) = record
-            && !symbols::is_defined(index, claim.subject())
-        {
-            held.insert(claim.common.id.clone());
-        }
-    }
-    held
-}
-
 /// The fault entries of `faults`, sorted.
 fn fault_entries<'a>(faults: impl Iterator<Item = &'a FileFault>) -> Vec<FaultEntry> {
     let mut entries: Vec<FaultEntry> = faults
@@ -590,34 +650,14 @@ fn fault_entries<'a>(faults: impl Iterator<Item = &'a FileFault>) -> Vec<FaultEn
     entries
 }
 
-/// Applies the status rule at `revision` and returns the records with each corroborated claim replaced by its new record,
-/// with the identifiers of the claims that moved. A held claim is never corroborated: its record stays observed.
-fn corroborate(
-    records: Vec<Record>,
-    revision: &Revision,
-    universe: &BTreeSet<Symbol>,
-    index: &SymbolIndex,
-    held: &BTreeSet<RecordId>,
-) -> Result<(Vec<Record>, Vec<RecordId>), ReviseError> {
-    let network = network_of(&records)?;
-    let symbols = symbols::same_at(revision, universe.clone(), index);
-    let outcomes = corroborate_all(&network, &network, &symbols)?;
-    let mut records = records;
-    let mut moved = Vec::new();
-    for (id, outcome) in outcomes {
-        if let Corroboration::Moved(claim) = outcome {
-            if held.contains(&id) {
-                continue;
-            }
-            for record in records.iter_mut() {
-                if record.id() == &id {
-                    *record = Record::Claim(*claim.clone());
-                }
-            }
-            moved.push(id);
-        }
-    }
-    Ok((records, moved))
+/// Whether an orphan reason names `check` as not run or errored.
+fn names_check(reasons: &[OrphanReason], check: &RecordId) -> bool {
+    reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            OrphanReason::NotRun(id) | OrphanReason::Errored(id) if id == check
+        )
+    })
 }
 
 /// The gaps of the evidence of `records`, judged at `revision` against `index`. `inventory` is the symbols of the code the
@@ -679,7 +719,7 @@ enum Head {
 
 /// Stores the records and the manifest that names them, then moves the head of `revision` to it. Every record is stored
 /// before the manifest, and the manifest before the head. With [`Head::Fresh`], a head that exists when the commit starts
-/// is refused before anything is written, and the head is not moved.
+/// is refused before anything is written.
 fn commit(
     ledger: &dyn Ledger,
     records: Vec<Record>,
