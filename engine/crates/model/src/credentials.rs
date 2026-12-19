@@ -7,10 +7,10 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -35,8 +35,16 @@ const ANT_TOKEN_ARGS: [&str; 3] = ["auth", "print-credentials", "--access-token"
 const ANT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest profile name `ant` is given.
 const PROFILE_MAX: usize = 64;
-/// The signal sender that kills a whole process group. It is the system tool, so no crate is needed for it.
-const KILL: &str = "/bin/kill";
+/// How long a command has to exit once it has been stopped, before the crate stops waiting for it.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+/// How long a command's outputs have to close after it exits. What has been read by then is used.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+/// How often a running command is checked, and how long to wait before a spawn is tried again.
+const POLL: Duration = Duration::from_millis(20);
+/// How many times a spawn is tried when the program file is busy.
+const SPAWN_TRIES: u32 = 5;
+/// The raw OS error for a busy program file (ETXTBSY, on macOS and Linux).
+const TEXT_FILE_BUSY: i32 = 26;
 /// The most output a credential command may write on stdout. More is a refusal, not a truncated secret.
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
@@ -276,126 +284,161 @@ impl SecretStore for SystemStore {
 enum RunError {
     /// It could not be started.
     Start,
-    /// Its state could not be read.
+    /// Its state could not be read, or one of its output pipes failed to read.
     Wait,
-    /// It did not exit, or its output did not close, within the limit. Its process group was killed.
+    /// It did not exit within the limit. The direct child was killed. A grandchild that holds its output is not killed,
+    /// and keeps its pipe until it exits.
     TimedOut,
     /// Its stdout passed `OUTPUT_LIMIT`.
     TooLarge,
 }
 
-/// What a credential command wrote, once it has exited within the limit.
+/// What a credential command wrote, once it has exited.
 struct Ran {
     status: ExitStatus,
     stdout: Zeroizing<Vec<u8>>,
-    stderr: Vec<u8>,
+    stderr: Zeroizing<Vec<u8>>,
 }
 
-/// Runs `program` with `args` and reads what it writes, within `timeout`. The command starts in its own process group,
-/// so a grandchild that keeps the output open can be killed with it. Each output is read on its own thread into a channel,
-/// and is waited for only until the deadline, so no read can block past the limit. Standard error is sent to null unless
-/// `capture_stderr` is set.
+/// Runs `program` with `args` and reads what it writes. The command must exit within `timeout`. It stays in the engine's
+/// process group, so an interrupt reaches it. Once it has exited, each output gets `OUTPUT_GRACE` to close, and whatever
+/// has been read by then is used. Standard error is sent to null unless `capture_stderr` is set. When it is captured, it
+/// is kept up to `OUTPUT_LIMIT` and the rest is discarded.
 fn run_limited(
     program: &Path,
     args: &[&str],
     capture_stderr: bool,
     timeout: Duration,
 ) -> Result<Ran, RunError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(if capture_stderr {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .process_group(0)
-        .spawn()
-        .map_err(|_| RunError::Start)?;
-    let group = child.id();
+    let mut child = spawn_retrying(
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            }),
+    )
+    .map_err(|_| RunError::Start)?;
     let stdout = drain_in_background(child.stdout.take());
     let stderr = drain_in_background(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => return Err(stop(&mut child, group, RunError::TimedOut)),
-            Err(_) => return Err(stop(&mut child, group, RunError::Wait)),
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            Ok(None) => return Err(stop(&mut child, RunError::TimedOut)),
+            Err(_) => return Err(stop(&mut child, RunError::Wait)),
         }
     };
-    // The command has exited, but a grandchild may still hold its output open. Each output is waited for only until
-    // the deadline; the group is killed if it does not close in time.
-    let Some(stdout) = wait_for(&stdout, deadline) else {
-        kill_group(group);
-        return Err(RunError::TimedOut);
-    };
-    let Some(stderr) = wait_for(&stderr, deadline) else {
-        kill_group(group);
-        return Err(RunError::TimedOut);
-    };
+    let grace = Instant::now() + OUTPUT_GRACE;
+    let stdout = stdout.finish(grace)?;
+    let stderr = stderr.finish(grace)?;
     if stdout.len() > OUTPUT_LIMIT {
         return Err(RunError::TooLarge);
     }
     Ok(Ran {
         status,
-        stdout: Zeroizing::new(stdout),
+        stdout,
         stderr,
     })
 }
 
-/// Kills the process group, then reaps the child, and returns `error`.
-fn stop(child: &mut Child, group: u32, error: RunError) -> RunError {
-    kill_group(group);
+/// Spawns the command, retrying when the program file is busy. On Unix that error is transient: a fork in another thread
+/// can hold a just-written program open for a moment.
+fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
+    for _ in 0..SPAWN_TRIES {
+        match command.spawn() {
+            Err(error) if error.raw_os_error() == Some(TEXT_FILE_BUSY) => thread::sleep(POLL),
+            other => return other,
+        }
+    }
+    command.spawn()
+}
+
+/// Kills the direct child and reaps it, waiting at most `REAP_LIMIT` for it to go, and returns `error`. A grandchild is
+/// not killed. A child that does not go within the limit is left unreaped rather than blocking the caller.
+fn stop(child: &mut Child, error: RunError) -> RunError {
     let _ = child.kill();
-    let _ = child.wait();
+    let deadline = Instant::now() + REAP_LIMIT;
+    while Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        thread::sleep(POLL);
+    }
     error
 }
 
-/// Sends SIGKILL to every process in `group`. A failure is ignored: the caller has already decided to stop.
-fn kill_group(group: u32) {
-    let _ = Command::new(KILL)
-        .args(["-KILL", "--", &format!("-{group}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// How an output pipe ended, as its reader thread reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeEnd {
+    /// The pipe reached its end.
+    Closed,
+    /// A read failed.
+    Failed,
 }
 
-/// Reads `pipe` to its end on a thread. It keeps at most `OUTPUT_LIMIT + 1` bytes, so an over-large output is detected,
-/// and it keeps reading past that, so the command never blocks on a full pipe. The bytes arrive on the returned channel.
-/// The read buffer is zeroed before the thread ends. Copies the kernel or the standard library make are not zeroed.
-fn drain_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let mut chunk = [0_u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let room = (OUTPUT_LIMIT + 1).saturating_sub(kept.len());
-                        kept.extend_from_slice(&chunk[..read.min(room)]);
-                    }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                    // A read error leaves what was read so far; the caller judges the exit status and the text.
-                    Err(_) => break,
-                }
-            }
-            chunk.zeroize();
+/// One output of a command, read on a thread. The reader keeps at most `OUTPUT_LIMIT + 1` bytes, and keeps reading past
+/// that, so the command never blocks on a full pipe.
+struct Stream {
+    kept: Arc<Mutex<Zeroizing<Vec<u8>>>>,
+    end: Receiver<PipeEnd>,
+}
+
+impl Stream {
+    /// The bytes read so far, once the pipe has closed or `until` has passed, whichever is first. A failed read is
+    /// `Wait`. Bytes that arrive after this point are not in the result. The reader keeps the rest, and the last copy of
+    /// its buffer zeroes itself when it is dropped.
+    fn finish(self, until: Instant) -> Result<Zeroizing<Vec<u8>>, RunError> {
+        if matches!(
+            self.end
+                .recv_timeout(until.saturating_duration_since(Instant::now())),
+            Ok(PipeEnd::Failed)
+        ) {
+            return Err(RunError::Wait);
         }
-        let _ = sender.send(kept);
-    });
-    receiver
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(std::mem::take(&mut *kept))
+    }
 }
 
-/// The bytes from `receiver`, or `None` when they do not arrive by `deadline`.
-fn wait_for(receiver: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
-    receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
+/// Reads `pipe` to its end on a thread, into a buffer the caller can take from at any time.
+fn drain_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> Stream {
+    let kept = Arc::new(Mutex::new(Zeroizing::new(Vec::new())));
+    let (sender, end) = mpsc::channel();
+    let shared = Arc::clone(&kept);
+    thread::spawn(move || {
+        let outcome = match pipe {
+            Some(pipe) => read_capped(pipe, &shared),
+            None => PipeEnd::Closed,
+        };
+        // If the caller has gone, the send fails and `shared` is dropped with the thread. The buffer zeroes itself then.
+        let _ = sender.send(outcome);
+    });
+    Stream { kept, end }
+}
+
+/// Copies `pipe` into `kept` up to `OUTPUT_LIMIT + 1` bytes, and reads on to the end without keeping the rest. The read
+/// buffer is zeroed before returning. Copies the kernel or the standard library make are not zeroed.
+fn read_capped<R: Read>(mut pipe: R, kept: &Mutex<Zeroizing<Vec<u8>>>) -> PipeEnd {
+    let mut chunk = [0_u8; 8192];
+    let end = loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break PipeEnd::Closed,
+            Ok(read) => {
+                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = (OUTPUT_LIMIT + 1).saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break PipeEnd::Failed,
+        }
+    };
+    chunk.zeroize();
+    end
 }
 
 /// Reads and checks the API key from `source`.
@@ -500,8 +543,8 @@ fn valid_profile(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The first executable `ant` in `paths`, found as a shell finds it. Relative and empty entries are skipped, so the result
-/// never depends on the working directory.
+/// The first `ant` that is an executable file in an absolute directory of `paths`. Relative and empty entries are skipped,
+/// so the result does not depend on the working directory.
 fn find_on(paths: Option<&OsStr>) -> Result<PathBuf, CredentialError> {
     paths
         .into_iter()
@@ -910,7 +953,7 @@ mod tests {
         assert_eq!(signed.text(), FAKE_KEY);
     }
 
-    /// An `ant` profile that is killed after `timeout`.
+    /// An `ant` profile that is stopped after `timeout`.
     fn ant_with_limit(program: &Path, timeout: Duration) -> AntProfile {
         AntProfile {
             timeout,
@@ -918,60 +961,116 @@ mod tests {
         }
     }
 
-    /// Whether a process with this pid is running, by the status of `kill -0`.
-    fn alive(pid: &str) -> bool {
-        Command::new(KILL)
-            .args(["-0", pid])
+    /// The `kill` tool, used by the tests only.
+    const KILL_TOOL: &str = "/bin/kill";
+
+    /// A file in the temporary directory, for a stand-in to write a pid to. Any old copy is removed.
+    fn temp_file(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("hypertrial-model-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    /// The pid the stand-in wrote to `path`. It polls, since the stand-in may still be writing it.
+    fn pid_from(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            if !text.trim().is_empty() {
+                return text.trim().to_owned();
+            }
+            assert!(Instant::now() < deadline, "the stand-in wrote no pid");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Ends the grandchild a test started. The crate does not kill grandchildren, so the test does.
+    fn kill_pid(pid: &str) {
+        let _ = Command::new(KILL_TOOL)
+            .args(["-KILL", pid])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .status();
+    }
+
+    /// The stand-in for a command that starts a background sleep holding its output, then waits for it.
+    fn outliving_body(pid_file: &Path) -> String {
+        format!("sleep 30 &\necho $! > '{}'\nwait", pid_file.display())
     }
 
     #[test]
-    fn a_grandchild_that_holds_stdout_open_does_not_hold_the_read_past_the_limit() {
-        // The stand-in starts a background sleep that inherits stdout, prints the token and exits. The output never closes.
-        let pid_file = std::env::temp_dir().join(format!(
-            "hypertrial-model-{}-ant-grandchild.pid",
-            std::process::id()
-        ));
+    fn a_grandchild_holding_stdout_after_a_clean_exit_does_not_stop_a_successful_read() {
+        let pid_file = temp_file("ant-clean-exit.pid");
         let program = stand_in(
-            "ant-grandchild",
+            "ant-clean-exit",
             &format!(
                 "sleep 30 &\necho $! > '{}'\nprintf '{TOKEN}\\n'",
                 pid_file.display()
             ),
         );
-        let short = ant_with_limit(&program, Duration::from_millis(500));
+        let short = ant_with_limit(&program, Duration::from_secs(2));
         let started = Instant::now();
-        let error = short.fetch().expect_err("the output never closes");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let token = short
+            .fetch()
+            .expect("the command exited 0 with its token written");
+        assert!(started.elapsed() < Duration::from_secs(7));
+        assert_eq!(token.expose(), TOKEN);
+        kill_pid(&pid_from(&pid_file));
+    }
+
+    #[test]
+    fn an_ant_command_that_outlives_the_limit_returns_at_the_limit() {
+        let pid_file = temp_file("ant-outlives.pid");
+        let program = stand_in("ant-outlives", &outliving_body(&pid_file));
+        let short = ant_with_limit(&program, Duration::from_secs(2));
+        let started = Instant::now();
+        let error = short.fetch().expect_err("the command outlives the limit");
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(
             error,
             CredentialError::AntSignIn("the ant program did not answer in time")
         );
-        let pid = fs::read_to_string(&pid_file).expect("the stand-in wrote the grandchild's pid");
-        let pid = pid.trim();
-        // The group kill ends the grandchild. An exited process can linger as a zombie for a moment, so this waits.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(pid) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!alive(pid), "the grandchild {pid} is still running");
+        kill_pid(&pid_from(&pid_file));
     }
 
     #[test]
-    fn a_keychain_grandchild_that_holds_stdout_open_does_not_hold_the_read_past_the_limit() {
-        let program = stand_in("security-grandchild", "sleep 30 &\nprintf 'partial'");
-        let short = SystemStore::with_security_program(&program, Duration::from_millis(500));
+    fn a_keychain_command_that_outlives_the_limit_returns_at_the_limit() {
+        let pid_file = temp_file("security-outlives.pid");
+        let program = stand_in("security-outlives", &outliving_body(&pid_file));
+        let short = SystemStore::with_security_program(&program, Duration::from_secs(2));
         let started = Instant::now();
         let error = short
             .read(&keychain())
-            .expect_err("the output never closes");
-        assert!(started.elapsed() < Duration::from_secs(10));
+            .expect_err("the command outlives the limit");
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(
             error,
             CredentialError::Store("the Keychain did not answer in time")
+        );
+        kill_pid(&pid_from(&pid_file));
+    }
+
+    #[test]
+    fn a_pipe_read_error_is_a_wait_failure_and_not_an_empty_output() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the pipe is broken"))
+            }
+        }
+        let stream = drain_in_background(Some(Broken));
+        assert_eq!(
+            stream.finish(Instant::now() + LIMIT).err(),
+            Some(RunError::Wait)
         );
     }
 

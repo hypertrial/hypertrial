@@ -5,7 +5,8 @@ credential (an API key from the macOS Keychain or a named environment variable, 
 table with integer cost, a shared budget, a transfer log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
 
 The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
-File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it. Its only network access is the
+File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it, and to the `ant` lookup, which
+reads `PATH` and the mode bits of candidate files. The credential commands run as child processes. Its only network access is the
 provider's HTTPS call. The normal test run never makes that call. The tests that send a request use a loopback stub, and
 the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 
@@ -147,18 +148,23 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
   the limits below, and it also captures its standard error, because a `security:` diagnostic on stderr is a failure
   even with exit status zero.
-- Both credential commands run through one runner. Each command starts in its own process group. Its stdout is read on
-  a thread and kept up to 64 KiB, and its output is waited for only until the 30-second limit. Output over 64 KiB is a
-  refusal. When the limit passes, or when the command's state cannot be read, the whole group is killed with
-  `/bin/kill -KILL`, and the child is reaped. A grandchild that keeps the output open is killed with it, so the caller
-  returns at the limit. Because the command has its own process group, an interrupt sent to the engine's terminal does
-  not reach it. It ends at its own exit or at the limit.
+- Both credential commands run through one runner. Each starts in the engine's process group, so an interrupt sent to the
+  engine reaches it, as it reaches any foreground child. Its stdout is read on a thread and kept up to 64 KiB. Stdout over
+  64 KiB is a refusal. The stdout limit does not apply to stderr: for the Keychain, stderr is kept up to 64 KiB and the rest
+  is discarded, so a `security:` diagnostic written after that point is not seen. The 30-second limit bounds the wait for
+  the command to exit. When it passes, the direct child is killed with SIGKILL and reaped, waiting at most 2 seconds for it
+  to go. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread and file descriptor,
+  until it exits. The crate does not claim that a grandchild is stopped. After the command exits, each of its outputs gets
+  1 second to close, and what has been read by then is used. A command that exits 0 with its output written therefore
+  succeeds, even if a grandchild holds the pipe open. A failed pipe read is a failure of the command.
 - The `ant` sign-in is read by running `ant auth print-credentials --access-token`, with `--profile <name>` only when a
-  profile is named. The command prints the bare access token on its stdout. Standard error is sent to null. The program
-  is found on `PATH` once: entries that are relative or empty are skipped, and the first executable `ant` in an absolute
-  directory is used. `AntProfile::at` takes an absolute path instead. "Executable" means an execute bit is set in the
-  file's mode. The current user's access is not checked, so a file that cannot be run is reported as one that did not
-  start. A profile name is 1 to 64 letters, digits, `.`, `_` or `-`, and does not start with `-`. The token is the
+  profile is named. The command prints the bare access token on its stdout. Standard error is sent to null. `AntProfile::on_path` reads
+  `PATH` once and checks the mode bits of each candidate file. Entries that are relative or empty are skipped, and the
+  first `ant` that is a file with an execute bit set, in an absolute directory, is used. The current user's access is not checked, so a
+  file that cannot be run is reported as one that did not start. `AntProfile::at` takes an absolute path instead, and
+  reads neither `PATH` nor the file. If an Apache Ant `ant` appears earlier on `PATH` than the Anthropic CLI, it is the
+  one run. It exits with a status, which is reported as `AntExit`. In that case pass the Anthropic CLI's absolute path
+  with `AntProfile::at`. A profile name is 1 to 64 letters, digits, `.`, `_` or `-`, and does not start with `-`. The token is the
   trimmed stdout. It must be at least 20 characters long and made only of letters, digits and `. _ ~ + / = -`. Empty
   output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
   JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
@@ -183,7 +189,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   its pipe buffers, and the copy `ureq` makes of the header value when it sends the request.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
   a stand-in program. The `ant` command is tested the same way, with a stand-in at an absolute path, and no test runs the
-  real `ant`. The process-group and output-limit tests use a background `sleep` that the group kill must end.
+  real `ant`. The timeout tests start a background `sleep` and kill it themselves, because the crate does not kill grandchildren.
 
 ## Wiring to orchestration
 
@@ -212,7 +218,7 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
-| `Provider { error: ProviderError::InvalidRequest { status: None, .. }, attempts: 1, cost: 0 }`, a credential that could not be read, so nothing was sent | `Failed { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `invalid_request`. The CLI reports it only as "call X failed", and drops the message. That is a follow-up outside this crate |
+| `Provider { error: ProviderError::InvalidRequest { status: None, .. }, attempts: 1, cost: 0 }`, a credential that could not be read, so nothing was sent | `Failed { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `invalid_request`. The CLI reports it only as "call X failed", and drops the message. That is a follow-up outside this crate. As for the `Log` row below, `ports.rs` defines `Failed` as a call that failed after it was sent, and this credential failure is recorded as `Failed` though nothing was sent. The mismatch is open. |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 
