@@ -42,10 +42,9 @@ pub trait Environment {
 
     /// Whether the model port of a build can be made, without writing anything. A live build reads its key here, before
     /// the store is created, so a missing key leaves nothing behind. An `ant` sign-in is found here too, once, and the
-    /// result is returned for `models`, so `ant` is looked up only before anything is written.
-    fn model_preflight(&self, _setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
-        Ok(None)
-    }
+    /// result is returned for `models`, so `ant` is looked up only before anything is written. A build calls this after
+    /// the runner gate.
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String>;
 
     /// The model port of a build, with the `ant` sign-in that `model_preflight` found, if any. Called once the store is
     /// open, so a live transfer log can sit in the target directory.

@@ -12,8 +12,8 @@ use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
-    AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, SecretSource, SystemStore,
-    load_api_key,
+    AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, Provider, SecretSource,
+    SystemStore, load_api_key,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
@@ -276,8 +276,6 @@ pub fn live_models(
     setup: &ModelSetup<'_>,
     sign_in: Option<AntProfile>,
 ) -> Result<Box<dyn ModelCalls>, String> {
-    let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
-    let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
     let provider = match (setup.credentials, sign_in) {
         (Some(Credentials::Keychain), _) => {
             let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
@@ -289,12 +287,24 @@ pub fn live_models(
         }
         _ => return Err("the live model's sign-in was not resolved at preflight".to_owned()),
     };
+    live_port(setup, Box::new(provider))
+}
+
+/// The live model port over `provider`, with the model, the budget, the transfer log and the clock of a build. The
+/// provider decides where calls go and how they are signed. Production passes the Anthropic provider for the credential,
+/// and a test may pass a provider for a loopback stub.
+pub fn live_port(
+    setup: &ModelSetup<'_>,
+    provider: Box<dyn Provider>,
+) -> Result<Box<dyn ModelCalls>, String> {
+    let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
+    let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
     let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
     let gateway = Gateway::open(
-        Box::new(provider),
+        provider,
         Arc::new(prices),
         setup.max_cost,
         allow_rule(),
@@ -307,6 +317,22 @@ pub fn live_models(
         Box::new(SystemClock),
         Rc::clone(&setup.sign_in_failed),
     )))
+}
+
+/// The flags a resume must give again. A run does not store the model mode or the credential, and a resume does not check
+/// them, so the advice names them. A replay build needs none.
+fn resume_flags(args: &Build) -> String {
+    match args.credentials {
+        None => String::new(),
+        Some(Credentials::Keychain) => " --model-mode live --credentials keychain".to_owned(),
+        Some(Credentials::Ant) => {
+            let profile = args
+                .ant_profile
+                .as_deref()
+                .map_or_else(String::new, |name| format!(" --ant-profile {name}"));
+            format!(" --model-mode live --credentials ant{profile}")
+        }
+    }
 }
 
 /// The failure of a build that returned an error. An input the loop refuses is a usage error, such as a resume with another
@@ -406,8 +432,9 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         return Err(Failure {
             code: UNAVAILABLE,
             message: format!(
-                "runner unavailable: {reason}; resume with --resume {}",
-                report.run
+                "runner unavailable: {reason}; resume with --resume {}{}",
+                report.run,
+                resume_flags(args)
             ),
         });
     }
@@ -415,9 +442,16 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     match &report.stopped {
         Some(stopped) => {
-            let mut stderr = vec![output::build_stop_line(stopped, &report.run)];
-            if sign_in_failed.get() {
-                stderr.push(output::SIGN_IN_HINT.to_owned());
+            let mut stderr = vec![output::build_stop_line(
+                stopped,
+                &report.run,
+                &resume_flags(args),
+            )];
+            if sign_in_failed.get() && args.credentials == Some(Credentials::Ant) {
+                stderr.push(output::sign_in_hint(
+                    &report.run,
+                    args.ant_profile.as_deref(),
+                ));
             }
             Ok(Finish {
                 code: 3,

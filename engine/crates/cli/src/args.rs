@@ -579,6 +579,9 @@ mod tests {
     }
 
     /// The build's arguments with `extra` added after the required flags.
+    /// The end of every build usage message: the usage line.
+    const USAGE_TAIL: &str = "--max-stub-runs <n>]";
+
     fn build_with(extra: &[&str]) -> Vec<OsString> {
         let mut words = build_words();
         words.extend_from_slice(extra);
@@ -628,45 +631,74 @@ mod tests {
         assert_eq!(replay.credentials, None);
         assert_eq!(replay.ant_profile, None);
 
-        let usage: &[&[&str]] = &[
+        let usage: &[(&[&str], &str)] = &[
             // Live needs a credential, whichever the profile is.
-            &["--model-mode", "live"],
-            &["--model-mode", "live", "--ant-profile", "console"],
-            // A credential is for live mode only, in replay or by default.
-            &["--credentials", "ant"],
-            &["--credentials", "keychain"],
-            &["--model-mode", "replay", "--credentials", "ant"],
+            (
+                &["--model-mode", "live"],
+                "--model-mode live needs --credentials",
+            ),
+            (
+                &["--model-mode", "live", "--ant-profile", "console"],
+                "--model-mode live needs --credentials",
+            ),
+            // A credential is for live mode only, by default or in replay.
+            (
+                &["--credentials", "ant"],
+                "--credentials is used only with --model-mode live",
+            ),
+            (
+                &["--credentials", "keychain"],
+                "--credentials is used only with --model-mode live",
+            ),
+            (
+                &["--model-mode", "replay", "--credentials", "ant"],
+                "--credentials is used only with --model-mode live",
+            ),
             // A profile is for ant only.
-            &[
-                "--model-mode",
-                "live",
-                "--credentials",
-                "keychain",
-                "--ant-profile",
-                "console",
-            ],
-            &["--model-mode", "live", "--ant-profile", "console"],
-            &["--ant-profile", "console"],
-            // A value that is not a choice, or is empty.
-            &["--model-mode", "live", "--credentials", "password"],
-            &["--model-mode", "live", "--credentials", ""],
-            &[
-                "--model-mode",
-                "live",
-                "--credentials",
-                "ant",
-                "--ant-profile",
-                "",
-            ],
+            (
+                &[
+                    "--model-mode",
+                    "live",
+                    "--credentials",
+                    "keychain",
+                    "--ant-profile",
+                    "console",
+                ],
+                "--ant-profile is used only with --credentials ant",
+            ),
+            (
+                &["--ant-profile", "console"],
+                "--ant-profile is used only with --credentials ant",
+            ),
+            // A value that is not a choice, or is empty, and an empty profile.
+            (
+                &["--model-mode", "live", "--credentials", "password"],
+                "--credentials is keychain or ant, not \"password\"",
+            ),
+            (
+                &["--model-mode", "live", "--credentials", ""],
+                "--credentials is keychain or ant, not \"\"",
+            ),
+            (
+                &[
+                    "--model-mode",
+                    "live",
+                    "--credentials",
+                    "ant",
+                    "--ant-profile",
+                    "",
+                ],
+                "--ant-profile needs a value",
+            ),
         ];
-        for extra in usage {
-            let refused = parse(&build_with(extra));
-            assert!(refused.is_err(), "{extra:?} is a usage error");
-            assert!(
-                refused.is_err_and(|message| message.starts_with("--")
-                    || message.starts_with("usage: hypertrial build")),
-                "{extra:?}"
-            );
+        for (extra, expected) in usage {
+            match parse(&build_with(extra)) {
+                Ok(command) => panic!("{extra:?} is a usage error, not {command:?}"),
+                Err(message) => assert!(
+                    message.contains(expected) && message.ends_with(USAGE_TAIL),
+                    "{extra:?}: {message}"
+                ),
+            }
         }
     }
 

@@ -75,7 +75,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. After it, when the failed call could not read its `ant` sign-in, one hint line that says to run `ant auth login`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
@@ -172,9 +172,13 @@ run, which the search records as an error.
   attempt; the token is sent as the `authorization` header. Both are looked up at preflight, before the store is created, so
   a missing key or `ant` leaves nothing behind.
 - A call whose `ant` sign-in cannot be read sends nothing and is charged nothing. The provider reports it as an invalid
-  request with no status, after one attempt, and the adapter maps it to a failed call. The orchestration port's reason is
-  "call X failed", which does not say why, so the command prints the fixed hint after the stop line. The hint is printed
+  request with no status, after one or more attempts that were not charged (each attempt reads the sign-in again), and the
+  adapter maps it to a failed call. The orchestration port's reason is
+  "call X failed", which does not say why, so the command prints a hint after the stop line, which names the run and any profile to resume with. The hint is printed
   by the command, not by the port: the live port sets a flag that the command reads when the build stops.
+- A run does not store the model mode or the credential, and a resume does not check them. `--resume` must give
+  `--model-mode live --credentials keychain|ant` again, with `--ant-profile` if one was named. The stop line and the hint
+  name them. The run's manifest records the models its calls named, and a resume does not check `--model` against them.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
   the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
@@ -204,6 +208,10 @@ These need Docker, so without it they exit 4 at the gate:
   checked before anything is written. Checks run in the runner, so a replay build finishes only from replies already in the
   store, with its checks run in Docker.
 
+With the runner available (tested with the fake gate, and no network), the live `ant` errors run: a missing `ant` or an
+invalid `--ant-profile` is exit 1 before anything is written, and a runner that is down is exit 4 before the sign-in is
+looked up. A live `ant` call whose sign-in fails is exit 3, with the hint, and it sends nothing.
+
 These need the key or the `ant` sign-in and the network, and nothing offline exercises them:
 
 - `build --model-mode live --credentials keychain`, which reads the Keychain.
@@ -216,10 +224,14 @@ There is no seam in the binary. The shipped `hypertrial` reads no environment va
 library's end-to-end tests (`tests/e2e.rs`) call `execute_with` with their own `Environment`: a scripted model from the
 orchestration crate's `fake` feature, and a check runner that runs the fixture's guard instead of a container. The
 binary's `main` never calls either, and no environment variable selects them. The `ant` sign-in is the same kind of seam:
-the fake environment's preflight finds `ant` at an absolute stand-in path through `AntProfile::at`, or reports it missing,
-and its `models` runs the production live port over that sign-in. No test resolves `ant` from `PATH`, so the production
-lookup, `AntProfile::on_path`, is not run offline. A stand-in that prints no token is the only `ant` a test runs, so no
-test can send a request with it.
+the fake environment's preflight finds `ant` at an absolute stand-in path through `AntProfile::at`, or reports it missing.
+Its `models` builds the live port over a loopback provider (`ClaudeProvider::with_loopback_credential_for_tests`, from the
+model crate's `loopback-test` feature, which this crate's dev-dependency enables). That constructor accepts only
+`127.0.0.1`, `::1` or `localhost`, so a test's `ant` call can reach only loopback: a stub the test starts, or a port with no
+listener when the test names none. No test builds the
+Anthropic provider, and no test resolves `ant` from `PATH`, so the production lookup, `AntProfile::on_path`, is not run
+offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
+reach a request.
 
 The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
 check this, and each exits 0 when the check passes:
@@ -230,7 +242,12 @@ cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestr
 ```
 
 The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
-dev-dependency does, so the first is not vacuous.
+dev-dependency does, so the first is not vacuous. The `loopback-test` feature is checked the same way: the normal graph shows
+none of it, and the command below prints `0`:
+
+```
+cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-model feature "loopback-test"'
+```
 
 The end-to-end tests cover:
 
@@ -254,8 +271,12 @@ The end-to-end tests cover:
   `verify`.
 - The credential flags: each combination that is a usage error exits 2 and writes nothing, and a missing `ant` or an invalid
   `--ant-profile` exits 1 at preflight, before the store.
-- A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line is followed by the hint,
-  the charge is zero, and the stand-in ran once, with the named profile.
+- A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line names the flags a
+  resume must give, the hint follows it, the charge is zero, the stand-in ran once with the named profile, and the stub saw
+  no request.
+- A live `ant` build whose stand-in prints a token: the loopback stub sees `Bearer <token>`, and the build gets past its
+  first stage. A runner that is down with `ant` missing is exit 4, which the gate decides before the sign-in is looked up.
+  A live keychain build's stop names `--model-mode live --credentials keychain` for its resume.
 - `report` after a build, a check and a revise: each stored report is byte-identical (canonical JSON) to the `report` that
   command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
   resumed); a head whose stored report or network is missing, a head whose network is another revision's, a stage

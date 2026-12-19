@@ -16,7 +16,7 @@ mod model;
 mod output;
 mod ports;
 
-pub use commands::{Failure, Finish, Outcome};
+pub use commands::{Failure, Finish, Outcome, live_port};
 pub use env::{Environment, ModelSetup, Production};
 
 use args::Command;

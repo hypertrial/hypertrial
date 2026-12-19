@@ -24,8 +24,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-# The in-process gateway, through its fake provider. It makes no network call and reads no key.
-hypertrial-model = { workspace = true, features = ["fake"] }
+# The in-process gateway, through its fake provider. It makes no network call and reads no key. The loopback constructor
+# sends a test's live calls to a stub on 127.0.0.1, never to the Anthropic endpoint. Only this dev-dependency enables it.
+hypertrial-model = { workspace = true, features = ["fake", "loopback-test"] }
 # The scripted model of the end-to-end tests. Dev-only, so the shipped binary does not build it.
 hypertrial-orchestration = { workspace = true, features = ["fake"] }
 tempfile.workspace = true

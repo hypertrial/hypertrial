@@ -133,17 +133,18 @@ pub fn map_call_error(
 }
 
 /// Whether a call failed because its credential could not be read, so nothing was sent and nothing was charged. The `ant`
-/// sign-in fails this way: the provider reports an invalid request with no status, after its one attempt, which cost
-/// nothing. A request that did not encode also reports no status, but it makes no attempt, so it is not this.
+/// sign-in fails this way: the provider reports an invalid request with no status, after one or more attempts, none of
+/// which was charged. The attempts may follow a retry, such as after a rate limit, since each attempt reads the sign-in
+/// again. A request that did not encode also reports no status, but it makes no attempt, so it is not this.
 pub fn is_sign_in_failure(error: &CallError) -> bool {
     matches!(
         error,
         CallError::Provider {
             error: ProviderError::InvalidRequest { status: None, .. },
-            attempts: 1,
+            attempts,
             cost,
             ..
-        } if cost.micro_dollars() == 0
+        } if *attempts >= 1 && cost.micro_dollars() == 0
     )
 }
 
@@ -682,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sign_in_failure_after_one_free_attempt_is_classed_as_one() {
+    fn only_a_sign_in_failure_that_charged_nothing_is_classed_as_one() {
         let failure = |status, attempts, micro| CallError::Provider {
             error: ProviderError::InvalidRequest {
                 status,
@@ -693,6 +694,10 @@ mod tests {
             cost: Cost::from_micro_dollars(micro),
         };
         assert!(is_sign_in_failure(&failure(None, 1, 0)));
+        assert!(
+            is_sign_in_failure(&failure(None, 2, 0)),
+            "a sign-in that fails after a retry is still a sign-in failure"
+        );
         assert!(
             !is_sign_in_failure(&failure(None, 0, 0)),
             "an encode failure"
