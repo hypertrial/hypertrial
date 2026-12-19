@@ -9,6 +9,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -37,7 +38,7 @@ const ANT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROFILE_MAX: usize = 64;
 /// How long a command has to exit once it has been stopped, before the crate stops waiting for it.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
-/// How long a command's outputs have to close after it exits. What has been read by then is used.
+/// How long the outputs of an exited command have, together, to be read. What has been read by then is used.
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// How often a running command is checked, and how long to wait before a spawn is tried again.
 const POLL: Duration = Duration::from_millis(20);
@@ -221,7 +222,7 @@ impl SystemStore {
         let ran = run_limited(
             &self.security,
             &["find-generic-password", "-s", service, "-a", account, "-w"],
-            true,
+            Some(DIAGNOSTIC),
             self.timeout,
         )
         .map_err(|error| match error {
@@ -233,7 +234,7 @@ impl SystemStore {
         if ran.status.code() == Some(NOT_FOUND) {
             return Ok(None);
         }
-        if !ran.status.success() || String::from_utf8_lossy(&ran.stderr).contains(DIAGNOSTIC) {
+        if !ran.status.success() || ran.marker_seen {
             return Err(CredentialError::Store(
                 "macOS Keychain access failed; unlock your login keychain",
             ));
@@ -284,7 +285,7 @@ impl SecretStore for SystemStore {
 enum RunError {
     /// It could not be started.
     Start,
-    /// Its state could not be read, or one of its output pipes failed to read.
+    /// Its state could not be read, or one of its output pipes failed to read inside the grace window.
     Wait,
     /// It did not exit within the limit. The direct child was killed. A grandchild that holds its output is not killed,
     /// and keeps its pipe until it exits.
@@ -297,17 +298,20 @@ enum RunError {
 struct Ran {
     status: ExitStatus,
     stdout: Zeroizing<Vec<u8>>,
-    stderr: Zeroizing<Vec<u8>>,
+    /// Whether the stderr marker was read, when one was watched for. It is checked over all of stderr that was read
+    /// inside the grace window.
+    marker_seen: bool,
 }
 
-/// Runs `program` with `args` and reads what it writes. The command must exit within `timeout`. It stays in the engine's
-/// process group, so an interrupt reaches it. Once it has exited, each output gets `OUTPUT_GRACE` to close, and whatever
-/// has been read by then is used. Standard error is sent to null unless `capture_stderr` is set. When it is captured, it
-/// is kept up to `OUTPUT_LIMIT` and the rest is discarded.
+/// Runs `program` with `args`. The command must exit within `timeout`, and it stays in the engine's foreground process
+/// group, so a terminal Ctrl-C reaches it. A signal sent only to the engine's pid does not. Once it has exited, its two outputs share one `OUTPUT_GRACE` window to be read. What each reader has moved into
+/// its buffer by the end of the window is used, and a failed read counts only if it was reported inside the window.
+/// Standard error goes to null unless `stderr_marker` is given. Then stderr is captured, its first `OUTPUT_LIMIT + 1`
+/// bytes are kept and the rest is discarded, and the marker is looked for in all of it.
 fn run_limited(
     program: &Path,
     args: &[&str],
-    capture_stderr: bool,
+    stderr_marker: Option<&'static str>,
     timeout: Duration,
 ) -> Result<Ran, RunError> {
     let mut child = spawn_retrying(
@@ -315,15 +319,15 @@ fn run_limited(
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(if capture_stderr {
+            .stderr(if stderr_marker.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
             }),
     )
     .map_err(|_| RunError::Start)?;
-    let stdout = drain_in_background(child.stdout.take());
-    let stderr = drain_in_background(child.stderr.take());
+    let stdout = drain_in_background(child.stdout.take(), None);
+    let stderr = drain_in_background(child.stderr.take(), stderr_marker);
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -333,23 +337,23 @@ fn run_limited(
             Err(_) => return Err(stop(&mut child, RunError::Wait)),
         }
     };
-    let grace = Instant::now() + OUTPUT_GRACE;
-    let stdout = stdout.finish(grace)?;
-    let stderr = stderr.finish(grace)?;
+    let window = Instant::now() + OUTPUT_GRACE;
+    let (stdout, _) = stdout.finish(window)?;
+    let (_, marker_seen) = stderr.finish(window)?;
     if stdout.len() > OUTPUT_LIMIT {
         return Err(RunError::TooLarge);
     }
     Ok(Ran {
         status,
         stdout,
-        stderr,
+        marker_seen,
     })
 }
 
-/// Spawns the command, retrying when the program file is busy. On Unix that error is transient: a fork in another thread
-/// can hold a just-written program open for a moment.
+/// Spawns the command, retrying while the program file is busy. On Unix that error is transient: a fork in another thread
+/// can hold a just-written program open for a moment. At most `SPAWN_TRIES` spawns are made in total.
 fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
-    for _ in 0..SPAWN_TRIES {
+    for _ in 1..SPAWN_TRIES {
         match command.spawn() {
             Err(error) if error.raw_os_error() == Some(TEXT_FILE_BUSY) => thread::sleep(POLL),
             other => return other,
@@ -359,7 +363,7 @@ fn spawn_retrying(command: &mut Command) -> std::io::Result<Child> {
 }
 
 /// Kills the direct child and reaps it, waiting at most `REAP_LIMIT` for it to go, and returns `error`. A grandchild is
-/// not killed. A child that does not go within the limit is left unreaped rather than blocking the caller.
+/// not killed. A child still alive `REAP_LIMIT` after the kill is left unreaped, so the caller does not block on it.
 fn stop(child: &mut Child, error: RunError) -> RunError {
     let _ = child.kill();
     let deadline = Instant::now() + REAP_LIMIT;
@@ -381,18 +385,19 @@ enum PipeEnd {
     Failed,
 }
 
-/// One output of a command, read on a thread. The reader keeps at most `OUTPUT_LIMIT + 1` bytes, and keeps reading past
-/// that, so the command never blocks on a full pipe.
+/// One output of a command, read on a thread. The reader keeps at most `OUTPUT_LIMIT + 1` bytes, in a buffer allocated
+/// at that size, and keeps reading past that, so the command never blocks on a full pipe.
 struct Stream {
     kept: Arc<Mutex<Zeroizing<Vec<u8>>>>,
+    seen: Arc<AtomicBool>,
     end: Receiver<PipeEnd>,
 }
 
 impl Stream {
-    /// The bytes read so far, once the pipe has closed or `until` has passed, whichever is first. A failed read is
-    /// `Wait`. Bytes that arrive after this point are not in the result. The reader keeps the rest, and the last copy of
-    /// its buffer zeroes itself when it is dropped.
-    fn finish(self, until: Instant) -> Result<Zeroizing<Vec<u8>>, RunError> {
+    /// The bytes read so far, and whether the marker was seen, once the reader has ended or `until` has passed, whichever
+    /// is first. A failed read reported by then is `Wait`. Bytes read after this point are not in the result. The reader
+    /// keeps its buffer, which zeroes itself when its last copy is dropped, and the result is a copy of what was read.
+    fn finish(self, until: Instant) -> Result<(Zeroizing<Vec<u8>>, bool), RunError> {
         if matches!(
             self.end
                 .recv_timeout(until.saturating_duration_since(Instant::now())),
@@ -400,38 +405,66 @@ impl Stream {
         ) {
             return Err(RunError::Wait);
         }
-        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(std::mem::take(&mut *kept))
+        let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok((
+            Zeroizing::new(kept.to_vec()),
+            self.seen.load(Ordering::SeqCst),
+        ))
     }
 }
 
-/// Reads `pipe` to its end on a thread, into a buffer the caller can take from at any time.
-fn drain_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> Stream {
-    let kept = Arc::new(Mutex::new(Zeroizing::new(Vec::new())));
+/// Reads `pipe` to its end on a thread, into a buffer the caller can copy from at any time. When `marker` is given, the
+/// marker is looked for in everything read, including the bytes past the kept limit.
+fn drain_in_background<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    marker: Option<&'static str>,
+) -> Stream {
+    let kept = Arc::new(Mutex::new(Zeroizing::new(Vec::with_capacity(
+        OUTPUT_LIMIT + 1,
+    ))));
+    let seen = Arc::new(AtomicBool::new(false));
     let (sender, end) = mpsc::channel();
     let shared = Arc::clone(&kept);
+    let flag = Arc::clone(&seen);
     thread::spawn(move || {
         let outcome = match pipe {
-            Some(pipe) => read_capped(pipe, &shared),
+            Some(pipe) => read_capped(pipe, &shared, marker.map(|m| (m.as_bytes(), flag.as_ref()))),
             None => PipeEnd::Closed,
         };
         // If the caller has gone, the send fails and `shared` is dropped with the thread. The buffer zeroes itself then.
         let _ = sender.send(outcome);
     });
-    Stream { kept, end }
+    Stream { kept, seen, end }
 }
 
-/// Copies `pipe` into `kept` up to `OUTPUT_LIMIT + 1` bytes, and reads on to the end without keeping the rest. The read
-/// buffer is zeroed before returning. Copies the kernel or the standard library make are not zeroed.
-fn read_capped<R: Read>(mut pipe: R, kept: &Mutex<Zeroizing<Vec<u8>>>) -> PipeEnd {
+/// Copies `pipe` into `kept` up to `OUTPUT_LIMIT + 1` bytes, and reads on to the end without keeping the rest. A `watch`
+/// sets its flag when its marker appears in what is read. The last bytes of each read are carried into the next, so a
+/// marker split across two reads is still found. The read buffer and the carried bytes are zeroed before returning.
+/// Copies the kernel or the standard library make are not zeroed.
+fn read_capped<R: Read>(
+    mut pipe: R,
+    kept: &Mutex<Zeroizing<Vec<u8>>>,
+    watch: Option<(&[u8], &AtomicBool)>,
+) -> PipeEnd {
     let mut chunk = [0_u8; 8192];
+    let mut carried = Zeroizing::new(Vec::new());
     let end = loop {
         match pipe.read(&mut chunk) {
             Ok(0) => break PipeEnd::Closed,
             Ok(read) => {
+                let bytes = &chunk[..read];
+                if let Some((marker, seen)) = watch {
+                    let mut window = Zeroizing::new(carried.to_vec());
+                    window.extend_from_slice(bytes);
+                    if window.windows(marker.len()).any(|at| at == marker) {
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                    let keep = window.len().saturating_sub(marker.len() - 1);
+                    carried = Zeroizing::new(window[keep..].to_vec());
+                }
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = (OUTPUT_LIMIT + 1).saturating_sub(kept.len());
-                kept.extend_from_slice(&chunk[..read.min(room)]);
+                kept.extend_from_slice(&bytes[..read.min(room)]);
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(_) => break PipeEnd::Failed,
@@ -504,9 +537,10 @@ impl AntProfile {
         })
     }
 
-    /// The longest one fetch can take. The provider counts it against each attempt.
+    /// The longest one fetch can take: the limit for the command to exit, then the wait for it to be reaped. The provider
+    /// counts it against each attempt.
     pub(crate) fn time_limit(&self) -> Duration {
-        self.timeout
+        self.timeout.saturating_add(REAP_LIMIT)
     }
 
     /// Runs `ant` for an access token. The token is the trimmed standard output. Standard error is discarded, and no
@@ -516,7 +550,7 @@ impl AntProfile {
         if let Some(name) = &self.profile {
             args.extend(["--profile", name.as_str()]);
         }
-        let ran = run_limited(&self.program, &args, false, self.timeout).map_err(|error| {
+        let ran = run_limited(&self.program, &args, None, self.timeout).map_err(|error| {
             CredentialError::AntSignIn(match error {
                 RunError::Start => "the ant program could not be started",
                 RunError::Wait => "the ant program did not finish",
@@ -618,7 +652,7 @@ impl fmt::Debug for Credential {
 }
 
 impl Credential {
-    /// The longest the sign-in can add to one attempt: the `ant` timeout for the sign-in, and nothing for an API key.
+    /// The longest the sign-in can add to one attempt: the `ant` fetch's time limit, and nothing for an API key.
     pub(crate) fn sign_in_limit(&self) -> Duration {
         match self {
             Self::ApiKey(_) => Duration::ZERO,
@@ -964,6 +998,25 @@ mod tests {
     /// The `kill` tool, used by the tests only.
     const KILL_TOOL: &str = "/bin/kill";
 
+    /// Whether a process with this pid is running, by the status of `kill -0`.
+    fn alive(pid: &str) -> bool {
+        Command::new(KILL_TOOL)
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// Ends a process a test started, with `kill -KILL`.
+    fn kill_pid(pid: &str) {
+        let _ = Command::new(KILL_TOOL)
+            .args(["-KILL", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     /// A file in the temporary directory, for a stand-in to write a pid to. Any old copy is removed.
     fn temp_file(name: &str) -> PathBuf {
         let path =
@@ -981,53 +1034,69 @@ mod tests {
                 return text.trim().to_owned();
             }
             assert!(Instant::now() < deadline, "the stand-in wrote no pid");
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(POLL);
         }
     }
 
-    /// Ends the grandchild a test started. The crate does not kill grandchildren, so the test does.
-    fn kill_pid(pid: &str) {
-        let _ = Command::new(KILL_TOOL)
-            .args(["-KILL", pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    /// Kills the grandchild a test recorded when the test ends, even if an assertion failed first. The crate does not kill
+    /// grandchildren, so the test must.
+    struct KillOnDrop(PathBuf);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Ok(text) = fs::read_to_string(&self.0) {
+                let pid = text.trim();
+                if !pid.is_empty() {
+                    kill_pid(pid);
+                }
+            }
+        }
     }
 
-    /// The stand-in for a command that starts a background sleep holding its output, then waits for it.
-    fn outliving_body(pid_file: &Path) -> String {
-        format!("sleep 30 &\necho $! > '{}'\nwait", pid_file.display())
+    /// The stand-in for a command that writes its own pid, starts a background sleep that holds its output and writes that
+    /// pid too, then waits for the sleep.
+    fn outliving_body(leader: &Path, grandchild: &Path) -> String {
+        format!(
+            "echo $$ > '{}'\nsleep 30 &\necho $! > '{}'\nwait",
+            leader.display(),
+            grandchild.display()
+        )
     }
 
     #[test]
     fn a_grandchild_holding_stdout_after_a_clean_exit_does_not_stop_a_successful_read() {
-        let pid_file = temp_file("ant-clean-exit.pid");
+        let grandchild_file = temp_file("ant-clean-exit.pid");
+        let _grandchild = KillOnDrop(grandchild_file.clone());
         let program = stand_in(
             "ant-clean-exit",
             &format!(
                 "sleep 30 &\necho $! > '{}'\nprintf '{TOKEN}\\n'",
-                pid_file.display()
+                grandchild_file.display()
             ),
         );
-        let short = ant_with_limit(&program, Duration::from_secs(2));
+        let short = ant_with_limit(&program, Duration::from_secs(5));
         let started = Instant::now();
         let token = short
             .fetch()
             .expect("the command exited 0 with its token written");
-        assert!(started.elapsed() < Duration::from_secs(7));
+        assert!(started.elapsed() < Duration::from_secs(10));
         assert_eq!(token.expose(), TOKEN);
-        kill_pid(&pid_from(&pid_file));
     }
 
     #[test]
-    fn an_ant_command_that_outlives_the_limit_returns_at_the_limit() {
-        let pid_file = temp_file("ant-outlives.pid");
-        let program = stand_in("ant-outlives", &outliving_body(&pid_file));
-        let short = ant_with_limit(&program, Duration::from_secs(2));
+    fn an_ant_command_that_outlives_the_limit_returns_at_the_limit_and_its_direct_child_is_gone() {
+        let leader_file = temp_file("ant-outlives-leader.pid");
+        let grandchild_file = temp_file("ant-outlives-grandchild.pid");
+        let _grandchild = KillOnDrop(grandchild_file.clone());
+        let program = stand_in(
+            "ant-outlives",
+            &outliving_body(&leader_file, &grandchild_file),
+        );
+        let short = ant_with_limit(&program, Duration::from_secs(5));
         let started = Instant::now();
         let error = short.fetch().expect_err("the command outlives the limit");
         assert!(
-            started.elapsed() < Duration::from_secs(7),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
@@ -1035,20 +1104,30 @@ mod tests {
             error,
             CredentialError::AntSignIn("the ant program did not answer in time")
         );
-        kill_pid(&pid_from(&pid_file));
+        let leader = pid_from(&leader_file);
+        assert!(
+            !alive(&leader),
+            "the direct child {leader} is still running"
+        );
     }
 
     #[test]
-    fn a_keychain_command_that_outlives_the_limit_returns_at_the_limit() {
-        let pid_file = temp_file("security-outlives.pid");
-        let program = stand_in("security-outlives", &outliving_body(&pid_file));
-        let short = SystemStore::with_security_program(&program, Duration::from_secs(2));
+    fn a_keychain_command_that_outlives_the_limit_returns_at_the_limit_and_its_direct_child_is_gone()
+     {
+        let leader_file = temp_file("security-outlives-leader.pid");
+        let grandchild_file = temp_file("security-outlives-grandchild.pid");
+        let _grandchild = KillOnDrop(grandchild_file.clone());
+        let program = stand_in(
+            "security-outlives",
+            &outliving_body(&leader_file, &grandchild_file),
+        );
+        let short = SystemStore::with_security_program(&program, Duration::from_secs(5));
         let started = Instant::now();
         let error = short
             .read(&keychain())
             .expect_err("the command outlives the limit");
         assert!(
-            started.elapsed() < Duration::from_secs(7),
+            started.elapsed() < Duration::from_secs(10),
             "{:?}",
             started.elapsed()
         );
@@ -1056,7 +1135,48 @@ mod tests {
             error,
             CredentialError::Store("the Keychain did not answer in time")
         );
-        kill_pid(&pid_from(&pid_file));
+        let leader = pid_from(&leader_file);
+        assert!(
+            !alive(&leader),
+            "the direct child {leader} is still running"
+        );
+    }
+
+    /// A reader over fixed pieces, so a test controls where each read ends.
+    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(front) = self.0.front_mut() else {
+                return Ok(0);
+            };
+            let n = front.len().min(buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            front.drain(..n);
+            if front.is_empty() {
+                self.0.pop_front();
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn the_stderr_marker_is_found_when_a_read_splits_it() {
+        let pieces = Pieces(vec![b"aaaasecu".to_vec(), b"rity:".to_vec()].into());
+        let stream = drain_in_background(Some(pieces), Some(DIAGNOSTIC));
+        let (_, seen) = stream.finish(Instant::now() + LIMIT).expect("read in time");
+        assert!(seen);
+    }
+
+    #[test]
+    fn the_stderr_marker_is_found_after_the_kept_limit_and_the_kept_bytes_stop_at_the_limit() {
+        let mut pieces: std::collections::VecDeque<Vec<u8>> =
+            std::iter::repeat_n(vec![b'a'; 1000], 100).collect();
+        pieces.push_back(b"security: denied".to_vec());
+        let stream = drain_in_background(Some(Pieces(pieces)), Some(DIAGNOSTIC));
+        let (kept, seen) = stream.finish(Instant::now() + LIMIT).expect("read in time");
+        assert!(seen, "the marker past the kept limit is still seen");
+        assert_eq!(kept.len(), OUTPUT_LIMIT + 1);
     }
 
     #[test]
@@ -1067,7 +1187,7 @@ mod tests {
                 Err(std::io::Error::other("the pipe is broken"))
             }
         }
-        let stream = drain_in_background(Some(Broken));
+        let stream = drain_in_background(Some(Broken), None);
         assert_eq!(
             stream.finish(Instant::now() + LIMIT).err(),
             Some(RunError::Wait)
@@ -1118,7 +1238,7 @@ mod tests {
         let profile = AntProfile::at(PathBuf::from("/bin/ant"), None).expect("absolute");
         assert_eq!(
             Credential::Ant(profile).sign_in_limit(),
-            Duration::from_secs(30)
+            Duration::from_secs(32)
         );
         let key = ApiKey::new(FAKE_KEY).expect("shape");
         assert_eq!(Credential::ApiKey(key).sign_in_limit(), Duration::ZERO);

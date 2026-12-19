@@ -129,7 +129,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
   during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
   fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
-  300-second attempt limit plus the 30-second sign-in limit. Every scrubbing rule in the reply and error sections applies
+  300-second attempt limit plus the 32-second sign-in limit, which is the 30-second command limit and the 2-second reap wait. Every scrubbing rule in the reply and error sections applies
   to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
   the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
   refused.
@@ -146,17 +146,24 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
 - The API key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
   `/usr/bin/security` with the secret on its stdout, never in argv. Or it is read from an environment variable the caller
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
-  the limits below, and it also captures its standard error, because a `security:` diagnostic on stderr is a failure
+  the limits below, and it also reads all of its standard error for `security:`, because a diagnostic on stderr is a failure
   even with exit status zero.
-- Both credential commands run through one runner. Each starts in the engine's process group, so an interrupt sent to the
-  engine reaches it, as it reaches any foreground child. Its stdout is read on a thread and kept up to 64 KiB. Stdout over
-  64 KiB is a refusal. The stdout limit does not apply to stderr: for the Keychain, stderr is kept up to 64 KiB and the rest
-  is discarded, so a `security:` diagnostic written after that point is not seen. The 30-second limit bounds the wait for
-  the command to exit. When it passes, the direct child is killed with SIGKILL and reaped, waiting at most 2 seconds for it
-  to go. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread and file descriptor,
-  until it exits. The crate does not claim that a grandchild is stopped. After the command exits, each of its outputs gets
-  1 second to close, and what has been read by then is used. A command that exits 0 with its output written therefore
-  succeeds, even if a grandchild holds the pipe open. A failed pipe read is a failure of the command.
+- Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
+  Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
+  pid does not reach the command. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
+  64 KiB is refused. Stderr is kept up to 64 KiB + 1 byte, and the rest is read and discarded so the command never blocks.
+  Stderr is never a refusal. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
+  child is killed with SIGKILL and reaped, with a wait of at most 2 seconds. A child still alive 2 seconds after the
+  kill is left unreaped. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread
+  and file descriptor, until it exits, and the crate does not claim that a grandchild is stopped. After the command
+  exits, its two outputs share one 1-second window to be read. What each reader has moved into its buffer by the end of
+  the window is used, and a failed read counts only if it was reported inside the window. A command that exits 0 with
+  its output written therefore succeeds, even if a grandchild holds the pipe open. **Grace starvation (known, not
+  fixed):** if a reader has not moved all the bytes the pipe holds by the end of the window, the result is a truncated
+  prefix, and that prefix is used. For `ant`, a truncated token of at least 20 characters is sent, and the API answers
+  401. That is `Auth`, which is not retried, so it is not reported as a sign-in error. For the Keychain, a diagnostic
+  read after the window is not seen. The spawn is retried while the program file is busy (ETXTBSY), for at most 5 spawns
+  in total.
 - The `ant` sign-in is read by running `ant auth print-credentials --access-token`, with `--profile <name>` only when a
   profile is named. The command prints the bare access token on its stdout. Standard error is sent to null. `AntProfile::on_path` reads
   `PATH` once and checks the mode bits of each candidate file. Entries that are relative or empty are skipped, and the
@@ -180,16 +187,18 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
 - The reply check's refusal reason, `the reply contains the configured key`, is the same for either credential, so for an
   `ant` token it still says `key`.
 - **What is cleared.** The key's and the token's text, the header value, and the output buffers of both commands are
-  `zeroize` buffers, zeroed when dropped. The reader threads' read buffers are zeroed before the thread ends. Zeroing is
-  best effort. A reader thread keeps its bytes in a plain vector until they are wrapped, and the wrap moves the vector
-  without copying it, but the vector's earlier allocations are not zeroed. The operating system's pipe buffers and the
-  standard library's copies are not zeroed either.
+  `zeroize` buffers, zeroed when dropped. Each stdout buffer is allocated once at its full size, so it is not reallocated
+  as it grows. The result handed to the caller is a copy, taken after the window, and it is zeroed when dropped. The
+  shared buffer zeroes itself when the reader thread ends and its last copy is dropped. The read buffer and the carried
+  bytes of the marker check are zeroed as well. Zeroing is best effort for what is not listed here.
 - **What is not cleared.** Copies this crate does not control are not cleared. These include the caller's own `&str`
   passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory and
   its pipe buffers, and the copy `ureq` makes of the header value when it sends the request.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
   a stand-in program. The `ant` command is tested the same way, with a stand-in at an absolute path, and no test runs the
-  real `ant`. The timeout tests start a background `sleep` and kill it themselves, because the crate does not kill grandchildren.
+  real `ant`. The direct-child timeout tests use a foreground `exec sleep`. The grandchild tests start a background `sleep` and
+  use 5-second limits. A drop guard kills the recorded grandchild even when an assertion fails, because the crate does not
+  kill grandchildren. Those tests also record the direct child's pid and assert that it is gone after the call.
 
 ## Wiring to orchestration
 
@@ -295,9 +304,12 @@ The probe panics with its reason, before it reads any credential, unless all of 
 with at most six digits after the point), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory,
 which does not exist yet), and `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` (`keychain` or `ant`, with no default). The gateway
 creates the log, and it records what was sent and charged. `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE` is optional. It may be set
-only with `ant`, and it must be a valid profile name. A failure of the Keychain read, of the `ant` program or profile, of
-opening the log, or of the worst-case check also panics with its reason, and it does so before anything is sent. `ant`
-is found on `PATH` before the call, and runs only when the first attempt needs its token.
+only with `ant`, and it must be a valid profile name. Before anything is sent, the probe panics with its reason on a failure of the Keychain read, of the log, or of the
+worst-case check, and on an `ant` that is not found on `PATH`, or a profile that is not valid. `ant` is found on `PATH`
+before the call. A sign-in that fails in the first attempt is not caught by the guard. It happens after the intent is
+written. This covers `ant` exiting non-zero, and `ant` printing output that is not a usable token. The probe then prints
+the call error JSON, with the variant `Provider (InvalidRequest)` and a charge of 0, and the test panics. `ant` runs
+only when the first attempt needs its token.needs its token.
 
 The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
 that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
