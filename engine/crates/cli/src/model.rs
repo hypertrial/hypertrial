@@ -132,19 +132,19 @@ pub fn map_call_error(
     }
 }
 
-/// Whether a call failed because its credential could not be read, so nothing was sent and nothing was charged. The `ant`
-/// sign-in fails this way: the provider reports an invalid request with no status, after one or more attempts, none of
-/// which was charged. The attempts may follow a retry, such as after a rate limit, since each attempt reads the sign-in
-/// again. A request that did not encode also reports no status, but it makes no attempt, so it is not this.
+/// Whether the last attempt of a failed call could not read its `ant` sign-in, so that attempt was not sent. The provider
+/// reports it as an invalid request with no status, after one or more attempts. Earlier attempts of the same call may have
+/// been sent and charged, for example a rate-limited attempt, which the gateway charges the worst case until the price table
+/// confirms a status costs nothing. So this does not require a zero charge. A request that did not encode also reports no
+/// status, but it makes no attempt, so it is not this.
 pub fn is_sign_in_failure(error: &CallError) -> bool {
     matches!(
         error,
         CallError::Provider {
             error: ProviderError::InvalidRequest { status: None, .. },
             attempts,
-            cost,
             ..
-        } if *attempts >= 1 && cost.micro_dollars() == 0
+        } if *attempts >= 1
     )
 }
 
@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_sign_in_failure_that_charged_nothing_is_classed_as_one() {
+    fn a_sign_in_failure_after_an_attempt_is_classed_as_one_whatever_was_charged() {
         let failure = |status, attempts, micro| CallError::Provider {
             error: ProviderError::InvalidRequest {
                 status,
@@ -699,12 +699,12 @@ mod tests {
             "a sign-in that fails after a retry is still a sign-in failure"
         );
         assert!(
-            !is_sign_in_failure(&failure(None, 0, 0)),
-            "an encode failure"
+            is_sign_in_failure(&failure(None, 2, 5_508)),
+            "an earlier attempt that was charged does not hide the sign-in failure"
         );
         assert!(
-            !is_sign_in_failure(&failure(None, 1, 5)),
-            "a charged attempt"
+            !is_sign_in_failure(&failure(None, 0, 0)),
+            "an encode failure"
         );
         assert!(
             !is_sign_in_failure(&failure(Some(400), 1, 0)),

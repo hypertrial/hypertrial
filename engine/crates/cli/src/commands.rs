@@ -293,7 +293,7 @@ pub fn live_models(
 /// The live model port over `provider`, with the model, the budget, the transfer log and the clock of a build. The
 /// provider decides where calls go and how they are signed. Production passes the Anthropic provider for the credential,
 /// and a test may pass a provider for a loopback stub.
-pub fn live_port(
+fn live_port(
     setup: &ModelSetup<'_>,
     provider: Box<dyn Provider>,
 ) -> Result<Box<dyn ModelCalls>, String> {
@@ -317,6 +317,17 @@ pub fn live_port(
         Box::new(SystemClock),
         Rc::clone(&setup.sign_in_failed),
     )))
+}
+
+/// The live port over a provider that a test chooses. The end-to-end tests use it to send an `ant` call to a loopback stub.
+/// It is built only with the `test-seam` feature, which only this crate's dev-dependency on itself enables, so no shipped
+/// build can route a call through it.
+#[cfg(feature = "test-seam")]
+pub fn live_port_for_tests(
+    setup: &ModelSetup<'_>,
+    provider: Box<dyn Provider>,
+) -> Result<Box<dyn ModelCalls>, String> {
+    live_port(setup, provider)
 }
 
 /// The flags a resume must give again. A run does not store the model mode or the credential, and a resume does not check
@@ -607,12 +618,36 @@ pub fn verify(args: &Verify) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure, cannot_run, resolve, store_failure, usage, valid_target};
-    use hypertrial_contracts::{RecordId, Revision};
+    use super::{Failure, cannot_run, live_models, resolve, store_failure, usage, valid_target};
+    use crate::args::{Credentials, ModelMode};
+    use crate::env::ModelSetup;
+    use hypertrial_contracts::{Cost, RecordId, Revision};
+    use hypertrial_model::AntProfile;
     use hypertrial_orchestration::Error as StoreError;
     use hypertrial_orchestration::ports::IdKind;
     use std::io;
     use std::path::PathBuf;
+    use std::rc::Rc;
+
+    #[test]
+    fn the_production_ant_branch_builds_its_port_and_sends_nothing() {
+        // The profile's program is never run here: a port is built, and no call is made, so no token is fetched and no
+        // request leaves the machine. The path is absolute and does not exist, which `AntProfile::at` does not check.
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let profile = AntProfile::at(PathBuf::from("/nonexistent-stand-in/ant"), Some("console"))
+            .expect("an absolute path and a valid profile");
+        let setup = ModelSetup {
+            mode: ModelMode::Live,
+            model: "claude-haiku-5-5",
+            max_cost: Cost::from_micro_dollars(1_000_000),
+            state: state.path(),
+            target: "waiting-queue",
+            credentials: Some(Credentials::Ant),
+            ant_profile: Some("console"),
+            sign_in_failed: Rc::default(),
+        };
+        assert!(live_models(&setup, Some(profile)).is_ok());
+    }
 
     #[test]
     fn every_store_error_has_one_exit_code() {

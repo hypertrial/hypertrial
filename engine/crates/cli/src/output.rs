@@ -35,8 +35,8 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) ->
     )
 }
 
-/// The stderr line after a live build stopped because a call could not read its `ant` sign-in. Nothing was sent for that
-/// call. The line is fixed apart from the run and the profile, so the operator always sees what to check and run.
+/// The stderr line after a live build stopped because a call could not read its `ant` sign-in on its last attempt. That
+/// attempt was not sent. The line is fixed apart from the run and the profile, so the operator always sees what to check and run.
 pub fn sign_in_hint(run: &RecordId, profile: Option<&str>) -> String {
     let profile = profile.map_or_else(String::new, |name| format!(" --ant-profile {name}"));
     format!(

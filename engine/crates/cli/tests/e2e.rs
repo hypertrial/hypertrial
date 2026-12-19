@@ -1,12 +1,14 @@
 //! The commands end to end, through the library's `execute_with`, with fake ports: a scripted model, and a check runner that
 //! runs the fixture's guard instead of a container. The fixture is a target committed to a temporary Git repository.
-//! Nothing here reaches a model provider, the Keychain, Docker or the network.
+//! Nothing here reaches the Keychain, Docker or the network. The live `ant` tests send their calls through the `test-seam`
+//! feature to a loopback stub on 127.0.0.1 only, or to a port with no listener. No test here reaches api.anthropic.com or
+//! runs the real `ant`.
 //!
 //! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
 //! runner or the model, because they are refused while the arguments are checked.
 
 use hypertrial_cli::args::{Credentials, ModelMode};
-use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with, live_port};
+use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with, live_port_for_tests};
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, Provenance, RecordId, RunOutcome, Text,
@@ -273,7 +275,7 @@ impl Environment for Fakes {
                     url,
                 )
                 .map_err(|error| format!("the loopback stub: {error}"))?;
-                live_port(setup, Box::new(provider))
+                live_port_for_tests(setup, Box::new(provider))
             }
             // A keychain key is never read here: the scripted model answers.
             None => Ok(Box::new(self.model())),
@@ -1953,8 +1955,9 @@ fn stand_in_token(dir: &Path, token: &str) -> PathBuf {
     write_stand_in(dir, &format!("echo {token}\nexit 0\n"))
 }
 
-/// A loopback stand-in for the Messages API. It answers every request with `reply` in the Messages shape, and records the
-/// `authorization` header of each request. It binds 127.0.0.1 only.
+/// A loopback stand-in for the Messages API. The first requests get the statuses in `first`, in order: a 429 gets a rate-limit
+/// body and a zero `retry-after`. Every later request gets `reply` in the Messages shape, with 200. The stub records the
+/// `authorization` header of each request it answers. It binds 127.0.0.1 only.
 struct StubAnthropic {
     url: String,
     authorizations: Arc<Mutex<Vec<String>>>,
@@ -1963,7 +1966,7 @@ struct StubAnthropic {
 }
 
 impl StubAnthropic {
-    fn start(reply: &Value) -> Self {
+    fn start(reply: &Value, first: &[u16]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("non-blocking");
         let url = format!("http://{}", listener.local_addr().expect("address"));
@@ -1976,13 +1979,24 @@ impl StubAnthropic {
             "usage": {"input_tokens": 3, "output_tokens": 1},
         })
         .to_string();
+        let mut plan: Vec<(u16, String)> = first
+            .iter()
+            .map(|&status| (status, RATE_LIMITED.to_owned()))
+            .collect();
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let halt = Arc::new(AtomicBool::new(false));
         let (seen, stop) = (Arc::clone(&authorizations), Arc::clone(&halt));
         let thread = thread::spawn(move || {
             while !stop.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &body, &seen),
+                    Ok((stream, _)) => {
+                        let (status, answer) = if plan.is_empty() {
+                            (200, body.clone())
+                        } else {
+                            plan.remove(0)
+                        };
+                        serve(stream, status, &answer, &seen);
+                    }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -2016,8 +2030,12 @@ impl Drop for StubAnthropic {
     }
 }
 
-/// Answers one request on `stream` with `body`, after recording its `authorization` header.
-fn serve(mut stream: TcpStream, body: &str, seen: &Mutex<Vec<String>>) {
+/// The body of a rate-limit reply: the provider's error shape.
+const RATE_LIMITED: &str =
+    r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+
+/// Answers one request on `stream` with `status` and `body`, after recording its `authorization` header.
+fn serve(mut stream: TcpStream, status: u16, body: &str, seen: &Mutex<Vec<String>>) {
     stream.set_nonblocking(false).expect("blocking");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2046,8 +2064,12 @@ fn serve(mut stream: TcpStream, body: &str, seen: &Mutex<Vec<String>>) {
     seen.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push(header(&head, "authorization").unwrap_or_default());
+    let (reason, retry_after) = match status {
+        429 => ("Too Many Requests", "retry-after: 0\r\n"),
+        _ => ("OK", ""),
+    };
     let response = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -2149,7 +2171,7 @@ fn a_missing_ant_or_an_invalid_profile_is_exit_1_and_writes_nothing() {
 #[test]
 fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing() {
     let sandbox = Sandbox::new();
-    let stub = StubAnthropic::start(&stated_reply());
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
     let ant = stand_in_ant(&sandbox.root, 1);
     let env = Fakes {
         ant: Ant::At(ant),
@@ -2203,7 +2225,7 @@ const TOKEN: &str = "stub-ant-token-0123456789abcdef";
 #[test]
 fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_accepted() {
     let sandbox = Sandbox::new();
-    let stub = StubAnthropic::start(&stated_reply());
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
     let ant = stand_in_token(&sandbox.root, TOKEN);
     let env = Fakes {
         ant: Ant::At(ant),
@@ -2219,8 +2241,9 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
         &env,
     );
 
-    // The stub answers every stage with the stated claim, which only the first stage accepts, so the build stops at a later
-    // stage. It did not stop at the first, which shows the first reply was accepted.
+    // The stub answers every call with the stated claim. The first three stages accept that reply. The obligations stage,
+    // the fourth call, gets a reply it cannot use, and its call fails. So the build stops at obligations, and the sign-in
+    // worked for every call before it.
     assert_eq!(run.code, 3, "{:?}", run.stderr);
     assert_eq!(
         run.stderr.len(),
@@ -2229,7 +2252,13 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
         run.stderr
     );
     let report = &stdout_of(&run)["report"];
-    assert_ne!(report["error"]["stage"], "claims-stated", "{report}");
+    assert_eq!(report["error"]["stage"], "obligations", "{report}");
+    assert!(
+        report["error"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("call ")),
+        "{report}"
+    );
     assert_ne!(
         report["error"]["spent"], "0.000000",
         "the stub's calls were charged"
@@ -2248,6 +2277,88 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
             .all(|line| line == "run auth print-credentials --access-token --profile console"),
         "{:?}",
         stand_in_runs(&sandbox.root)
+    );
+}
+
+#[test]
+fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_sent() {
+    let sandbox = Sandbox::new();
+    // The first attempt is answered with a rate limit, so it was sent. The retry is the second attempt, and its sign-in fails.
+    let stub = StubAnthropic::start(&stated_reply(), &[429]);
+    // The first run of the stand-in prints the token. Its second run, the retry's, exits without one.
+    let runs = sandbox.root.join("runs.txt");
+    let ant = write_stand_in(
+        &sandbox.root,
+        &format!(
+            "if [ \"$(wc -l < '{}' | tr -d ' ')\" -gt 1 ]; then exit 1; fi\necho {TOKEN}\nexit 0\n",
+            runs.display()
+        ),
+    );
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("stopped claims-stated: ")
+            && run.stderr[0]
+                .ends_with("; resume with --resume run-0001 --model-mode live --credentials ant"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[1].starts_with("hint: could not read the ant sign-in"),
+        "{:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "claims-stated");
+    // The rate-limited attempt was answered, so the gateway charges it the worst case until the price table confirms that
+    // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge.
+    assert_eq!(report["error"]["spent"], "0.005508", "{report}");
+    assert_eq!(
+        stub.authorizations(),
+        [format!("Bearer {TOKEN}")],
+        "only the first attempt was sent; the retry was refused before its request"
+    );
+    assert_eq!(
+        stand_in_runs(&sandbox.root).len(),
+        2,
+        "the sign-in ran for each attempt"
+    );
+}
+
+#[test]
+fn a_live_build_that_loses_the_runner_names_the_flags_its_resume_must_give() {
+    let sandbox = Sandbox::new();
+    let down = Fakes {
+        outage_at: Some(2),
+        ..Fakes::complete_run()
+    };
+
+    let stopped = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &down,
+    );
+
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    assert!(stopped.stdout.is_none(), "no report on stdout");
+    assert_eq!(stopped.stderr.len(), 1, "{:?}", stopped.stderr);
+    assert!(
+        stopped.stderr[0].starts_with("error: runner unavailable: the fixture runner is down")
+            && stopped.stderr[0].ends_with(
+                "; resume with --resume run-0001 --model-mode live --credentials keychain"
+            ),
+        "{:?}",
+        stopped.stderr
     );
 }
 

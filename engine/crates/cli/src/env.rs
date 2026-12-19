@@ -30,7 +30,7 @@ pub struct ModelSetup<'a> {
     pub credentials: Option<Credentials>,
     /// The `ant` profile, when the credential is `ant` and one is named.
     pub ant_profile: Option<&'a str>,
-    /// Set by the live port when a call could not read its `ant` sign-in, so nothing was sent. The command reads it after
+    /// Set by the live port when the last attempt of a call could not read its `ant` sign-in, so that attempt was not sent. The command reads it after
     /// the build stops, and prints the hint to run `ant auth login`.
     pub sign_in_failed: Rc<Cell<bool>>,
 }

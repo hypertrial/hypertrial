@@ -77,7 +77,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
 | 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
-| 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. After it, when the failed call could not read its `ant` sign-in, one hint line that says to run `ant auth login`. |
+| 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, when the last attempt of the failed call could not read its `ant` sign-in, one `hint:` line that says to run `ant auth login` and gives the same resume flags. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
 | 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it, so `verify` can pass a store that `report` refuses. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
@@ -85,7 +85,7 @@ Exit 4 has three cases:
 
 - At the gate, before anything is written: `error: runner unavailable: <reason>`.
 - A `build` that loses the runner after its run started: `error: runner unavailable: <reason>; resume with --resume
-  <run>`. The checks that finished are in the store. The check or search run that did not finish is run again on
+  <run>`, with the same live flags as exit 3 for a live build. The checks that finished are in the store. The check or search run that did not finish is run again on
   resume, under the same identifiers, and the resumed build needs no model call for the stages already done.
 - A `check` or `revise` that loses the runner before it commits: `error: runner unavailable: <reason>; nothing was
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
@@ -171,9 +171,11 @@ run, which the search records as an error.
   found on `PATH` once, at preflight, and the model crate runs `ant auth print-credentials --access-token` before each
   attempt; the token is sent as the `authorization` header. Both are looked up at preflight, before the store is created, so
   a missing key or `ant` leaves nothing behind.
-- A call whose `ant` sign-in cannot be read sends nothing and is charged nothing. The provider reports it as an invalid
-  request with no status, after one or more attempts that were not charged (each attempt reads the sign-in again), and the
-  adapter maps it to a failed call. The orchestration port's reason is
+- A call whose `ant` sign-in cannot be read does not send its last attempt, and that attempt is charged nothing. The
+  provider reports it as an invalid request with no status, after one or more attempts (each attempt reads the sign-in
+  again), and the adapter maps it to a failed call. Earlier attempts of the same call may have been sent. A rate-limited
+  attempt, for example, is charged the worst case until the price table confirms that a status costs nothing, so the
+  call's charge can be above zero. The transfer log records each attempt's intent and outcome. The orchestration port's reason is
   "call X failed", which does not say why, so the command prints a hint after the stop line, which names the run and any profile to resume with. The hint is printed
   by the command, not by the port: the live port sets a flag that the command reads when the build stops.
 - A run does not store the model mode or the credential, and a resume does not check them. `--resume` must give
@@ -210,13 +212,13 @@ These need Docker, so without it they exit 4 at the gate:
 
 With the runner available (tested with the fake gate, and no network), the live `ant` errors run: a missing `ant` or an
 invalid `--ant-profile` is exit 1 before anything is written, and a runner that is down is exit 4 before the sign-in is
-looked up. A live `ant` call whose sign-in fails is exit 3, with the hint, and it sends nothing.
+looked up. A live `ant` call whose sign-in fails on its last attempt is exit 3, with the hint.
 
-These need the key or the `ant` sign-in and the network, and nothing offline exercises them:
+These need the Keychain key, or a real `ant` sign-in, and the network, so no test runs them:
 
 - `build --model-mode live --credentials keychain`, which reads the Keychain.
-- `build --model-mode live --credentials ant` with a working sign-in. Offline, the `ant` path is run with a stand-in that
-  exits non-zero, so the call fails before anything is sent.
+- `build --model-mode live --credentials ant` against api.anthropic.com. Offline, the loopback stub covers a working sign-in
+  and the stand-ins stand in for `ant`; the real API is not reached.
 
 ## Test seam
 
@@ -226,11 +228,14 @@ orchestration crate's `fake` feature, and a check runner that runs the fixture's
 binary's `main` never calls either, and no environment variable selects them. The `ant` sign-in is the same kind of seam:
 the fake environment's preflight finds `ant` at an absolute stand-in path through `AntProfile::at`, or reports it missing.
 Its `models` builds the live port over a loopback provider (`ClaudeProvider::with_loopback_credential_for_tests`, from the
-model crate's `loopback-test` feature, which this crate's dev-dependency enables). That constructor accepts only
+model crate's `loopback-test` feature, which this crate's dev-dependency enables). The port is built by
+`live_port_for_tests`, which exists only with this crate's `test-seam` feature. That feature is enabled only by the crate's
+dev-dependency on itself, so the shipped binary and the normal build do not have it. That constructor accepts only
 `127.0.0.1`, `::1` or `localhost`, so a test's `ant` call can reach only loopback: a stub the test starts, or a port with no
-listener when the test names none. No test builds the
-Anthropic provider, and no test resolves `ant` from `PATH`, so the production lookup, `AntProfile::on_path`, is not run
-offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
+listener when the test names none. The one test that
+builds the production Anthropic provider is a unit test of the `ant` branch of `live_models`, which constructs the port and
+sends nothing. No end-to-end test builds it, and no test resolves `ant` from `PATH`, so the production lookup,
+`AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
 The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
@@ -242,11 +247,13 @@ cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestr
 ```
 
 The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
-dev-dependency does, so the first is not vacuous. The `loopback-test` feature is checked the same way: the normal graph shows
-none of it, and the command below prints `0`:
+dev-dependency does, so the first is not vacuous. The `loopback-test` and `test-seam` features are checked the same way, with the count each command prints:
 
 ```
-cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-model feature "loopback-test"'
+cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-model feature "loopback-test"'   # 0
+cargo tree -p hypertrial-cli --locked -e features | grep -c 'hypertrial-model feature "loopback-test"'                # 1
+cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-cli feature "test-seam"'         # 0
+cargo tree -p hypertrial-cli --locked -e features | grep -c 'hypertrial-cli feature "test-seam"'                       # 1
 ```
 
 The end-to-end tests cover:
@@ -274,9 +281,13 @@ The end-to-end tests cover:
 - A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line names the flags a
   resume must give, the hint follows it, the charge is zero, the stand-in ran once with the named profile, and the stub saw
   no request.
-- A live `ant` build whose stand-in prints a token: the loopback stub sees `Bearer <token>`, and the build gets past its
-  first stage. A runner that is down with `ant` missing is exit 4, which the gate decides before the sign-in is looked up.
-  A live keychain build's stop names `--model-mode live --credentials keychain` for its resume.
+- A live `ant` build whose first attempt is rate-limited (429) and whose retry's sign-in fails: the stop line and the hint
+  are printed, exit 3, the stub saw one request, and the stand-in ran twice. The charge is the rate-limited attempt's worst
+  case, not zero.
+- A live `ant` build whose stand-in prints a token: the loopback stub sees `Bearer <token>`, the build gets past its
+  first stage, and it stops at obligations, its fourth call, which the stub's reply does not satisfy. A runner that is down with `ant` missing is exit 4, which the gate decides before the sign-in is looked up.
+  A live keychain build's stop names `--model-mode live --credentials keychain` for its resume, and a live build that loses
+  the runner mid-build names the same flags on its exit 4 line.
 - `report` after a build, a check and a revise: each stored report is byte-identical (canonical JSON) to the `report` that
   command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
   resumed); a head whose stored report or network is missing, a head whose network is another revision's, a stage

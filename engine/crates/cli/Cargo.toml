@@ -23,7 +23,13 @@ hypertrial-runner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[features]
+# The live port over a provider the test chooses, which the end-to-end tests use to send `ant` calls to a loopback stub.
+# Enabled only by this crate's dev-dependency on itself, so the binary and the normal build do not have it.
+test-seam = []
+
 [dev-dependencies]
+hypertrial-cli = { path = ".", features = ["test-seam"] }
 # The in-process gateway, through its fake provider. It makes no network call and reads no key. The loopback constructor
 # sends a test's live calls to a stub on 127.0.0.1, never to the Anthropic endpoint. Only this dev-dependency enables it.
 hypertrial-model = { workspace = true, features = ["fake", "loopback-test"] }

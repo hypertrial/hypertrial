@@ -608,7 +608,7 @@ store alone and read-only, for the `report` command (O35, O60, O69).
 `keychain` reads the API key from the Keychain item. `ant` finds the `ant` program on `PATH` once, at preflight, after the runner gate, and runs
 `ant auth print-credentials --access-token` before each attempt, with `--profile NAME` when `--ant-profile` is given. That flag is
 valid only with `ant`, and an empty value is exit 2. A missing `ant`, or a profile name that is not valid, is exit 1 before anything is written. A call whose
-sign-in cannot be read sends nothing: the build stops with exit 3 and prints a hint to run `ant auth login`, then resume with the same credential flags. A run does not
+sign-in cannot be read does not send its last attempt: the build stops with exit 3, prints the stop line and a `hint:` line to run `ant auth login`, then resume with the same credential flags. Earlier attempts of that call may have been sent and charged. A run does not
 store the model mode or the credential, and a resume does not check them: `--resume` must give `--model-mode live --credentials ...`
 again, with `--ant-profile` if one was named.
 
@@ -626,7 +626,7 @@ line exits 5.
   `report.limits`. `check` prints `report` and, beside it, `check_runs`, `check_errors`, `corroborated`, `downgraded`,
   `missing_sources` and `faults` (O70). `report` prints `{"format":"hypertrial-cli/1","command":"report","report":<the stored
   engine report>}` on exit 0 (O69).
-- **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 0, `revise` and `check` print fault lines and `verify` prints notice lines. Exit 5 from `verify`: fault and notice lines;
+- **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 3, one stop line, `stopped <stage>: <reason>; resume with --resume <run>`, followed for a live build by `--model-mode live --credentials keychain|ant`, and `--ant-profile NAME` when one was named. When the last attempt of the failed call could not read its `ant` sign-in, a `hint:` line follows the stop line; it is not an `error:` line. On exit 4 after a live build has started, `error: runner unavailable: <reason>; resume with --resume <run>` with the same live flags. On exit 0, `revise` and `check` print fault lines and `verify` prints notice lines. Exit 5 from `verify`: fault and notice lines;
   other commands: one error line. The lines are `<level> <stage> <message>`. The level is `fault` or `notice`, the stage is the command's name (`verify`, `revise` or `check`), and the message is `<path>: <reason>`,
   or the reason alone when the problem concerns the target as a whole. Faults come first. The same findings appear in the
   JSON arrays.
@@ -734,7 +734,7 @@ owner to accept or change.
 | D5 | Cost is the model crate's, with no orchestration estimate. Concrete journal entries. `validate_against` is required. | Adopted (section 5). The estimate request was rejected. | Journal tests and `an_outcome_is_refused...`. |
 | D6 | Bars restated verbatim. | Adopted (section 4). | Compare with the brief's table. |
 | D7 | CLI stdout, stderr and exit codes. | Adopted (section 7). | `tests/verify.rs`. |
-| D8 | Live credential flags: `--credentials keychain\|ant`, required with `--model-mode live` and refused otherwise, and `--ant-profile` only with `ant`. The name follows `--model-mode`, a choice flag, and the model crate's `Credential`. The `ant` program is found at preflight, before any write. A call that cannot read its sign-in stops the build with a hint, and no port changes. | Adopted (section 7). Owner to confirm the flag name. | `a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing`, `the_credential_flags_are_usage_errors_outside_their_combinations`. |
+| D8 | Live credential flags: `--credentials keychain\|ant`, required with `--model-mode live` and refused otherwise, and `--ant-profile` only with `ant`. The name follows `--model-mode`, a choice flag, and the model crate's `Credential`. The `ant` program is found at preflight, before any write. A call that cannot read its sign-in stops the build with a hint. Nothing further is sent, and the failed attempt is charged nothing; earlier attempts of the call keep their charge. | Adopted (section 7). Owner to confirm the flag name. | `a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing`, `the_credential_flags_are_usage_errors_outside_their_combinations`. |
 | F1 | The store lives in `orchestration::store`. | Yes (decision 1). | None. |
 | F2 | A directory change's revision is its snapshot digest. | Yes (decision 2). | None. |
 | F3 | Per-target counter identifiers. | Yes (decision 3, as extended by D3). | Covered by D3. |
