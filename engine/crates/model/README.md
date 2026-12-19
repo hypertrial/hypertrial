@@ -120,10 +120,12 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   constructors that send to a loopback stub, `with_loopback_base_url_for_tests` and
   `with_loopback_credential_for_tests`, exist only with the `loopback-test` feature. The feature trees show the
   following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
-  `hypertrial-model`. `cargo tree -p hypertrial-cli --edges normal,dev -e features` lists `default` and `fake`, and not
-  `loopback-test`. `cargo tree --workspace --edges normal,dev -e features` also lists `loopback-test` on `hypertrial-model`,
-  enabled by this crate's own dev-dependency. These trees show feature sets. They do not show what a particular build
-  compiles. The constructor accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
+  `hypertrial-model`, so a normal build has no `loopback-test`. `cargo tree -p hypertrial-cli --edges normal,dev -e features`
+  lists `loopback-test`, enabled by `hypertrial-cli`'s dev-dependency. `cargo tree --workspace --edges normal,dev -e features`
+  lists it from this crate's own dev-dependency and from `hypertrial-cli`'s. Neither dev-dependency enables it in a normal
+  build. These trees show feature sets. They do not show what a particular build compiles. The constructor accepts
+  `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot
+  host is refused.
 - **One credential header per request.** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
   `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The `ant` token is
   fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
