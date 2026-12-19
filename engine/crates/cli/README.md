@@ -214,7 +214,7 @@ With the runner available (tested with the fake gate, and no network), the live 
 invalid `--ant-profile` is exit 1 before anything is written, and a runner that is down is exit 4 before the sign-in is
 looked up. A live `ant` call whose sign-in fails on its last attempt is exit 3, with the hint.
 
-These need the Keychain key, or a real `ant` sign-in, and the network, so no test runs them:
+These need the Keychain key, or a real `ant` sign-in, and the network, so no test in the default run runs them:
 
 - `build --model-mode live --credentials keychain`, which reads the Keychain.
 - `build --model-mode live --credentials ant` against api.anthropic.com. Offline, the loopback stub covers a working sign-in
@@ -225,7 +225,7 @@ These need the Keychain key, or a real `ant` sign-in, and the network, so no tes
 There is no seam in the binary. The shipped `hypertrial` reads no environment variable that replaces a port. The
 library's end-to-end tests (`tests/e2e.rs`) call `execute_with` with their own `Environment`: a scripted model from the
 orchestration crate's `fake` feature, and a check runner that runs the fixture's guard instead of a container. The
-binary's `main` never calls either, and no environment variable selects them. The `ant` sign-in is the same kind of seam:
+binary's `main` never calls either, and no environment variable selects a test port. The production `ant` lookup does read `PATH`, so the `ant` it finds depends on it. The `ant` sign-in is the same kind of seam:
 the fake environment's preflight finds `ant` at an absolute stand-in path through `AntProfile::at`, or reports it missing.
 Its `models` builds the live port over a loopback provider (`ClaudeProvider::with_loopback_credential_for_tests`, from the
 model crate's `loopback-test` feature, which this crate's dev-dependency enables). The port is built by
@@ -234,7 +234,7 @@ dev-dependency on itself, so the shipped binary and the normal build do not have
 `127.0.0.1`, `::1` or `localhost`, so a test's `ant` call can reach only loopback: a stub the test starts, or a port with no
 listener when the test names none. The one test that
 builds the production Anthropic provider is a unit test of the `ant` branch of `live_models`, which constructs the port and
-sends nothing. No end-to-end test builds it, and no test resolves `ant` from `PATH`, so the production lookup,
+sends nothing. No end-to-end test builds it, and no test in the default run resolves `ant` from `PATH`, so the production lookup,
 `AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
@@ -300,8 +300,8 @@ The unit tests cover the stub mapping (every verdict, and every adapter error, w
 every stub kind's name, every store error's exit code, the argument parser's `--max-stub-runs`, its conflicts and the
 credential flags, and the flags of `report`. The sign-in failure is classed by `is_sign_in_failure`, and the live port
 sets its flag only for it, with a fake provider. The runner errors in the table are all eight variants of `RunError` at
-this version. The binary tests cover `version`, the usage errors, and the live refusals for a missing or zero budget, a
-missing model or a missing credential.
+this version. The binary tests cover `version`, the usage errors, and the live refusals: each is a live build with one
+required piece removed or zeroed (the budget, the zero budget, the model or the credential), and each exits 2 with its message.
 
 Stub runs in Docker are not exercised offline: the fixture's runner decides every stub itself. The stub mapping is tested
 at the table level only.

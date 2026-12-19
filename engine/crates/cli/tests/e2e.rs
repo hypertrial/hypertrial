@@ -267,7 +267,7 @@ impl Environment for Fakes {
     ) -> Result<Box<dyn ModelCalls>, String> {
         match sign_in {
             // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
-            // Anthropic endpoint. The production provider is not built by any test.
+            // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
             Some(profile) => {
                 let url = self.stub_url.as_deref().unwrap_or(NOTHING_LISTENS);
                 let provider = ClaudeProvider::with_loopback_credential_for_tests(
@@ -2241,8 +2241,9 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
         &env,
     );
 
-    // The stub answers every call with the stated claim. The first three stages accept that reply. The obligations stage,
-    // the fourth call, gets a reply it cannot use, and its call fails. So the build stops at obligations, and the sign-in
+    // The stub answers every call with the stated claim. The first three calls ask for a `claims` reply, which that reply
+    // satisfies. The fourth call, obligations, asks for an `obligations` reply. The stub's reply lacks that key, so the
+    // gateway's reply-schema check rejects it and the call fails. So the build stops at obligations, and the sign-in
     // worked for every call before it.
     assert_eq!(run.code, 3, "{:?}", run.stderr);
     assert_eq!(
@@ -2523,7 +2524,8 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
 fn a_live_build_refuses_a_missing_or_zero_budget_model_or_credential_before_anything_is_read_or_written()
  {
     let sandbox = Sandbox::new();
-    let base = sandbox.build_args(&[]);
+    // A live build with every required piece, so that removing exactly one piece is the only fault in each case.
+    let base = sandbox.build_args_in_mode("live", &["--credentials", "keychain"]);
     let without = |flag: &str| {
         let mut words = base.clone();
         let at = words.iter().position(|word| word == flag).expect("flag");
@@ -2537,17 +2539,25 @@ fn a_live_build_refuses_a_missing_or_zero_budget_model_or_credential_before_anyt
         .expect("flag");
     zero[at + 1] = "0".to_owned();
     let cases = [
-        without("--max-dollars"),
-        zero,
-        without("--model"),
-        base.clone(),
+        (
+            without("--max-dollars"),
+            "error: --max-dollars is required;",
+        ),
+        (zero, "error: --max-dollars must be above zero;"),
+        (without("--model"), "error: --model is required;"),
+        (
+            without("--credentials"),
+            "error: --model-mode live needs --credentials keychain or ant;",
+        ),
     ];
-    for mut args in cases {
-        args.extend(["--model-mode".to_owned(), "live".to_owned()]);
+    for (args, expected) in cases {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = binary(&borrowed);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = stderr_lines(&output);
+        assert_eq!(stderr.len(), 1, "{args:?}: {stderr:?}");
+        assert!(stderr[0].starts_with(expected), "{args:?}: {stderr:?}");
     }
     assert!(
         !sandbox.state.exists(),
