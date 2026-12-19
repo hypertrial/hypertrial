@@ -1,0 +1,252 @@
+# hypertrial (v2 CLI)
+
+The `hypertrial` binary. It runs the orchestration loops (build, check, revise) and `verify` against the real ports:
+the Git repository, the Docker check runner, the model gateway, the system clock and operating system randomness, and
+the store. The library `hypertrial_cli` holds the argument parser, the port adapters and the output shapes. `src/main.rs`
+only calls it.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `hypertrial version` | Prints `{"name":"hypertrial","version":"..."}`. `hypertrial --version --json` prints the same. Exit 0. |
+| `verify` | Checks the store's objects, logs, networks, revisions and runs. Read only. |
+| `build` | Runs stages S0 to S9 for one revision and package, in a new run or in the run named by `--resume`. `--no-search` skips S7 and S8. |
+| `revise` | Applies a change to a base revision that has a network, and runs every check at the changed revision. |
+| `check` | Runs every check of the network at one revision, against that revision's own snapshot. |
+| `report` | Reserved. Exits 2 with "report is not built yet". |
+
+### Flags
+
+`verify --state <dir> --target <name>`
+
+`build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search | --max-stub-runs <n>]`
+
+`revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)`
+
+`check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>`
+
+- Flags beyond the spec's section 7 list: `--target` on `build`, and `--repo`, `--package` and `--image` on `check` and
+  `revise`. The store needs a target name, and the check runner needs the package and the image.
+- Each flag takes exactly one value, and may appear once. An unknown flag is a usage error.
+- `--target` is one name of letters, digits, `_`, `.` or `-`, starting with a letter or digit, at most 63 bytes. Any
+  other name is a usage error, so a target cannot name a path.
+- `--max-dollars` is the budget for `build`, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
+  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag (section 7's synopsis lists
+  one): it makes no model call.
+- `--model-mode` is `replay` (the default) or `live`.
+- `--resume <run>` names a run such as `run-0001`. A run that does not exist in the target is exit 1. A run of another
+  revision or package is exit 2.
+- `--no-search` skips the search for useless implementations (S7) and the missing-claim proposals (S8). Sources Disagree
+  (S9) still runs. The report shows the search as `off`.
+- `--max-stub-runs <n>` caps the stub runs of the search: a whole number above zero. Its default is 1000, which the spec
+  does not give. A plan over the cap skips the search whole, and the report shows the planned count and the cap.
+- `--no-search` and `--max-stub-runs` cannot be given together: a usage error.
+- The search setting is fixed for a run by its first invocation. A resume with another setting (another cap, or
+  `--no-search` where the run searched, or the reverse) exits 2, and nothing is written. The message names the setting
+  the run started with.
+- `revise` takes exactly one of `--change-dir` and `--change-commit`. `--grow` is refused with a usage error: claims for
+  added symbols need orphan matching, which is not built.
+- `--change-dir` must be an existing directory. It must not be, contain, or lie inside the state directory or the
+  target's scratch directory. Those checks run on resolved paths, before anything is cleared.
+
+## Order of operations
+
+Every command reads its arguments and the repository first (target name, revision, base, change). Only then does it ask
+the runner whether it is available. Only after that does it touch the model's key, the transfer log, the store or the
+scratch directory. A refused command therefore writes nothing: no store skeleton, no export, no log.
+
+A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
+head. The refusal comes before a run is allocated, so nothing is written.
+
+## Outputs and exit codes
+
+| Exit | Meaning | stdout | stderr |
+| --- | --- | --- | --- |
+| 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a head it may not replace (`HeadMoved`). | Nothing. | One `error: <message>` line. |
+| 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
+| 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
+| 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
+| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. Any command that opens such a store exits 5. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
+
+Exit 4 has three cases:
+
+- At the gate, before anything is written: `error: runner unavailable: <reason>`.
+- A `build` that loses the runner after its run started: `error: runner unavailable: <reason>; resume with --resume
+  <run>`. The checks that finished are in the store. The check or search run that did not finish is run again on
+  resume, under the same identifiers, and the resumed build needs no model call for the stages already done.
+- A `check` or `revise` that loses the runner before it commits: `error: runner unavailable: <reason>; nothing was
+  committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
+  result is numbered before the runner is asked.
+
+Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. The CLI uses
+4 for the runner so that a caller can tell a runner outage from a model stop. The design document's row O47 still gives
+exit 3 to every resumable stop; it is being brought in line with this.
+
+A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
+before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
+
+Exit 5 is not limited to `verify`. Section 7 gives it to `verify`. Here any command that finds the store invalid exits 5
+with one error line, so a caller can tell a damaged store from a missing one (exit 1).
+
+### Output fields
+
+Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `version`, which carries only `name` and
+`version`.
+
+- `build`: `report`, the engine report of `hypertrial-engine-report/1`, in canonical JSON. Its fields are `format`,
+  `run`, `revision`, `network` (`null` when stopped), `spent_usd`, `findings`, `suspected`, `identity`, `search`,
+  `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`.
+  - `identity` is `null` on a build: a build has no previous network to compare with.
+  - `search` has `status` (`off` under `--no-search`). When the search ran, it also has `cap`, `formula`, `object`,
+    `outcomes` and `survivors`.
+  - `gaps` on a build lists each search survivor, as `{claim, implementation, proposed}`: the claim the implementation
+    survives, the implementation as `<kind>@<subject>`, and the identifiers of the claims proposed for it. A survivor
+    with no accepted proposal has an empty `proposed`.
+  - `missing_claims` and `sources_disagree` are statuses, `ran` or `off`. Section 4 names them, and section 7's field
+    list omits them.
+  - `error` is `null`, or an object with `stage`, `spent` (a decimal string such as `"0.010000"`) and `reason`.
+- `revise`: `report`, the engine report of the revision, and beside it `already_applied`, `check_runs`, `downgraded` and
+  `faults`. `already_applied` is true when the changed revision already had a head from this base: nothing runs, the
+  report is rebuilt from the stored network, and `check_runs` is 0. `downgraded` lists the claims the status rule
+  lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
+- `check`: `revision`, `network`, `spent_usd` (always `0.000000`), `check_runs`, `check_errors`, `corroborated`,
+  `downgraded`, `gaps`, `missing_sources` and `faults`. A check has no engine report, because orchestration builds one
+  only for `build` and `revise`. The fields are the CLI's own until the check report has one. Its `gaps` are the
+  network's evidence gaps, each tagged by `kind`, such as `unreached_symbol` (a symbol of the code that no counting
+  result reaches) or `obligation_without_check`. A build's `gaps` are different: they are the search survivors.
+- `verify`: `ok`, `faults`, `notices`. Each fault and notice is `{"path", "reason"}`.
+
+`faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
+<reason>`). A fault line is `fault revise <path>: <reason>` or `fault check <path>: <reason>`. Faults do not change the
+exit code of `revise` or `check`, which is 0 when the loop finishes.
+
+### Scratch
+
+Exports of revisions and check work directories live in `<state>/scratch/<target>`. Each command removes the target's
+scratch when it ends, success or failure, and removes `<state>/scratch` too when the command created it. No output field
+reports this.
+
+## Checks and stub runs
+
+Checks run in the Docker runner. Each check receives the claim subjects of the obligations it discharges, and the engine
+refuses a counting result that reached none of them. A check that did not run is a fault line, not a result.
+
+The search's stub runs go through the runner's stub method, and their verdicts map one to one to the port's outcomes:
+`Survives`, `Killed`, `NotReached` and `NotApplicable`. An adapter error is never a verdict. An unavailable runner is an
+unavailable error, which stops the search and the build with exit 4. Any other adapter error is an error for that stub
+run, which the search records as an error.
+
+## Model modes and live-mode safeguards
+
+- `replay` (the default) makes no model call. It refuses every call before it is sent, so a build finishes only when
+  every model stage is restored from a reply already in the store. A fresh build stops with exit 3 at its first
+  unanswered model stage.
+- `live` sends calls to the provider over the network. It needs `--model-mode live`, `--model`, and `--max-dollars`
+  above zero. The key is read only through the model crate's Keychain source (`SecretSource::anthropic_keychain()`), and
+  the CLI passes no other source. The key is read before the store is created, so a missing key leaves nothing behind.
+- The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
+  the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
+  because `verify` faults any entry in a target's directory it does not know.
+- A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
+  The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
+- The CLI does not print the key or any request body. It prints the error messages that the model crate returns.
+- The price table is `PriceTable::builtin()` from the model crate.
+- The allow rule sends only files matching `**/*.md`, `**/*.rst` and `**/*.py`, and record ids with a known kind prefix.
+  It checks the form of a record id, not whether the store holds it.
+
+## Offline behaviour
+
+With no network, no Docker and no key, these run:
+
+- `version`, `verify`, every usage error (exit 2), and `report` (exit 2).
+- Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write.
+
+These need Docker, so without it they exit 4 at the gate:
+
+- `build`, `revise` and `check`, once their arguments are accepted. Many errors return
+  before the gate, among them what the argument parser rejects (exit 2), an invalid target, model, revision or
+  `--change-dir`, and an unknown `--resume` (exit 1). Among those found after it are a resume whose search setting
+  differs from the run's (exit 2), which needs the run's record, and a bad `--image`, which is examined only when a check
+  runs. Every other `build` needs the runner, including a replay build, because the runner is
+  checked before anything is written. Checks run in the runner, so a replay build finishes only from replies already in the
+  store, with its checks run in Docker.
+
+These need the key and the network, and nothing offline exercises them:
+
+- `build --model-mode live`.
+
+## Test seam
+
+There is no seam in the binary. The shipped `hypertrial` reads no environment variable that replaces a port. The
+library's end-to-end tests (`tests/e2e.rs`) call `execute_with` with their own `Environment`: a scripted model from the
+orchestration crate's `fake` feature, and a check runner that runs the fixture's guard instead of a container. The
+binary's `main` never calls either, and no environment variable selects them.
+
+The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
+check this, and each exits 0 when the check passes:
+
+```
+! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-orchestration feature "fake"'
+cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestration feature "fake"'
+```
+
+The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
+dev-dependency does, so the first is not vacuous.
+
+The end-to-end tests cover:
+
+- A build that stops at the budget and resumes, then `check` and `verify`.
+- A runner outage in the middle of a build: exit 4 with the run to resume on stderr, and a resume that completes with the
+  network of an uninterrupted build.
+- A runner outage during the search: exit 4, and a resume that completes with the network of an uninterrupted build.
+- A weak check, whose empty implementation of enqueue survives: the build's `search.survivors` and `gaps` name it, and the
+  report counts one proposed claim. A strong check, which kills every stub, raises no survivor and no gap.
+- A resume with another search setting, which exits 2 and writes nothing.
+- A fresh build over an existing head, which exits 1 and writes nothing.
+- A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
+- A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
+- A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
+  reports `behavior_changed` findings and downgraded claims.
+- A `check` with the runner down, which exits 4 and commits nothing.
+- Checks that do not run, as fault lines, and a check whose control passes, which corroborates nothing.
+- An unavailable runner at the gate, which exits 4 and writes nothing; invalid targets and unknown runs, which write
+  nothing; a `--change-dir` that overlaps the state, which is refused and clears nothing.
+- A live build over an earlier transfer log, which is refused, and a tampered store, which exits 5 from `verify`.
+
+The unit tests cover the stub mapping (every verdict, and every adapter error, with only an unavailable runner flagged),
+every stub kind's name, every store error's exit code, and the argument parser's `--max-stub-runs` and its conflicts. The
+runner errors in the table are all eight variants of `RunError` at this version. The binary tests cover `version`, the
+usage errors, and the live refusals for a missing or zero budget or a missing model.
+
+Stub runs in Docker are not exercised offline: the fixture's runner decides every stub itself. The stub mapping is tested
+at the table level only.
+
+## Departures from the spec
+
+- Exit 4 is the runner, and exit 3 is the model side. Section 7 gives exit 3 to every resumable stop and leaves 4 unused
+  (O12, O47).
+- Exit 5 is returned by every command that finds the store invalid. Section 7 gives it to `verify`.
+- `--max-stub-runs` defaults to 1000. The spec gives no default for the cap.
+- `revise` takes no `--max-dollars`, although section 7's synopsis lists one.
+- `check` prints no engine report, and its fields are the CLI's own. `build` and `revise` print the engine report.
+- The engine report also carries `missing_claims` and `sources_disagree`, which section 4 names and section 7's list
+  omits.
+
+## What is not built
+
+- `report` (exit 2): a report read back from the store waits for the store to keep the revise findings and identity.
+- `--grow` (exit 2): orphan matching for added symbols.
+- The engine report for `check`.
+
+## Needs one supervised live call
+
+Before live mode is used, one supervised call must confirm each of these. None of them is verified offline.
+
+- The structured-output field name in the Anthropic request and reply, as the model crate sends and reads it.
+- The request-id response header name, as the model crate reads it.
+- The model ids, and that `--model` accepts each one.
+- The prices in `PriceTable::builtin()`.
+- Which provider statuses are unbilled. The CLI charges a refused or failed call whatever the gateway records for it, so
+  a status wrongly taken as billed or unbilled changes the recorded spend.

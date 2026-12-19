@@ -1,0 +1,685 @@
+//! The command line. Every flag takes its value after it (`--state <dir>`), and each flag may appear once. A problem with
+//! the command line is a usage error, which exits 2 before anything runs.
+
+use hypertrial_contracts::{Cost, RecordId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+
+/// A parsed command line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `--version --json`.
+    Version,
+    /// `verify`.
+    Verify(Verify),
+    /// `build`.
+    Build(Build),
+    /// `revise`.
+    Revise(Revise),
+    /// `check`.
+    Check(Check),
+    /// `report`, which is reserved and not built.
+    Report,
+}
+
+/// Where a build's model calls go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMode {
+    /// Through the model gateway, which sends requests and needs a key.
+    Live,
+    /// Through the replay port, which sends nothing. The default.
+    Replay,
+}
+
+/// The arguments of `verify`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verify {
+    /// The state directory.
+    pub state: PathBuf,
+    /// The target's name.
+    pub target: String,
+}
+
+/// The arguments of `build`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Build {
+    /// The top level of the target's Git work tree.
+    pub repo: PathBuf,
+    /// The commit to build, as given. The repository pins it.
+    pub revision: String,
+    /// The package under test.
+    pub package: String,
+    /// The state directory.
+    pub state: PathBuf,
+    /// The target's name.
+    pub target: String,
+    /// The container image the checks run in.
+    pub image: String,
+    /// The model the calls go to.
+    pub model: String,
+    /// The budget, in micro-dollars. Always above zero.
+    pub max_cost: Cost,
+    /// Live or replay.
+    pub mode: ModelMode,
+    /// The run to resume, when given.
+    pub resume: Option<RecordId>,
+    /// Whether the search for useless implementations is asked off. It skips the search and the missing-claim stage, and
+    /// Sources Disagree still runs. Fixed for the run: a resume with another setting is refused.
+    pub no_search: bool,
+    /// The most stub runs the search may make. The search is skipped whole when its plan is over this cap. Above zero.
+    pub max_stub_runs: u64,
+}
+
+/// The stub-run cap when `--max-stub-runs` is not given. The spec gives no value, so this is the build's choice.
+pub const DEFAULT_MAX_STUB_RUNS: u64 = 1000;
+
+/// What `revise` applies.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A directory holding the changed tree.
+    Directory(PathBuf),
+    /// A commit of the repository.
+    Commit(String),
+}
+
+/// The arguments of `revise`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Revise {
+    /// The top level of the target's Git work tree, which holds the base revision.
+    pub repo: PathBuf,
+    /// The package under test.
+    pub package: String,
+    /// The container image the checks run in.
+    pub image: String,
+    /// The state directory.
+    pub state: PathBuf,
+    /// The target's name.
+    pub target: String,
+    /// The base revision, which must have a network in the store.
+    pub base: String,
+    /// What changed.
+    pub change: Change,
+}
+
+/// The arguments of `check`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Check {
+    /// The top level of the target's Git work tree.
+    pub repo: PathBuf,
+    /// The package under test.
+    pub package: String,
+    /// The container image the checks run in.
+    pub image: String,
+    /// The state directory.
+    pub state: PathBuf,
+    /// The target's name.
+    pub target: String,
+    /// The revision whose network is checked again.
+    pub revision: String,
+}
+
+const USAGE_VERSION: &str = "usage: hypertrial version";
+const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
+const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search | --max-stub-runs <n>]";
+const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
+const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
+
+/// Parses the arguments after the program name. The error is the usage message to print.
+pub fn parse(args: &[OsString]) -> Result<Command, String> {
+    let text: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    if text == [OsStr::new("--version"), OsStr::new("--json")] {
+        return Ok(Command::Version);
+    }
+    let Some((command, rest)) = text.split_first() else {
+        return Err(commands_help());
+    };
+    match command.to_str() {
+        Some("version") if rest.is_empty() => Ok(Command::Version),
+        Some("version") => Err(USAGE_VERSION.to_owned()),
+        Some("verify") => {
+            let flags = Flags::take(rest, &["--state", "--target"], &[], USAGE_VERIFY)?;
+            Ok(Command::Verify(Verify {
+                state: flags.path("--state")?,
+                target: flags.text("--target")?,
+            }))
+        }
+        Some("build") => parse_build(rest),
+        Some("revise") => parse_revise(rest),
+        Some("check") => {
+            let flags = Flags::take(
+                rest,
+                &[
+                    "--repo",
+                    "--package",
+                    "--image",
+                    "--state",
+                    "--target",
+                    "--revision",
+                ],
+                &[],
+                USAGE_CHECK,
+            )?;
+            Ok(Command::Check(Check {
+                repo: flags.path("--repo")?,
+                package: flags.text("--package")?,
+                image: flags.text("--image")?,
+                state: flags.path("--state")?,
+                target: flags.text("--target")?,
+                revision: flags.text("--revision")?,
+            }))
+        }
+        Some("report") => Ok(Command::Report),
+        _ => Err(commands_help()),
+    }
+}
+
+fn commands_help() -> String {
+    "usage: hypertrial <version | build | revise | check | verify | report> ...; see README.md"
+        .to_owned()
+}
+
+fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
+    let flags = Flags::take(
+        rest,
+        &[
+            "--repo",
+            "--revision",
+            "--package",
+            "--state",
+            "--target",
+            "--image",
+            "--model",
+            "--max-dollars",
+            "--model-mode",
+            "--resume",
+            "--max-stub-runs",
+        ],
+        &["--no-search"],
+        USAGE_BUILD,
+    )?;
+    let no_search = flags.switch("--no-search");
+    let max_stub_runs = match flags.optional("--max-stub-runs") {
+        None => DEFAULT_MAX_STUB_RUNS,
+        Some(_) if no_search => {
+            return Err(format!(
+                "--max-stub-runs is not used with --no-search; {USAGE_BUILD}"
+            ));
+        }
+        Some(text) => match text.parse::<u64>() {
+            Ok(count) if count > 0 => count,
+            _ => {
+                return Err(format!(
+                    "--max-stub-runs is a whole number above zero, not {text:?}; {USAGE_BUILD}"
+                ));
+            }
+        },
+    };
+    let mode = match flags.optional("--model-mode").as_deref() {
+        None | Some("replay") => ModelMode::Replay,
+        Some("live") => ModelMode::Live,
+        Some(other) => {
+            return Err(format!(
+                "--model-mode is live or replay, not {other:?}; {USAGE_BUILD}"
+            ));
+        }
+    };
+    let resume = flags
+        .optional("--resume")
+        .map(|run| RecordId::new(&run).map_err(|error| format!("--resume {run:?}: {error}")))
+        .transpose()?;
+    Ok(Command::Build(Build {
+        repo: flags.path("--repo")?,
+        revision: flags.text("--revision")?,
+        package: flags.text("--package")?,
+        state: flags.path("--state")?,
+        target: flags.text("--target")?,
+        image: flags.text("--image")?,
+        model: flags.text("--model")?,
+        max_cost: flags.dollars("--max-dollars")?,
+        mode,
+        resume,
+        no_search,
+        max_stub_runs,
+    }))
+}
+
+fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
+    if rest.iter().any(|arg| arg.to_str() == Some("--grow")) {
+        return Err(
+            "--grow is not built: claims for added symbols need the orphan matching that is not built yet".to_owned(),
+        );
+    }
+    let flags = Flags::take(
+        rest,
+        &[
+            "--repo",
+            "--package",
+            "--image",
+            "--state",
+            "--target",
+            "--base",
+            "--change-dir",
+            "--change-commit",
+        ],
+        &[],
+        USAGE_REVISE,
+    )?;
+    let change = match (
+        flags.optional("--change-dir"),
+        flags.optional("--change-commit"),
+    ) {
+        (Some(dir), None) => Change::Directory(PathBuf::from(dir)),
+        (None, Some(commit)) => Change::Commit(commit),
+        _ => {
+            return Err(format!(
+                "revise needs exactly one of --change-dir and --change-commit; {USAGE_REVISE}"
+            ));
+        }
+    };
+    Ok(Command::Revise(Revise {
+        repo: flags.path("--repo")?,
+        package: flags.text("--package")?,
+        image: flags.text("--image")?,
+        state: flags.path("--state")?,
+        target: flags.text("--target")?,
+        base: flags.text("--base")?,
+        change,
+    }))
+}
+
+/// The flags of one command, each with its value. Every flag is named in the command's own list.
+struct Flags {
+    values: BTreeMap<String, String>,
+    switches: BTreeSet<String>,
+    usage: &'static str,
+}
+
+impl Flags {
+    /// Reads `rest` against the flags the command takes. A flag not in either list, a flag given twice, a flag with no
+    /// value and a positional argument are all errors.
+    fn take(
+        rest: &[&OsStr],
+        valued: &[&str],
+        switches: &[&str],
+        usage: &'static str,
+    ) -> Result<Self, String> {
+        let mut flags = Self {
+            values: BTreeMap::new(),
+            switches: BTreeSet::new(),
+            usage,
+        };
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            let Some(name) = word.to_str() else {
+                return Err(format!("an argument is not valid text; {usage}"));
+            };
+            if switches.contains(&name) {
+                if !flags.switches.insert(name.to_owned()) {
+                    return Err(format!("{name} is given twice; {usage}"));
+                }
+            } else if valued.contains(&name) {
+                let value = words
+                    .next()
+                    .ok_or_else(|| format!("{name} needs a value; {usage}"))?;
+                let Some(value) = value.to_str() else {
+                    return Err(format!("the value of {name} is not valid text; {usage}"));
+                };
+                if flags
+                    .values
+                    .insert(name.to_owned(), value.to_owned())
+                    .is_some()
+                {
+                    return Err(format!("{name} is given twice; {usage}"));
+                }
+            } else {
+                return Err(format!("unexpected argument {name:?}; {usage}"));
+            }
+        }
+        Ok(flags)
+    }
+
+    fn optional(&self, name: &str) -> Option<String> {
+        self.values.get(name).cloned()
+    }
+
+    fn text(&self, name: &str) -> Result<String, String> {
+        match self.values.get(name) {
+            Some(value) if !value.is_empty() => Ok(value.clone()),
+            _ => Err(format!("{name} is required; {}", self.usage)),
+        }
+    }
+
+    fn path(&self, name: &str) -> Result<PathBuf, String> {
+        self.text(name).map(PathBuf::from)
+    }
+
+    fn switch(&self, name: &str) -> bool {
+        self.switches.contains(name)
+    }
+
+    /// A budget in US dollars, as `5`, `0.5` or `0.012345` (at most six fractional digits). It must be above zero.
+    fn dollars(&self, name: &str) -> Result<Cost, String> {
+        let text = self.text(name)?;
+        let micro = parse_dollars(&text).ok_or_else(|| {
+            format!(
+                "{name} is a dollar amount such as 5 or 0.25, with at most six decimals; {}",
+                self.usage
+            )
+        })?;
+        if micro == 0 {
+            return Err(format!("{name} must be above zero; {}", self.usage));
+        }
+        Ok(Cost::from_micro_dollars(micro))
+    }
+}
+
+/// Reads a dollar amount into micro-dollars. `None` for anything that is not digits, optionally with a point and one to
+/// six digits after it, or that does not fit.
+pub fn parse_dollars(text: &str) -> Option<u64> {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) if digits(fraction) && fraction.len() <= 6 => (whole, fraction),
+        Some(_) => return None,
+        None => (text, "0"),
+    };
+    if !digits(whole) {
+        return None;
+    }
+    let whole: u64 = whole.parse().ok()?;
+    let fraction: u64 = format!("{fraction:0<6}").parse().ok()?;
+    whole.checked_mul(1_000_000)?.checked_add(fraction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Build, Change, Check, Command, DEFAULT_MAX_STUB_RUNS, ModelMode, Revise, Verify, parse,
+        parse_dollars,
+    };
+    use hypertrial_contracts::{Cost, RecordId};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    fn build_words() -> Vec<&'static str> {
+        vec![
+            "build",
+            "--repo",
+            "/r",
+            "--revision",
+            "abc",
+            "--package",
+            "waiting_queue",
+            "--state",
+            "/s",
+            "--target",
+            "waiting-queue",
+            "--image",
+            "img@sha256:1",
+            "--model",
+            "claude-haiku-5-5",
+            "--max-dollars",
+            "1.5",
+        ]
+    }
+
+    #[test]
+    fn dollars_are_micro_dollars_and_zero_is_refused_by_the_command() {
+        assert_eq!(parse_dollars("5"), Some(5_000_000));
+        assert_eq!(parse_dollars("0.25"), Some(250_000));
+        assert_eq!(parse_dollars("0.012345"), Some(12_345));
+        assert_eq!(parse_dollars(""), None);
+        assert_eq!(parse_dollars("."), None);
+        assert_eq!(parse_dollars("1."), None);
+        assert_eq!(parse_dollars(".5"), None);
+        assert_eq!(parse_dollars("0.0000001"), None);
+        assert_eq!(parse_dollars("-1"), None);
+        assert_eq!(parse_dollars("1e3"), None);
+        assert_eq!(parse_dollars("99999999999999999999"), None);
+        assert_eq!(parse_dollars("0"), Some(0));
+    }
+
+    #[test]
+    fn version_is_the_only_flag_form_that_prints_the_version() {
+        assert_eq!(parse(&args(&["--version", "--json"])), Ok(Command::Version));
+        assert!(parse(&args(&["--version"])).is_err());
+    }
+
+    #[test]
+    fn verify_takes_its_state_and_target() {
+        assert_eq!(
+            parse(&args(&["verify", "--target", "t", "--state", "/s"])),
+            Ok(Command::Verify(Verify {
+                state: PathBuf::from("/s"),
+                target: "t".to_owned(),
+            }))
+        );
+        assert!(parse(&args(&["verify", "--state", "/s"])).is_err());
+        assert!(
+            parse(&args(&[
+                "verify", "--state", "/s", "--target", "t", "extra"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&args(&[
+                "verify", "--state", "/s", "--state", "/s", "--target", "t"
+            ]))
+            .is_err()
+        );
+        assert!(parse(&args(&["verify", "--state", "/s", "--target"])).is_err());
+    }
+
+    #[test]
+    fn build_defaults_to_replay_and_records_no_search() {
+        let mut words = build_words();
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build");
+        };
+        assert_eq!(build.mode, ModelMode::Replay);
+        assert_eq!(build.max_cost, Cost::from_micro_dollars(1_500_000));
+        assert!(!build.no_search);
+        assert!(build.resume.is_none());
+        words.extend([
+            "--model-mode",
+            "live",
+            "--no-search",
+            "--resume",
+            "run-0001",
+        ]);
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build");
+        };
+        assert_eq!(build.mode, ModelMode::Live);
+        assert!(build.no_search);
+        assert_eq!(build.resume, Some(RecordId::new("run-0001").expect("run")));
+    }
+
+    #[test]
+    fn build_takes_a_stub_run_cap_and_refuses_it_with_no_search_or_a_bad_count() {
+        let mut words = build_words();
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build");
+        };
+        assert_eq!(build.max_stub_runs, DEFAULT_MAX_STUB_RUNS);
+        words.extend(["--max-stub-runs", "7"]);
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build with a cap");
+        };
+        assert_eq!(build.max_stub_runs, 7);
+        assert!(!build.no_search);
+
+        for bad in ["0", "-3", "many", "1.5"] {
+            let mut words = build_words();
+            words.extend(["--max-stub-runs", bad]);
+            let refused = parse(&args(&words));
+            assert!(
+                refused.is_err_and(|message| message.contains("--max-stub-runs")),
+                "{bad}"
+            );
+        }
+
+        let mut words = build_words();
+        words.extend(["--no-search", "--max-stub-runs", "7"]);
+        let refused = parse(&args(&words));
+        assert!(
+            refused.is_err_and(|message| message.contains("not used with --no-search")),
+            "the two search settings are one choice"
+        );
+    }
+
+    #[test]
+    fn build_refuses_each_missing_or_bad_flag() {
+        let required = [
+            "--repo",
+            "--revision",
+            "--package",
+            "--state",
+            "--target",
+            "--image",
+            "--model",
+            "--max-dollars",
+        ];
+        for flag in required {
+            let mut words = build_words();
+            let at = words.iter().position(|word| *word == flag).expect("flag");
+            words.drain(at..at + 2);
+            assert!(parse(&args(&words)).is_err(), "without {flag}");
+        }
+        let mut zero = build_words();
+        let last = zero.len() - 1;
+        zero[last] = "0";
+        assert!(parse(&args(&zero)).is_err(), "a zero budget");
+        let mut mode = build_words();
+        mode.extend(["--model-mode", "sometimes"]);
+        assert!(parse(&args(&mode)).is_err(), "a bad mode");
+        let mut run = build_words();
+        run.extend(["--resume", "../run"]);
+        assert!(parse(&args(&run)).is_err(), "a bad run id");
+        let mut extra = build_words();
+        extra.extend(["--grow"]);
+        assert!(parse(&args(&extra)).is_err(), "an unknown flag");
+    }
+
+    #[test]
+    fn version_is_a_bare_command_and_takes_no_arguments() {
+        assert_eq!(parse(&args(&["version"])), Ok(Command::Version));
+        assert_eq!(parse(&args(&["--version", "--json"])), Ok(Command::Version));
+        assert_eq!(
+            parse(&args(&["version", "--json"])),
+            Err(super::USAGE_VERSION.to_owned())
+        );
+    }
+
+    #[test]
+    fn revise_needs_exactly_one_change_and_refuses_grow() {
+        let base = [
+            "revise",
+            "--repo",
+            "/r",
+            "--package",
+            "p",
+            "--image",
+            "i",
+            "--state",
+            "/s",
+            "--target",
+            "t",
+            "--base",
+            "abc",
+        ];
+        let mut dir = base.to_vec();
+        dir.extend(["--change-dir", "/d"]);
+        assert_eq!(
+            parse(&args(&dir)),
+            Ok(Command::Revise(Revise {
+                repo: PathBuf::from("/r"),
+                package: "p".to_owned(),
+                image: "i".to_owned(),
+                state: PathBuf::from("/s"),
+                target: "t".to_owned(),
+                base: "abc".to_owned(),
+                change: Change::Directory(PathBuf::from("/d")),
+            }))
+        );
+        let mut commit = base.to_vec();
+        commit.extend(["--change-commit", "def"]);
+        assert!(matches!(
+            parse(&args(&commit)),
+            Ok(Command::Revise(Revise { change: Change::Commit(ref sha), .. })) if sha == "def"
+        ));
+        let mut both = dir.clone();
+        both.extend(["--change-commit", "def"]);
+        assert!(parse(&args(&both)).is_err());
+        assert!(parse(&args(&base)).is_err());
+        let mut grow = dir.clone();
+        grow.push("--grow");
+        let message = parse(&args(&grow)).expect_err("grow is refused");
+        assert!(message.starts_with("--grow is not built"), "{message}");
+    }
+
+    #[test]
+    fn check_takes_a_revision_and_the_checkout() {
+        assert_eq!(
+            parse(&args(&[
+                "check",
+                "--repo",
+                "/r",
+                "--package",
+                "p",
+                "--image",
+                "i",
+                "--state",
+                "/s",
+                "--target",
+                "t",
+                "--revision",
+                "abc",
+            ])),
+            Ok(Command::Check(Check {
+                repo: PathBuf::from("/r"),
+                package: "p".to_owned(),
+                image: "i".to_owned(),
+                state: PathBuf::from("/s"),
+                target: "t".to_owned(),
+                revision: "abc".to_owned(),
+            }))
+        );
+        assert!(
+            parse(&args(&[
+                "check",
+                "--state",
+                "/s",
+                "--target",
+                "t",
+                "--revision",
+                "abc"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn report_is_reserved_and_an_unknown_command_is_refused() {
+        assert_eq!(parse(&args(&["report"])), Ok(Command::Report));
+        assert!(parse(&args(&["bogus"])).is_err());
+        assert!(parse(&args(&[])).is_err());
+    }
+
+    #[test]
+    fn build_takes_the_target_and_package_as_given() {
+        let words = build_words();
+        let Ok(Command::Build(Build {
+            target, package, ..
+        })) = parse(&args(&words))
+        else {
+            panic!("a build");
+        };
+        assert_eq!(target, "waiting-queue");
+        assert_eq!(package, "waiting_queue");
+    }
+}

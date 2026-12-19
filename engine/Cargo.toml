@@ -25,12 +25,6 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "deny"
 
-# Some workspace dependencies are declared for crates on branches not yet merged, so no member uses them yet (for
-# example hypertrial-decision). This allow stops those declarations from failing the build. Remove it when every
-# declared dependency has a user, so an unused one is caught again.
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
-
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 # raw_value lets the parser see each number as written, so -0 and -0.0 can be told apart.
@@ -47,12 +41,13 @@ tempfile = "3"
 # Shared engine contracts: record types, revisions, paths and digests.
 hypertrial-contracts = { path = "crates/contracts" }
 hypertrial-evidence = { path = "crates/evidence" }
-# Engine crates that the orchestration and cli code depends on. Adapters and model add their own lines in their pull
-# requests, when those crates exist on main.
+# Engine crates that the orchestration and cli code depends on.
 hypertrial-repository = { path = "crates/repository" }
 hypertrial-runner = { path = "crates/runner" }
 hypertrial-decision = { path = "crates/decision" }
 hypertrial-orchestration = { path = "crates/orchestration" }
+hypertrial-adapters = { path = "crates/adapters" }
+hypertrial-model = { path = "crates/model" }
 # Blocking HTTPS client for the model provider. rustls only, no gzip, no async runtime.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Shell-style path patterns for the transfer allow rule. No dependencies of its own.

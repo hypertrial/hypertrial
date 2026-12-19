@@ -9,12 +9,25 @@ publish.workspace = true
 name = "hypertrial"
 path = "src/main.rs"
 
+[lib]
+name = "hypertrial_cli"
+path = "src/lib.rs"
+
 [dependencies]
+hypertrial-adapters.workspace = true
+hypertrial-contracts.workspace = true
+hypertrial-model.workspace = true
 hypertrial-orchestration.workspace = true
+hypertrial-repository.workspace = true
+hypertrial-runner.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-hypertrial-contracts.workspace = true
+# The in-process gateway, through its fake provider. It makes no network call and reads no key.
+hypertrial-model = { workspace = true, features = ["fake"] }
+# The scripted model of the end-to-end tests. Dev-only, so the shipped binary does not build it.
+hypertrial-orchestration = { workspace = true, features = ["fake"] }
 tempfile.workspace = true
 
 [lints]
