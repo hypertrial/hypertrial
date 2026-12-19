@@ -119,7 +119,7 @@ pub(super) fn failure(
     let message = if leaks(&String::from_utf8_lossy(body), key) {
         INVALID.to_owned()
     } else {
-        error_message(body, key)
+        error_message(status, body, key)
     };
     match status {
         400 | 404 | 413 | 422 => ProviderError::InvalidRequest {
@@ -233,14 +233,27 @@ fn usage(value: Option<&Value>) -> Result<Usage, &'static str> {
     })
 }
 
-fn error_message(body: &[u8], key: &str) -> String {
-    let raw = strict::parse(body)
-        .ok()
-        .as_ref()
-        .and_then(|value| value.pointer("/error/message"))
-        .and_then(Value::as_str)
-        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-    plain_text(&raw, key)
+/// The message of an error reply. Provider text reaches the message only when the body parses strictly, and the parsed
+/// value holds no key in any decoded string or object key. Any other body gives a fixed phrase with the status, the
+/// length and the digest of the body, so no body text is echoed.
+fn error_message(status: u16, body: &[u8], key: &str) -> String {
+    let unreadable = || {
+        format!(
+            "the provider returned HTTP {status} with a body that cannot be read ({} bytes, digest {})",
+            body.len(),
+            Digest::of_bytes(body)
+        )
+    };
+    let Ok(value) = strict::parse(body) else {
+        return unreadable();
+    };
+    if value_has_key(&value, key) {
+        return INVALID.to_owned();
+    }
+    match value.pointer("/error/message").and_then(Value::as_str) {
+        Some(text) => plain_text(text, key),
+        None => format!("the provider returned HTTP {status} without an error message"),
+    }
 }
 
 /// Removes the key and anything shaped like one, then shortens the text.

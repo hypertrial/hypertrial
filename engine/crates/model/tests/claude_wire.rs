@@ -552,6 +552,71 @@ fn the_key_never_appears_in_any_error_text_even_when_the_provider_echoes_it() {
 }
 
 #[test]
+fn the_key_never_appears_in_any_error_literal_or_escaped_whatever_the_body_shape() {
+    // The key as the provider might write it: literally, or with its first letter as a JSON escape. Both decode to the key.
+    let escaped = format!("\\u0073{}", &FAKE_KEY[1..]);
+    for key_form in [FAKE_KEY.to_owned(), escaped.clone()] {
+        for status in [200_u16, 400, 500] {
+            // 0: a valid body that carries the key in a decoded string. 1: a repeated key. 2: trailing text.
+            let valid = format!(
+                r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{{\"answer\":true}}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":5,"output_tokens":5}},"extra":"{key_form}"}}"#
+            );
+            let error_valid = format!(r#"{{"error":{{"message":"invalid key {key_form}"}}}}"#);
+            let bodies = if status == 200 {
+                [
+                    valid.clone(),
+                    valid.replacen("\"id\":\"msg_1\"", "\"id\":\"msg_0\",\"id\":\"msg_1\"", 1),
+                    format!("{valid} {key_form}"),
+                ]
+            } else {
+                [
+                    error_valid.clone(),
+                    format!(
+                        r#"{{"error":{{"message":"x"}},"error":{{"message":"invalid key {key_form}"}}}}"#
+                    ),
+                    format!("{error_valid} {key_form}"),
+                ]
+            };
+            for (shape, body) in bodies.iter().enumerate() {
+                let label = format!("status {status}, shape {shape}, key {key_form}");
+                let stub = Stub::start(vec![Reply::json(status, body)]);
+                let (gateway, _, sink) = gateway(&stub.base_url);
+                let result = gateway.call(&request());
+                let rendered = format!("{result:?}");
+                let (error, _, _) = expect_provider_error(result);
+                let shown = format!("{error} {error:?}");
+                let log = format!(
+                    "{:?} {}",
+                    sink.events(),
+                    serde_json::to_string(&sink.events()).expect("the log serializes")
+                );
+                for text in [&rendered, &shown, &log] {
+                    assert!(!text.contains(FAKE_KEY), "{label}: the key leaked: {text}");
+                    assert!(
+                        !text.contains(&escaped),
+                        "{label}: the escaped key leaked: {text}"
+                    );
+                }
+                // The key was really sent, so the test is not vacuous.
+                assert_eq!(
+                    stub.received()[0].header("x-api-key"),
+                    Some(FAKE_KEY),
+                    "{label}"
+                );
+                // A body that cannot be read says so with its status and echoes none of its text. A body with the literal key
+                // is replaced by `invalid` before that check, which is also safe.
+                if status != 200 && shape != 0 {
+                    assert!(
+                        shown.contains("cannot be read") || shown.contains("invalid"),
+                        "{label}: {shown}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_redirect_is_not_followed_so_the_key_is_not_resent() {
     let stub = Stub::start(vec![Reply::status_with(
         302,

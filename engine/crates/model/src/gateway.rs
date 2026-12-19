@@ -152,7 +152,8 @@ pub enum CallError {
     BoundExceeded {
         /// The worst case the call reserved.
         reserved: Cost,
-        /// The cost the provider's report gives.
+        /// The total the call was charged across all its attempts, the same amount the budget spent for it and the sum of
+        /// its outcome entries in the log. Earlier billed attempts are included, not only the one that exceeded the bound.
         actual: Cost,
         /// The answer the provider returned, with the usual fields. `None` when a failed reply exceeded the bound.
         completion: Option<Box<Completion>>,
@@ -435,8 +436,8 @@ impl Gateway {
     /// The most one attempt at `request` may reserve, computed without sending, logging, claiming the call id or reserving
     /// budget. It runs the checks [`Gateway::call`] runs before its reservation, in the same order, through the same code,
     /// so it refuses what `call` refuses with the same error, and otherwise gives the amount `call` reserves for each
-    /// attempt. It does not check the budget, the call id or the log: a caller compares the result with
-    /// [`Gateway::budget`] itself, and a call id already used is refused only by `call`.
+    /// attempt. It does not check the budget, a duplicate call id, or whether the log is writable: a caller compares the
+    /// result with [`Gateway::budget`] itself, and a call id already used is refused only by `call`.
     ///
     /// The refusals it can return are [`CallError::InvalidRequest`], [`CallError::NotAllowed`],
     /// [`CallError::UnknownModel`], [`CallError::Pricing`] and a [`CallError::Provider`] with `attempts` of 0 when the
@@ -649,7 +650,7 @@ impl Gateway {
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
-                        actual: Cost::from_micro_dollars(cost),
+                        actual: Cost::from_micro_dollars(charged),
                         completion: Some(Box::new(
                             call.completion(response, charged, number, waits),
                         )),
@@ -668,7 +669,7 @@ impl Gateway {
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
-                        actual: Cost::from_micro_dollars(cost),
+                        actual: Cost::from_micro_dollars(charged),
                         completion: None,
                     });
                 }

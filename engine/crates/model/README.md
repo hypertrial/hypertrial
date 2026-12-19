@@ -28,7 +28,10 @@ provider's HTTPS call, which tests never make.
   attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
 - `Gateway::worst_case` runs the checks `call` runs before its reservation, through the same code, and returns the amount
   `call` would reserve for one attempt of the request. It refuses what `call` refuses, with the same error. It sends
-  nothing, logs nothing, claims no call id and reserves no budget. It does not check the budget itself.
+  nothing, logs nothing, claims no call id and reserves no budget. It applies the pre-send content refusals only: request
+  validity, encoding, the allow rule, the model's price and pricing. It does not check a duplicate call id, the budget,
+  or whether the log is writable, so a gateway that has stopped writing still gets a worst case. A caller compares the
+  amount with `budget().remaining()` itself.
 - `spend_so_far` reads a log's events and returns the spend they record. `read_log` reads a JSON-lines log strictly, with
   the strict JSON rules below.
 - `Completion::provenance` gives the `hypertrial_contracts::Provenance` for records the call wrote. `total_cost` sums
@@ -86,9 +89,9 @@ provider's HTTPS call, which tests never make.
   bytes two ways. Nesting is bounded at 64 levels of arrays and objects, and the outermost one is level 1. A refused reply
   is malformed. Its usage is charged when the usage is readable under the same strict parse, and otherwise the attempt is
   charged its worst case. A refused structured answer is charged the reply's usage, because the reply itself was read. Free
-  text is not parsed, so its keys are not checked. The status of an error body decides its class, as before. The strict
-  parse decides only whether the provider's message is read from the body, and when it is not, the raw body text, scrubbed,
-  is used.
+  text is not parsed, so its keys are not checked. The status of an error body decides its class, as before. Its message is read only from a body that
+  parses strictly and holds no key in any decoded string or object key. Any other body gives a fixed phrase with the
+  status, the length and the digest of the body, and no body text. A key found in a body gives `invalid`.
 - **The answer's text.** `Response::text` is the answer as the provider sent it, after JSON string decoding. For a
   structured request it has passed the key check and the strict parse, and `Response::json` is the parse of it. A caller
   may parse `text` again with its own rules, and digest it with `hypertrial_contracts::Digest::of_bytes`.
@@ -139,23 +142,29 @@ contain. The adapter maps the port to this crate as follows.
   `worst_case` is the request it later sends with `call`.
 - **`ModelCalls::worst_case`** calls `Gateway::worst_case(&request)`. It returns the cost when the request is allowed, and
   it returns `ModelCallError::BudgetStop { spent }` when the cost is more than `gateway.budget().remaining()`, with `spent`
-  from `gateway.budget().spent()`. A refusal from `Gateway::worst_case` is nothing sent. The adapter returns it as
-  `ModelCallError::Refused { call, charged: Cost::from_micro_dollars(0) }`.
+  from `gateway.budget().spent()`. A refusal from `Gateway::worst_case`, including an encode failure, is nothing sent.
+  The adapter returns it as `ModelCallError::Refused { call, charged: Cost::from_micro_dollars(0) }`.
 - **`ModelCalls::call`** calls `Gateway::call(&request)`. On `Ok(completion)`, it returns a `ModelReply` with
   `value` set to `completion.response.json` (present for a structured request), `call` set to `completion.call_id`,
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
   set to `completion.cost`.
-- **Each `CallError`** becomes one `ModelCallError`. The charge is the amount the error carries, which is the sum over
-  every billed attempt of the call.
+- **Each `CallError`** becomes one `ModelCallError`. The charge is the total the error carries across every attempt the
+  call made. `Failed` and `Refused` with a charge mean the call was sent, and the other refusals mean nothing was sent.
 
 | `CallError` | `ModelCallError` | `charged` |
 | --- | --- | --- |
 | `OverBudget(_)` | `BudgetStop { spent }`, with `spent` from `gateway.budget().spent()` | none, nothing was sent |
 | `InvalidRequest(_)`, `NotAllowed(_)`, `DuplicateCallId(_)`, `UnknownModel(_)`, `Pricing(_)` | `Refused { call, charged }` | `0`, nothing was sent |
-| `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost` |
-| `Provider { cost, .. }`, for any other `ProviderError` | `Failed { call, charged: cost }` | `cost`, which is `0` when the request did not encode |
+| `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
+| `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
+| `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
-| `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
+| `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
+
+A `Log` error from the first intent write sends nothing, and its `cost` is `0`. `CallError::Log` does not say whether
+anything was sent, so this table maps it to `Failed`, as the rows above do. That does not match `ports.rs`, which defines
+`Failed` as a call that failed after it was sent. The mismatch is open: it needs a field on `CallError::Log` or a decision
+in the port.
 
 `call` in `ModelReply` and in each error is the id the adapter was given. The adapter does not write the orchestration
 journal. That is the orchestration crate's job, and the gateway's transfer log is a separate record.
