@@ -14,8 +14,9 @@ freeze in `docs/v2-plan.md`.
 ## API
 
 - `Runner` (trait): `availability()`, `image_present(&ImageRef)`, `run(&RunRequest)`.
-- `DockerRunner::new()`: `docker` and `colima` are looked up only in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`,
-  never on `PATH`. `DockerRunner::with_binaries(docker, colima)` takes absolute paths; a relative one is refused at its
+- `DockerRunner::new()`: `docker` and `colima` are looked up only in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and
+  `/Applications/Docker.app/Contents/Resources/bin` (Docker Desktop's CLI), in that order, and never on `PATH`. A program
+  in none of them is `Unavailable::CliNotFound`. `DockerRunner::with_binaries(docker, colima)` takes absolute paths; a relative one is refused at its
   first use. `with_cancel(CancelHandle)` ties the runner's runs to a handle.
 - `CancelHandle`: `new()`, `cancel()`, `is_cancelled()`. Cancelling is sticky.
 - `RunRequest::new(image, argv, snapshot)`, then `with_inputs`, `with_stdin`, `with_env`, `with_workdir`, `with_limits`.
@@ -94,8 +95,16 @@ event, and the runner records any such event that arrives before it has issued i
 `Undetermined`, even when the target exits 0 after a SIGTERM it trapped. The runner's own kills are flagged before they
 are sent. The watch replays from the moment before it starts, so a kill right after the start is not missed.
 
-A target that sends itself a signal produces no kill or stop event. Its exit status is reported as its own, so a target
-that kills itself with SIGKILL is `Exited { 137 }`. A plain 137 is never `OutOfMemory`; only the daemon's `OOMKilled` is.
+A target that sends itself a signal produces no kill or stop event, so its exit status is reported as its own. The kernel
+does not let a container's PID 1 be killed by a signal it sends itself. Live: `sh -c 'kill -9 $$; echo after=$?'` prints
+`after=0` and is `Exited { 0 }`, because the shell is PID 1. A child that is not PID 1 is killed by SIGKILL, and its parent
+reads 137. Live: `sh -c "sh -c 'kill -9 \$\$'; echo child=\$?"` prints `child=137`. A plain `exit 137` is
+`Exited { 137 }`. A 137 is never `OutOfMemory`; only the daemon's `OOMKilled` is. Both observations are pinned by the live
+test `a_self_kill_is_the_kernel_answer_for_pid_one_and_137_for_a_child`.
+
+A resource limit hit inside the target is the target's own failure. When `--pids-limit` makes a fork fail (`Cannot fork`),
+the target's shell exits with the target's own code, and the run is `Exited { code }`. The runner does not map that to a
+runner error or to `OutOfMemory`; only the daemon's `OOMKilled` is `OutOfMemory`.
 
 ## The default `create` arguments
 
@@ -211,9 +220,10 @@ Unit and fake-CLI tests need no daemon and run with the workspace:
 cargo test --locked -p hypertrial-runner
 ```
 
-The live tests need the running VM and a local image. They never skip: a missing precondition fails the test. The Docker
-CLI is named explicitly when it is not in a default location; on a host where Docker Desktop provides it, that is
-`/Applications/Docker.app/Contents/Resources/bin/docker`.
+The live tests need the running VM and a local image. They never skip: a missing precondition fails the test.
+`HYPERTRIAL_RUNNER_DOCKER` names the Docker CLI for the tests that take it, and is needed for the leftover checks. Those
+tests use `with_binaries`. `the_default_constructor_finds_the_cli_and_runs_a_command` uses `DockerRunner::new()` and needs
+no path, because the default lookup covers Docker Desktop's CLI.
 
 ```text
 HYPERTRIAL_RUNNER_DOCKER=<absolute path of the Docker CLI> \

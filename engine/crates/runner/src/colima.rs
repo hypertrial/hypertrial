@@ -154,7 +154,8 @@ pub(crate) fn check_vm(runner: &DockerRunner) -> Result<(), Unavailable> {
         .and_then(Value::as_str)
         .and_then(|value| value.strip_prefix("unix://"))
         .ok_or_else(|| mismatch("the VM reports no unix docker socket"))?;
-    let endpoint = runner
+    // A missing CLI is reported as such. Only a CLI that runs and fails to find the context means the context is missing.
+    let output = runner
         .docker_control(
             &[
                 "context",
@@ -166,10 +167,13 @@ pub(crate) fn check_vm(runner: &DockerRunner) -> Result<(), Unavailable> {
             Duration::from_secs(10),
             Feed::Closed,
         )
-        .ok()
-        .filter(|output| output.code == Some(0))
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .ok_or_else(|| mismatch(&format!("the Docker context {CONTEXT} is missing")))?;
+        .map_err(|error| runner.unavailable_from(&error))?;
+    if output.code != Some(0) {
+        return Err(mismatch(&format!(
+            "the Docker context {CONTEXT} is missing"
+        )));
+    }
+    let endpoint = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let endpoint_socket = endpoint
         .strip_prefix("unix://")
         .ok_or_else(|| mismatch(&format!("the context {CONTEXT} is not a unix socket")))?;
@@ -406,6 +410,22 @@ mod tests {
             SYSTEM_TABLE,
         );
         assert!(matches!(check(&vm), Err(Unavailable::VmMismatch { .. })));
+    }
+
+    #[test]
+    fn a_missing_docker_cli_is_not_installed_and_is_not_reported_as_a_missing_context() {
+        let vm = fake_vm(
+            "docker-missing",
+            "Running",
+            &status(8, 17_179_869_184),
+            "SOCKET",
+            SYSTEM_TABLE,
+        );
+        let runner = DockerRunner::with_binaries("/nonexistent/docker", &vm.colima);
+        assert!(matches!(
+            check_vm(&runner),
+            Err(Unavailable::CliNotFound { ref program }) if program == "/nonexistent/docker"
+        ));
     }
 
     #[test]

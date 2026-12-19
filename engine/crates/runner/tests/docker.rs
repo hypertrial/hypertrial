@@ -30,8 +30,8 @@ const IMAGE_VARIABLE: &str = "HYPERTRIAL_RUNNER_TEST_IMAGE";
 const VOLUME_IMAGE_VARIABLE: &str = "HYPERTRIAL_RUNNER_VOLUME_TEST_IMAGE";
 /// The label every runner container carries.
 const LABEL_FILTER: &str = "label=org.hypertrial.runner";
-/// The absolute path of the Docker CLI. The runner's default lookup covers Homebrew and /usr, so a Docker Desktop CLI
-/// outside those directories is named here.
+/// The absolute path of the Docker CLI, for the tests that use `with_binaries`. The default lookup of
+/// `DockerRunner::new` is tested separately and needs no variable.
 const DOCKER_VARIABLE: &str = "HYPERTRIAL_RUNNER_DOCKER";
 /// The absolute path of Colima, when it is not in /opt/homebrew/bin.
 const COLIMA_VARIABLE: &str = "HYPERTRIAL_RUNNER_COLIMA";
@@ -183,6 +183,61 @@ fn a_command_exits_with_its_status_and_output() {
     assert_eq!(result.stdout, b"out\n");
     assert_eq!(result.stderr, b"err\n");
     assert_eq!(result.image_id, image_id(&image));
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_self_kill_is_the_kernel_answer_for_pid_one_and_137_for_a_child() {
+    let _guard = serial();
+    let image = live_image("a_self_kill_is_the_kernel_answer_for_pid_one_and_137_for_a_child");
+    // The shell is PID 1 of the container. The kernel ignores a SIGKILL that PID 1 sends itself, so the command goes on.
+    let init = run_checked(
+        &runner(),
+        &request(
+            &image,
+            &["sh", "-c", "kill -9 $$; echo after=$?"],
+            &snapshot(),
+        ),
+    )
+    .expect("run finishes");
+    assert_eq!(init.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(stdout_text(&init), "after=0\n");
+    // A child that is not PID 1 dies of SIGKILL, and its parent reads 137.
+    let child = run_checked(
+        &runner(),
+        &request(
+            &image,
+            &["sh", "-c", "sh -c 'kill -9 $$'; echo child=$?"],
+            &snapshot(),
+        ),
+    )
+    .expect("run finishes");
+    assert_eq!(child.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(stdout_text(&child), "child=137\n");
+    // A plain exit with status 137 is that exit, never OutOfMemory.
+    let plain = run_checked(
+        &runner(),
+        &request(&image, &["sh", "-c", "exit 137"], &snapshot()),
+    )
+    .expect("run finishes");
+    assert_eq!(plain.outcome, Outcome::Exited { code: 137 });
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn the_default_constructor_finds_the_cli_and_runs_a_command() {
+    let _guard = serial();
+    let text = std::env::var(IMAGE_VARIABLE)
+        .unwrap_or_else(|_| panic!("set {IMAGE_VARIABLE} to the ID or digest of a local image"));
+    let image = ImageRef::parse(&text)
+        .unwrap_or_else(|error| panic!("{IMAGE_VARIABLE} is not a pinned reference: {error}"));
+    // No binaries are named: the lookup of `DockerRunner::new` must find the Docker CLI and Colima on its own.
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["true"], &snapshot()),
+    )
+    .expect("the default lookup runs a command");
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
 }
 
 #[test]
@@ -714,26 +769,23 @@ fn the_startup_sweep_removes_a_dead_owners_objects_and_keeps_a_live_owners() {
 }
 
 #[test]
-#[ignore = "helper: runs only as the child of engine_killed_mid_run_is_swept_by_the_next_runner"]
-fn engine_killed_mid_run_child() {
-    if std::env::var_os(CHILD_VARIABLE).is_none() {
-        return;
-    }
-    let image = live_image("engine_killed_mid_run_child");
-    let limits =
-        Limits::new(Duration::from_secs(120), 256, 1, 64, 64, 1024 * 1024).expect("valid limits");
-    let _ = runner().run(&request(&image, &["sleep", "120"], &snapshot()).with_limits(limits));
-}
-
-#[test]
 #[ignore = "needs the runner VM and a local image; see the module documentation"]
 fn engine_killed_mid_run_is_swept_by_the_next_runner() {
+    // The same test runs twice: once as the parent, and once as the child engine, which the parent starts with
+    // CHILD_VARIABLE set. The child runs a long command and is killed by the parent before it returns.
+    if std::env::var_os(CHILD_VARIABLE).is_some() {
+        let image = live_image("engine_killed_mid_run_is_swept_by_the_next_runner");
+        let limits = Limits::new(Duration::from_secs(120), 256, 1, 64, 64, 1024 * 1024)
+            .expect("valid limits");
+        let _ = runner().run(&request(&image, &["sleep", "120"], &snapshot()).with_limits(limits));
+        return;
+    }
     let _guard = serial();
     let image = live_image("engine_killed_mid_run_is_swept_by_the_next_runner");
     let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
         .args([
             "--exact",
-            "engine_killed_mid_run_child",
+            "engine_killed_mid_run_is_swept_by_the_next_runner",
             "--ignored",
             "--test-threads=1",
         ])

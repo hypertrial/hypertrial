@@ -164,7 +164,8 @@ impl std::error::Error for RequestError {}
 #[non_exhaustive]
 pub enum Unavailable {
     /// A program the runner needs (`docker` or `colima`) is not in a standard location: `/opt/homebrew/bin`,
-    /// `/usr/local/bin` or `/usr/bin`. The runner never looks programs up on `PATH`.
+    /// `/usr/local/bin`, `/usr/bin` or Docker Desktop's `Contents/Resources/bin`. The runner never looks programs up on
+    /// `PATH`.
     CliNotFound {
         /// The program that was looked for.
         program: String,
@@ -208,7 +209,8 @@ impl fmt::Display for Unavailable {
         match self {
             Self::CliNotFound { program } => write!(
                 f,
-                "{program} is not installed in /opt/homebrew/bin, /usr/local/bin or /usr/bin"
+                "{program} is not installed in {}",
+                crate::docker::SEARCH_DIRS.join(", ")
             ),
             Self::CliFailed { detail } => {
                 write!(f, "the Docker CLI could not complete a check: {detail}")

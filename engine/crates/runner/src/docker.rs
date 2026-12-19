@@ -46,8 +46,14 @@ const DIE_WAIT: Duration = Duration::from_secs(10);
 const EVENTS_GRACE: Duration = Duration::from_secs(120);
 /// The `docker info` fields the engine check reads: platform, server version, then the three limit capabilities.
 const ENGINE_FORMAT: &str = "{{.OSType}}/{{.Architecture}} {{.ServerVersion}} {{.MemoryLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}";
-/// The only directories the default binaries are looked up in. The runner never resolves a program through `PATH`.
-pub(crate) const SEARCH_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
+/// The only directories the default binaries are looked up in, in this order. The last is where Docker Desktop installs
+/// its CLI. The runner never resolves a program through `PATH`.
+pub(crate) const SEARCH_DIRS: [&str; 4] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/Applications/Docker.app/Contents/Resources/bin",
+];
 
 /// Runs containers in the runner VM through the Docker CLI.
 ///
@@ -170,7 +176,7 @@ impl DockerRunner {
         process::control(command, timeout, feed)
     }
 
-    fn unavailable_from(&self, error: &io::Error) -> Unavailable {
+    pub(crate) fn unavailable_from(&self, error: &io::Error) -> Unavailable {
         match error.kind() {
             io::ErrorKind::NotFound => Unavailable::CliNotFound {
                 program: self.docker.display().to_string(),
@@ -924,7 +930,12 @@ mod tests {
     fn the_search_list_is_fixed_and_absolute() {
         assert_eq!(
             SEARCH_DIRS,
-            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+            [
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/Applications/Docker.app/Contents/Resources/bin",
+            ]
         );
         for dir in SEARCH_DIRS {
             assert!(Path::new(dir).is_absolute());
