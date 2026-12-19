@@ -2073,3 +2073,97 @@ fn a_symbolic_link_in_the_target_is_refused_with_its_path() {
         other => panic!("expected an unsupported entry, got {other}"),
     }
 }
+
+/// The index file of a run, which a test rewrites to forge an entry.
+fn index_path(fixture: &Fixture, run: &RecordId) -> PathBuf {
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("index.jsonl")
+}
+
+/// Forges the completed check entry of a killed run: its index line is rewritten to name a fresh log, which is the stored
+/// log after `edit`. Returns the line that was rewritten, counting from 1.
+fn forge_check_line(fixture: &Fixture, run: &RecordId, edit: impl FnOnce(&mut Value)) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"check\""))
+        .expect("the killed run completed one check");
+    let mut entry: Value = serde_json::from_str(&lines[position]).expect("an index line");
+    let digest = Digest::from_hex(entry["log"].as_str().expect("a log")).expect("digest");
+    let mut stored: Value =
+        serde_json::from_slice(&fixture.store.get_log(&digest).expect("the stored log"))
+            .expect("a check log");
+    edit(&mut stored);
+    let forged = serde_json_canonicalizer::to_vec(&stored).expect("canonical");
+    let forged_digest = fixture.store.put_log(&forged).expect("a fresh log");
+    entry["log"] = json!(forged_digest.to_string());
+    lines[position] = serde_json_canonicalizer::to_string(&entry).expect("canonical line");
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
+/// A killed build whose one completed check is forged, then resumed: the resume is refused, and the refusal names the
+/// forged line.
+fn resume_after_forging(edit: impl FnOnce(&mut Value)) -> (usize, Result<BuildReport, BuildError>) {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(&fixture, &happy_model(), &killer, &nonces, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let line = forge_check_line(&fixture, &run, edit);
+    let resumer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let resumed = run_on(&fixture, &happy_model(), &resumer, &nonces, Some(&run));
+    (line, resumed)
+}
+
+#[test]
+fn a_forged_index_line_naming_a_result_of_another_identifier_is_refused_with_its_line() {
+    let (line, resumed) = resume_after_forging(|stored| {
+        stored["result"]["id"] = json!("res-9999");
+    });
+    match resumed {
+        Err(BuildError::Index {
+            line: named,
+            reason,
+        }) => {
+            assert_eq!(named, line, "the refusal names the forged line");
+            assert!(reason.contains("does not match"), "{reason}");
+        }
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_forged_index_line_naming_a_log_of_another_check_is_refused_with_its_line() {
+    let (line, resumed) = resume_after_forging(|stored| {
+        stored["check"] = json!("chk-9999");
+    });
+    match resumed {
+        Err(BuildError::Index {
+            line: named,
+            reason,
+        }) => {
+            assert_eq!(named, line, "the refusal names the forged line");
+            assert!(reason.contains("not the log of check"), "{reason}");
+        }
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}

@@ -94,6 +94,14 @@ pub enum BuildError {
     Prompt(PromptError),
     /// The journal holds an entry the build cannot read.
     Journal(String),
+    /// A completed check in the run's index does not match what its stored run decides, so the resume is refused. `line`
+    /// is the 1-based line of the index entry that names the check.
+    Index {
+        /// The index line, counting from 1.
+        line: usize,
+        /// What does not match, in words.
+        reason: String,
+    },
     /// The scratch directory cannot be prepared.
     Scratch {
         /// The directory.
@@ -120,6 +128,7 @@ impl fmt::Display for BuildError {
             Self::Evidence(error) => write!(f, "evidence: {error}"),
             Self::Prompt(error) => write!(f, "prompt: {error:?}"),
             Self::Journal(reason) => write!(f, "journal: {reason}"),
+            Self::Index { line, reason } => write!(f, "index line {line}: {reason}"),
             Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
             Self::Invariant(reason) => write!(f, "invariant: {reason}"),
         }

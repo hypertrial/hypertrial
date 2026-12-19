@@ -127,6 +127,10 @@ pub struct Index {
     stages: BTreeMap<String, Digest>,
     begun: BTreeMap<String, (RecordId, String)>,
     checks: BTreeMap<String, Digest>,
+    /// The 1-based index line of each completed check, for a refusal that names the line.
+    check_lines: BTreeMap<String, usize>,
+    /// How many index lines have been loaded.
+    lines: usize,
     complete: Option<Digest>,
 }
 
@@ -139,6 +143,8 @@ impl Index {
             stages: BTreeMap::new(),
             begun: BTreeMap::new(),
             checks: BTreeMap::new(),
+            check_lines: BTreeMap::new(),
+            lines: 0,
             complete: None,
         };
         for line in run.index_lines()? {
@@ -150,6 +156,7 @@ impl Index {
     }
 
     fn load(&mut self, entry: &Value) -> Step<()> {
+        self.lines += 1;
         match field(entry, "kind")? {
             "run" => {
                 let run =
@@ -198,6 +205,7 @@ impl Index {
                 if self.checks.insert(check.clone(), log).is_some() {
                     return Err(corrupt(&format!("check {check} is complete twice")));
                 }
+                self.check_lines.insert(check, self.lines);
             }
             "complete" => {
                 let network = Digest::from_hex(field(entry, "network")?)
@@ -252,6 +260,11 @@ impl Index {
     /// The log of a completed check: what it added to the build.
     pub fn check(&self, check: &str) -> Option<Digest> {
         self.checks.get(check).copied()
+    }
+
+    /// The index line that completed the check `check`, counting from 1.
+    pub fn check_line(&self, check: &str) -> Option<usize> {
+        self.check_lines.get(check).copied()
     }
 
     /// The network digest of a run that completed, which is recorded when its build finished.
