@@ -1,11 +1,14 @@
 //! Networks and heads: a network manifest is committed when its file is written, and a revision's head moves to it
 //! when HEAD is replaced. Both are validated in full before they are written or trusted.
 //!
-//! Head rule. HEAD is not chained to the current head of its own revision. A network's `previous` names the network of
-//! the earlier revision it was built from, not the head of the revision it is at. So a revision can be checked again
-//! (a second network at the same revision), and `set_head` moves HEAD to the newest one. Two networks may share a
-//! revision. Only `previous` is checked against the store: its file must exist, hash to its name, and be at
-//! `previous.revision`. The earlier network's records are audited by its own verification, not here.
+//! Head rule. HEAD is not chained to the current head of its own revision. A network's `previous` names the network it was
+//! built from: a network of an earlier revision, or, when a check runs again at the same revision, the network it replaced
+//! (see `revise::check`). So a revision can hold more than one network, and a head moves to the newest one. Only `previous`
+//! is checked against the store: its file must exist, hash to its name, and be at `previous.revision`. The earlier network's
+//! records are audited by its own verification, not here.
+//!
+//! A HEAD is one line: the network digest, and, when a check or a revise moved it, a space and the digest of that
+//! revision's engine report (see `set_head_reported`). A HEAD with no report names a network that a build made.
 
 use super::ids::listing;
 use super::manifest::{NetworkManifest, Previous};
@@ -14,6 +17,9 @@ use super::{MAX_HEAD_BYTES, MAX_MANIFEST_BYTES, Store, corrupt, digest_from_name
 use crate::Error;
 use hypertrial_contracts::{Digest, Network, Record, Revision};
 use std::path::{Path, PathBuf};
+
+/// The network and the report that a HEAD names. The report is absent when a build moved the head.
+pub(super) type HeadEntry = (Digest, Option<Digest>);
 
 /// The directory of network manifests, below the target.
 const NETWORKS: &str = "networks";
@@ -59,14 +65,40 @@ impl Store {
 
     /// The network digest that is the head of `revision`, or `None` when the revision has no head.
     pub fn head(&self, revision: &Revision) -> Result<Option<Digest>, Error> {
+        Ok(self.head_entry(revision)?.map(|(network, _)| network))
+    }
+
+    /// The digest of the engine report that the head of `revision` records, or `None` when the head has none (a build
+    /// moved it, or the revision has no head).
+    pub fn head_report(&self, revision: &Revision) -> Result<Option<Digest>, Error> {
+        Ok(self.head_entry(revision)?.and_then(|(_, report)| report))
+    }
+
+    /// Reads HEAD of `revision` in full: the network it names, and the report, when it names one.
+    pub(super) fn head_entry(&self, revision: &Revision) -> Result<Option<HeadEntry>, Error> {
         let path = self.head_path(revision);
         match self.read_capped(&path, MAX_HEAD_BYTES) {
             Ok(bytes) => {
                 let text =
                     std::str::from_utf8(&bytes).map_err(|_| corrupt(&path, "HEAD is not UTF-8"))?;
-                Digest::from_hex(text)
-                    .map(Some)
-                    .map_err(|source| corrupt(&path, source.to_string()))
+                let mut parts = text.split(' ');
+                let network = parts.next().unwrap_or_default();
+                let network = Digest::from_hex(network)
+                    .map_err(|source| corrupt(&path, source.to_string()))?;
+                let report = match parts.next() {
+                    None => None,
+                    Some(text) => Some(
+                        Digest::from_hex(text)
+                            .map_err(|source| corrupt(&path, source.to_string()))?,
+                    ),
+                };
+                if parts.next().is_some() {
+                    return Err(corrupt(
+                        &path,
+                        "HEAD names more than a network and a report",
+                    ));
+                }
+                Ok(Some((network, report)))
             }
             Err(Error::Missing { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -74,8 +106,32 @@ impl Store {
     }
 
     /// Moves the head of `revision` to `network`, after the network loads in full and is at `revision`. HEAD is the
-    /// commit point of a network: until it moves, the previous head stands. Requires the exclusive lock.
+    /// commit point of a network: until it moves, the previous head stands. The head names no report, so it is the head of
+    /// a build; a network that a check or a revise made moves the head with [`Store::set_head_reported`]. Requires the
+    /// exclusive lock.
     pub fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), Error> {
+        self.write_head(revision, network, None)
+    }
+
+    /// Moves the head of `revision` to `network` and records `report`, the stored engine report of that network. The
+    /// report must be stored and be the report of `network` at `revision` (see `Store::read_report_for`). HEAD is written
+    /// in one piece, so the network and its report move together. Requires the exclusive lock.
+    pub fn set_head_reported(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: &Digest,
+    ) -> Result<(), Error> {
+        self.read_report_for(report, network, revision)?;
+        self.write_head(revision, network, Some(report))
+    }
+
+    fn write_head(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: Option<&Digest>,
+    ) -> Result<(), Error> {
         let (_, manifest) = self.load_by_digest(network)?;
         if manifest.revision != *revision {
             return Err(corrupt(
@@ -86,8 +142,18 @@ impl Store {
                 ),
             ));
         }
+        let line = match report {
+            None => network.to_string(),
+            Some(report) => format!("{network} {report}"),
+        };
         self.ensure_dirs(&[REVISIONS, revision.as_str()])?;
-        self.write_atomic(&self.head_path(revision), network.to_string().as_bytes())
+        self.write_atomic(&self.head_path(revision), line.as_bytes())
+    }
+
+    /// The manifest of the network stored under `digest`, after the network loads in full. Used by the store's own modules
+    /// and by the loops, which read a network's `previous` chain.
+    pub fn network_manifest(&self, digest: &Digest) -> Result<NetworkManifest, Error> {
+        Ok(self.load_by_digest(digest)?.1)
     }
 
     /// Loads the network at the head of `revision`, checking every record, log and rule. Returns the network and its

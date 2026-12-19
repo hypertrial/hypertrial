@@ -108,6 +108,23 @@ pub fn manifest_for(records: &[Record]) -> NetworkManifest {
     }
 }
 
+/// Stores a canonical engine report that names `network` at `revision`, as a check or a revise does, and moves HEAD to the
+/// network with that report. Returns the report's digest.
+pub fn set_head_reported(store: &Store, revision: &Revision, network: &Digest) -> Digest {
+    let bytes = serde_json_canonicalizer::to_vec(&serde_json::json!({
+        "format": "hypertrial-engine-report/1",
+        "run": null,
+        "revision": revision.as_str(),
+        "network": network.to_string(),
+    }))
+    .expect("canonical report");
+    let report = store.put_report(&bytes).expect("report");
+    store
+        .set_head_reported(revision, network, &report)
+        .expect("head");
+    report
+}
+
 /// Stores the records and the log of every result, writes the network and moves HEAD to it. Returns the manifest and
 /// the network digest.
 pub fn commit(store: &Store, records: &[Record]) -> (NetworkManifest, Digest) {

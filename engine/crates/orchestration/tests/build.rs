@@ -4415,3 +4415,218 @@ fn a_clean_build_has_no_notices_and_an_orphaned_log_or_object_is_one() {
     );
     assert_eq!(report.notices.len(), 2, "{:?}", report.notices);
 }
+
+/// The digest a named field of the first index line of `kind` holds.
+fn named_digest(lines: &[String], kind: &str, field: &str) -> Digest {
+    lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).expect("an index line"))
+        .find(|entry| {
+            entry["kind"] == kind && entry.get(field).is_some_and(|value| !value.is_null())
+        })
+        .and_then(|entry| entry[field].as_str().map(str::to_owned))
+        .map(|hex| Digest::from_hex(&hex).expect("a digest"))
+        .unwrap_or_else(|| panic!("no {kind} line names {field}"))
+}
+
+/// The file of a record object, below the target.
+fn record_file(fixture: &Fixture, digest: &Digest) -> PathBuf {
+    let hex = digest.to_string();
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("objects")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"))
+}
+
+#[test]
+fn a_deleted_stage_log_that_the_index_names_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (_, lines) = index_of(&fixture);
+    let stage = named_digest(&lines, "stage", "log");
+    fs::remove_file(log_path(&fixture, &stage)).expect("log removed");
+    let report = fixture.store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains(&stage.to_string())),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_deleted_check_outcome_log_that_the_index_names_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (_, lines) = index_of(&fixture);
+    let outcome = named_digest(&lines, "check", "outcome");
+    fs::remove_file(log_path(&fixture, &outcome)).expect("log removed");
+    let report = fixture.store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains(&outcome.to_string())),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_deleted_record_that_a_check_wrote_before_its_entry_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (_, lines) = index_of(&fixture);
+    let record = lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).expect("an index line"))
+        .filter(|entry| entry["kind"] == "check")
+        .find_map(|entry| {
+            entry["records"]
+                .as_array()?
+                .first()?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .map(|hex| Digest::from_hex(&hex).expect("a digest"))
+        .expect("a check line names a record");
+    fs::remove_file(record_file(&fixture, &record)).expect("record removed");
+    let report = fixture.store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains(&record.to_string())),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_complete_entry_that_names_a_network_that_is_not_stored_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (path, mut lines) = index_of(&fixture);
+    let network = named_digest(&lines, "complete", "network").to_string();
+    let index = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"complete\""))
+        .expect("a complete line");
+    lines[index] = lines[index].replace(&network, &"0".repeat(64));
+    write_index(&path, &lines);
+    let report = fixture.store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.reason == "the complete entry names a network that is not stored"),
+        "{report:?}"
+    );
+}
+
+/// A runner that reports another image than the one it runs in, as a resume under another container would.
+struct Imaged<'r> {
+    inner: &'r dyn CheckRunner,
+    image: &'static str,
+}
+
+impl CheckRunner for Imaged<'_> {
+    fn environment(&self) -> RunEnvironment {
+        RunEnvironment {
+            image_id: self.image.to_owned(),
+            ..self.inner.environment()
+        }
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn the_run_records_its_environment_and_a_resume_under_another_is_refused() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let inner = Runner::default();
+    let outage = Outage {
+        inner: &inner,
+        at: 2,
+        runs: Cell::new(0),
+    };
+    let stopped = run_on(&fixture, &happy_model(), &outage, &nonces, None).expect("a stop");
+    let (_, lines) = index_of(&fixture);
+    let first = serde_json::from_str::<Value>(&lines[0]).expect("the run line");
+    assert_eq!(first["kind"], "run");
+    assert_eq!(first["environment"]["image"], "image-test");
+    assert_eq!(
+        first["environment"]["harness"],
+        Digest::of_bytes(b"harness").to_string()
+    );
+
+    let other = Imaged {
+        inner: &Runner::default(),
+        image: "image-other",
+    };
+    let refused = run_on(
+        &fixture,
+        &happy_model(),
+        &other,
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    );
+    assert!(
+        matches!(&refused, Err(BuildError::Input(reason)) if reason.contains("another harness or image")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        None,
+        "the refused resume wrote no head"
+    );
+    let resumed = run_on(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        &nonces,
+        Some(&stopped.run),
+    )
+    .expect("the resume under the first environment");
+    assert!(resumed.network.is_some());
+    assert_verifies(fixture);
+}
+
+#[test]
+fn an_outage_after_one_completed_check_leaves_no_notices() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let inner = Runner::default();
+    let outage = Outage {
+        inner: &inner,
+        at: 2,
+        runs: Cell::new(0),
+    };
+    let stopped = run_on(&fixture, &happy_model(), &outage, &nonces, None).expect("a stop");
+    assert!(stopped.stopped.is_some(), "the build stopped");
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(report.notices.is_empty(), "{:?}", report.notices);
+}
+
+#[test]
+fn a_completed_build_with_a_refused_check_has_no_notices() {
+    let fixture = Fixture::new(&[]);
+    let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::ControlPasses)]);
+    let report = run(&fixture, &happy_model(), &runner).expect("build");
+    assert!(report.network.is_some());
+    assert!(report.checks.refused_control > 0, "{report:?}");
+    let verified = fixture.store.verify();
+    assert!(verified.ok(), "{verified:?}");
+    assert!(verified.notices.is_empty(), "{:?}", verified.notices);
+}

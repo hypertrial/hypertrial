@@ -2,6 +2,12 @@
 //! an unrelated change, a defect change and a change that removes a subject. Every model reply and every check run is
 //! scripted, and no model, container or network is used. The fixture target is `tests/fixtures/build/target`, and the
 //! scripted replies and check runner are those of `tests/build.rs`, copied here so that this test stands alone.
+//!
+//! What the scripts decide, and what they do not. The defect step's finding comes from the scripted runner, which fails the
+//! enqueue body (`Plan::FailBody`); the edit only removes the capacity guard that the scripted run then reports as failing.
+//! So the step shows that a failing check on the changed revision is reported as one Behavior Changed finding and that the
+//! claim it names is downgraded. It does not measure whether a real check run detects a real defect: that is the live run's
+//! question (O45 in `docs/v2-orchestration.md`).
 
 use hypertrial_contracts::{
     Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,
@@ -19,7 +25,6 @@ use hypertrial_orchestration::revise::{FindingEntry, Ports, check, revise};
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Repository, Snapshot};
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -425,14 +430,9 @@ fn happy_model() -> FakeModel {
 }
 
 /// A stub runner for the search. The stub of kind `survivor` lets every check's body pass, and every other kind kills it.
-/// With `silent`, no stub runs.
 struct Stubs {
     inner: Runner,
     survivor: Option<StubKind>,
-    silent: bool,
-    unreached: bool,
-    kill_at: Option<usize>,
-    runs: Cell<usize>,
 }
 
 impl Stubs {
@@ -440,10 +440,6 @@ impl Stubs {
         Self {
             inner: Runner::default(),
             survivor,
-            silent: false,
-            unreached: false,
-            kill_at: None,
-            runs: Cell::new(0),
         }
     }
 }
@@ -468,20 +464,7 @@ impl CheckRunner for Stubs {
         _check: &hypertrial_contracts::Check,
         stub: &Stub,
     ) -> Result<StubOutcome, CheckRunError> {
-        let number = self.runs.get() + 1;
-        self.runs.set(number);
-        if self.kill_at == Some(number) {
-            panic!("the build was killed during stub run {number}");
-        }
-        if self.silent {
-            return Err(CheckRunError {
-                reason: "the harness did not start".to_owned(),
-                unavailable: false,
-            });
-        }
-        Ok(if self.unreached {
-            StubOutcome::NotReached
-        } else if self.survivor == Some(stub.kind) {
+        Ok(if self.survivor == Some(stub.kind) {
             StubOutcome::Survives
         } else {
             StubOutcome::Killed
@@ -606,7 +589,8 @@ fn assert_no_faults(store: &Store, step: &str) {
     assert!(report.ok(), "{step}: {:?}", report.faults);
 }
 
-/// Compares a step's report with its golden file, or writes the golden file when `HYPERTRIAL_WRITE_GOLDEN` is set.
+/// Compares a step's report with its golden file. With `HYPERTRIAL_WRITE_GOLDEN` set it writes the golden file instead, and
+/// the test then fails, so that a run which only writes goldens can never pass (see the test's end).
 fn assert_golden(step: &str, bytes: &[u8]) {
     let path = golden_path(step);
     if std::env::var_os("HYPERTRIAL_WRITE_GOLDEN").is_some() {
@@ -733,6 +717,18 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         .canonical_json()
         .expect("canonical");
     assert_golden("noop", &bytes);
+    // The no-op writes no report, so the head's stored report is still the check's: it is not the no-op's own report.
+    let checked = steps
+        .iter()
+        .find(|(step, _)| *step == "check")
+        .map(|(_, bytes)| bytes.clone())
+        .expect("the check's report");
+    assert_eq!(
+        stored_report(&fixture.store, &fixture.revision()).expect("stored"),
+        checked,
+        "after the no-op, the stored report is the check's"
+    );
+    assert_ne!(bytes, checked, "the no-op's own report is not stored");
     steps.push(("noop", bytes));
 
     // An unrelated change: a comment at the end of the module. Every claim carries and nothing is found.
@@ -908,6 +904,10 @@ fn end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from
     for (name, bytes) in &first {
         assert_golden(name, bytes);
     }
+    assert!(
+        std::env::var_os("HYPERTRIAL_WRITE_GOLDEN").is_none(),
+        "the golden reports were written; unset HYPERTRIAL_WRITE_GOLDEN and run the test again to compare them"
+    );
     let second = sequence();
     assert_eq!(
         first, second,

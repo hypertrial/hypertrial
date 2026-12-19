@@ -353,6 +353,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let dir = input.store.run_dir(&run_id).map_err(BuildError::Store)?;
     let mut index = Index::open(&dir).map_err(into_error)?;
     let setting = search_setting(input.search);
+    let environment = input.checks.environment();
+    let harness = environment.harness_sha256.to_string();
     if input.resume.is_some() {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
@@ -367,11 +369,24 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
                 index.search().unwrap_or("none")
             )));
         }
+        // The checks' results are made under the harness and the image the run was started with, and the run's manifest
+        // records them, so a resume under another environment is refused.
+        if index.environment() != Some((harness.as_str(), environment.image_id.as_str())) {
+            return Err(BuildError::Input(format!(
+                "run {run_id} was started under another harness or image, so it cannot be resumed here"
+            )));
+        }
     } else {
         index
             .append(
                 &dir,
-                &json!({"kind": "run", "run": run_id.as_str(), "build": key, "search": setting}),
+                &json!({
+                    "kind": "run",
+                    "run": run_id.as_str(),
+                    "build": key,
+                    "search": setting,
+                    "environment": {"harness": harness, "image": environment.image_id},
+                }),
             )
             .map_err(into_error)?;
     }

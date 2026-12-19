@@ -1,9 +1,11 @@
 //! Build, check and revision loops that drive the other crates, and the on-disk store they write to.
 //!
-//! This slice holds the ports the loops will depend on ([`ports`]), the store that keeps records, logs and networks
-//! under a state directory ([`store`]), and in-process fakes of every port behind the `fake` feature. The loops
-//! themselves are not built yet. The crate never reads a clock, a random source, the network or a model directly: it
-//! reaches those only through the ports, and it never mints a verdict, which the decision crate owns.
+//! This crate holds the ports the loops depend on ([`ports`]), the store that keeps records, logs, networks and engine
+//! reports under a state directory ([`store`]), the build, check and revision loops ([`build`], [`revise`]), the engine
+//! report of each ([`report`]), the pass-bar quantities ([`bars`]), and in-process fakes of every port behind the `fake`
+//! feature. No command line drives the loops here: the CLI crate has `verify` only. The crate never reads a clock, a random
+//! source, the network or a model directly: it reaches those only through the ports, and it never mints a verdict, which
+//! the decision crate owns.
 //!
 //! See the crate's `README.md` for what exists and what does not, and `docs/v2-orchestration.md` for the design.
 

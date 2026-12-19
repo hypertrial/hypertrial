@@ -82,8 +82,8 @@ pub struct Ports<'a> {
 }
 
 /// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
-/// rule, and commits a new network at `revision` in place of the old one. The previous run's results are replaced. The
-/// manifest keeps the previous network and origin of the old one.
+/// rule, and commits a new network at `revision` in place of the old one, with the old one as its `previous`. The
+/// previous run's results are replaced, and the report is stored under `reports/` before the head moves.
 ///
 /// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from, and with
 /// [`ReviseError::Superseded`] when a stored network names this network as its previous: rewriting the head would change
@@ -136,7 +136,10 @@ pub fn check(
             revision: revision.clone(),
             origin: manifest.origin,
             snapshot_digest: manifest.snapshot_digest,
-            previous: manifest.previous,
+            previous: Some(Previous {
+                revision: revision.clone(),
+                network: head,
+            }),
             records: Vec::new(),
         },
         Head::Replace,
@@ -263,7 +266,7 @@ pub fn revise(
 
     if let Some(existing) = ledger.head(&revision)? {
         let (stored, stored_manifest) = ledger.load_network(&revision)?;
-        if stored_manifest.previous.as_ref() != Some(&from_base)
+        if base_of(ledger, &stored_manifest)? != Some(from_base.clone())
             || stored_manifest.snapshot_digest != changed.changed.digest()
         {
             return Err(ReviseError::Base {
@@ -805,9 +808,27 @@ fn commit<R>(
     let digest = ledger.write_network(&manifest)?;
     // The report is stored before the head moves, so a head never names a network with no report.
     let (value, bytes) = report(&digest)?;
-    ledger.put_report(&digest, &bytes)?;
-    ledger.set_head(&revision, &digest)?;
+    let report_digest = ledger.put_report(&bytes)?;
+    ledger.set_head_reported(&revision, &digest, &report_digest)?;
     Ok(value)
+}
+
+/// The earlier network that a stored network was built from. A check keeps the network it re-checked as `previous`, so a
+/// network at a revision can name the network of the same revision. This follows those links to the first `previous` at
+/// another revision, which is the base the revision was committed from.
+fn base_of(
+    ledger: &dyn Ledger,
+    manifest: &NetworkManifest,
+) -> Result<Option<Previous>, ReviseError> {
+    let mut base = manifest.previous.clone();
+    loop {
+        match base {
+            Some(link) if link.revision == manifest.revision => {
+                base = ledger.network_manifest(&link.network)?.previous;
+            }
+            other => return Ok(other),
+        }
+    }
 }
 
 /// The canonical bytes of an engine report, or the error that a report which does not serialise gives.

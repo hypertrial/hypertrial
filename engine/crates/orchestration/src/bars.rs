@@ -30,9 +30,10 @@ pub struct IdentityCount {
 }
 
 impl IdentityCount {
-    /// Whether every claim of the base carried over, which is the no-op bar.
+    /// Whether every claim of the base carried over, which is the no-op bar. Vacuous when the base has no claims: then this
+    /// is `false`, so a caller cannot pass the bar on an empty base. Read `previous` to tell the two apart.
     pub fn carries_all(&self) -> bool {
-        self.carried == self.previous
+        self.previous > 0 && self.carried == self.previous
     }
 }
 
@@ -222,20 +223,21 @@ fn reason_name(reason: InconclusiveReason) -> &'static str {
 /// them. The question is one of the build's suspected items (`suspected[]`), because decision has no finding kind for
 /// Sources Disagree (O3, O36).
 pub fn names_both_sources(report: &EngineReport, first: &str, second: &str) -> bool {
-    report
-        .suspected
-        .iter()
-        .any(|question: &Suspected| sources_are(question, first, second))
+    first != second
+        && report
+            .suspected
+            .iter()
+            .any(|question: &Suspected| sources_are(question, first, second))
 }
 
-/// Whether a suspected item's sources are exactly the two named paths, in either order.
+/// Whether a suspected item's sources are exactly the two named paths, in either order. The two paths must differ: a
+/// question about one document is not a pair, and it does not match a request for (A, A).
 fn sources_are(question: &Suspected, first: &str, second: &str) -> bool {
     let mut sources: Vec<&str> = question.sources.iter().map(String::as_str).collect();
     sources.sort_unstable();
     sources.dedup();
     let mut named = vec![first, second];
     named.sort_unstable();
-    named.dedup();
     sources == named
 }
 
@@ -439,5 +441,33 @@ mod tests {
             !names_both_sources(&report, "README.md", "CHANGELOG.md"),
             "a third source is not the two named documents"
         );
+    }
+
+    #[test]
+    fn one_document_does_not_match_a_pair_of_the_same_name() {
+        let mut report = build_report(Some(SearchStatus::Off), Vec::new());
+        report.suspected = vec![Suspected {
+            question: "do the documents agree?".to_owned(),
+            claims: Vec::new(),
+            sources: vec!["README.md".to_owned()],
+            reasons: Vec::new(),
+        }];
+        assert!(!names_both_sources(&report, "README.md", "README.md"));
+        assert!(!names_both_sources(&report, "README.md", "CHANGELOG.md"));
+    }
+
+    #[test]
+    fn an_empty_base_passes_no_identity_bar() {
+        let count = identity(&ReviseReport {
+            identity: crate::revise::Identity {
+                previous: Vec::new(),
+                carried: Vec::new(),
+                orphans: Vec::new(),
+                removed: Vec::new(),
+            },
+            ..revise_report()
+        });
+        assert_eq!(count.previous, 0);
+        assert!(!count.carries_all(), "a vacuous base is not a pass");
     }
 }

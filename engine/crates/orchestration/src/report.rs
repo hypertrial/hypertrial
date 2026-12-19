@@ -125,32 +125,54 @@ impl EngineReport {
 
 /// The engine report of `revision`, read from the store alone, as canonical JSON. Read-only: nothing is written.
 ///
-/// The head of the revision decides where the report comes from. A head that a completed build made is reported from that
-/// run: its manifest and the logs of its stages, which hold every field of the engine report of the build. A head that a
-/// check or a revise committed has the report that loop returned, stored under the network's digest. A head that neither
-/// made has no report, and [`Error::NoReport`] says so.
+/// The head of the revision decides where the report comes from. A head that a check or a revise moved names the digest
+/// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the head's
+/// network and the revision. A head that a build moved has no stored report: the report is read from the build's run, its
+/// manifest and the logs of its stages, which hold every field of the engine report of the build. A build's run that has not
+/// completed has no report yet.
+///
+/// Errors are typed: [`Error::NoReport`] when the revision has no head, when its report is not stored, or when its build has
+/// not completed; [`Error::Corrupt`] when the stored report does not hold up.
 ///
 /// The engine report carries the run, revision, network, spend, findings, suspected items, identity (revise only), the
 /// search (build only), the two stage statuses, gaps, error and limits. Every one of these is read back. The build's
 /// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
 /// part of the engine report and are not stored, so they are not returned.
 pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
-    let head = store.head(revision)?.ok_or_else(|| Error::NoReport {
+    let network = store.head(revision)?.ok_or_else(|| Error::NoReport {
         revision: revision.clone(),
         reason: "the revision has no head".to_owned(),
     })?;
-    let report = match store.run_manifest_of(&head)? {
-        Some(manifest) => crate::build::stored::engine_report(store, &manifest)?,
+    match store.head_report(revision)? {
+        Some(digest) => store
+            .read_report_for(&digest, &network, revision)
+            .map_err(|error| match error {
+                Error::Missing { .. } => Error::NoReport {
+                    revision: revision.clone(),
+                    reason: "its head names a report that is not stored".to_owned(),
+                },
+                other => other,
+            }),
         None => {
-            return store.get_report(&head)?.ok_or_else(|| Error::NoReport {
-                revision: revision.clone(),
-                reason: "its head was made by no completed build, check or revise".to_owned(),
-            });
+            if store.network_manifest(&network)?.previous.is_some() {
+                return Err(Error::NoReport {
+                    revision: revision.clone(),
+                    reason: "its head names no report, but a check or a revise made its network"
+                        .to_owned(),
+                });
+            }
+            let Some(manifest) = store.run_manifest_of(&network)? else {
+                return Err(Error::NoReport {
+                    revision: revision.clone(),
+                    reason: "the build that made its network has not completed".to_owned(),
+                });
+            };
+            let report = crate::build::stored::engine_report(store, &manifest)?;
+            report.canonical_json().map_err(|source| Error::Encode {
+                reason: source.to_string(),
+            })
         }
-    };
-    report.canonical_json().map_err(|source| Error::Encode {
-        reason: source.to_string(),
-    })
+    }
 }
 
 /// The entries of a list as JSON values, in order.

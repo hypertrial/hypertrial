@@ -426,9 +426,11 @@ impl Store {
         }
     }
 
-    /// Reads the lines of an index that the store interprets: the logs of replies, stages and checks are referenced, and
-    /// the `complete` entry names the run manifest, which must be stored, be a manifest of this run and network, and
-    /// agree with the journal's spend. A line the store does not interpret is left alone.
+    /// Reads the lines of an index that the store interprets. Each log a line names (a reply's, a stage's, a check's and a
+    /// check's outcome) and each record a check line names must be stored and hold up, and is referenced, so it is not a
+    /// notice. The `complete` entry names the network, which must be stored, and the run manifest, which must be stored, be
+    /// a manifest of this run and network, and agree with the journal's spend. A line the store does not interpret is left
+    /// alone.
     fn verify_references(
         &self,
         run: &RecordId,
@@ -443,14 +445,31 @@ impl Store {
             let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            match entry.get("kind").and_then(Value::as_str) {
-                Some("reply" | "stage" | "check") => {
-                    if let Some(log) = digest_entry(&entry, "log") {
-                        walk.index_logs.insert(log);
+            let kind = entry.get("kind").and_then(Value::as_str);
+            let mut logs = Vec::new();
+            match kind {
+                Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),
+                Some("check") => {
+                    logs.extend(digest_entry(&entry, "log"));
+                    logs.extend(digest_entry(&entry, "outcome"));
+                    for record in digests_entry(&entry, "records") {
+                        if let Err(error) = self.get_record(&record) {
+                            report.push_error(&self.root, &error);
+                        }
+                        walk.index_objects.insert(record);
                     }
                 }
-                Some("complete") => complete = Some(entry),
-                _ => {}
+                Some("complete") => {
+                    complete = Some(entry);
+                    continue;
+                }
+                _ => continue,
+            }
+            for log in logs {
+                if let Err(error) = self.get_log(&log) {
+                    report.push_error(&self.root, &error);
+                }
+                walk.index_logs.insert(log);
             }
         }
         let Some(entry) = complete else {
@@ -464,6 +483,17 @@ impl Store {
         };
         walk.index_logs.insert(manifest);
         let named_network = entry.get("network").and_then(Value::as_str);
+        match digest_entry(&entry, "network") {
+            Some(network) if self.network_path(&network).is_file() => {}
+            Some(_) => report.fault(
+                self.rel(&path),
+                "the complete entry names a network that is not stored",
+            ),
+            None => report.fault(
+                self.rel(&path),
+                "the complete entry names no network digest",
+            ),
+        }
         let bytes = match self.get_log(&manifest) {
             Err(error) => return report.push_error(&self.root, &error),
             Ok(bytes) => bytes,
@@ -501,6 +531,17 @@ impl Store {
 /// The digest in a JSON object's field, when the field is a digest.
 fn digest_entry(entry: &Map<String, Value>, key: &str) -> Option<Digest> {
     Digest::from_hex(entry.get(key)?.as_str()?).ok()
+}
+
+/// The digests in a JSON object's array field. Entries that are not digests are skipped.
+fn digests_entry(entry: &Map<String, Value>, key: &str) -> Vec<Digest> {
+    entry
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| Digest::from_hex(item.as_str()?).ok())
+        .collect()
 }
 
 /// What a run spent, in micro-dollars, as its ledger counts it: each transfer's charge, and the worst case of each intent
