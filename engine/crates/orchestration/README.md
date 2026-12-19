@@ -5,7 +5,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What exists
 
-- **Build** (`src/build/`). Stages S0 to S6 of the build loop, offline against the ports. A build runs as a run
+- **Build** (`src/build/`). Stages S0 to S9 of the build loop, offline against the ports. A build runs as a run
   (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
   completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
   (the CLI is to expose it as `--resume RUN`). A completed run is not run again. Its tests are in `tests/build.rs`, with a
@@ -29,10 +29,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What does not exist yet
 
-- Build stages S7 to S9 (search, missing claims, Sources Disagree).
 - Matching an orphan to a new claim after a change.
-- The search results (`search/`) and the rejected-output log (`rejected/`). The run directory (`runs/<run>/`) exists
-  for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
+- The store-side engine report (open decision O35). The run directory (`runs/<run>/`) exists for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
 - The `build`, `revise`, `check` and `report` commands.
 - Any use of `hypertrial-runner` in the crate itself. It is a test-only dependency, used to show that the runner's digest
   is not a result's log digest.
@@ -44,7 +42,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `Clock` | `now() -> Timestamp` | `Timestamp` is `YYYY-MM-DDTHH:MM:SSZ`, validated here, because contracts has no timestamp type. |
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
-| `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>` | An error means the check did not run. |
+| `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>`, `run_stub(&Snapshot, &Check, &Stub) -> Result<StubOutcome, CheckRunError>` (refuses by default) | An error means the check did not run. With `unavailable` set, the runner is down: the build and revise stop and record nothing for it. |
 | `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }` or `Failed { call, charged }`. Orchestration does not estimate cost. |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
