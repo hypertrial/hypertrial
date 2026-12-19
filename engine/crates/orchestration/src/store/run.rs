@@ -1,14 +1,16 @@
 //! Runs: the run manifest, and the run directory `runs/<run>/` that holds a run's journal and index.
 //!
-//! The run manifest is written once per completed run, as canonical JSON in a log. The run's `complete` entry in its index
-//! names the log's digest, and the manifest is stored before that entry is appended, so a completed run always has one.
+//! The run manifest is written once per completed run, as canonical JSON in a log. The run's `complete` entry in its
+//! index names the log's digest, and the manifest is stored before that entry is appended, so a completed run always
+//! has one.
 //!
 //! A run directory holds two files, and the store checks only those. `journal.jsonl` is the run's model calls, read
 //! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
 //! check record per line. The store checks its lines for size and shape, reads the logs they name, and reads its
 //! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
-//! fault. Both files are only ever appended to, so a torn last line is repaired by the next append, which says so in a
-//! notice.
+//! fault. Both files are only ever appended to. A torn last line of the journal is removed by its next append, which
+//! says so in a notice. A torn last line of an index is not repaired by a build: `build --resume` refuses the run until
+//! the line is repaired by hand.
 
 use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};
@@ -320,9 +322,10 @@ impl RunDir<'_> {
     }
 
     /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
-    /// skipped, because it is torn: `verify` reports it as a notice, and the next append removes it. Any other line that
-    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries. This is the
-    /// reader of the report's lookups only: [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
+    /// skipped, because it is torn: `verify` reports it as a notice, and `build --resume` refuses the run until the
+    /// line is repaired by hand. Any other line that is not a JSON object is corrupt at the index, the last line
+    /// included. A missing index has no entries. This is the reader of the report's lookups only:
+    /// [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
     pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
@@ -444,7 +447,7 @@ impl Store {
                 if torn {
                     report.notice(
                         self.rel(&path),
-                        "a torn last line: the next append removes it",
+                        "a torn last line: build --resume refuses this run until the line is repaired by hand",
                     );
                 }
                 self.verify_references(run, dir, &lines, report, walk);
@@ -600,10 +603,11 @@ impl Store {
     }
 
     /// The manifest of the completed run that made `network`, or `None` when no completed run did. The runs are read in
-    /// numeric order, each run's index in full, and the first `complete` entry that names `network` decides. So a fault in
-    /// an earlier run's index is reached even when the run that decides comes later. A torn last line is skipped (see
-    /// the run index's entries (see `RunDir::complete_index_entries`)). A `complete` entry that names `network` but no manifest digest is corrupt, and
-    /// so is a manifest that names another network or another run. Reads the run directories and writes nothing.
+    /// numeric order, each run's index in full, and the first `complete` entry that names `network` decides. So a fault
+    /// in an earlier run's index is reached even when the run that decides comes later. A torn last line is skipped
+    /// (see `RunDir::complete_index_entries`). A `complete` entry that names `network` but no manifest digest is
+    /// corrupt, and so is a manifest that names another network or another run. Reads the run directories and writes
+    /// nothing.
     pub fn run_manifest_of(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
         let dir = self.root().join(RUNS);
         if !dir.is_dir() {

@@ -97,9 +97,10 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 - `RunDir::unsettled() -> Result<Vec<JournalEntry>, Error>`: the intents with no transfer, which a loop charges on resume.
 
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
-1 MiB. A torn last line is removed by the next append, which returns a notice naming the file relative to the target. A
-transfer with `TransferOutcome::NotSent` (a budget stop or a refusal before any send) must have zero charge, and the
-journal refuses one that does.
+1 MiB. A torn last line of the journal is removed by the next append, which returns a notice naming the file relative to
+the target. A torn last line of a run's index is not repaired by a build: `build --resume` refuses the run until the
+line is repaired by hand. A transfer with `TransferOutcome::NotSent` (a budget stop or a refusal before any send) must
+have zero charge, and the journal refuses one that does.
 
 ## Guarantees
 
@@ -158,6 +159,9 @@ journal refuses one that does.
   Run it first to see what is wrong.
 - Recovery is manual. Inspect the named file, correct or remove it under your own judgment, and then open again. A
   counter is never lowered to make a refusal go away, because lowering it lets an id be issued twice.
+- A run's index with a torn last line is not repaired by a build: `build --resume` refuses that run (exit 5) until the line
+  is repaired by hand. This document does not describe that repair. A torn complete entry is different: `report` gives exit
+  1 for it (the run has not completed), and it needs the same manual repair before `build --resume` can finish the run.
 
 ## Limits
 

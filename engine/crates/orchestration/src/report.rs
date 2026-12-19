@@ -127,30 +127,30 @@ impl EngineReport {
 /// The engine report of `revision`, read from the store alone, as canonical JSON. Read-only: nothing is written.
 ///
 /// The head of the revision decides where the report comes from. A head that a check or a revise moved names the digest
-/// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the head's
-/// network and the revision. A head that a build moved has no stored report: the report is read from the build's run, its
-/// manifest and the logs of its stages, which hold the fields of the engine report that a build sets. A build's run that has
-/// not completed has no report yet.
+/// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the
+/// head's network and the revision. A head that a build moved has no stored report: the report is read from the build's
+/// run, its manifest and the logs of its stages, which hold the fields of the engine report that a build sets. A
+/// build's run that has not completed has no report yet.
 ///
-/// Errors decide the exit code of `report`. [`Error::NoReport`] means the revision has no report yet: it has no head, or its
-/// head is a build's whose run has not completed. A store fault on the path `report` reads is [`Error::Corrupt`] at its
-/// file: a file that does not hold up, a head that names a network of another revision, a run manifest that names another
-/// revision, network or run, a stage log or run manifest that does not parse or does not hold what the report needs, a run
-/// index with a line that is not a JSON object, a stage named twice in a run index, or a stage line that names no stage or
-/// no log. A torn last line is skipped, as `verify` skips it. A file the report needs that is absent, such as the network
-/// or the report a head names, is [`Error::Missing`]. An I/O or encoding error is returned as it is ([`Error::Io`],
-/// [`Error::Encode`]), and the CLI exits 1 for it, as for every command.
+/// Errors decide the exit code of `report`. [`Error::NoReport`] means the revision has no report yet: it has no head,
+/// or its head is a build's whose run has not completed. A store fault on the path `report` reads is [`Error::Corrupt`]
+/// at its file: a file that does not hold up, a head that names a network of another revision, a run manifest that
+/// names another revision, network or run, a stage log or run manifest that does not parse or does not hold what the
+/// report needs, a run index with a line that is not a JSON object, a stage named twice in a run index, or a stage line
+/// that names no stage or no log. A torn last line is skipped, as `verify` skips it. A file the report needs that is
+/// absent, such as the network or the report a head names, is [`Error::Missing`]. An I/O or encoding error is returned
+/// as it is ([`Error::Io`], [`Error::Encode`]), and the CLI exits 1 for it, as for every command.
 ///
 /// The head's network is loaded in full before the report is read, whichever loop made the head, and it must be of this
 /// revision.
 ///
-/// The engine report carries the run, revision, network, spend, findings, suspected items, identity, search, the two stage
-/// statuses, gaps, error and limits. A check's or a revise's report is read back whole, from its file. A build's report
-/// reads back its run, revision, network, spend, suspected items, search, the two stage statuses and gaps from its manifest
-/// and stage logs. For a build the other fields are constants: `findings` is empty, `identity` is `null`, `error` is `null`
-/// (only a stopped build has an error, and a stopped build has no stored report), and `limits` is [`LIMITS`]. The build's
-/// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
-/// part of the engine report, so they are neither reconstructed nor returned.
+/// The engine report carries the run, revision, network, spend, findings, suspected items, identity, search, the two
+/// stage statuses, gaps, error and limits. A check's or a revise's report is read back whole, from its file. A build's
+/// report reads back its run, revision, network, spend, suspected items, search, the two stage statuses and gaps from
+/// its manifest and stage logs. For a build the other fields are constants: `findings` is empty, `identity` is `null`,
+/// `error` is `null` (only a stopped build has an error, and a stopped build has no stored report), and `limits` is
+/// [`LIMITS`]. The build's own report fields outside the engine report (claim and check counts, refused items, held
+/// claims, call counts) are not part of the engine report, so they are neither reconstructed nor returned.
 pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
     let network = store.head(revision)?.ok_or_else(|| Error::NoReport {
         revision: revision.clone(),

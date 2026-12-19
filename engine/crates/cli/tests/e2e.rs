@@ -1772,6 +1772,45 @@ fn a_stage_named_twice_in_the_run_index_exits_5() {
 }
 
 #[test]
+fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
+    let sandbox = Sandbox::new();
+    let second = second_revision(&sandbox);
+    // run-0001 is a stopped build of the second revision; run-0002 builds the base, which is the head that is reported.
+    let stopped = call(
+        &sandbox.args(
+            "build",
+            &[
+                "--revision",
+                &second,
+                "--model",
+                MODEL,
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                "replay",
+            ],
+        ),
+        &Fakes::first_run(),
+    );
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let finished = call(&sandbox.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    // append_index writes to run-0001, which the lookup reads before run-0002's complete entry decides.
+    append_index(&sandbox, "not json at all");
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("run-0001"), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("not a JSON object"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
 fn a_torn_index_in_an_earlier_run_does_not_hide_the_report() {
     let sandbox = Sandbox::new();
     let second = second_revision(&sandbox);
