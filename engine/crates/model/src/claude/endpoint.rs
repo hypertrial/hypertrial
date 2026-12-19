@@ -1,0 +1,246 @@
+//! Parsing of the API base URL. Only the scheme, host and port are kept. Anything that could hide the real destination
+//! (userinfo, a path, a query, a fragment, a backslash, a percent escape, a space or a control character) is refused.
+
+/// The scheme of an endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scheme {
+    Https,
+    Http,
+}
+
+/// A parsed origin: `scheme://host[:port]`. The host is lowercased.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    pub(crate) scheme: Scheme,
+    pub(crate) host: String,
+    pub(crate) port: Option<u16>,
+    bracketed: bool,
+}
+
+impl Endpoint {
+    /// Parses an origin. Scheme and host are case-insensitive. A trailing slash is allowed; a path is not.
+    pub(crate) fn parse(input: &str) -> Result<Self, &'static str> {
+        if input
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'?' | b'#' | b'\\' | b'%'))
+        {
+            return Err(
+                "it contains a space, control character, query, fragment, backslash or percent escape",
+            );
+        }
+        let (scheme_text, rest) = input.split_once("://").ok_or("it has no scheme")?;
+        let scheme = if scheme_text.eq_ignore_ascii_case("https") {
+            Scheme::Https
+        } else if scheme_text.eq_ignore_ascii_case("http") {
+            Scheme::Http
+        } else {
+            return Err("the scheme is not http or https");
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(at) => (&rest[..at], &rest[at..]),
+            None => (rest, ""),
+        };
+        if !(path.is_empty() || path == "/") {
+            return Err("it has a path; give the origin only");
+        }
+        if authority.contains('@') {
+            return Err("it contains userinfo");
+        }
+        let (host_text, port_text, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+            let end = inner.find(']').ok_or("the IPv6 host is not closed")?;
+            let after = &inner[end + 1..];
+            let port = if after.is_empty() {
+                None
+            } else {
+                Some(
+                    after
+                        .strip_prefix(':')
+                        .ok_or("there is text after the IPv6 host")?,
+                )
+            };
+            (&inner[..end], port, true)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port), false),
+                None => (authority, None, false),
+            }
+        };
+        let port = match port_text {
+            None => None,
+            Some(text) => {
+                if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("the port is not a number");
+                }
+                let port: u16 = text.parse().map_err(|_| "the port is out of range")?;
+                if port == 0 {
+                    return Err("the port is zero");
+                }
+                Some(port)
+            }
+        };
+        let host = host_text.to_ascii_lowercase();
+        let valid_host = if bracketed {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        } else {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        };
+        if !valid_host {
+            return Err("the host is empty or has unusual characters");
+        }
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            bracketed,
+        })
+    }
+
+    /// The host as written in a URL: IPv6 literals are bracketed.
+    fn url_host(&self) -> String {
+        if self.bracketed {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+
+    /// The origin as a URL prefix, such as `https://api.anthropic.com`.
+    pub(crate) fn origin(&self) -> String {
+        let scheme = match self.scheme {
+            Scheme::Https => "https",
+            Scheme::Http => "http",
+        };
+        match self.port {
+            Some(port) => format!("{scheme}://{}:{port}", self.url_host()),
+            None => format!("{scheme}://{}", self.url_host()),
+        }
+    }
+
+    /// The host and port the transfer log records, such as `api.anthropic.com` or `127.0.0.1:9000`.
+    pub(crate) fn destination(&self) -> String {
+        match self.port {
+            Some(port) => format!("{}:{port}", self.url_host()),
+            None => self.url_host(),
+        }
+    }
+
+    /// A loopback host, for tests against a local stub: `127.0.0.1`, `::1` or `localhost`, over http or https.
+    pub(crate) fn is_loopback(&self) -> bool {
+        matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(input: &str) -> Result<Endpoint, &'static str> {
+        Endpoint::parse(input)
+    }
+
+    #[test]
+    fn the_production_origin_is_accepted_in_any_case() {
+        let endpoint = parse("HTTPS://API.Anthropic.COM/").expect("parses");
+        assert_eq!(endpoint.scheme, Scheme::Https);
+        assert_eq!(endpoint.destination(), "api.anthropic.com");
+        assert_eq!(endpoint.origin(), "https://api.anthropic.com");
+        assert_eq!(
+            parse("https://api.anthropic.com:443")
+                .expect("parses")
+                .destination(),
+            "api.anthropic.com:443"
+        );
+    }
+
+    #[test]
+    fn userinfo_is_refused_wherever_it_appears() {
+        for input in [
+            "http://localhost:8080@evil.com",
+            "https://api.anthropic.com@evil.com",
+            "https://user:pass@api.anthropic.com",
+            "https://api.anthropic.com:443@evil.com",
+        ] {
+            assert!(parse(input).is_err(), "{input} should be refused");
+        }
+    }
+
+    #[test]
+    fn lookalike_hosts_are_different_hosts() {
+        assert!(
+            !(parse("http://localhost.evil.com")
+                .expect("parses")
+                .is_loopback())
+        );
+        assert!(
+            !(parse("http://127.0.0.1.evil.com")
+                .expect("parses")
+                .is_loopback())
+        );
+        assert_eq!(
+            parse("https://api.anthropic.com.evil.com")
+                .expect("parses")
+                .destination(),
+            "api.anthropic.com.evil.com"
+        );
+    }
+
+    #[test]
+    fn a_trailing_dot_is_a_different_host() {
+        assert_eq!(
+            parse("https://api.anthropic.com.")
+                .expect("parses")
+                .destination(),
+            "api.anthropic.com."
+        );
+        assert!(!parse("http://localhost.").expect("parses").is_loopback());
+    }
+
+    #[test]
+    fn ipv6_loopback_is_bracketed_and_loopback() {
+        let endpoint = parse("http://[::1]:9000").expect("parses");
+        assert!(endpoint.is_loopback());
+        assert_eq!(endpoint.origin(), "http://[::1]:9000");
+        assert_eq!(endpoint.destination(), "[::1]:9000");
+        assert!(parse("https://[::1]").expect("parses").is_loopback());
+        assert!(
+            parse("::1").is_err(),
+            "an unbracketed IPv6 address has no scheme"
+        );
+        assert!(
+            parse("http://::1").is_err(),
+            "an unbracketed IPv6 host is ambiguous"
+        );
+    }
+
+    #[test]
+    fn loopback_uppercase_scheme_and_host_are_accepted() {
+        let endpoint = parse("HTTP://LOCALHOST:8080").expect("parses");
+        assert!(endpoint.is_loopback());
+        assert_eq!(endpoint.destination(), "localhost:8080");
+    }
+
+    #[test]
+    fn queries_fragments_paths_and_other_schemes_are_refused() {
+        for input in [
+            "https://api.anthropic.com?x=1",
+            "https://api.anthropic.com#frag",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/%2e%2e",
+            "https://api.anthropic.com\\evil",
+            "https://api.anthropic.com x",
+            "ftp://api.anthropic.com",
+            "https://",
+            "https://:443",
+            "https://api.anthropic.com:0",
+            "https://api.anthropic.com:99999",
+        ] {
+            assert!(parse(input).is_err(), "{input} should be refused");
+        }
+    }
+}

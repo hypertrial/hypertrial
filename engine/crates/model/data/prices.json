@@ -1,0 +1,20 @@
+{
+  "unit": "micro_usd_per_million_tokens",
+  "effective_date": "2026-12-11",
+  "source": "Copied from v1 src/hypertrial/pricing.py, whose comment cites the claude-api skill model table read on 2026-12-11. Input and output prices are from that source. Cache prices are not in it: they are set at 1.25x input for cache writes and 0.1x input for cache reads, and are unconfirmed. Not re-checked against Anthropic's published pricing for this change.",
+  "models": {
+    "claude-haiku-5-5": {
+      "standard": { "input": 100000, "output": 500000, "cache_write": 125000, "cache_read": 10000 },
+      "long_prompt": {
+        "above_tokens": 100000,
+        "rates": { "input": 500000, "output": 2500000, "cache_write": 625000, "cache_read": 50000 }
+      }
+    },
+    "claude-sonnet-5-5": {
+      "standard": { "input": 2000000, "output": 10000000, "cache_write": 2500000, "cache_read": 200000 }
+    },
+    "claude-opus-5-5": {
+      "standard": { "input": 4000000, "output": 20000000, "cache_write": 5000000, "cache_read": 400000 }
+    }
+  }
+}

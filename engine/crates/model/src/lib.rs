@@ -1,7 +1,44 @@
-//! Model provider interface, Claude provider, Keychain credentials, pricing, cost and transfer log.
+//! Model providers for the v2 engine: the provider interface, a Claude provider over the Anthropic Messages API,
+//! credentials from the macOS Keychain or a named environment variable, a price table with integer cost, a shared
+//! budget, a transfer log, and the gateway that joins them.
+//!
+//! Every call to a provider goes through [`Gateway`]. It is the only code that makes an [`Attempt`]. The crate does no
+//! file I/O of its own and reads no clock: the caller supplies the transfer sink, the allow rule and the timestamp.
+//!
+//! See the crate's `README.md` for what the crate guarantees, the secret-handling rules, and what it leaves out.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn scaffold_builds() {}
-}
+#![warn(missing_docs)]
+
+mod allow;
+mod budget;
+mod claude;
+mod credentials;
+mod gateway;
+mod pricing;
+mod provenance;
+mod provider;
+mod request;
+mod response;
+mod schema;
+mod transfer;
+
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+
+pub use allow::{AllowError, AllowRule};
+pub use budget::{Budget, BudgetError};
+pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider, ConfigError};
+pub use credentials::{
+    ApiKey, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, SecretSource, SecretStore,
+    SystemStore, load_api_key, load_api_key_from_any,
+};
+pub use gateway::{CallError, Completion, Gateway, RetryPolicy, Sleeper, ThreadSleeper};
+pub use pricing::{Price, PriceError, PriceTable};
+pub use provenance::{AttributionError, total_cost};
+pub use provider::{Attempt, Provider, ProviderError};
+pub use request::{Included, InvalidRequest, MAX_OUTPUT_TOKENS, Message, Part, Request, Role};
+pub use response::{Response, StopReason, Usage};
+pub use transfer::{
+    FailureClass, JsonLinesSink, LedgerError, LogEvent, MemorySink, Outcome, RefusalReason,
+    SinkError, TransferEntry, TransferIntent, TransferSink, spend_so_far,
+};
