@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6e23dc3d43d552bc66c8f46df33d4dae372ea61bfdc6670c67d4dd8074265b4c # shrinks to value = Object {"basis": String("inferred"), "id": String("0"), "provenance": Object {"cost_usd": String("0.000000"), "model": String("𑩐"), "prompt_version": String("𝋠")}, "revision": String("aa0a0a0a000000a0000aa0a0aaaaaaaaa0aaa0a0"), "sentence": String("a: when x, 𝒢."), "statement": Object {"condition": String("x"), "guarantee": String("𝒢"), "subject": String("a")}, "status": String("observed"), "subject": String("a"), "type": String("claim")}
+cc 3f8b66ce32e2aab97a5e73511226b01e7a385965782fb12023863b763e4180b5 # shrinks to value = Object {"basis": String("inferred"), "id": String("0"), "provenance": Object {"cost_usd": String("0.000000"), "model": String("A"), "prompt_version": String("A")}, "revision": String("aaa000a0aa0a00a000aaa0aa0aaa00aa000a0a0a"), "sentence": String("A: when Ἐ, a."), "statement": Object {"condition": String("Ἐ"), "guarantee": String("a"), "subject": String("A")}, "status": String("observed"), "subject": String("A"), "type": String("claim")}
+cc 32cef680fd34d864751514cea0f17ab04ffaf28bda049c571ed5ad099c346338 # shrinks to value = Object {"artifact": String("source"), "correspondence": String("mapped"), "coverage": Object {"gaps": Array [], "reached": Array []}, "freshness": String("current"), "id": String("a"), "log_digest": String("00a00aa0a00a00aaa0aa000a0a0aa00aa00aaaaa0a000aaa0a0000aaaaa0aa0a"), "method": String("test"), "outcome": String("passed"), "provenance": String("engine"), "revision": String("a0a00aaa00a0aaaaa00a00aaaa00aa0aaa00a00a"), "type": String("result")}

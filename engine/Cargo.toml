@@ -24,3 +24,12 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "deny"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# raw_value lets the parser see each number as written, so -0 and -0.0 can be told apart.
+serde_json = { version = "1.0", features = ["raw_value"] }
+# RFC 8785 canonical JSON. Pinned exactly: its bytes are part of every record digest.
+serde_json_canonicalizer = "=0.4.1"
+sha2 = "0.11"
+proptest = "1"

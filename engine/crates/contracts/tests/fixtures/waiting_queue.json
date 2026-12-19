@@ -1,0 +1,209 @@
+[
+  {
+    "type": "claim",
+    "id": "claim-full-rejects",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": {"model": "claude-haiku-5-5", "prompt_version": "claim-v1", "call": "call-claim-full", "cost_usd": "0.012345"},
+    "subject": "waiting_queue.WaitingQueue.enqueue",
+    "basis": "stated",
+    "status": "observed",
+    "statement": {
+      "subject": "waiting_queue.WaitingQueue.enqueue",
+      "condition": "the queue is full",
+      "guarantee": "enqueue rejects the new item and leaves the size unchanged"
+    },
+    "sentence": "waiting_queue.WaitingQueue.enqueue: when the queue is full, enqueue rejects the new item and leaves the size unchanged."
+  },
+  {
+    "type": "claim",
+    "id": "claim-size-bounded",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": {"model": "claude-haiku-5-5", "prompt_version": "claim-v1", "call": "call-claim-bounded", "cost_usd": "0.008000"},
+    "subject": "waiting_queue.WaitingQueue",
+    "basis": "inferred",
+    "status": "observed",
+    "statement": {
+      "subject": "waiting_queue.WaitingQueue",
+      "condition": "an enqueue is accepted",
+      "guarantee": "the size never exceeds the capacity"
+    },
+    "sentence": "waiting_queue.WaitingQueue: when an enqueue is accepted, the size never exceeds the capacity."
+  },
+  {
+    "type": "assumption",
+    "id": "assumption-single-thread",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": {"model": "claude-haiku-5-5", "prompt_version": "assumption-v1", "call": "call-assumption", "cost_usd": "0.002000"},
+    "statement": {
+      "subject": "waiting_queue.WaitingQueue.enqueue",
+      "condition": "callers use the queue from one thread at a time"
+    },
+    "sentence": "Assumption for waiting_queue.WaitingQueue.enqueue: callers use the queue from one thread at a time.",
+    "invalidated_when": "the queue is shared between concurrent callers"
+  },
+  {
+    "type": "obligation",
+    "id": "obligation-size-unchanged",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": {"model": "claude-haiku-5-5", "prompt_version": "obligation-v1", "call": "call-obligation", "cost_usd": "0.003000"},
+    "statement": {
+      "subject": "waiting_queue.WaitingQueue.enqueue",
+      "condition": "the queue is full",
+      "guarantee": "the size after enqueue equals the size before"
+    },
+    "sentence": "Obligation for waiting_queue.WaitingQueue.enqueue: when the queue is full, the size after enqueue equals the size before."
+  },
+  {
+    "type": "source",
+    "id": "source-queue-enqueue",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "path": "waiting_queue/waiting_queue.py",
+    "lines": {"start": 10, "end": 24},
+    "role": "code",
+    "content_digest": "242c43ba9f0e8b4e5c7205a304cb1cba1fe4e08d6212075dd9b69bd4d185da79"
+  },
+  {
+    "type": "source",
+    "id": "source-spec-capacity",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "path": "docs/spec.md",
+    "lines": {"start": 3, "end": 5},
+    "role": "doc",
+    "content_digest": "36fe440545c1a96e3552684e5f33dc13c96a12f2c3c296a762d17cc64661ba5b"
+  },
+  {
+    "type": "check",
+    "id": "check-full-enqueue",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": {"model": "claude-haiku-5-5", "prompt_version": "check-v1", "call": "call-check-full", "cost_usd": "0.004000"},
+    "method": "trace",
+    "body": {
+      "steps": [
+        {
+          "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+          "expect": {"returns": null},
+          "observations": [{"name": "WaitingQueue.capacity", "value": 1}]
+        },
+        {
+          "call": {"operation": "WaitingQueue.enqueue", "args": ["a"]},
+          "expect": {"returns": null},
+          "observations": [{"name": "WaitingQueue.size", "value": 1}]
+        },
+        {
+          "call": {"operation": "WaitingQueue.enqueue", "args": ["b"]},
+          "expect": {"raises": "waiting_queue.QueueFull"},
+          "observations": [{"name": "WaitingQueue.size", "value": 1}]
+        }
+      ]
+    },
+    "failing_control": {
+      "steps": [
+        {
+          "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+          "expect": {"returns": null},
+          "observations": []
+        },
+        {
+          "call": {"operation": "WaitingQueue.enqueue", "args": ["a"]},
+          "expect": {"returns": null},
+          "observations": []
+        },
+        {
+          "call": {"operation": "WaitingQueue.enqueue", "args": ["b"]},
+          "expect": {"returns": null},
+          "observations": [{"name": "WaitingQueue.size", "value": 2}]
+        }
+      ]
+    },
+    "witness": {
+      "steps": [
+        {
+          "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+          "expect": {"returns": null},
+          "observations": [{"name": "WaitingQueue.capacity", "value": 1}]
+        },
+        {
+          "call": {"operation": "WaitingQueue.enqueue", "args": ["a"]},
+          "expect": {"returns": null},
+          "observations": [{"name": "WaitingQueue.size", "value": 1}]
+        }
+      ]
+    }
+  },
+  {
+    "type": "result",
+    "id": "result-full-enqueue-r1",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "outcome": "passed",
+    "control_outcome": "failed",
+    "witness_reached": true,
+    "artifact": "source",
+    "method": "trace",
+    "coverage": {
+      "degree": "sampled",
+      "reached": ["waiting_queue.WaitingQueue.enqueue"],
+      "gaps": ["waiting_queue.WaitingQueue.dequeue"]
+    },
+    "correspondence": "tested",
+    "log_digest": "2512df9ff4e8cb6a6d57f23f32265aa6466b30caf5ec58956ef8d1de2e2d627f"
+  },
+  {
+    "type": "depends_on",
+    "id": "edge-full-depends-bounded",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "claim-full-rejects",
+    "to": "claim-size-bounded"
+  },
+  {
+    "type": "rests_on",
+    "id": "edge-full-rests-single-thread",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "claim-full-rejects",
+    "to": "assumption-single-thread"
+  },
+  {
+    "type": "cites",
+    "id": "edge-full-cites-spec",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "claim-full-rejects",
+    "to": "source-spec-capacity"
+  },
+  {
+    "type": "cites",
+    "id": "edge-bounded-cites-code",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "claim-size-bounded",
+    "to": "source-queue-enqueue"
+  },
+  {
+    "type": "derives",
+    "id": "edge-full-derives-size",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "claim-full-rejects",
+    "to": "obligation-size-unchanged"
+  },
+  {
+    "type": "discharges",
+    "id": "edge-check-discharges-size",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "check-full-enqueue",
+    "to": "obligation-size-unchanged"
+  },
+  {
+    "type": "evidences",
+    "id": "edge-result-evidences-check",
+    "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+    "provenance": "engine",
+    "from": "result-full-enqueue-r1",
+    "to": "check-full-enqueue"
+  }
+]
