@@ -15,7 +15,7 @@ These come from [the plan](v2-plan.md) and from the owner's instructions during 
 
 - **Merging.** The orchestrator merges its own pull requests that touch only `engine/`, `ui/` or `docs/`, once accepted: an independent code review with every must-fix closed, a verifier's acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Merge as soon as that holds. Do not stack accepted pull requests. Report each merge in one or two lines.
 - **Waits for the owner.** Anything touching v1 (`src/hypertrial`, `duke/`, their tests), CI configuration, `tests/test_lean_ci.py`, `AGENTS.md` or `PROJECT_AGENT.md`; anything in another repository; tags; anything that spends model credit.
-- **Spend.** No model call has been made and no real key has been read. No credit is spent until the owner gives a dollar cap for the phase. For Phase 1 the owner is asked once, with an estimate, for the cap and for one supervised live call.
+- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). Model calls spend credit only within the dollar cap the owner gives for the phase: $60 for Phase 1, and none yet for later phases. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
 - **Parallel work.** Up to eight agents. Each writer has its own worktree and its own directories. Two agents never write the same files.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`). One agent at a time uses it. Do not stop or reconfigure it, pull or build images, or remove containers, volumes or images an agent did not create. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds the evaluator's sealed material.
@@ -34,7 +34,7 @@ The Rust workspace is under `engine/` (toolchain pinned in `engine/rust-toolchai
 | `model` | Gateway, Claude provider, pricing, budget reservation, transfer log, a fake provider. Never run against the real provider |
 | `evidence`, `decision` | Results and gaps; pure decision rules |
 | `orchestration` | Store, `verify`, build stages S0 to S9, check and revise loops, engine report, run manifest, reports read back from the store, pass-bar arithmetic, an offline end-to-end test |
-| `cli` | `build`, `revise`, `check`, `verify`, `version`. `report` is reserved and exits 2 |
+| `cli` | `build`, `revise`, `check`, `verify`, `version`, `report` (#269) |
 | `publication` | Empty |
 
 `main` was at `613cb67` when this was written. The last comment on each merged pull request (#249 to #267) records what was verified on its tip and what was not.
@@ -70,7 +70,7 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 
 ## Not checked
 
-- No live model call, in any form. Everything on the model side ran against the fake provider.
+- No build or check against a real model. The one live call is the supervised probe of 2026-12-19 (one attempt). Thinking behaviour is not confirmed, and Sonnet 5.5 and Haiku 5.5 were not exercised. Other model-side tests ran against the fake provider or a loopback stub.
 - The Detection, Recheck cost and False findings bars are unmeasured. They need the runner and the model.
 - On the real runner: a `revise`, and an outage in the middle of a build. A `build` through the CLI's production check adapter was run there once, with a scripted model.
 - Real `SIGKILL` and torn writes. Crash tests kill in-process. Crashes at each step of a commit were last probed before reports were bound to heads, and the revise path's crash states were not probed.
@@ -98,7 +98,7 @@ None blocks work. The full list with reasons is the Open decisions table in [the
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
 - The end-to-end test reuses the build fixture rather than a new `tiny_queue` target (O61).
 - Whether the judge runs as a separate process in `adapters`.
-- Acceptance of the Phase 2 brief; tree-sitter for Go; the Lean axiom rule; hosted CI for the engine; the gap-cohort targets; the dollar cap for each phase; blind reviewers.
+- Acceptance of the Phase 2 brief; tree-sitter for Go; the Lean axiom rule; hosted CI for the engine; the gap-cohort targets; the dollar cap for each phase after Phase 1 (Phase 1 is $60, decided 2026-12-19); blind reviewers.
 - `hypertrial-targets-eval` pull request #9.
 
 ## Housekeeping
