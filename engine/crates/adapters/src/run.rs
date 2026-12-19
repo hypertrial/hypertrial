@@ -240,7 +240,7 @@ fn log_bytes(
         "harness": {"name": harness.name(), "sha256": harness.pinned_sha256()},
         "runs": entries,
     });
-    serde_json::to_vec(&document).map_err(|error| AdapterError::Log {
+    serde_json_canonicalizer::to_vec(&document).map_err(|error| AdapterError::Log {
         detail: error.to_string(),
     })
 }

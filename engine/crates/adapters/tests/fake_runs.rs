@@ -531,6 +531,22 @@ fn the_log_backs_the_result_and_names_the_harness_image_and_each_run() {
 }
 
 #[test]
+fn the_stored_log_is_rfc_8785_canonical_and_its_digest_is_reproducible() {
+    let scratch = Scratch::new("canonical");
+    let fake = runner([passed(), failed(), passed()]);
+    let run = run(&fake, &check(), &[subject()], &scratch).expect("runs");
+    let recanonicalized = serde_json_canonicalizer::to_vec(
+        &serde_json::from_slice::<Value>(&run.log).expect("log is json"),
+    )
+    .expect("canonical");
+    assert_eq!(run.log, recanonicalized);
+    assert_eq!(
+        run.result.log_digest,
+        hypertrial_contracts::Digest::of_bytes(&recanonicalized)
+    );
+}
+
+#[test]
 fn subjects_the_body_did_not_enter_are_gaps_and_correspondence_is_assumed() {
     let scratch = Scratch::new("gaps");
     let fake = runner([passed(), failed(), passed()]);
