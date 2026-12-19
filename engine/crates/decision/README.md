@@ -62,8 +62,9 @@ A claim is **corroborated** at the judged revision only when all of these hold. 
    executable check, and the Claim identity section (line 97) says a carried-over claim whose check passed before and fails
    now is Behavior Changed. It does not say what a claim with one failing and one passing check is.
 3. Its subject resolves at the judged revision. Hold: `SubjectUnresolved`. A claim of the previous network whose subject does
-   not resolve is an orphan instead. **Decided by the build, for the owner** for a claim that is new in the change, since the
-   brief does not say whether such a claim may be corroborated.
+   not resolve is an orphan instead. **Decided by the build, for the owner** for a claim that is new in the change, a claim
+   in a fresh build, and a carried claim whose subject was renamed, since the brief does not say whether such a claim may
+   be corroborated.
 
 Outcomes:
 
@@ -77,7 +78,9 @@ Outcomes:
   the edges joining them changed (the staleness bullet, line 89). **Decided by the build, for the owner:** the evidence crate also
   makes a result stale when the claim's subject, or a symbol the result reaches, is changed or unknown for the judged pair
   (`ChangedSymbol`). The brief's staleness bullet does not name symbols. So a corroborated claim lapses when its subject or a
-  reached symbol is changed or unknown, and it moves when they are `Same` and its checks pass. A `corroborated` claim with no
+  reached symbol is changed or unknown, and the same holds through a `depends_on` edge: a claim whose own symbols are
+  `Same` still lapses when a claim it depends on has a changed or unknown subject. It moves only when every such symbol
+  is `Same`, its subject resolves, and its checks pass. A `corroborated` claim with no
   obligation lapses too.
 - `Orphaned`: a claim of the previous network that `carry_over` orphans under the same `previous` and `facts`. It is never
   corroborated, and its chains are not judged. The reasons are sorted. Written `observed` when it was `corroborated`, and
@@ -99,7 +102,7 @@ Other rules:
 - `recorded` holds the results judged. A run in the facts must agree with the result `recorded` holds for its check at the
   judged revision (same outcome, control outcome and witness), or the call is refused (`RunDisagrees`). `carry_over` refuses
   the same disagreement against `current`, the new network. A run with no such result is not compared.
-- The rule reads no provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
+- The rule does not gate on provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
   is by basis, not by who wrote the record, and second-model independence is V2-006, which is out of scope.
 - A corroborated record keeps the claim's provenance, and only its revision and status change. The content is still what the
   model wrote, so the claim's results stay current (`RecordChanges` ignores status but not provenance).
@@ -173,7 +176,7 @@ new network gives a network that validates.
 | Orphans | `CarryoverReport::orphans()` | No: a listing |
 | Evidence gaps | `hypertrial_evidence::Evidence::gaps` | No: a listing |
 
-**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: that is Sources Disagree. The gate is applied to both findings. `inferred_from` is the revision of the claim's `succeeds`
+**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: the gate does not suppress its Behavior Changed or proposed-missing-claim finding. (The brief's V2-004 calls a disagreement between stated sources Sources Disagree; this crate lists those only as the unjudged candidates below, never as a finding.) The gate is applied to both findings. `inferred_from` is the `to_revision` of the claim's `succeeds`
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
 differs from the revision judged.
 
@@ -227,6 +230,8 @@ it is not counted.
   defines Behavior Changed for a carried-over claim. Kept as documented; for the owner.
 - **Build decisions for the owner, not in the brief.** (i) A claim already `corroborated` is judged again on both paths. It
   stays corroborated only with a passing, current chain and no failed check. Otherwise it lapses to `observed`, including when
-  no result exists at all. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
-  (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no hold, so a claim
-  can still corroborate on another check's counting chain.
+  no result exists at all. On the change path an orphan reason takes precedence over a lapse: a corroborated claim that
+  `carry_over` orphans, for any orphan reason, is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
+  (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no `CheckFailed` hold, so a claim
+  can still corroborate on another check's counting chain. When it is the claim's only result, the obligation stays
+  unsatisfied and is listed as an obligation hold.
