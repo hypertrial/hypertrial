@@ -5,6 +5,7 @@
 //! `properties` values, `items`, `additionalProperties`), so a property that happens to be named `minimum` is left alone.
 
 use serde_json::{Map, Value};
+use std::cmp::Ordering;
 
 /// Keywords that only annotate and never constrain the answer.
 const ANNOTATIONS: [&str; 6] = [
@@ -58,6 +59,30 @@ pub(crate) fn check_supported(schema: &Value) -> Result<(), String> {
                         let properties = value.as_object().ok_or("properties must be an object")?;
                         for sub in properties.values() {
                             check_supported(sub)?;
+                        }
+                    }
+                    "minLength" | "maxLength" | "minItems" | "maxItems" => {
+                        if value.as_u64().is_none() {
+                            return Err(format!("{key} must be a non-negative integer"));
+                        }
+                    }
+                    "minimum" | "maximum" => {
+                        if !value.is_number() {
+                            return Err(format!("{key} must be a number"));
+                        }
+                        let integer_schema =
+                            map.get("type").and_then(Value::as_str) == Some("integer");
+                        if integer_schema && !(value.is_i64() || value.is_u64()) {
+                            return Err(format!(
+                                "{key} of an integer schema must be a whole number"
+                            ));
+                        }
+                    }
+                    "multipleOf" => {
+                        if value.as_u64().is_none_or(|step| step < 1) {
+                            return Err(
+                                "multipleOf must be a whole number of at least 1".to_owned()
+                            );
                         }
                     }
                     "items" => check_supported(value)?,
@@ -130,29 +155,27 @@ fn check_object_schema(map: &Map<String, Value>, value: &Value) -> Result<(), &'
         return Err("the reply is not one of the allowed values");
     }
     if let Some(text) = value.as_str() {
-        let length = text.chars().count() as f64;
-        check_bounds(map, "minLength", "maxLength", length)?;
+        check_bounds(map, "minLength", "maxLength", text.chars().count() as u64)?;
     }
-    if let Some(number) = value.as_f64() {
-        if let Some(min) = map.get("minimum").and_then(Value::as_f64)
-            && number < min
+    if value.is_number() {
+        if let Some(min) = map.get("minimum")
+            && compare_numbers(value, min) == Some(Ordering::Less)
         {
             return Err("the reply is below the minimum");
         }
-        if let Some(max) = map.get("maximum").and_then(Value::as_f64)
-            && number > max
+        if let Some(max) = map.get("maximum")
+            && compare_numbers(value, max) == Some(Ordering::Greater)
         {
             return Err("the reply is above the maximum");
         }
-        if let Some(step) = map.get("multipleOf").and_then(Value::as_f64) {
-            let quotient = number / step;
-            if (quotient - quotient.round()).abs() > 1e-9 {
-                return Err("the reply is not a multiple of the required step");
-            }
+        if let Some(step) = map.get("multipleOf")
+            && !is_multiple(value, step)
+        {
+            return Err("the reply is not a multiple of the required step");
         }
     }
     if let Some(items) = value.as_array() {
-        check_bounds(map, "minItems", "maxItems", items.len() as f64)?;
+        check_bounds(map, "minItems", "maxItems", items.len() as u64)?;
         if let Some(item_schema) = map.get("items") {
             for item in items {
                 check_instance(item_schema, item)?;
@@ -186,19 +209,51 @@ fn check_bounds(
     map: &Map<String, Value>,
     min_key: &str,
     max_key: &str,
-    size: f64,
+    size: u64,
 ) -> Result<(), &'static str> {
-    if let Some(min) = map.get(min_key).and_then(Value::as_f64)
+    if let Some(min) = map.get(min_key).and_then(Value::as_u64)
         && size < min
     {
         return Err("the reply is shorter than the schema allows");
     }
-    if let Some(max) = map.get(max_key).and_then(Value::as_f64)
+    if let Some(max) = map.get(max_key).and_then(Value::as_u64)
         && size > max
     {
         return Err("the reply is longer than the schema allows");
     }
     Ok(())
+}
+
+/// An integer held exactly, for JSON integers of either sign. Values beyond 64 bits are not integers here.
+fn exact_integer(value: &Value) -> Option<i128> {
+    value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from))
+}
+
+/// Orders two numbers. Integers compare exactly, so values above 2^53 are not rounded together. Other numbers compare as
+/// floats.
+fn compare_numbers(value: &Value, bound: &Value) -> Option<Ordering> {
+    match (exact_integer(value), exact_integer(bound)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        _ => value.as_f64()?.partial_cmp(&bound.as_f64()?),
+    }
+}
+
+/// Whether a number is a multiple of `step`. The step is positive, as `check_supported` requires. Integers are tested
+/// exactly. Other numbers are tested with a small tolerance, which is the one approximation in the validator.
+fn is_multiple(value: &Value, step: &Value) -> bool {
+    match (exact_integer(value), exact_integer(step)) {
+        (Some(number), Some(step)) => number % step == 0,
+        _ => match (value.as_f64(), step.as_f64()) {
+            (Some(number), Some(step)) => {
+                let quotient = number / step;
+                (quotient - quotient.round()).abs() <= 1e-9
+            }
+            _ => false,
+        },
+    }
 }
 
 fn type_matches(kind: &str, value: &Value) -> bool {
@@ -216,6 +271,27 @@ fn type_matches(kind: &str, value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn integer_bounds_above_two_to_the_53_are_exact() {
+        let schema = json!({"type": "integer", "minimum": 9_007_199_254_740_993_i64});
+        assert!(check_instance(&schema, &json!(9_007_199_254_740_992_i64)).is_err());
+        assert!(check_instance(&schema, &json!(9_007_199_254_740_993_i64)).is_ok());
+        let step = json!({"type": "integer", "multipleOf": 2});
+        assert!(check_instance(&step, &json!(9_007_199_254_740_993_i64)).is_err());
+    }
+
+    #[test]
+    fn wrongly_typed_or_nonpositive_constraints_are_refused() {
+        assert!(check_supported(&json!({"type": "string", "minLength": -1})).is_err());
+        assert!(check_supported(&json!({"type": "string", "minLength": "2"})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": 0})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": -2})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "minimum": "1"})).is_err());
+        assert!(
+            check_supported(&json!({"type": "integer", "multipleOf": 2, "minimum": 0})).is_ok()
+        );
+    }
 
     #[test]
     fn keywords_outside_the_subset_are_refused() {
@@ -277,5 +353,19 @@ mod tests {
         assert!(check_instance(&schema, &json!([])).is_err());
         assert!(check_instance(&schema, &json!([true, false, true])).is_err());
         assert!(check_instance(&schema, &json!([1])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod whole_number_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn integer_schemas_take_whole_number_bounds_and_steps_only() {
+        assert!(check_supported(&json!({"type": "integer", "minimum": 1.5})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "maximum": 2.0})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": 0.5})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": 1})).is_ok());
     }
 }

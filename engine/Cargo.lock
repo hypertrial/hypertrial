@@ -425,10 +425,12 @@ version = "2.0.0-alpha.0"
 dependencies = [
  "glob",
  "hypertrial-contracts",
+ "hypertrial-model",
  "proptest",
  "serde",
  "serde_json",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

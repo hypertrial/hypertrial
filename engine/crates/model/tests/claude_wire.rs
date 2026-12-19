@@ -3,9 +3,9 @@
 
 mod support;
 
-use hypertrial_contracts::Cost;
+use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::{
-    AllowRule, Budget, CallError, ClaudeProvider, Completion, Gateway, MemorySink, PriceTable,
+    AllowRule, CallError, ClaudeProvider, Completion, Gateway, MemorySink, Outcome, PriceTable,
     Provider, ProviderError, RetryPolicy, Usage,
 };
 use std::sync::Arc;
@@ -33,10 +33,12 @@ fn gateway_with_timeout(
     let gateway = Gateway::new(
         Box::new(provider),
         Arc::new(PriceTable::builtin().expect("builtin prices")),
-        Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+        Cost::from_micro_dollars(1_000_000),
         AllowRule::with_globs(&["src/**"]).expect("glob"),
         sink.clone(),
+        &[],
     )
+    .expect("a new log")
     .with_sleeper(sleeper.clone());
     (gateway, sleeper, sink)
 }
@@ -294,10 +296,12 @@ fn a_custom_retry_policy_is_respected() {
     let gateway = Gateway::new(
         Box::new(provider),
         Arc::new(PriceTable::builtin().unwrap()),
-        Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+        Cost::from_micro_dollars(1_000_000),
         AllowRule::with_globs(&["src/**"]).unwrap(),
         Arc::new(MemorySink::new()),
+        &[],
     )
+    .expect("a new log")
     .with_retry(RetryPolicy {
         max_attempts: 2,
         ..RetryPolicy::default()
@@ -354,7 +358,8 @@ fn a_refusal_reply_is_refused_and_keeps_its_usage() {
                 input_tokens: 50,
                 output_tokens: 3,
                 ..Usage::default()
-            })
+            }),
+            model: Some("claude-haiku-5-5".to_owned()),
         }
     );
     assert_eq!(attempts, 1);
@@ -369,7 +374,7 @@ fn a_reply_that_hits_the_output_limit_is_truncated() {
     let (gateway, _, _) = gateway(&stub.base_url);
     let (error, _, _) = expect_provider_error(gateway.call(&request()));
     assert!(
-        matches!(error, ProviderError::Truncated { usage: Some(_) }),
+        matches!(error, ProviderError::Truncated { usage: Some(_), .. }),
         "{error:?}"
     );
 }
@@ -402,17 +407,27 @@ fn malformed_replies_are_errors_and_never_successes() {
 }
 
 #[test]
-fn a_reply_reporting_more_tokens_than_allowed_is_malformed_and_charged_as_reported() {
-    // 9999 output tokens against a limit of 256 is a contract violation: it is refused, and its usage is charged.
+fn a_reply_reporting_more_tokens_than_allowed_exhausts_the_budget_and_returns_the_answer() {
+    // 9999 output tokens against a limit of 256 is a bound violation: the actual cost is charged and recorded, the
+    // answer is returned with the error, and the budget stops further reservations.
     let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 9999)]);
     let (gateway, _, sink) = gateway(&stub.base_url);
-    let (error, _, _) = expect_provider_error(gateway.call(&request()));
-    assert!(
-        matches!(error, ProviderError::Malformed { usage: Some(_), .. }),
-        "{error:?}"
-    );
-    // 100 input at $0.10 and 9999 output at $0.50 per million: 10 + 4999.5, rounded up to 5010 micro-dollars.
+    match gateway.call(&request()) {
+        Err(CallError::BoundExceeded {
+            actual, completion, ..
+        }) => {
+            // 100 input at $0.10 and 9999 output at $0.50 per million: 10 + 4999.5, rounded up to 5010 micro-dollars.
+            assert_eq!(actual.micro_dollars(), 5010);
+            let completion = completion.expect("an answer came back");
+            assert_eq!(completion.response.usage.output_tokens, 9999);
+        }
+        other => panic!("expected a bound violation, got {other:?}"),
+    }
     assert_eq!(sink.entries()[0].cost.micro_dollars(), 5010);
+    assert_eq!(sink.entries()[0].outcome, Outcome::BoundExceeded);
+    let mut next = request();
+    next.call_id = RecordId::new("call-2").expect("id");
+    assert!(matches!(gateway.call(&next), Err(CallError::OverBudget(_))));
 }
 
 #[test]
@@ -448,7 +463,8 @@ fn the_key_never_appears_in_any_error_text_even_when_the_provider_echoes_it() {
             "key-shaped text leaked: {text}"
         );
     }
-    assert!(shown.contains("[redacted]"));
+    // An error body that echoes the key is replaced by the fixed text "invalid", not scrubbed.
+    assert!(shown.contains("invalid"), "{shown}");
     let log = format!("{:?}", sink.entries());
     assert!(!log.contains(FAKE_KEY));
     // The key was really sent: the test is not vacuous.

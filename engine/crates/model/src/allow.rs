@@ -18,6 +18,11 @@ type Predicate = Box<dyn Fn(&Included) -> bool + Send + Sync>;
 /// A path is accepted when it is repository-relative (not absolute, no `..` component) and either matches one of the
 /// globs or the predicate accepts it. A record is accepted only by the predicate. Glob syntax: `*` and `?` do not
 /// cross `/`, and `**` as a whole component matches any number of components.
+///
+/// The check is lexical. It reads the path text and does not resolve symbolic links, so a link inside an allowed
+/// directory can name a file outside it. Callers must open declared sources without following symbolic links, and must
+/// never read a path the rule did not see. A `*` or `**` does not match a component that starts with `.` unless the
+/// pattern writes the dot.
 #[derive(Default)]
 pub struct AllowRule {
     patterns: Vec<Pattern>,

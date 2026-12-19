@@ -10,6 +10,8 @@ struct Ledger {
     cap: u64,
     spent: u64,
     reserved: u64,
+    /// Set when a provider reported more tokens than a reservation allowed. Nothing more may be reserved.
+    exhausted: bool,
 }
 
 /// A spending cap that threads can share through an `Arc`. Money moves in two steps: a call reserves its worst case
@@ -28,6 +30,7 @@ impl Budget {
                 cap: cap.micro_dollars(),
                 spent: 0,
                 reserved: 0,
+                exhausted: false,
             }),
         }
     }
@@ -60,6 +63,19 @@ impl Budget {
         Cost::from_micro_dollars(remaining(&ledger))
     }
 
+    /// Marks the budget exhausted: nothing more may be reserved. The cap bounds reservations, and a call that cost more
+    /// than its reservation has already spent what it spent, so the run stops here.
+    pub fn exhaust(&self) {
+        self.lock().exhausted = true;
+    }
+
+    /// Sets a new cap and clears exhaustion. Only a logged cap override calls this.
+    pub(crate) fn override_cap(&self, cap: Cost) {
+        let mut ledger = self.lock();
+        ledger.cap = cap.micro_dollars();
+        ledger.exhausted = false;
+    }
+
     /// Holds `amount` for one call. Refused, with nothing held, when `amount` exceeds what remains.
     pub(crate) fn reserve(&self, amount: u64) -> Result<Reservation<'_>, BudgetError> {
         let mut ledger = self.lock();
@@ -86,6 +102,9 @@ impl Budget {
 }
 
 fn remaining(ledger: &Ledger) -> u64 {
+    if ledger.exhausted {
+        return 0;
+    }
     ledger
         .cap
         .saturating_sub(ledger.spent)
