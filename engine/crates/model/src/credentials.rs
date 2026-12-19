@@ -5,13 +5,15 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The Keychain service name v1 stores the key under.
 pub const KEYCHAIN_SERVICE: &str = "org.hypertrial.anthropic";
@@ -33,6 +35,10 @@ const ANT_TOKEN_ARGS: [&str; 3] = ["auth", "print-credentials", "--access-token"
 const ANT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest profile name `ant` is given.
 const PROFILE_MAX: usize = 64;
+/// The signal sender that kills a whole process group. It is the system tool, so no crate is needed for it.
+const KILL: &str = "/bin/kill";
+/// The most output a credential command may write on stdout. More is a refusal, not a truncated secret.
+const OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// An Anthropic API key. It is shaped like `sk-ant-` followed by 20 to 300 letters, digits, `-` or `_`.
 ///
@@ -204,31 +210,27 @@ impl SystemStore {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
-        let mut child = Command::new(&self.security)
-            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| CredentialError::Store("the Keychain tool could not be started"))?;
-        let stdout = read_in_background(child.stdout.take());
-        let stderr = read_in_background(child.stderr.take());
-        let status = wait_with_limit(&mut child, self.timeout)
-            .map_err(|_| CredentialError::Store("the Keychain tool did not finish"))?
-            .ok_or(CredentialError::Store(
-                "the Keychain did not answer in time",
-            ))?;
-        let out = Zeroizing::new(stdout.join().unwrap_or_default());
-        let err = stderr.join().unwrap_or_default();
-        if status.code() == Some(NOT_FOUND) {
+        let ran = run_limited(
+            &self.security,
+            &["find-generic-password", "-s", service, "-a", account, "-w"],
+            true,
+            self.timeout,
+        )
+        .map_err(|error| match error {
+            RunError::Start => CredentialError::Store("the Keychain tool could not be started"),
+            RunError::Wait => CredentialError::Store("the Keychain tool did not finish"),
+            RunError::TimedOut => CredentialError::Store("the Keychain did not answer in time"),
+            RunError::TooLarge => CredentialError::Store("the Keychain item is too large"),
+        })?;
+        if ran.status.code() == Some(NOT_FOUND) {
             return Ok(None);
         }
-        if !status.success() || String::from_utf8_lossy(&err).contains(DIAGNOSTIC) {
+        if !ran.status.success() || String::from_utf8_lossy(&ran.stderr).contains(DIAGNOSTIC) {
             return Err(CredentialError::Store(
                 "macOS Keychain access failed; unlock your login keychain",
             ));
         }
-        let text = std::str::from_utf8(&out)
+        let text = std::str::from_utf8(&ran.stdout)
             .map_err(|_| CredentialError::Store("the Keychain item is not text"))?;
         let value = text.trim_end_matches('\n');
         Ok((!value.is_empty()).then(|| Zeroizing::new(value.to_owned())))
@@ -269,34 +271,131 @@ impl SecretStore for SystemStore {
     }
 }
 
-fn read_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            // A read error leaves what was read so far; the caller judges the exit status and the text.
-            let _ = pipe.read_to_end(&mut bytes);
+/// Why a credential command gave no usable result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunError {
+    /// It could not be started.
+    Start,
+    /// Its state could not be read.
+    Wait,
+    /// It did not exit, or its output did not close, within the limit. Its process group was killed.
+    TimedOut,
+    /// Its stdout passed `OUTPUT_LIMIT`.
+    TooLarge,
+}
+
+/// What a credential command wrote, once it has exited within the limit.
+struct Ran {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Vec<u8>,
+}
+
+/// Runs `program` with `args` and reads what it writes, within `timeout`. The command starts in its own process group,
+/// so a grandchild that keeps the output open can be killed with it. Each output is read on its own thread into a channel,
+/// and is waited for only until the deadline, so no read can block past the limit. Standard error is sent to null unless
+/// `capture_stderr` is set.
+fn run_limited(
+    program: &Path,
+    args: &[&str],
+    capture_stderr: bool,
+    timeout: Duration,
+) -> Result<Ran, RunError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .process_group(0)
+        .spawn()
+        .map_err(|_| RunError::Start)?;
+    let group = child.id();
+    let stdout = drain_in_background(child.stdout.take());
+    let stderr = drain_in_background(child.stderr.take());
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => return Err(stop(&mut child, group, RunError::TimedOut)),
+            Err(_) => return Err(stop(&mut child, group, RunError::Wait)),
         }
-        bytes
+    };
+    // The command has exited, but a grandchild may still hold its output open. Each output is waited for only until
+    // the deadline; the group is killed if it does not close in time.
+    let Some(stdout) = wait_for(&stdout, deadline) else {
+        kill_group(group);
+        return Err(RunError::TimedOut);
+    };
+    let Some(stderr) = wait_for(&stderr, deadline) else {
+        kill_group(group);
+        return Err(RunError::TimedOut);
+    };
+    if stdout.len() > OUTPUT_LIMIT {
+        return Err(RunError::TooLarge);
+    }
+    Ok(Ran {
+        status,
+        stdout: Zeroizing::new(stdout),
+        stderr,
     })
 }
 
-/// Waits for `child` to exit. If it has not exited by `timeout`, it is killed and `None` is returned.
-fn wait_with_limit(
-    child: &mut std::process::Child,
-    timeout: Duration,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(Some(status)),
-            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(None);
+/// Kills the process group, then reaps the child, and returns `error`.
+fn stop(child: &mut Child, group: u32, error: RunError) -> RunError {
+    kill_group(group);
+    let _ = child.kill();
+    let _ = child.wait();
+    error
+}
+
+/// Sends SIGKILL to every process in `group`. A failure is ignored: the caller has already decided to stop.
+fn kill_group(group: u32) {
+    let _ = Command::new(KILL)
+        .args(["-KILL", "--", &format!("-{group}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Reads `pipe` to its end on a thread. It keeps at most `OUTPUT_LIMIT + 1` bytes, so an over-large output is detected,
+/// and it keeps reading past that, so the command never blocks on a full pipe. The bytes arrive on the returned channel.
+/// The read buffer is zeroed before the thread ends. Copies the kernel or the standard library make are not zeroed.
+fn drain_in_background<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let room = (OUTPUT_LIMIT + 1).saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..read.min(room)]);
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    // A read error leaves what was read so far; the caller judges the exit status and the text.
+                    Err(_) => break,
+                }
             }
+            chunk.zeroize();
         }
-    }
+        let _ = sender.send(kept);
+    });
+    receiver
+}
+
+/// The bytes from `receiver`, or `None` when they do not arrive by `deadline`.
+fn wait_for(receiver: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
 }
 
 /// Reads and checks the API key from `source`.
@@ -362,34 +461,32 @@ impl AntProfile {
         })
     }
 
+    /// The longest one fetch can take. The provider counts it against each attempt.
+    pub(crate) fn time_limit(&self) -> Duration {
+        self.timeout
+    }
+
     /// Runs `ant` for an access token. The token is the trimmed standard output. Standard error is discarded, and no
     /// error carries either stream.
     pub(crate) fn fetch(&self) -> Result<AccessToken, CredentialError> {
-        let mut command = Command::new(&self.program);
-        command.args(ANT_TOKEN_ARGS);
+        let mut args = ANT_TOKEN_ARGS.to_vec();
         if let Some(name) = &self.profile {
-            command.args(["--profile", name.as_str()]);
+            args.extend(["--profile", name.as_str()]);
         }
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| CredentialError::AntSignIn("the ant program could not be started"))?;
-        let stdout = read_in_background(child.stdout.take());
-        let _ = read_in_background(child.stderr.take());
-        let status = wait_with_limit(&mut child, self.timeout)
-            .map_err(|_| CredentialError::AntSignIn("the ant program did not finish"))?
-            .ok_or(CredentialError::AntSignIn(
-                "the ant program did not answer in time",
-            ))?;
-        let out = Zeroizing::new(stdout.join().unwrap_or_default());
-        if !status.success() {
+        let ran = run_limited(&self.program, &args, false, self.timeout).map_err(|error| {
+            CredentialError::AntSignIn(match error {
+                RunError::Start => "the ant program could not be started",
+                RunError::Wait => "the ant program did not finish",
+                RunError::TimedOut => "the ant program did not answer in time",
+                RunError::TooLarge => "the ant output is too large",
+            })
+        })?;
+        if !ran.status.success() {
             return Err(CredentialError::AntExit {
-                status: status.code(),
+                status: ran.status.code(),
             });
         }
-        token_from_output(&out)
+        token_from_output(&ran.stdout)
     }
 }
 
@@ -403,33 +500,31 @@ fn valid_profile(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The first executable `ant` in `paths`, found as a shell finds it. A match that is not an absolute path is refused,
-/// because it would depend on the working directory.
+/// The first executable `ant` in `paths`, found as a shell finds it. Relative and empty entries are skipped, so the result
+/// never depends on the working directory.
 fn find_on(paths: Option<&OsStr>) -> Result<PathBuf, CredentialError> {
-    let found = paths
+    paths
         .into_iter()
         .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(ANT))
         .find(|candidate| is_executable(candidate))
         .ok_or(CredentialError::AntSignIn(
             "the ant program was not found on PATH",
-        ))?;
-    if !found.is_absolute() {
-        return Err(CredentialError::AntSignIn(
-            "the ant program on PATH is not an absolute path",
-        ));
-    }
-    Ok(found)
+        ))
 }
 
+/// Whether `path` is a regular file with an execute bit set. Only the mode bits are read, not the caller's access, because
+/// the standard library offers no `access(X_OK)` check without a platform binding. A file that has an execute bit but
+/// cannot be run then fails to start, which is reported as such.
 fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// The access token in `ant`'s output: the trimmed text, which must be one value with no whitespace or control character
-/// in it. Output that starts with `{` is the whole credentials JSON, which is refused as the foot-gun it is. The output is
-/// never part of an error.
+/// The access token in `ant`'s output: the trimmed text. It must be one value, at least 20 characters long, and made only
+/// of letters, digits and `. _ ~ + / = -`. Output that starts with `{` is the whole credentials JSON, which is refused as
+/// the foot-gun it is. The output is never part of an error.
 fn token_from_output(out: &[u8]) -> Result<AccessToken, CredentialError> {
     let text = std::str::from_utf8(out)
         .map_err(|_| CredentialError::AntSignIn("the ant output is not text"))?
@@ -449,12 +544,20 @@ fn token_from_output(out: &[u8]) -> Result<AccessToken, CredentialError> {
             "the ant output holds more than one value",
         ));
     }
+    let shaped = text.len() >= 20
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+        });
+    if !shaped {
+        return Err(CredentialError::AntSignIn(
+            "the ant output is not an access token",
+        ));
+    }
     Ok(AccessToken(Zeroizing::new(text.to_owned())))
 }
 
 /// How the provider signs a request. An API key is sent as `x-api-key`. The `ant` sign-in is sent as
 /// `Authorization: Bearer`, with a token fetched before each attempt. A request carries one of them, never both.
-#[derive(Debug)]
 pub enum Credential {
     /// An API key, from the Keychain or an environment variable.
     ApiKey(ApiKey),
@@ -462,7 +565,24 @@ pub enum Credential {
     Ant(AntProfile),
 }
 
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ApiKey(_) => f.write_str("ApiKey(<redacted>)"),
+            Self::Ant(profile) => f.debug_tuple("Ant").field(profile).finish(),
+        }
+    }
+}
+
 impl Credential {
+    /// The longest the sign-in can add to one attempt: the `ant` timeout for the sign-in, and nothing for an API key.
+    pub(crate) fn sign_in_limit(&self) -> Duration {
+        match self {
+            Self::ApiKey(_) => Duration::ZERO,
+            Self::Ant(profile) => profile.time_limit(),
+        }
+    }
+
     /// The secret for one attempt. An `ant` token is fetched now, so one that expired since the last attempt is replaced.
     pub(crate) fn for_attempt(&self) -> Result<Signed<'_>, CredentialError> {
         match self {
@@ -502,6 +622,7 @@ impl Signed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::fs;
     use std::time::Instant;
 
@@ -759,7 +880,10 @@ mod tests {
         fs::set_permissions(&ant_file, fs::Permissions::from_mode(0o755)).expect("make it run");
 
         let both = std::env::join_paths([&empty, &with_ant]).expect("join the search path");
-        assert_eq!(find_on(Some(both.as_os_str())), Ok(ant_file));
+        assert_eq!(find_on(Some(both.as_os_str())), Ok(ant_file.clone()));
+        // Relative and empty entries are skipped, so the absolute match after them is still found.
+        let mixed = OsString::from(format!("relative-dir::{}", with_ant.display()));
+        assert_eq!(find_on(Some(mixed.as_os_str())), Ok(ant_file.clone()));
         let none = std::env::join_paths([&empty]).expect("join the search path");
         assert_eq!(
             find_on(Some(none.as_os_str())),
@@ -784,5 +908,129 @@ mod tests {
         assert_eq!(name, "x-api-key");
         assert_eq!(value.as_str(), FAKE_KEY);
         assert_eq!(signed.text(), FAKE_KEY);
+    }
+
+    /// An `ant` profile that is killed after `timeout`.
+    fn ant_with_limit(program: &Path, timeout: Duration) -> AntProfile {
+        AntProfile {
+            timeout,
+            ..ant(program)
+        }
+    }
+
+    /// Whether a process with this pid is running, by the status of `kill -0`.
+    fn alive(pid: &str) -> bool {
+        Command::new(KILL)
+            .args(["-0", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn a_grandchild_that_holds_stdout_open_does_not_hold_the_read_past_the_limit() {
+        // The stand-in starts a background sleep that inherits stdout, prints the token and exits. The output never closes.
+        let pid_file = std::env::temp_dir().join(format!(
+            "hypertrial-model-{}-ant-grandchild.pid",
+            std::process::id()
+        ));
+        let program = stand_in(
+            "ant-grandchild",
+            &format!(
+                "sleep 30 &\necho $! > '{}'\nprintf '{TOKEN}\\n'",
+                pid_file.display()
+            ),
+        );
+        let short = ant_with_limit(&program, Duration::from_millis(500));
+        let started = Instant::now();
+        let error = short.fetch().expect_err("the output never closes");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            error,
+            CredentialError::AntSignIn("the ant program did not answer in time")
+        );
+        let pid = fs::read_to_string(&pid_file).expect("the stand-in wrote the grandchild's pid");
+        let pid = pid.trim();
+        // The group kill ends the grandchild. An exited process can linger as a zombie for a moment, so this waits.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "the grandchild {pid} is still running");
+    }
+
+    #[test]
+    fn a_keychain_grandchild_that_holds_stdout_open_does_not_hold_the_read_past_the_limit() {
+        let program = stand_in("security-grandchild", "sleep 30 &\nprintf 'partial'");
+        let short = SystemStore::with_security_program(&program, Duration::from_millis(500));
+        let started = Instant::now();
+        let error = short
+            .read(&keychain())
+            .expect_err("the output never closes");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            error,
+            CredentialError::Store("the Keychain did not answer in time")
+        );
+    }
+
+    #[test]
+    fn output_over_the_limit_is_refused_for_both_sources() {
+        let big = "head -c 70000 /dev/zero | tr '\\0' a";
+        let ant_program = stand_in("ant-big", big);
+        assert_eq!(
+            ant(&ant_program).fetch().err(),
+            Some(CredentialError::AntSignIn("the ant output is too large"))
+        );
+        let security = stand_in("security-big", big);
+        assert_eq!(
+            SystemStore::with_security_program(&security, LIMIT).read(&keychain()),
+            Err(CredentialError::Store("the Keychain item is too large"))
+        );
+    }
+
+    #[test]
+    fn a_token_must_be_long_and_plainly_shaped_and_is_never_echoed() {
+        let short = stand_in("ant-short", "printf 'FAKE-ANT-1\\n'");
+        let error = ant(&short).fetch().expect_err("too short");
+        assert_eq!(
+            error,
+            CredentialError::AntSignIn("the ant output is not an access token")
+        );
+        let odd = stand_in("ant-odd", "printf 'FAKE$ABCDEFGHIJKLMNOPQRSTUVWXYZ\\n'");
+        let error = ant(&odd).fetch().err();
+        assert_eq!(
+            error,
+            Some(CredentialError::AntSignIn(
+                "the ant output is not an access token"
+            ))
+        );
+        assert!(!format!("{error:?}").contains("FAKE"));
+        let plain = stand_in(
+            "ant-plain",
+            "printf 'FAKE-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789=~+/._-\\n'",
+        );
+        assert!(ant(&plain).fetch().is_ok());
+    }
+
+    #[test]
+    fn a_sign_in_limit_is_the_ant_timeout_and_nothing_for_a_key() {
+        let profile = AntProfile::at(PathBuf::from("/bin/ant"), None).expect("absolute");
+        assert_eq!(
+            Credential::Ant(profile).sign_in_limit(),
+            Duration::from_secs(30)
+        );
+        let key = ApiKey::new(FAKE_KEY).expect("shape");
+        assert_eq!(Credential::ApiKey(key).sign_in_limit(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_credential_debug_output_shows_the_key_as_redacted() {
+        let key = ApiKey::new(FAKE_KEY).expect("shape");
+        assert_eq!(
+            format!("{:?}", Credential::ApiKey(key)),
+            "ApiKey(<redacted>)"
+        );
     }
 }

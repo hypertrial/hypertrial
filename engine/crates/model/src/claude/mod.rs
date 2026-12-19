@@ -142,7 +142,8 @@ impl Provider for ClaudeProvider {
     }
 
     fn time_limit(&self) -> Duration {
-        self.timeout
+        // An attempt may first wait for the sign-in to answer, so its limit is counted with the request's.
+        self.timeout.saturating_add(self.credential.sign_in_limit())
     }
 
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {

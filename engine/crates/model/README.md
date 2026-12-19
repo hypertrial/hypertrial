@@ -124,45 +124,66 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   enabled by this crate's own dev-dependency. These trees show feature sets. They do not show what a particular build
   compiles. The constructor accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
 - **One credential header per request.** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
-  `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The token is fetched
-  again before each attempt, so a retry after the token expired sends a fresh one. Every scrubbing rule in the reply and
-  error sections applies to the secret the attempt was signed with: the key, or the token fetched for that attempt.
+  `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The `ant` token is
+  fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
+  during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
+  fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
+  300-second attempt limit plus the 30-second sign-in limit. Every scrubbing rule in the reply and error sections applies
+  to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
+  the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
+  refused.
 - **No redirects, no proxies.** Redirects are not followed, so the key is never resent elsewhere. Proxy environment
   variables (`ALL_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are not read.
 - **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` and
-  `authorization` are not logged. The crate installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system
-  text or the schema.
+  `authorization` are not logged at debug level. That is not enough by itself. At trace level, `ureq-proto` logs the raw
+  bytes the client writes and reads, in hex: the request head, which carries the credential header, and the request
+  body, which carries the prompt. No trace-level logger may be enabled in a process that holds a credential. The crate
+  installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system text or the schema.
 
 ## Secret handling
 
 - The API key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
   `/usr/bin/security` with the secret on its stdout, never in argv. Or it is read from an environment variable the caller
-  names. Nothing is read from a file in the repository, and no variable is read unless named. A Keychain command that
-  does not answer within 30 seconds is killed.
+  names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
+  the limits below, and it also captures its standard error, because a `security:` diagnostic on stderr is a failure
+  even with exit status zero.
+- Both credential commands run through one runner. Each command starts in its own process group. Its stdout is read on
+  a thread and kept up to 64 KiB, and its output is waited for only until the 30-second limit. Output over 64 KiB is a
+  refusal. When the limit passes, or when the command's state cannot be read, the whole group is killed with
+  `/bin/kill -KILL`, and the child is reaped. A grandchild that keeps the output open is killed with it, so the caller
+  returns at the limit. Because the command has its own process group, an interrupt sent to the engine's terminal does
+  not reach it. It ends at its own exit or at the limit.
 - The `ant` sign-in is read by running `ant auth print-credentials --access-token`, with `--profile <name>` only when a
-  profile is named. The command prints the bare access token on its stdout. The program is found on `PATH` once, and it
-  must resolve to an absolute path; a caller may name an absolute path instead. A profile name is 1 to 64 letters,
-  digits, `.`, `_` or `-`, and does not start with `-`. The token is the trimmed stdout. Empty output, output with
-  whitespace or a control character inside, and output that starts with `{` (the whole credentials JSON) are refused,
-  and the output is never shown in an error. A non-zero exit, or a signal, gives `CredentialError::AntExit`, which names
-  the status and says to run `ant auth login`. Standard error is read and discarded. The command is killed after 30
-  seconds. The crate never runs `ant` without `--access-token`, and never reads `~/.config/anthropic`.
+  profile is named. The command prints the bare access token on its stdout. Standard error is sent to null. The program
+  is found on `PATH` once: entries that are relative or empty are skipped, and the first executable `ant` in an absolute
+  directory is used. `AntProfile::at` takes an absolute path instead. "Executable" means an execute bit is set in the
+  file's mode. The current user's access is not checked, so a file that cannot be run is reported as one that did not
+  start. A profile name is 1 to 64 letters, digits, `.`, `_` or `-`, and does not start with `-`. The token is the
+  trimmed stdout. It must be at least 20 characters long and made only of letters, digits and `. _ ~ + / = -`. Empty
+  output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
+  JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
+  what `ant` prints, and no live call has confirmed it. A non-zero exit, or a signal, gives `CredentialError::AntExit`,
+  which names the status and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
+  never reads `~/.config/anthropic`.
 - A credential that cannot be read sends nothing. The attempt fails with `ProviderError::InvalidRequest` and `status`
   `None`, which is charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
-  set the `x-api-key` header and to scrub replies and errors. `AccessToken`, the `ant` token, is the same in its handling,
-  and its `Debug` prints `AccessToken(<redacted>)`. Its text is used only to set the `authorization` header and to scrub
-  replies and errors.
+  set the `x-api-key` header and to scrub replies and errors. `Credential` prints `ApiKey(<redacted>)` for a key. The
+  `ant` token, `AccessToken`, is handled the same way: its `Debug` prints `AccessToken(<redacted>)`, and its text is used
+  only to set the `authorization` header and to scrub replies and errors.
 - The reply check's refusal reason, `the reply contains the configured key`, is the same for either credential, so for an
   `ant` token it still says `key`.
-- **What is cleared.** The key's and the token's text, the header value, and the buffers of the Keychain and `ant` reads
-  are `zeroize` buffers, zeroed when dropped.
+- **What is cleared.** The key's and the token's text, the header value, and the output buffers of both commands are
+  `zeroize` buffers, zeroed when dropped. The reader threads' read buffers are zeroed before the thread ends. Zeroing is
+  best effort. A reader thread keeps its bytes in a plain vector until they are wrapped, and the wrap moves the vector
+  without copying it, but the vector's earlier allocations are not zeroed. The operating system's pipe buffers and the
+  standard library's copies are not zeroed either.
 - **What is not cleared.** Copies this crate does not control are not cleared. These include the caller's own `&str`
-  passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory, and
-  the copy `ureq` makes of the header value when it sends the request. Zeroing is best effort for what is listed above.
+  passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory and
+  its pipe buffers, and the copy `ureq` makes of the header value when it sends the request.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
   a stand-in program. The `ant` command is tested the same way, with a stand-in at an absolute path, and no test runs the
-  real `ant`.
+  real `ant`. The process-group and output-limit tests use a background `sleep` that the group kill must end.
 
 ## Wiring to orchestration
 
@@ -191,6 +212,7 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
+| `Provider { error: ProviderError::InvalidRequest { status: None, .. }, attempts: 1, cost: 0 }`, a credential that could not be read, so nothing was sent | `Failed { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `invalid_request`. The CLI reports it only as "call X failed", and drops the message. That is a follow-up outside this crate |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 
