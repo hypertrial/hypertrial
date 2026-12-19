@@ -1,11 +1,12 @@
-//! The status rule (V2-003): a claim moves from `observed` to `corroborated` only when every obligation it derives has an
-//! accepted chain of evidence. The rules are in the crate's README.
+//! The status rule (V2-003): a claim is `corroborated` at a revision only when every obligation it derives has an accepted
+//! chain of evidence at that revision. The rules are in the crate's README.
 
-use crate::carry::{OrphanReason, RevisionFacts, check_runs, orphan_reasons, run_of};
+use crate::carry::{OrphanReason, RevisionFacts, judge_identity};
 use crate::error::DecisionError;
 use crate::index::Chains;
 use hypertrial_contracts::{
-    Claim, ClaimStatus, Common, InvalidValue, Network, Record, RecordId, RunOutcome,
+    CheckResult, Claim, ClaimStatus, Common, InvalidValue, Network, Record, RecordId, Revision,
+    RunOutcome,
 };
 use hypertrial_evidence::{Freshness, ObligationEvidence, ResultView, SymbolChanges, evidence};
 use std::collections::BTreeSet;
@@ -48,11 +49,11 @@ pub enum ObligationBlock {
     Unsupported(Vec<Attempt>),
 }
 
-/// A reason a claim does not move to `corroborated`.
+/// A reason a claim is not corroborated at the judged revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Hold {
-    /// The claim is not `observed`. A `proposed` claim has no result and never corroborates directly.
+    /// The claim is `proposed`. A `proposed` claim has no result and is never corroborated by this rule.
     NotObserved(ClaimStatus),
     /// The claim derives no obligation, so there is nothing to check and nothing to corroborate.
     NoObligations,
@@ -69,11 +70,22 @@ pub enum Hold {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Corroboration {
-    /// The claim moves. The new record has the same id, subject, basis, statement, revision and provenance, and status
-    /// `corroborated`. Only the status moves, so the claim's results stay current.
+    /// The claim is corroborated at the judged revision: every obligation it derives has an accepted chain. The record has
+    /// the same id, subject, basis, statement, revision and provenance, and status `corroborated`. An `observed` claim
+    /// moves to this. A claim that was already `corroborated` and still has every chain is returned here too.
     Moved(Box<Claim>),
-    /// The claim stays `observed`. One hold is listed for each obligation that holds it back, sorted by obligation.
+    /// The claim is not corroborated and stays as it was: an `observed` claim held back, or a `proposed` claim. One hold
+    /// is listed for each obligation that holds it back, sorted by obligation.
     Stays(Vec<Hold>),
+    /// The claim was `corroborated` and is no longer corroborated at the judged revision, because an obligation it derives
+    /// has no accepted chain there (a check failed, a result is stale, or it has no check). The record is written with
+    /// status `observed`, and the holds are listed as for `Stays`.
+    Lapsed {
+        /// Why the claim is no longer corroborated, sorted by obligation.
+        holds: Vec<Hold>,
+        /// The claim with status `observed` and otherwise the same content.
+        claim: Box<Claim>,
+    },
     /// The claim is an orphan of carry-over at the judged revision, so it is listed and never corroborated. The reasons
     /// are sorted. `claim` is the claim as it is written at that revision: status `observed` when it was `corroborated`,
     /// otherwise its status unchanged, and the rest of the record unchanged.
@@ -87,36 +99,43 @@ pub enum Corroboration {
 
 /// Applies the status rule to every claim of `recorded`, judged at the revision of `current`. Outcomes are sorted by claim.
 ///
-/// A claim that is an orphan of carry-over under `facts` (its subject does not resolve, or a check has no run or an
-/// errored run) is never corroborated: it is `Orphaned`. The orphan judgement is the one `carry_over` makes from the same
-/// `facts`, so a caller that passes the same facts to both gets the same orphans. The runs in `facts` are read only to
-/// judge orphans; the chains are read from the results in `recorded`.
+/// `previous` is the network the change starts from, and `facts` is the change's facts, the same value `carry_over` takes
+/// with `previous` and `current`. A claim of `previous` that `carry_over` orphans is never corroborated: it is `Orphaned`.
+/// Both functions take their orphans from one judgement (`judge_identity`), so with the same `previous` and `facts` they
+/// list the same orphans.
 ///
-/// No provenance is read: the rule depends on the chains, on freshness and on orphanhood only. Fails when `current` has
-/// no revision, when a run in `facts` is not a check of `recorded` or is not at the revision of `current`, or when the
+/// `recorded` is the network whose claims and results are judged, and `current` is the network at the judged revision.
+/// Freshness is judged against `current`. A run in `facts` is compared with the result `recorded` holds for its check at
+/// the judged revision, and a disagreement is refused. A run with no such result is not compared.
+///
+/// A claim that was `corroborated` is judged again like any other: if it no longer has an accepted chain it is `Lapsed`,
+/// which follows the staleness rule (a result at another revision is stale) and V2-003 (corroborated only by a passing
+/// executable check). No provenance is read.
+///
+/// Fails when `current` has no revision, when `facts` does not name the revisions of `previous` and `current`, when a run
+/// is not a check of `previous` or is not at the judged revision, when a run disagrees with a recorded result, or when the
 /// evidence view refuses its input.
 pub fn corroborate_all(
+    previous: &Network,
     recorded: &Network,
     current: &Network,
     symbols: &SymbolChanges,
     facts: &RevisionFacts,
 ) -> Result<Vec<(RecordId, Corroboration)>, DecisionError> {
     let revision = current.revision().ok_or(DecisionError::NoRevision)?;
+    let identity = judge_identity(previous, current, facts)?;
     let view = evidence(recorded, current, symbols, &BTreeSet::new())?;
     let chains = Chains::new(recorded);
-    check_runs(&chains, facts, revision)?;
+    check_run_results(&chains, facts, revision)?;
     let mut outcomes = Vec::new();
     for claim_evidence in &view.claims {
         let Some(Record::Claim(claim)) = recorded.get(&claim_evidence.claim) else {
             return Err(DecisionError::UnknownRecord(claim_evidence.claim.clone()));
         };
-        let reasons = orphan_reasons(
-            facts.resolving.contains(claim.subject()),
-            chains
-                .checks_of_claim(&claim_evidence.claim)
-                .into_iter()
-                .map(|check| (check, run_of(&facts.runs, check))),
-        );
+        let reasons = identity
+            .get(&claim_evidence.claim)
+            .cloned()
+            .unwrap_or_default();
         let outcome = if reasons.is_empty() {
             corroborate_claim(claim, claim_evidence.obligations.as_slice())?
         } else {
@@ -128,6 +147,33 @@ pub fn corroborate_all(
         outcomes.push((claim_evidence.claim.clone(), outcome));
     }
     Ok(outcomes)
+}
+
+/// Fails when a run in `facts` disagrees with a result that `recorded` holds for the same check at `revision`: the two must
+/// give the same outcome, control outcome and witness. Results at other revisions are not compared.
+fn check_run_results(
+    chains: &Chains<'_>,
+    facts: &RevisionFacts,
+    revision: &Revision,
+) -> Result<(), DecisionError> {
+    fn observed(result: &CheckResult) -> (RunOutcome, RunOutcome, bool) {
+        (
+            result.outcome,
+            result.control_outcome,
+            result.witness_reached,
+        )
+    }
+    for (check, run) in facts.runs() {
+        for result in chains.results(check) {
+            if &result.common.revision == revision && observed(result) != observed(run) {
+                return Err(DecisionError::RunDisagrees {
+                    check: check.clone(),
+                    result: result.common.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The status an orphan is written with: an orphan is not corroborated at the new revision, so `corroborated` becomes
@@ -154,19 +200,36 @@ fn with_status(claim: &Claim, status: ClaimStatus) -> Result<Claim, InvalidValue
     )
 }
 
+/// The status rule for a claim that is not an orphan.
 fn corroborate_claim(
     claim: &Claim,
     obligations: &[ObligationEvidence],
 ) -> Result<Corroboration, DecisionError> {
-    if claim.status() != ClaimStatus::Observed {
+    if claim.status() == ClaimStatus::Proposed {
         return Ok(Corroboration::Stays(vec![Hold::NotObserved(
-            claim.status(),
+            ClaimStatus::Proposed,
         )]));
     }
-    if obligations.is_empty() {
-        return Ok(Corroboration::Stays(vec![Hold::NoObligations]));
+    let holds = holds_of(obligations);
+    if holds.is_empty() {
+        let moved = with_status(claim, ClaimStatus::Corroborated)?;
+        return Ok(Corroboration::Moved(Box::new(moved)));
     }
-    let holds: Vec<Hold> = obligations
+    match claim.status() {
+        ClaimStatus::Corroborated => Ok(Corroboration::Lapsed {
+            holds,
+            claim: Box::new(with_status(claim, ClaimStatus::Observed)?),
+        }),
+        _ => Ok(Corroboration::Stays(holds)),
+    }
+}
+
+/// The holds of a claim with these obligations, sorted by obligation. Empty when every obligation has an accepted chain.
+fn holds_of(obligations: &[ObligationEvidence]) -> Vec<Hold> {
+    if obligations.is_empty() {
+        return vec![Hold::NoObligations];
+    }
+    obligations
         .iter()
         .filter_map(|obligation| {
             obligation_block(obligation).map(|block| Hold::Obligation {
@@ -174,12 +237,7 @@ fn corroborate_claim(
                 block,
             })
         })
-        .collect();
-    if !holds.is_empty() {
-        return Ok(Corroboration::Stays(holds));
-    }
-    let moved = with_status(claim, ClaimStatus::Corroborated)?;
-    Ok(Corroboration::Moved(Box::new(moved)))
+        .collect()
 }
 
 /// `None` when the obligation has an accepted chain; otherwise the reason it does not.

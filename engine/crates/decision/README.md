@@ -20,7 +20,10 @@ Nothing the caller supplies is an outcome. The crate derives every verdict from 
 - **Runs.** New runs as `CheckResult` records at the new revision, keyed by check identifier. A run that is at another
   revision, or names a record that is not a check, is refused.
 - **Resolution.** The symbols that resolve at the new revision (`RevisionFacts::resolving`). This is a fact about the code,
-  not an outcome. `carry_over` and `corroborate_all` both take the same `RevisionFacts`, so they judge the same orphans.
+  not an outcome.
+- **Revision pair.** `RevisionFacts::new(from, to, resolving, runs)` names the revisions it is about. `carry_over` and
+  `corroborate_all` refuse facts whose `from` is not the previous network's revision or whose `to` is not the new network's
+  (`RevisionPair`).
 - **Proposals.** A model's proposed match: an edge identifier, a new claim, an orphan, and runs of the orphan's checks on the
   new subject. The `succeeds` edge record itself is written by the caller.
 
@@ -35,21 +38,38 @@ A run counts only when its control failed and its witness reached the case, as `
 
 ## Status rule (V2-003)
 
-`corroborate_all(recorded, current, symbols, facts)` moves a claim from `observed` to `corroborated` only when every obligation
-it derives has an accepted chain. A chain is accepted when a check discharges the obligation, a result evidences the check,
-the result counts as evidence, its outcome is `passed` and it is current. Each rejected attempt is listed with its reason.
+`corroborate_all(previous, recorded, current, symbols, facts)` judges a claim as corroborated at the judged revision only
+when every obligation it derives has an accepted chain there. A chain is accepted when a check discharges the obligation, a
+result evidences the check, the result counts as evidence, its outcome is `passed` and it is current. Each rejected attempt
+is listed with its reason.
 
-- An orphan never moves. A claim that `carry_over` orphans under the same `facts` is returned as `Corroboration::Orphaned`
-  with its sorted reasons, before any chain is read. The claim is written with status `observed` when it was `corroborated`,
-  and otherwise keeps its status. Decided by the build, for the owner: the brief's V2-003 vocabulary is `observed` and
-  `corroborated` only, and an orphan has no passing check at the new subject, so it cannot stay `corroborated`. The brief
-  does not say which status an orphan takes, so `observed` is the conservative reading. `proposed` is not used, since the
-  brief gives it to a model's survivors (V2-007) and to a model's proposed match, not to orphans.
-- A `proposed` claim never moves; a claim that derives no obligation has nothing to corroborate and stays.
+- `previous` is the network the change starts from. Its claims are the ones judged for identity, exactly as `carry_over`
+  judges them with the same `facts`. `recorded` is the network whose claims and results are judged, and `current` is the
+  network at the judged revision, against which freshness is judged. `recorded` and `current` may be the same network.
+- A run in `facts` must agree with the result `recorded` holds for the same check at the judged revision (same outcome,
+  control outcome and witness). A disagreement is refused (`RunDisagrees`), since the inputs are inconsistent. A run with no
+  such result is not compared.
+- An orphan never moves. A claim of `previous` that `carry_over` orphans under the same `previous` and `facts` is returned as
+  `Corroboration::Orphaned` with its sorted reasons, before any chain is read. The claim is written with status `observed`
+  when it was `corroborated`, and otherwise keeps its status. Decided by the build, for the owner: the brief's V2-003
+  vocabulary is `observed` and `corroborated` only, and an orphan has no passing check at the new subject, so it cannot stay
+  `corroborated`. The brief does not say which status an orphan takes, so `observed` is the conservative reading. `proposed`
+  is not used, since the brief gives it to a model's survivors (V2-007) and to a model's proposed match, not to orphans.
+- A claim that was `corroborated` is judged again at each revision, not kept. If every obligation still has an accepted chain
+  it is returned as `Moved`, with status `corroborated`. Otherwise it is returned as `Lapsed`, written `observed`, with its
+  holds. The reasons follow the brief. V2-003 says a claim is corroborated only by a passing executable check
+  (`docs/v2-prototype.md`, the V2-003 row). Freshness is derived from the revision of the result (the Records section, which
+  says freshness is "derived for every result from its `revision`"), and the staleness bullet says a result whose
+  dependencies changed is stale. So a result at another revision is stale, and a failing check is not a passing one. A
+  corroborated claim with a check that fails, or whose result is stale, lapses.
+- A `proposed` claim never moves; a claim that derives no obligation has nothing to corroborate and stays. A corroborated
+  claim that derives no obligation lapses.
 - The rule reads no provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
   is by basis, not by who wrote the record, and second-model independence is V2-006, which is out of scope.
 - The corroborated record keeps the claim's provenance, and only its status moves. The content is still what the model
   wrote, so the claim's results stay current (`RecordChanges` ignores status but not provenance).
+- `carry_over` and `corroborate_all` take their orphans from one function (`judge_identity`), called with the same
+  `previous`, the same new network and the same `facts`. For those inputs they list the same orphans and the same reasons.
 
 ## Claim identity (brief, Claim identity)
 
@@ -157,10 +177,9 @@ it is not counted.
   it; this crate returns `Counts` and does not build that record.
 - **Corroborated orphan.** The rule above (orphan written `observed`) is decided by the build, for the owner. The brief does
   not say which status an orphan takes.
-- **Previously corroborated claims that are not orphans.** `corroborate_all` does not re-judge a claim that is not
-  `observed`: it returns `Stays` and the claim keeps `corroborated`, even when its evidence is stale at the new revision.
-  Not changed here. The brief's rule is that a claim is corroborated only by a passing check, so this may need a demotion
-  rule too, for the owner.
+- **Corroborated claims that lapse.** A claim that was `corroborated` and no longer has an accepted chain is written
+  `observed`, as above. The brief's V2-003 wording supports this reading, but it does not say what the owner wants recorded
+  for a lapse. Decided by the build, for the owner.
 - **Behavior Changed on an orphan.** `carry_findings` raises a finding for any claim with a changed check, which includes
   an orphan whose changed check is still listed (`behavior_changed`), as the Claim identity section above says. The brief
   defines Behavior Changed for a carried-over claim. Kept as documented; for the owner.

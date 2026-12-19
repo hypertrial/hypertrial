@@ -149,14 +149,53 @@ impl CarryoverReport {
     }
 }
 
-/// What the caller supplies about the new revision, besides the networks and the symbol changes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What the caller supplies about the new revision, besides the networks and the symbol changes. It names the revision pair
+/// it is about: `carry_over` and `corroborate_all` refuse it when the previous network or the new network is at another
+/// revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionFacts {
+    from: Revision,
+    to: Revision,
+    resolving: BTreeSet<Symbol>,
+    runs: BTreeMap<RecordId, CheckResult>,
+}
+
+impl RevisionFacts {
+    /// The facts about the change from revision `from` to revision `to`: the symbols that resolve at `to`, and one run per
+    /// check, keyed by the check's identifier. A check with no run has not run. Each run is a `CheckResult` at `to`.
+    pub fn new(
+        from: Revision,
+        to: Revision,
+        resolving: BTreeSet<Symbol>,
+        runs: BTreeMap<RecordId, CheckResult>,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            resolving,
+            runs,
+        }
+    }
+
+    /// The revision the previous network is at.
+    pub fn from(&self) -> &Revision {
+        &self.from
+    }
+
+    /// The revision the new network is at.
+    pub fn to(&self) -> &Revision {
+        &self.to
+    }
+
     /// The symbols that resolve at the new revision.
-    pub resolving: BTreeSet<Symbol>,
-    /// One run per check, keyed by the check's identifier. A check with no run has not run. Each run is a `CheckResult`
-    /// at the new revision.
-    pub runs: BTreeMap<RecordId, CheckResult>,
+    pub fn resolving(&self) -> &BTreeSet<Symbol> {
+        &self.resolving
+    }
+
+    /// The run of each check, keyed by the check's identifier.
+    pub fn runs(&self) -> &BTreeMap<RecordId, CheckResult> {
+        &self.runs
+    }
 }
 
 /// Carries the claims of `previous` over to `current`.
@@ -180,9 +219,9 @@ pub fn carry_over(
         return Err(DecisionError::SameRevision(revision));
     }
     check_symbols(previous, current, symbols)?;
+    let identity = judge_identity(previous, current, facts)?;
     let before = Chains::new(previous);
     let now = Chains::new(current);
-    check_runs(&before, facts, &revision)?;
 
     let mut claims = Vec::new();
     for (&claim_id, &claim) in &before.claims {
@@ -192,13 +231,10 @@ pub fn carry_over(
             .map(|check| CheckVerdict {
                 check: check.clone(),
                 before: verdict(&before, check),
-                now: run_of(&facts.runs, check),
+                now: run_of(facts.runs(), check),
             })
             .collect();
-        let reasons = orphan_reasons(
-            facts.resolving.contains(claim.subject()),
-            checks.iter().map(|check| (&check.check, check.now)),
-        );
+        let reasons = identity.get(claim_id).cloned().unwrap_or_default();
         let behavior_changed: Vec<RecordId> = checks
             .iter()
             .filter(|check| check.before == Verdict::Passed && check.now == CheckRun::Failed)
@@ -408,9 +444,52 @@ pub(crate) fn verdict(chains: &Chains<'_>, check: &RecordId) -> Verdict {
     }
 }
 
+/// The orphan reasons of every claim of `previous` at the new revision, under `facts`. A claim that carries over has an
+/// empty list. Carry-over and the status rule both call this with the same `previous`, `current` and `facts`, so they
+/// cannot disagree about who is an orphan. The symbol changes are not an input: identity reads resolution and runs only.
+///
+/// Fails when `previous` or `current` is not at the revision the facts name, or when a run is at another revision than the
+/// facts' `to`, or is for a record that is not a check of `previous`.
+pub(crate) fn judge_identity(
+    previous: &Network,
+    current: &Network,
+    facts: &RevisionFacts,
+) -> Result<BTreeMap<RecordId, Vec<OrphanReason>>, DecisionError> {
+    check_revisions(previous, current, facts)?;
+    let chains = Chains::new(previous);
+    check_runs(&chains, facts)?;
+    let mut identity = BTreeMap::new();
+    for (&claim_id, &claim) in &chains.claims {
+        let reasons = orphan_reasons(
+            facts.resolving().contains(claim.subject()),
+            chains
+                .checks_of_claim(claim_id)
+                .into_iter()
+                .map(|check| (check, run_of(facts.runs(), check))),
+        );
+        identity.insert(claim_id.clone(), reasons);
+    }
+    Ok(identity)
+}
+
+/// Fails unless `previous` is at the facts' `from` and `current` is at their `to`.
+fn check_revisions(
+    previous: &Network,
+    current: &Network,
+    facts: &RevisionFacts,
+) -> Result<(), DecisionError> {
+    if previous.revision() == Some(facts.from()) && current.revision() == Some(facts.to()) {
+        return Ok(());
+    }
+    Err(DecisionError::RevisionPair {
+        facts: (facts.from().clone(), facts.to().clone()),
+        networks: (previous.revision().cloned(), current.revision().cloned()),
+    })
+}
+
 /// Why a claim does not carry over, sorted: its subject does not resolve, or one of its checks has no run or an errored
-/// run. Carry-over and the status rule both judge orphans with this function, so they cannot disagree.
-pub(crate) fn orphan_reasons<'a>(
+/// run.
+fn orphan_reasons<'a>(
     resolves: bool,
     checks: impl IntoIterator<Item = (&'a RecordId, CheckRun)>,
 ) -> Vec<OrphanReason> {
@@ -440,7 +519,7 @@ pub(crate) fn run_of(runs: &BTreeMap<RecordId, CheckResult>, check: &RecordId) -
     }
 }
 
-fn check_symbols(
+pub(crate) fn check_symbols(
     previous: &Network,
     current: &Network,
     symbols: &SymbolChanges,
@@ -466,17 +545,13 @@ fn check_symbols(
     Ok(())
 }
 
-/// Fails when a run is for a record that is not a check of `chains`, or was made at another revision than `revision`.
-pub(crate) fn check_runs(
-    chains: &Chains<'_>,
-    facts: &RevisionFacts,
-    revision: &Revision,
-) -> Result<(), DecisionError> {
-    for (check, run) in &facts.runs {
+/// Fails when a run is for a record that is not a check of `chains`, or was made at another revision than the facts' `to`.
+fn check_runs(chains: &Chains<'_>, facts: &RevisionFacts) -> Result<(), DecisionError> {
+    for (check, run) in facts.runs() {
         if !chains.checks.contains(check) {
             return Err(DecisionError::UnknownCheck(check.clone()));
         }
-        if &run.common.revision != revision {
+        if &run.common.revision != facts.to() {
             return Err(DecisionError::RunRevision {
                 check: check.clone(),
                 found: run.common.revision.clone(),

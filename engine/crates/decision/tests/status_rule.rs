@@ -20,13 +20,22 @@ fn outcome_of(
     current: &[serde_json::Value],
     claim: &str,
 ) -> Corroboration {
-    // Every check of the claim has a counting run at the judged revision, so no claim is an orphan here.
-    let facts = RevisionFacts {
-        resolving: all_resolve(),
-        runs: runs(&[(CHECK, run_at("passed", "failed", true, REV))]),
+    let recorded = network_of(recorded);
+    // The run of the check is the recorded result itself, so the run and the network agree. A check with no recorded
+    // result gets a passing run, which keeps the claim from being an orphan.
+    let run = match recorded.get(&id(RESULT)) {
+        Some(Record::Result(result)) => result.clone(),
+        _ => run_at("passed", "failed", true, REV),
     };
+    let facts = RevisionFacts::new(
+        revision(REV),
+        revision(REV),
+        all_resolve(),
+        runs(&[(CHECK, run)]),
+    );
     corroborate_all(
-        &network_of(recorded),
+        &recorded,
+        &recorded,
         &network_of(current),
         &same_symbols(REV, REV),
         &facts,

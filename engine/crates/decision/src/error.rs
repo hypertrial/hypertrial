@@ -28,6 +28,22 @@ pub enum DecisionError {
         /// The revision the run was made at.
         found: Revision,
     },
+    /// The revision pair of the facts does not match the networks: the previous network must be at `facts.from` and the
+    /// new network at `facts.to`. The networks are shown with `None` when they have no revision.
+    RevisionPair {
+        /// The `from` and `to` of the facts.
+        facts: (Revision, Revision),
+        /// The revisions of the previous and the new network.
+        networks: (Option<Revision>, Option<Revision>),
+    },
+    /// A run in the facts disagrees with a result the new network records for the same check at the judged revision. The two
+    /// must give the same outcome, control outcome and witness, so the inputs are inconsistent.
+    RunDisagrees {
+        /// The check.
+        check: RecordId,
+        /// The recorded result it disagrees with.
+        result: RecordId,
+    },
     /// Two runs were supplied for one implementation.
     DuplicateRun(String),
     /// A record could not be built from its parts, which a valid input does not cause.
@@ -52,6 +68,24 @@ impl fmt::Display for DecisionError {
             Self::RunRevision { check, found } => {
                 write!(f, "the run of {check} is at revision {found}")
             }
+            Self::RevisionPair { facts, networks } => write!(
+                f,
+                "the facts are for revisions {} to {}, but the networks are at {} and {}",
+                facts.0,
+                facts.1,
+                networks
+                    .0
+                    .as_ref()
+                    .map_or("no revision".to_owned(), ToString::to_string),
+                networks
+                    .1
+                    .as_ref()
+                    .map_or("no revision".to_owned(), ToString::to_string),
+            ),
+            Self::RunDisagrees { check, result } => write!(
+                f,
+                "the run of {check} disagrees with the recorded result {result} at the judged revision"
+            ),
             Self::DuplicateRun(implementation) => {
                 write!(f, "two runs were supplied for {implementation}")
             }
