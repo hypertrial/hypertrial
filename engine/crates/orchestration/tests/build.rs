@@ -5,6 +5,7 @@ use hypertrial_contracts::{
     Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,
     Provenance, Record, RecordId, Revision, RunOutcome, Text,
 };
+use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, BuildReport, build};
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
@@ -21,6 +22,8 @@ use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// The commit date of every fixture, so that two fixtures of the same files have the same revision.
@@ -1735,13 +1738,27 @@ fn run_journal(fixture: &Fixture, run: &RecordId) -> PathBuf {
         .join("journal.jsonl")
 }
 
+/// Opens the store read-only once its writer has released the lock. The lock is an flock on the file, and a child process
+/// that another test thread forks holds a copy of the descriptor until it execs. So the lock can outlive the writer's drop
+/// for a moment, and a `Locked` is retried for up to two seconds. Any other error fails at once.
+fn open_read_only_after_release(state: &Path) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Store::open_read_only(state, TARGET) {
+            Ok(store) => return store,
+            Err(StoreError::Locked { .. }) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the store opens read only: {error:?}"),
+        }
+    }
+}
+
 /// Verifies the fixture's store with its writer closed, and asserts that the store has no faults.
 fn assert_verifies(fixture: Fixture) {
     let Fixture { store, state, .. } = fixture;
     drop(store);
-    let report = Store::open_read_only(&state, TARGET)
-        .expect("the store opens read only")
-        .verify();
+    let report = open_read_only_after_release(&state).verify();
     assert!(report.ok(), "{report:?}");
 }
 
