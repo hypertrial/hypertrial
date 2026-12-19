@@ -80,9 +80,8 @@ Exit 4 has three cases:
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
   result is numbered before the runner is asked.
 
-Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. This is a
-departure from section 7, which gives exit 3 to every resumable stop, the runner included, and leaves 4 unused (open
-decisions O12 and O47). The CLI uses 4 for the runner so that a caller can tell a runner outage from a model stop.
+Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. The CLI uses
+4 for the runner so that a caller can tell a runner outage from a model stop. Both codes are decided (O47).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
@@ -165,8 +164,9 @@ With no network, no Docker and no key, these run:
 
 These need Docker, so without it they exit 4 at the gate:
 
-- `build`, `revise` and `check`. Every `build` needs the runner, including a replay build, because the runner is checked
-  before anything is written. Checks run in the runner, so a replay build finishes only from replies already in the
+- `build`, `revise` and `check`, once their arguments are accepted. A usage error (exit 2) and an unknown `--resume`
+  (exit 1) return before the gate. Every other `build` needs the runner, including a replay build, because the runner is
+  checked before anything is written. Checks run in the runner, so a replay build finishes only from replies already in the
   store, with its checks run in Docker.
 
 These need the key and the network, and nothing offline exercises them:
@@ -198,7 +198,7 @@ The end-to-end tests cover:
   network of an uninterrupted build.
 - A runner outage during the search: exit 4, and a resume that completes with the network of an uninterrupted build.
 - A weak check, whose empty implementation of enqueue survives: the build's `search.survivors` and `gaps` name it, and the
-  proposed claim is written. A strong check, which kills every stub, raises no survivor and no gap.
+  report counts one proposed claim. A strong check, which kills every stub, raises no survivor and no gap.
 - A resume with another search setting, which exits 2 and writes nothing.
 - A fresh build over an existing head, which exits 1 and writes nothing.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
