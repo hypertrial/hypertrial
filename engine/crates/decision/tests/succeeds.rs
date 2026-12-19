@@ -16,10 +16,12 @@ const FULL: &str = "claim-full-rejects";
 const BOUNDED: &str = "claim-size-bounded";
 
 fn report_for(previous: &Network, current: &Network) -> CarryoverReport {
-    let facts = RevisionFacts {
-        resolving: all_resolve(),
-        runs: runs(&[("check-full-enqueue", passing())]),
-    };
+    let facts = RevisionFacts::new(
+        revision(REV),
+        revision(NEW_REV),
+        all_resolve(),
+        runs(&[("check-full-enqueue", passing())]),
+    );
     carry_over(previous, current, &same_symbols(REV, NEW_REV), &facts).expect("carried")
 }
 

@@ -42,10 +42,12 @@ fn carry(
     resolving: &[&str],
     runs_by_check: &[(&str, hypertrial_contracts::CheckResult)],
 ) -> Result<hypertrial_decision::CarryoverReport, DecisionError> {
-    let facts = RevisionFacts {
-        resolving: symbols(resolving),
-        runs: runs(runs_by_check),
-    };
+    let facts = RevisionFacts::new(
+        revision(REV),
+        revision(NEW_REV),
+        symbols(resolving),
+        runs(runs_by_check),
+    );
     carry_over(
         &network_of(previous),
         &network_of(current),
