@@ -86,7 +86,7 @@ A claim with status `proposed` is one the search for useless implementations put
 
 Only claims, assumptions and obligations carry a generated sentence. For the other records the machine-readable record is the whole of it, which narrows V2-001's "every node and edge" for the prototype.
 
-Staleness follows `depends_on`, `rests_on` and `cites`. In v1 a claim goes stale only through its assumption digests (`Claim.depends` in `src/hypertrial/audit/records.py`), not through `depends_on` or its sources, so this is new behaviour, not inherited.
+Staleness follows `depends_on`, `rests_on` and `cites`. A result is also stale when its check, the obligation that check discharges, or the `derives` or `discharges` edge joining them has changed. In v1 a claim goes stale only through its assumption digests (`Claim.depends` in `src/hypertrial/audit/records.py`), not through `depends_on` or its sources, so this is new behaviour, not inherited.
 
 ## Claim identity
 
@@ -95,6 +95,7 @@ The hypothesis under test, not a settled design:
 - A claim's `id` is assigned once and never derived from its text. Its content digest changes whenever the record does.
 - At a new revision, a claim **carries over** (a claim record with the same `id` in the new revision's network, and a `succeeds` edge to the old record) when its `subject` still resolves and its checks from the previous revision still load and run against that subject.
 - A carried-over claim whose check passed before and fails now is **Behavior Changed**.
+- A check that ends in an error has not run. A claim with such a check does not carry over, and the error is reported with the orphan.
 - A claim whose subject no longer resolves is **orphaned**. It is reported, never silently dropped or silently rematched.
 - A model may propose that an orphan matches a new claim. The match is recorded as a `succeeds` edge with `match` `proposed`, from the new claim's `id` to the orphan's, and counts as a carry-over only if the old checks pass or fail identically on the new subject.
 
