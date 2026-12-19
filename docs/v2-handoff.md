@@ -15,7 +15,7 @@ These come from [the plan](v2-plan.md) and from the owner's instructions during 
 
 - **Merging.** The orchestrator merges its own pull requests that touch only `engine/`, `ui/` or `docs/`, once accepted: an independent code review with every must-fix closed, a verifier's acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Merge as soon as that holds. Do not stack accepted pull requests. Report each merge in one or two lines.
 - **Waits for the owner.** Anything touching v1 (`src/hypertrial`, `duke/`, their tests), CI configuration, `tests/test_lean_ci.py`, `AGENTS.md` or `PROJECT_AGENT.md`; anything in another repository; tags; anything that spends model credit.
-- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). Model calls spend credit only within the dollar cap the owner gives for the phase: $60 for Phase 1, and none yet for later phases. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
+- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). The dollar cap bounds reservations: a call whose worst case exceeds what remains is refused before it is sent, but a reply that reports more usage than was reserved can spend past it. The owner's cap for Phase 1 is $60; later phases have none yet. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
 - **Parallel work.** Up to eight agents. Each writer has its own worktree and its own directories. Two agents never write the same files.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`). One agent at a time uses it. Do not stop or reconfigure it, pull or build images, or remove containers, volumes or images an agent did not create. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds the evaluator's sealed material.
@@ -37,7 +37,7 @@ The Rust workspace is under `engine/` (toolchain pinned in `engine/rust-toolchai
 | `cli` | `build`, `revise`, `check`, `verify`, `version`, `report` (#269) |
 | `publication` | Empty |
 
-`main` was at `613cb67` when this was written. The last comment on each merged pull request (#249 to #267) records what was verified on its tip and what was not.
+`main` was at `613cb67` when this was first written; this revision reflects `aa72550`. The last comment on most merged pull requests (#249 to #267) records what was verified on its tip and what was not. #249, #250 and #252 have no comment.
 
 ## Gates
 
@@ -62,7 +62,7 @@ In order. Each is its own pull request.
 1. **CLI `report`. Done in #269 (`1891d06`).** `report` prints the stored engine report for one revision, and `check` prints `EngineReport::from_check`.
 2. **Spend estimate. Done.** The estimate was prepared on 2026-12-19 and kept outside the repository. The owner answered the same day: Phase 1 cap $60, build model `claude-opus-5-5`, and one supervised live call with a $1 cap. The basis, and a correction to the estimate's worst-case figures, are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
 3. **The supervised live call. Run** on 2026-12-19, on engine `aa72550`, with the `ant` sign-in: one attempt, completed, $0.001404. Checklist items 3 (thinking behaviour), 4 (Sonnet and Haiku 5.5 echo), 6 (the price table against the published list, and cache prices) and 7 (zero-charge statuses) are still open. The results are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
-4. **Wire the `ant` sign-in into the CLI live path. In progress.** At `aa72550`, `build --model-mode live` reads only the Keychain key. `Credential::Ant` is used only by the supervised probe.
+4. **Wire the `ant` sign-in into the CLI live path. Not done at `aa72550`; next step.** At `aa72550`, `build --model-mode live` reads only the Keychain key. No production code constructs `Credential::Ant`; only tests do (the probe, `ant_credentials.rs`, and the unit tests in `credentials.rs`).
 5. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
 6. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
 7. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
@@ -93,7 +93,7 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 None blocks work. The full list with reasons is the Open decisions table in [the orchestration design](v2-orchestration.md) and the decisions sections of the briefs. The ones most likely to be changed:
 
 - `--max-dollars` caps the cumulative spend recorded for a target, not one invocation.
-- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for an invalid store from every command.
+- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. `build --resume` exits 1 on a non-JSON index line (a known follow-up).
 - A build over an existing head is refused.
 - Stub runs execute only the check's body. A stub verdict is read from its call count, the body's outcome and whether the real subject ran, and counts only with its check's normal result.
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
@@ -105,5 +105,5 @@ None blocks work. The full list with reasons is the Open decisions table in [the
 ## Housekeeping
 
 - Agent worktrees are under `.claude/worktrees/`. Those whose branches are merged can be removed.
-- About 3,800 `hypertrial-*` scratch directories from early test runs remain in the system temporary directory. They were not attributed to one agent, so they were not removed. The owner can delete them.
+- On 2026-12-20, 14,563 `hypertrial-*` directories from early test runs remained in the system temporary directory (about 3,800 when this was first written). They were not attributed to one agent, so they were not removed. The owner can delete them.
 - Lessons that cost rounds in this session: a documentation sentence must be read against the code line it describes before it is written, and a claim about "every" or "only" must be checked case by case. Verifiers rejected several such sentences that the orchestrator wrote from inference.
