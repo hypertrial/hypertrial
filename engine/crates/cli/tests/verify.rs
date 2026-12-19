@@ -56,7 +56,6 @@ fn good_store(state: &Path) -> Record {
             id: record.id().clone(),
             digest,
         }],
-        reused_results: Vec::new(),
     };
     let network = store.write_network(&manifest).expect("write network");
     store.set_head(&revision, &network).expect("head");
@@ -120,7 +119,11 @@ fn verify_on_a_corrupted_store_exits_five_and_lists_the_faults() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(report["ok"], false);
     assert!(!report["faults"].as_array().expect("faults").is_empty());
-    assert!(!output.stderr.is_empty(), "diagnostics go to stderr");
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        stderr.lines().any(|line| line.starts_with("fault verify ")),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -132,6 +135,47 @@ fn verify_on_a_missing_store_exits_one_with_nothing_on_stdout() {
     let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
+    assert_one_error_line(&output);
+}
+
+#[test]
+fn verify_writes_nothing_and_reports_a_leftover_temp_file_as_a_notice() {
+    let dir = TempDir::new().expect("dir");
+    let state = dir.path().join("state");
+    let record = good_store(&state);
+    let shard = object_path(&state, &record)
+        .parent()
+        .expect("shard")
+        .to_path_buf();
+    let temp = shard.join(".leftover.json.tmp-1-1");
+    fs::write(&temp, b"partial").expect("temp");
+    let ids_before = fs::read(state.join("targets").join(TARGET).join("ids.json")).expect("ids");
+    let state_text = state.to_str().expect("utf8 path");
+
+    let output = hypertrial(&["verify", "--state", state_text, "--target", TARGET]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(temp.exists(), "verify must not sweep the store");
+    assert_eq!(
+        fs::read(state.join("targets").join(TARGET).join("ids.json")).expect("ids"),
+        ids_before
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+    assert_eq!(report["notices"].as_array().expect("notices").len(), 1);
+    let stderr = String::from_utf8(output.stderr).expect("utf8");
+    assert!(
+        stderr
+            .lines()
+            .all(|line| line.starts_with("notice verify ")),
+        "stderr: {stderr}"
+    );
+}
+
+/// Asserts stderr is exactly one `error: ` line.
+fn assert_one_error_line(output: &Output) {
+    let stderr = String::from_utf8(output.stderr.clone()).expect("utf8");
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 1, "stderr: {stderr}");
+    assert!(lines[0].starts_with("error: "), "stderr: {stderr}");
 }
 
 #[test]
@@ -152,5 +196,6 @@ fn bad_arguments_exit_two() {
         let output = hypertrial(&args);
         assert_eq!(output.status.code(), Some(2), "args {args:?}");
         assert!(output.stdout.is_empty(), "args {args:?}");
+        assert_one_error_line(&output);
     }
 }

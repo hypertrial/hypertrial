@@ -3,10 +3,11 @@
 mod common;
 
 use common::*;
+use hypertrial_contracts::Digest;
 use hypertrial_contracts::Revision;
 use hypertrial_orchestration::Error;
 use hypertrial_orchestration::ports::{IdKind, IdSource};
-use hypertrial_orchestration::store::Store;
+use hypertrial_orchestration::store::{Previous, Store};
 use std::fs;
 
 #[test]
@@ -35,7 +36,16 @@ fn objects_written_without_a_manifest_or_head_leave_the_previous_head_intact() {
     );
     let (network, _) = reopened.load_network(&revision()).expect("load");
     assert_eq!(network, network_of(&first));
-    assert!(reopened.verify().ok(), "orphan objects are not faults");
+    let report = reopened.verify();
+    assert!(report.ok(), "faults: {:?}", report.faults);
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.reason.contains("unreferenced object")),
+        "notices: {:?}",
+        report.notices
+    );
 }
 
 #[test]
@@ -54,14 +64,14 @@ fn a_manifest_written_without_its_head_leaves_the_previous_head_intact() {
         store.put_record(record).expect("put");
     }
     store
-        .write_network(&manifest_for(&second, Vec::new()))
+        .write_network(&manifest_for(&second))
         .expect("write manifest");
     assert_eq!(store.head(&revision()).expect("head"), Some(first_digest));
     assert!(store.verify().ok());
 }
 
 #[test]
-fn a_temp_file_left_behind_is_ignored_and_reported() {
+fn a_temp_file_left_behind_is_a_notice_and_not_a_fault() {
     let (_dir, state, store) = fresh();
     commit(&store, &fixture_records());
     let leftover = target_dir(&state).join("objects").join("ab");
@@ -71,8 +81,135 @@ fn a_temp_file_left_behind_is_ignored_and_reported() {
 
     let report = store.verify();
     assert!(report.ok(), "faults: {:?}", report.faults);
-    assert_eq!(report.ignored.len(), 1);
-    assert!(report.ignored[0].ends_with(".abc.json.tmp-4242-7"));
+    assert!(
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.path.ends_with(".abc.json.tmp-4242-7")),
+        "notices: {:?}",
+        report.notices
+    );
+}
+
+#[test]
+fn a_network_at_the_same_revision_moves_head_only_when_set() {
+    let (_dir, _state, store) = fresh();
+    let (_, first) = commit(&store, &fixture_records());
+    let mut second_records = fixture_records();
+    second_records.push(claim(
+        "claim-extra",
+        "enqueue keeps the order",
+        hypertrial_contracts::Basis::Stated,
+        1,
+    ));
+    for record in &second_records {
+        store.put_record(record).expect("put");
+    }
+    let mut manifest = manifest_for(&second_records);
+    manifest.previous = Some(Previous {
+        revision: revision(),
+        network: first,
+    });
+    let second = store.write_network(&manifest).expect("write second");
+    assert_ne!(first, second);
+    assert_eq!(store.head(&revision()).expect("head"), Some(first));
+
+    store.set_head(&revision(), &second).expect("set head");
+    let (network, _) = store.load_network(&revision()).expect("load");
+    assert_eq!(network, network_of(&second_records));
+}
+
+#[test]
+fn a_previous_network_that_is_not_stored_is_refused() {
+    let (_dir, _state, store) = fresh();
+    let records = fixture_records();
+    for record in &records {
+        store.put_record(record).expect("put");
+        if let hypertrial_contracts::Record::Result(_) = record {
+            store.put_log(TEST_LOG).expect("put log");
+        }
+    }
+    let mut manifest = manifest_for(&records);
+    manifest.previous = Some(Previous {
+        revision: other_revision(),
+        network: Digest::of_bytes(b"never stored"),
+    });
+    assert!(matches!(
+        store.write_network(&manifest),
+        Err(Error::Missing { .. })
+    ));
+}
+
+#[test]
+fn a_previous_network_at_another_revision_is_refused() {
+    let (_dir, _state, store) = fresh();
+    let (_, first) = commit(&store, &fixture_records());
+    let mut manifest = manifest_for(&fixture_records());
+    manifest.previous = Some(Previous {
+        revision: other_revision(),
+        network: first,
+    });
+    assert!(matches!(
+        store.write_network(&manifest),
+        Err(Error::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn create_writes_zero_counters_for_every_kind() {
+    let (_dir, state, _store) = fresh();
+    let text = fs::read_to_string(target_dir(&state).join("ids.json")).expect("ids");
+    for prefix in ["clm", "asm", "src", "obl", "chk", "res", "run"] {
+        assert!(
+            text.contains(&format!("\"{prefix}\":0")),
+            "{prefix} in {text}"
+        );
+    }
+}
+
+#[test]
+fn results_and_runs_draw_ids_from_the_same_counter_file() {
+    let (_dir, state, store) = fresh();
+    assert_eq!(
+        store.allocate_id(IdKind::Result).expect("id").as_str(),
+        "res-0001"
+    );
+    assert_eq!(
+        store.allocate_id(IdKind::Run).expect("id").as_str(),
+        "run-0001"
+    );
+    drop(store);
+    let reopened = Store::open(&state, TARGET).expect("reopen");
+    assert_eq!(
+        reopened.allocate_id(IdKind::Result).expect("id").as_str(),
+        "res-0002"
+    );
+}
+
+#[test]
+fn verify_faults_a_counter_below_an_id_already_issued() {
+    let (_dir, _state, store) = fresh();
+    commit(&store, &fixture_with_counter_claim());
+    let report = store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("clm counter is 0")
+                && fault.reason.contains("clm-0007")),
+        "faults: {:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn a_counter_at_or_above_every_issued_id_is_not_a_fault() {
+    let (_dir, _state, store) = fresh();
+    for _ in 0..7 {
+        store.allocate_id(IdKind::Claim).expect("id");
+    }
+    commit(&store, &fixture_with_counter_claim());
+    assert!(store.verify().ok(), "{:?}", store.verify().faults);
 }
 
 #[test]
