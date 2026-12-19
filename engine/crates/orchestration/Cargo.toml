@@ -11,7 +11,10 @@ fake = []
 
 [dependencies]
 hypertrial-contracts.workspace = true
+hypertrial-decision.workspace = true
+hypertrial-evidence.workspace = true
 hypertrial-repository.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
 
