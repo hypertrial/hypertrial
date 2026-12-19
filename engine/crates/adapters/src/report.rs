@@ -30,6 +30,8 @@ pub struct RunVerdict {
     pub report: Value,
     /// True when the run was stubbed and the harness could not apply the stub to the subject. The outcome is `error`.
     pub(crate) not_applicable: bool,
+    /// How many times the stub received a call during the run. Zero for a normal run, and for a stub that was not applied.
+    pub(crate) stub_calls: u64,
 }
 
 impl RunVerdict {
@@ -41,6 +43,7 @@ impl RunVerdict {
             steps: Vec::new(),
             report,
             not_applicable: false,
+            stub_calls: 0,
         }
     }
 }
@@ -131,8 +134,14 @@ fn judge_report(
             report,
         );
     }
-    let status = match judge_echo(fields.get("stub"), stub) {
-        Ok(status) => status,
+    // A refused run carries the harness's own reason, which says more than a missing echo does.
+    let refused = text_field("outcome") == Some("error") && fields.get("stub").is_none();
+    let (status, stub_calls) = match judge_echo(fields.get("stub"), stub) {
+        Ok(echoed) => echoed,
+        Err(_) if refused && text_field("reason").is_some() => {
+            let reason = text_field("reason").unwrap_or_default().to_owned();
+            return RunVerdict::error(reason, report);
+        }
         Err(reason) => return RunVerdict::error(reason, report),
     };
     let outcome = match text_field("outcome") {
@@ -181,16 +190,21 @@ fn judge_report(
         steps,
         report,
         not_applicable,
+        stub_calls,
     }
 }
 
-/// The stub a report echoes, checked against the stub the run was given. A normal run's report echoes none, and a stubbed
-/// run's report echoes exactly its own `kind`, `subject` and `status`. Returns the status, or `None` for a normal run, or
-/// the reason the echo is refused.
-fn judge_echo(echo: Option<&Value>, stub: Option<&Stub>) -> Result<Option<&'static str>, String> {
+/// The stub a report echoes, checked against the stub the run was given. A normal run's report echoes none, and returns
+/// no status and no calls. A stubbed run's report echoes exactly its own `kind`, `subject`, `status` and `calls`, where
+/// `calls` is a count of the stub's calls: zero unless the status is `applied`, since a stub that was not applied was
+/// never called. Returns the status and the calls, or the reason the echo is refused.
+fn judge_echo(
+    echo: Option<&Value>,
+    stub: Option<&Stub>,
+) -> Result<(Option<&'static str>, u64), String> {
     let Some(stub) = stub else {
         return match echo {
-            None => Ok(None),
+            None => Ok((None, 0)),
             Some(_) => Err("the report carries a stub, but this run was not given one".to_owned()),
         };
     };
@@ -200,8 +214,10 @@ fn judge_echo(echo: Option<&Value>, stub: Option<&Stub>) -> Result<Option<&'stat
     let Some(fields) = echo.as_object() else {
         return Err("the report's stub is not an object".to_owned());
     };
-    if fields.len() != 3 {
-        return Err("the report's stub has fields other than kind, subject and status".to_owned());
+    if fields.len() != 4 {
+        return Err(
+            "the report's stub has fields other than kind, subject, status and calls".to_owned(),
+        );
     }
     if fields.get("kind").and_then(Value::as_str) != Some(stub.kind.name()) {
         return Err("the report's stub is not the kind this run was given".to_owned());
@@ -209,12 +225,19 @@ fn judge_echo(echo: Option<&Value>, stub: Option<&Stub>) -> Result<Option<&'stat
     if fields.get("subject").and_then(Value::as_str) != Some(stub.subject.as_str()) {
         return Err("the report's stub is not the subject this run was given".to_owned());
     }
-    match fields.get("status").and_then(Value::as_str) {
-        Some("applied") => Ok(Some("applied")),
-        Some("not_applicable") => Ok(Some("not_applicable")),
-        Some("not_run") => Ok(Some("not_run")),
-        _ => Err("the report's stub has no known status".to_owned()),
+    let status = match fields.get("status").and_then(Value::as_str) {
+        Some("applied") => "applied",
+        Some("not_applicable") => "not_applicable",
+        Some("not_run") => "not_run",
+        _ => return Err("the report's stub has no known status".to_owned()),
+    };
+    let Some(calls) = fields.get("calls").and_then(Value::as_u64) else {
+        return Err("the report's stub calls are not a count".to_owned());
+    };
+    if status != "applied" && calls != 0 {
+        return Err("the report's stub was not applied, so it cannot have calls".to_owned());
     }
+    Ok((Some(status), calls))
 }
 
 /// The reached symbols of a report: each a symbol, sorted and without repeats. `None` when the field is not a list of

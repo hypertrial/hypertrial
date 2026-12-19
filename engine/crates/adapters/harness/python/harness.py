@@ -18,7 +18,8 @@ Two roles in one file:
 
 A trace may carry `replace: {symbol, with}`, a stubbed run. Before its first step the executor replaces the named subject
 with one of five fixed stubs (`STUB_KINDS`), whose bodies are in this file. No caller or trace code runs as a stub. The
-parent echoes the stub as `stub` in the report, and only in a stubbed run, so a normal report has no such field.
+parent echoes the stub in the report as `stub` (its kind, subject, status and the number of calls the stub received), and
+only in a stubbed run, so a normal report has no such field.
 
 Options that the crate never passes exist for host logic tests only: `--no-isolation` (the parent does not make itself
 non-dumpable), `--snapshot DIR` (default `/snapshot`), `--step-seconds N` and `--total-seconds N`. The crate refuses any
@@ -57,6 +58,7 @@ CO_OPTIMIZED = 0x1  # set on function bodies, not on module or class bodies
 STUB_KINDS = ("empty", "constant", "identity", "always_reject", "always_abort")
 STUB_CONSTANT = 0
 STUBS = []  # the stub functions this process installed; they count as the target's, so the trace may call them
+STUB_STATES = []  # the state of each installed stub, whose call counts the executor reports
 
 NONCE = re.compile(r"[0-9a-f]{32,128}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -504,10 +506,11 @@ class StubState:
 
 def make_stub(kind, state, receiver):
     """The stub for `kind`. `receiver` is True for a method, whose first argument is the instance: identity skips it. The
-    five bodies are fixed here. empty returns None; constant returns STUB_CONSTANT; identity returns its first argument,
-    or None when it has none; always_reject raises RuntimeError; always_abort raises StubAbort."""
+    five bodies are fixed here. empty returns None; constant returns STUB_CONSTANT; identity returns its first positional
+    argument after the receiver, or None when there is none (keyword arguments are ignored); always_reject raises
+    RuntimeError; always_abort raises StubAbort. Every call counts in `state.hits`, whatever the arguments."""
 
-    def stub(*args):
+    def stub(*args, **kwargs):
         state.hits += 1
         arguments = args[1:] if receiver else args
         if kind == "empty":
@@ -521,6 +524,16 @@ def make_stub(kind, state, receiver):
         raise StubAbort("stub: always_abort")
 
     return stub
+
+
+def refuse_definition(found, symbol):
+    """Raises Inapplicable when a function is not one a stub can replace: a coroutine function, a generator, an async
+    generator, or a decorated function. A decorated function is refused because the attribute holds the decorator's
+    result, not a plain function, and the stub would replace that result."""
+    if inspect.iscoroutinefunction(found) or inspect.isgeneratorfunction(found) or inspect.isasyncgenfunction(found):
+        raise Inapplicable(f"{symbol} is a coroutine function, a generator or an async generator, which cannot be stubbed")
+    if hasattr(found, "__wrapped__"):
+        raise Inapplicable(f"{symbol} is decorated, and the attribute holds the decorator's result, which cannot be stubbed")
 
 
 def stub_owner(symbol, package):
@@ -545,6 +558,7 @@ def stub_owner(symbol, package):
             raise Inapplicable(f"{symbol} is a class, and a class cannot be stubbed")
         if not inspect.isfunction(found) or found.__module__ != owner.__name__ or found.__qualname__ != name:
             raise Inapplicable(f"{symbol} is not a function defined in its own module")
+        refuse_definition(found, symbol)
         return owner, name, False
     if inspect.isclass(owner):
         found = vars(owner).get(name, _MISSING)
@@ -554,17 +568,20 @@ def stub_owner(symbol, package):
             raise Inapplicable(f"{name} is inherited by {owner.__qualname__}, and an inherited method cannot be stubbed")
         if not inspect.isfunction(found) or found.__qualname__ != f"{owner.__qualname__}.{name}":
             raise Inapplicable(f"{symbol} is not a plain method defined in its class body")
+        refuse_definition(found, symbol)
         return owner, name, True
     raise Inapplicable(f"{symbol} names nothing in the target package")
 
 
 def install_stub(replace, package):
     """Replaces the subject named by a trace's `replace` with the stub for its kind, and returns the stub's state. Raises
-    Inapplicable when the subject cannot be replaced; then nothing is replaced."""
+    Inapplicable when the subject cannot be replaced; then nothing is replaced. Only the owner's attribute named by the
+    subject is replaced: a copy of the function held under another name keeps the real code."""
     owner, name, receiver = stub_owner(replace["symbol"], package)
     state = StubState(replace["symbol"])
     stub = make_stub(replace["with"], state, receiver)
     STUBS.append(stub)
+    STUB_STATES.append(state)
     setattr(owner, name, stub)
     return state
 
@@ -611,11 +628,10 @@ def run_steps(doc, snapshot, step_seconds, facts):
     with step_alarm(step_seconds):
         classes, unresolved = expectation_classes(doc, package)
     facts["unresolved"] = unresolved
-    state = None
     if "replace" in doc:
         try:
             with step_alarm(step_seconds):
-                state = install_stub(doc["replace"], package)
+                install_stub(doc["replace"], package)
         except Inapplicable as exc:
             facts["abort"] = f"the stub is not applicable: {exc}"
             facts["stub"] = "not_applicable"
@@ -626,7 +642,6 @@ def run_steps(doc, snapshot, step_seconds, facts):
     for step in doc["steps"]:
         call = step["call"]
         tracer.names = set()
-        hits = state.hits if state is not None else 0
         sys.settrace(tracer)
         try:
             with step_alarm(step_seconds):
@@ -634,11 +649,8 @@ def run_steps(doc, snapshot, step_seconds, facts):
                 observations = [read_attribute(item["name"], package, bound) for item in step["observations"]]
         finally:
             sys.settrace(None)
-        entered = set(tracer.names)
-        if state is not None and state.hits > hits:
-            entered.add(state.subject)  # the stub stands in for the subject, so a call to it enters the subject
         facts["steps"].append(
-            {"call": call_outcome, "observations": observations, "reached": sorted(entered)}
+            {"call": call_outcome, "observations": observations, "reached": sorted(tracer.names)}
         )
     facts["complete"] = True
 
@@ -659,6 +671,7 @@ def executor(args):
         "abort": None,
         "import": "not attempted",
         "stub": "not_run",
+        "stub_calls": 0,
         "unresolved": [],
         "steps": [],
         "reached": [],
@@ -676,6 +689,7 @@ def executor(args):
         facts["abort"] = f"the run ended early: {type(exc).__name__}"
     finally:
         sys.settrace(None)
+        facts["stub_calls"] = sum(state.hits for state in STUB_STATES)
         facts["reached"] = sorted({name for step in facts["steps"] for name in step["reached"]})
         write_facts(args.executor_fd, canonical(facts).encode("utf-8"))
     return 0
@@ -900,7 +914,7 @@ def parent(args):
     except (OSError, ValueError, RecursionError) as exc:
         return finish("error", f"the trace cannot be read: {exc}")
     if "replace" in doc:
-        echo = {"kind": doc["replace"]["with"], "subject": doc["replace"]["symbol"], "status": "not_run"}
+        echo = {"kind": doc["replace"]["with"], "subject": doc["replace"]["symbol"], "status": "not_run", "calls": 0}
     with tempfile.TemporaryFile() as facts:
         code, out, err, timed_out = run_executor(args, args.trace, facts.fileno())
         sys.stderr.buffer.write(out + err)  # the target's output, kept off the report channel
@@ -922,6 +936,10 @@ def parent(args):
         if echo is not None:
             status = facts_read.get("stub") if isinstance(facts_read, dict) else None
             echo["status"] = status if status in ("applied", "not_applicable") else "not_run"
+            # The calls the stub received. A stub that was not applied was never called, so its count is 0.
+            calls = facts_read.get("stub_calls") if isinstance(facts_read, dict) else None
+            counted = echo["status"] == "applied" and isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0
+            echo["calls"] = calls if counted else 0
         outcome, reason, steps = judge(doc, facts_read)
         reached = facts_read.get("reached", []) if isinstance(facts_read, dict) else []
         if not isinstance(reached, list):

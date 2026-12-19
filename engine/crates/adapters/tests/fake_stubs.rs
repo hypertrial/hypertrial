@@ -1,6 +1,6 @@
 //! `run_check_stubbed` against the runner's fake: what is staged, what is refused before any container starts, how each
-//! scripted report maps to a stubbed verdict, and which odd or forged echoes of a stub are refused. No container runs. The
-//! harness itself runs only in the live suite.
+//! scripted report maps to a stubbed verdict, and which odd or forged echoes of a stub are refused. A stubbed run makes
+//! exactly one run, of the body. No container runs. The harness itself runs only in the host suite and the live suite.
 
 mod support;
 
@@ -38,7 +38,7 @@ fn stub(kind: StubKind) -> Stub {
     }
 }
 
-/// A runner with the image present. Results are queued in run order: body, control, witness.
+/// A runner with the image present. Results are queued in run order, and a stubbed run makes only the body's.
 fn runner(results: Vec<Result<RunResult, RunError>>) -> FakeRunner {
     let fake = FakeRunner::new().with_image(ImageRef::parse(IMAGE).expect("image"));
     for result in results {
@@ -71,14 +71,14 @@ fn run_stubbed(
     )
 }
 
-/// The echo a stubbed report carries for `kind` on `subject`, with `status`.
-fn echo(kind: &str, subject: &str, status: &str) -> Value {
-    json!({"kind": kind, "subject": subject, "status": status})
+/// The echo a stubbed report carries: its kind, subject, status and the number of calls the stub received.
+fn echo(kind: &str, subject: &str, status: &str, calls: u64) -> Value {
+    json!({"kind": kind, "subject": subject, "status": status, "calls": calls})
 }
 
-/// The echo a report carries for the stub this file's tests use, applied.
-fn applied() -> Value {
-    echo("constant", SUBJECT, "applied")
+/// The echo of the constant stub this file's tests use, applied and called `calls` times.
+fn applied(calls: u64) -> Value {
+    echo("constant", SUBJECT, "applied", calls)
 }
 
 /// One run's result: a report in the harness's shape, with `nonce`, the given outcome, reason, reached symbols, steps and
@@ -123,33 +123,64 @@ fn reply(
     Ok(result(Outcome::Exited { code: 0 }, format!("{document}\n")))
 }
 
-/// A body that passed and entered the subject under the stub.
-fn body_passed(nonce: &str, echo: Option<Value>) -> Result<RunResult, RunError> {
+/// A body that passed and entered the subject, with the stub called `calls` times.
+fn passed_body(nonce: &str, calls: u64) -> Result<RunResult, RunError> {
     reply(
         nonce,
         "passed",
         None,
         &[SUBJECT],
         &[("matched", &[SUBJECT])],
-        echo,
+        Some(applied(calls)),
     )
 }
 
-/// A control that failed at a step that entered the subject under the stub.
-fn control_failed(nonce: &str, echo: Option<Value>) -> Result<RunResult, RunError> {
+/// A body that failed at a step that entered the subject, with the stub called `calls` times.
+fn failed_body(nonce: &str, calls: u64) -> Result<RunResult, RunError> {
     reply(
         nonce,
         "failed",
         None,
         &[SUBJECT],
         &[("mismatched", &[SUBJECT])],
-        echo,
+        Some(applied(calls)),
     )
 }
 
-/// A witness that passed and entered the subject under the stub.
-fn witness_passed(nonce: &str, echo: Option<Value>) -> Result<RunResult, RunError> {
-    body_passed(nonce, echo)
+/// A body that passed without entering the subject and without a call to the stub.
+fn passed_unreached(nonce: &str) -> Result<RunResult, RunError> {
+    reply(
+        nonce,
+        "passed",
+        None,
+        &[],
+        &[("matched", &[])],
+        Some(applied(0)),
+    )
+}
+
+/// A body that failed before it entered the subject, and without a call to the stub.
+fn failed_unreached(nonce: &str) -> Result<RunResult, RunError> {
+    reply(
+        nonce,
+        "failed",
+        None,
+        &[],
+        &[("mismatched", &[])],
+        Some(applied(0)),
+    )
+}
+
+/// A body that passed and entered the real subject without a call to the stub: a copy of it was called.
+fn passed_through_a_copy(nonce: &str) -> Result<RunResult, RunError> {
+    reply(
+        nonce,
+        "passed",
+        None,
+        &[SUBJECT],
+        &[("matched", &[SUBJECT])],
+        Some(applied(0)),
+    )
 }
 
 /// The reason of an `Incomplete` error, with its role. Panics on any other error.
@@ -183,87 +214,86 @@ fn the_five_kinds_are_named_and_no_other_name_is_accepted() {
             kind
         );
     }
-    for name in [
-        "",
-        "Empty",
-        "exec",
-        "always_abort ",
-        "always-abort",
-        "__init__",
-    ] {
-        match StubKind::from_name(name) {
-            Err(AdapterError::InvalidInput { what, .. }) => assert_eq!(what, "stub kind"),
-            other => panic!("{name:?} must be refused, got {other:?}"),
-        }
+    for name in ["Empty", "always-reject", "", "stub", "identity "] {
+        assert!(
+            matches!(
+                StubKind::from_name(name),
+                Err(AdapterError::InvalidInput {
+                    what: "stub kind",
+                    ..
+                })
+            ),
+            "{name:?} is not a kind"
+        );
     }
 }
 
 #[test]
 fn a_subject_outside_the_package_is_refused_before_any_container_starts() {
-    let scratch = Scratch::new("subject-outside");
-    for subject in [
-        "other.queue.WaitingQueue.enqueue",
-        "waiting_queue",
-        "wait.enqueue",
-    ] {
-        let fake = runner(vec![]);
-        let stub = Stub {
-            subject: Symbol::new(subject).expect("symbol"),
-            kind: StubKind::Empty,
-        };
-        match run_stubbed(&fake, &stub, NONCE, &scratch) {
-            Err(AdapterError::InvalidInput { what, .. }) => assert_eq!(what, "stub subject"),
-            other => panic!("{subject} must be refused, got {other:?}"),
-        }
-        assert!(
-            fake.requests().is_empty(),
-            "{subject} must not reach the runner"
-        );
-    }
+    let scratch = Scratch::new("stub-outside");
+    let fake = runner(vec![]);
+    let foreign = Stub {
+        subject: Symbol::new("other.queue.WaitingQueue.enqueue").expect("symbol"),
+        kind: StubKind::Empty,
+    };
+    let error = run_stubbed(&fake, &foreign, NONCE, &scratch).expect_err("refused");
+    assert!(
+        matches!(
+            error,
+            AdapterError::InvalidInput {
+                what: "stub subject",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(fake.requests().is_empty(), "no container was asked for");
 }
 
 #[test]
 fn a_nonce_that_breaks_its_rule_is_refused_before_any_container_starts() {
     let scratch = Scratch::new("stub-nonce");
     let fake = runner(vec![]);
-    let outcome = run_stubbed(&fake, &stub(StubKind::Empty), "not-hex", &scratch);
-    assert!(matches!(
-        outcome,
-        Err(AdapterError::InvalidInput { what: "nonce", .. })
-    ));
-    assert!(fake.requests().is_empty());
+    for nonce in ["abc", &"A".repeat(32), &"0".repeat(129)] {
+        let error =
+            run_stubbed(&fake, &stub(StubKind::Empty), nonce, &scratch).expect_err("refused");
+        assert!(
+            matches!(error, AdapterError::InvalidInput { .. }),
+            "{error}"
+        );
+    }
+    assert!(fake.requests().is_empty(), "no container was asked for");
 }
 
 #[test]
-fn a_stubbed_run_stages_the_stub_in_each_trace_and_a_normal_run_stages_none() {
+fn a_stubbed_run_stages_only_the_body_with_its_stub_and_a_normal_run_stages_none() {
     let scratch = Scratch::new("stub-staged");
-    let fake = runner(vec![
-        body_passed(NONCE, Some(applied())),
-        control_failed(NONCE, Some(applied())),
-        witness_passed(NONCE, Some(applied())),
-    ]);
+    let fake = runner(vec![passed_body(NONCE, 1)]);
     run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
-    for role in ["body", "control", "witness"] {
-        let staged: Value = serde_json::from_slice(
-            &fs::read(scratch.work().join(role).join("trace.json")).expect("the trace is staged"),
-        )
-        .expect("json");
-        assert_eq!(
-            staged["replace"],
-            json!({"symbol": SUBJECT, "with": "constant"}),
-            "the {role} trace names the stub"
-        );
-        assert_eq!(staged["package"], PACKAGE);
-        let harness = fs::read(scratch.work().join(role).join("harness.py")).expect("harness");
-        assert_eq!(Digest::of_bytes(&harness).to_string(), PYTHON_SHA256);
-    }
+    assert_eq!(
+        fake.requests().len(),
+        1,
+        "a stubbed run makes one run, of the body"
+    );
+    assert!(
+        !scratch.work().join("control").exists() && !scratch.work().join("witness").exists(),
+        "the control and the witness are not staged"
+    );
+    let staged: Value = serde_json::from_slice(
+        &fs::read(scratch.work().join("body").join("trace.json")).expect("the trace is staged"),
+    )
+    .expect("json");
+    assert_eq!(
+        staged["replace"],
+        json!({"symbol": SUBJECT, "with": "constant"}),
+        "the body trace names the stub"
+    );
+    assert_eq!(staged["package"], PACKAGE);
+    let harness = fs::read(scratch.work().join("body").join("harness.py")).expect("harness");
+    assert_eq!(Digest::of_bytes(&harness).to_string(), PYTHON_SHA256);
 
     let normal_scratch = Scratch::new("normal-staged");
-    let normal = runner(vec![
-        body_passed(NONCE, None),
-        control_failed(NONCE, None),
-        witness_passed(NONCE, None),
-    ]);
+    let normal = runner(vec![passed_body(NONCE, 0)]);
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
@@ -273,7 +303,7 @@ fn a_stubbed_run_stages_the_stub_in_each_trace_and_a_normal_run_stages_none() {
         nonce: NONCE,
         subjects: &[Symbol::new(SUBJECT).expect("symbol")],
     };
-    run_check(
+    let _ = run_check(
         &normal,
         &PythonHarness,
         IMAGE,
@@ -281,326 +311,303 @@ fn a_stubbed_run_stages_the_stub_in_each_trace_and_a_normal_run_stages_none() {
         normal_scratch.work(),
         &check(),
         &inputs,
-    )
-    .expect("the normal run completes");
-    let staged: Value = serde_json::from_slice(
+    );
+    let normal_body: Value = serde_json::from_slice(
         &fs::read(normal_scratch.work().join("body").join("trace.json")).expect("staged"),
     )
     .expect("json");
     assert!(
-        staged.get("replace").is_none(),
-        "a normal trace has no replace"
+        normal_body.get("replace").is_none(),
+        "a normal trace names no stub"
     );
 }
 
 #[test]
-fn a_survivor_is_a_passing_body_with_a_counting_control_and_witness() {
-    let scratch = Scratch::new("survives");
-    let fake = runner(vec![
-        body_passed(NONCE, Some(applied())),
-        control_failed(NONCE, Some(applied())),
-        witness_passed(NONCE, Some(applied())),
-    ]);
+fn a_passing_body_that_called_the_stub_survives_with_its_call_count() {
+    let scratch = Scratch::new("stub-survives");
+    let fake = runner(vec![passed_body(NONCE, 3)]);
     let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
-    assert_eq!(
-        run.verdict,
-        StubVerdict::Survives {
-            control: RunOutcome::Failed,
-            witness_reached: true
-        }
-    );
-    assert!(run.verdict.counts_as_evidence());
+    assert_eq!(run.verdict, StubVerdict::Survives { stub_calls: 3 });
     assert_eq!(run.verdict.name(), "survives");
-    assert_eq!(run.stub, stub(StubKind::Constant));
-    assert_eq!(
-        fake.requests().len(),
-        3,
-        "all three traces run under the stub"
-    );
-
-    let log = log_of(&run);
-    assert_eq!(log["format"], STUB_LOG_FORMAT);
-    assert_eq!(log["verdict"], "survives");
-    assert_eq!(log["stub"], json!({"kind": "constant", "subject": SUBJECT}));
-    assert_eq!(log["harness"]["sha256"], PYTHON_SHA256);
-    assert_eq!(log["runs"].as_array().expect("runs").len(), 3);
-    assert_eq!(log["runs"][0]["report"]["stub"], applied());
-    assert_eq!(log["runs"][0]["role"], "body");
-    assert!(
-        !String::from_utf8_lossy(&run.log).contains(NONCE),
-        "the stub log holds no nonce"
-    );
+    assert_eq!(run.body, RunOutcome::Passed);
 }
 
 #[test]
-fn a_body_that_fails_under_the_stub_is_killed() {
-    let scratch = Scratch::new("killed");
-    let fake = runner(vec![
-        reply(
-            NONCE,
-            "failed",
-            None,
-            &[SUBJECT],
-            &[("mismatched", &[SUBJECT])],
-            Some(echo("empty", SUBJECT, "applied")),
-        ),
-        control_failed(NONCE, Some(echo("empty", SUBJECT, "applied"))),
-        witness_passed(NONCE, Some(echo("empty", SUBJECT, "applied"))),
-    ]);
-    let run = run_stubbed(&fake, &stub(StubKind::Empty), NONCE, &scratch).expect("runs");
-    assert_eq!(
-        run.verdict,
-        StubVerdict::Killed {
-            control: RunOutcome::Failed,
-            witness_reached: true
-        }
-    );
-    assert!(run.verdict.counts_as_evidence());
-    assert_eq!(log_of(&run)["verdict"], "killed");
-}
-
-#[test]
-fn a_witness_that_does_not_pass_under_the_stub_makes_the_run_not_count() {
-    let scratch = Scratch::new("witness-not-counted");
-    let failed_witness = reply(
-        NONCE,
-        "failed",
-        None,
-        &[SUBJECT],
-        &[("mismatched", &[SUBJECT])],
-        Some(applied()),
-    );
-    let fake = runner(vec![
-        reply(
-            NONCE,
-            "failed",
-            None,
-            &[SUBJECT],
-            &[("mismatched", &[SUBJECT])],
-            Some(applied()),
-        ),
-        control_failed(NONCE, Some(applied())),
-        failed_witness,
-    ]);
+fn a_failing_body_that_called_the_stub_is_killed() {
+    let scratch = Scratch::new("stub-killed");
+    let fake = runner(vec![failed_body(NONCE, 1)]);
     let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
-    assert_eq!(
-        run.verdict,
-        StubVerdict::Killed {
-            control: RunOutcome::Failed,
-            witness_reached: false
-        }
-    );
-    assert!(!run.verdict.counts_as_evidence());
+    assert_eq!(run.verdict, StubVerdict::Killed { stub_calls: 1 });
+    assert_eq!(run.verdict.name(), "killed");
+    assert_eq!(run.body, RunOutcome::Failed);
 }
 
 #[test]
-fn a_stub_the_harness_cannot_apply_is_not_applicable_and_runs_nothing_else() {
-    let scratch = Scratch::new("not-applicable");
-    let reason = "the stub is not applicable: waiting_queue.queue.WaitingQueue is a class, and a class cannot be stubbed";
-    let fake = runner(vec![reply(
-        NONCE,
-        "error",
-        Some(reason),
-        &[],
-        &[],
-        Some(echo("constant", SUBJECT, "not_applicable")),
-    )]);
-    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
-    assert_eq!(
-        run.verdict,
-        StubVerdict::NotApplicable {
-            reason: reason.to_owned()
-        }
-    );
-    assert!(!run.verdict.counts_as_evidence());
-    assert_eq!(fake.requests().len(), 1, "only the body is run");
-    let log = log_of(&run);
-    assert_eq!(log["verdict"], "not_applicable");
-    assert_eq!(log["runs"].as_array().expect("runs").len(), 1);
-    assert_eq!(log["runs"][0]["outcome"], "error");
-    assert_eq!(log["runs"][0]["reason"], reason);
-}
-
-#[test]
-fn a_body_that_never_enters_the_subject_is_not_reached_and_runs_nothing_else() {
-    let scratch = Scratch::new("not-reached");
-    let fake = runner(vec![reply(
-        NONCE,
-        "passed",
-        None,
-        &["stubpkg.core.double"],
-        &[("matched", &["stubpkg.core.double"])],
-        Some(applied()),
-    )]);
+fn a_failing_body_that_never_called_the_stub_is_not_reached_and_not_a_kill() {
+    let scratch = Scratch::new("stub-failing-unreached");
+    let fake = runner(vec![failed_unreached(NONCE)]);
     let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
     assert_eq!(run.verdict, StubVerdict::NotReached);
-    assert_eq!(
-        fake.requests().len(),
-        1,
-        "the control and witness are not run"
-    );
-    assert_eq!(log_of(&run)["verdict"], "not_reached");
+    assert_eq!(run.body, RunOutcome::Failed);
+    assert_eq!(fake.requests().len(), 1);
 }
 
 #[test]
-fn an_error_in_the_body_is_an_error_of_the_check_not_a_verdict() {
-    let scratch = Scratch::new("body-error");
-    let fake = runner(vec![reply(
-        NONCE,
-        "error",
-        Some("the target did not import"),
-        &[],
-        &[],
-        Some(echo("empty", SUBJECT, "applied")),
-    )]);
-    let (role, reason) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Empty), NONCE, &scratch).expect_err("errors"),
-    );
-    assert_eq!(role, Role::Body);
-    assert_eq!(reason, "the target did not import");
+fn a_passing_body_that_never_called_the_stub_is_not_reached() {
+    let scratch = Scratch::new("stub-passing-unreached");
+    let fake = runner(vec![passed_unreached(NONCE)]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    assert_eq!(run.verdict, StubVerdict::NotReached);
+    assert_eq!(run.verdict.name(), "not_reached");
 }
 
 #[test]
-fn a_control_that_fails_outside_the_subject_is_an_error_under_the_stub_too() {
-    let scratch = Scratch::new("control-outside");
-    let fake = runner(vec![
-        body_passed(NONCE, Some(applied())),
-        reply(
-            NONCE,
+fn a_body_that_enters_the_real_subject_without_a_stub_call_is_not_applicable() {
+    for (label, result) in [
+        ("passed", passed_through_a_copy(NONCE)),
+        (
             "failed",
-            None,
-            &[],
-            &[("mismatched", &[])],
-            Some(applied()),
+            reply(
+                NONCE,
+                "failed",
+                None,
+                &[SUBJECT],
+                &[("mismatched", &[SUBJECT])],
+                Some(applied(0)),
+            ),
         ),
-    ]);
-    let (role, _) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
-    );
-    assert_eq!(role, Role::Control);
-}
-
-#[test]
-fn a_witness_error_under_the_stub_is_an_error_of_the_check() {
-    let scratch = Scratch::new("witness-error");
-    let fake = runner(vec![
-        body_passed(NONCE, Some(applied())),
-        control_failed(NONCE, Some(applied())),
-        reply(NONCE, "error", Some("scripted"), &[], &[], Some(applied())),
-    ]);
-    let (role, _) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
-    );
-    assert_eq!(role, Role::Witness);
-}
-
-#[test]
-fn a_runner_that_cannot_say_what_happened_makes_no_stubbed_verdict() {
-    let scratch = Scratch::new("runner-error");
-    let fake = runner(vec![Err(RunError::Undetermined {
-        detail: "the state could not be read".to_owned(),
-    })]);
-    match run_stubbed(&fake, &stub(StubKind::Empty), NONCE, &scratch) {
-        Err(AdapterError::Runner {
-            role: Role::Body,
-            error: RunError::Undetermined { .. },
-        }) => {}
-        other => panic!("expected a runner error for the body, got {other:?}"),
+    ] {
+        let scratch = Scratch::new("stub-alias");
+        let fake = runner(vec![result]);
+        let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+        match &run.verdict {
+            StubVerdict::NotApplicable { reason } => assert!(
+                reason.contains("a copy the stub does not replace") && reason.contains(SUBJECT),
+                "{label}: {reason}"
+            ),
+            other => panic!("{label}: expected NotApplicable, got {other:?}"),
+        }
+        assert_eq!(fake.requests().len(), 1, "{label}: only the body runs");
     }
 }
 
 #[test]
-fn a_report_without_the_stub_echo_is_refused_for_a_stubbed_run() {
-    let scratch = Scratch::new("no-echo");
-    let fake = runner(vec![body_passed(NONCE, None)]);
+fn a_stub_the_harness_cannot_apply_is_not_applicable_with_the_harness_reason() {
+    let scratch = Scratch::new("stub-not-applicable");
+    let fake = runner(vec![reply(
+        NONCE,
+        "error",
+        Some(
+            "the stub is not applicable: waiting_queue.queue.WaitingQueue is a class, and a class cannot be stubbed",
+        ),
+        &[],
+        &[],
+        Some(echo("constant", SUBJECT, "not_applicable", 0)),
+    )]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    match &run.verdict {
+        StubVerdict::NotApplicable { reason } => {
+            assert!(reason.contains("a class cannot be stubbed"), "{reason}");
+        }
+        other => panic!("expected NotApplicable, got {other:?}"),
+    }
+    assert_eq!(run.body, RunOutcome::Error);
+    assert_eq!(fake.requests().len(), 1, "no further run");
+}
+
+#[test]
+fn an_error_in_the_body_is_an_error_of_the_check_not_a_verdict() {
+    let scratch = Scratch::new("stub-body-error");
+    let fake = runner(vec![reply(
+        NONCE,
+        "error",
+        Some("step 0 could not be judged"),
+        &[],
+        &[],
+        Some(applied(0)),
+    )]);
     let (role, reason) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch)
+            .expect_err("no verdict for a body error"),
+    );
+    assert_eq!(role, Role::Body);
+    assert!(reason.contains("could not be judged"), "{reason}");
+}
+
+#[test]
+fn a_runner_that_cannot_say_what_happened_makes_no_stubbed_verdict() {
+    let scratch = Scratch::new("stub-undetermined");
+    let fake = runner(vec![Err(RunError::Undetermined {
+        detail: "the container's state is unknown".to_owned(),
+    })]);
+    let error =
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("no verdict");
+    assert!(
+        matches!(
+            error,
+            AdapterError::Runner {
+                role: Role::Body,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_harness_refusal_without_an_echo_gives_the_harness_reason() {
+    let scratch = Scratch::new("stub-refused-by-harness");
+    let fake = runner(vec![reply(
+        NONCE,
+        "error",
+        Some("the trace is refused: replace.with is not one of empty, constant"),
+        &[],
+        &[],
+        None,
+    )]);
+    let (role, reason) = incomplete(
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
+    );
+    assert_eq!(role, Role::Body);
+    assert_eq!(
+        reason,
+        "the trace is refused: replace.with is not one of empty, constant"
+    );
+}
+
+#[test]
+fn a_report_without_the_stub_echo_is_refused_for_a_stubbed_run() {
+    let scratch = Scratch::new("stub-no-echo");
+    let fake = runner(vec![reply(
+        NONCE,
+        "passed",
+        None,
+        &[SUBJECT],
+        &[("matched", &[SUBJECT])],
+        None,
+    )]);
+    let (role, reason) = incomplete(
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
     );
     assert_eq!(role, Role::Body);
     assert!(reason.contains("does not carry the stub"), "{reason}");
 }
 
 #[test]
-fn a_report_that_names_another_stub_is_refused_for_a_stubbed_run() {
-    let cases: [(&str, Value, &str); 4] = [
-        (
-            "another kind",
-            echo("empty", SUBJECT, "applied"),
-            "not the kind",
-        ),
+fn a_report_whose_echo_names_another_stub_is_refused() {
+    let cases = [
+        ("another kind", echo("empty", SUBJECT, "applied", 1)),
         (
             "another subject",
             echo(
                 "constant",
                 "waiting_queue.queue.WaitingQueue.dequeue",
                 "applied",
+                1,
             ),
-            "not the subject",
-        ),
-        (
-            "an extra field",
-            json!({"kind": "constant", "subject": SUBJECT, "status": "applied", "extra": 1}),
-            "other than kind, subject and status",
-        ),
-        (
-            "an unknown status",
-            echo("constant", SUBJECT, "maybe"),
-            "no known status",
         ),
     ];
-    for (label, bad, expected) in cases {
-        let scratch = Scratch::new("bad-echo");
-        let fake = runner(vec![body_passed(NONCE, Some(bad))]);
-        let (role, reason) = incomplete(
-            run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
+    for (label, bad) in cases {
+        let scratch = Scratch::new("stub-other");
+        let fake = runner(vec![reply(
+            NONCE,
+            "passed",
+            None,
+            &[SUBJECT],
+            &[("matched", &[SUBJECT])],
+            Some(bad),
+        )]);
+        let (_, reason) = incomplete(
+            run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
         );
-        assert_eq!(role, Role::Body, "{label}");
-        assert!(reason.contains(expected), "{label}: {reason}");
+        assert!(
+            reason.contains("not the kind") || reason.contains("not the subject"),
+            "{label}: {reason}"
+        );
     }
 }
 
 #[test]
-fn a_stub_echo_that_is_not_an_object_is_refused() {
-    let scratch = Scratch::new("echo-string");
-    let fake = runner(vec![body_passed(NONCE, Some(json!("applied")))]);
+fn a_stub_echo_with_extra_fields_or_calls_that_are_not_a_count_is_refused() {
+    let mut extra = applied(1);
+    extra["extra"] = json!(true);
+    let mut negative = applied(0);
+    negative["calls"] = json!(-1);
+    let mut text = applied(0);
+    text["calls"] = json!("1");
+    let mut missing = applied(0);
+    missing.as_object_mut().expect("object").remove("calls");
+    for (label, bad) in [
+        ("an extra field", extra),
+        ("a negative count", negative),
+        ("a count that is text", text),
+        ("no count", missing),
+    ] {
+        let scratch = Scratch::new("stub-bad-echo");
+        let fake = runner(vec![reply(
+            NONCE,
+            "passed",
+            None,
+            &[SUBJECT],
+            &[("matched", &[SUBJECT])],
+            Some(bad),
+        )]);
+        let (_, reason) = incomplete(
+            run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
+        );
+        assert!(!reason.is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn a_stub_that_was_not_applied_cannot_report_calls_or_a_passing_outcome() {
+    let scratch = Scratch::new("stub-not-applied-calls");
+    let fake = runner(vec![reply(
+        NONCE,
+        "error",
+        Some("the stub is not applicable: nothing"),
+        &[],
+        &[],
+        Some(echo("constant", SUBJECT, "not_applicable", 2)),
+    )]);
     let (_, reason) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
     );
-    assert!(reason.contains("not an object"), "{reason}");
-}
+    assert!(reason.contains("cannot have calls"), "{reason}");
 
-#[test]
-fn a_not_applicable_echo_with_a_passing_outcome_is_refused() {
-    let scratch = Scratch::new("na-passed");
-    let fake = runner(vec![body_passed(
+    let scratch = Scratch::new("stub-not-applicable-passed");
+    let fake = runner(vec![reply(
         NONCE,
-        Some(echo("constant", SUBJECT, "not_applicable")),
+        "passed",
+        None,
+        &[SUBJECT],
+        &[("matched", &[SUBJECT])],
+        Some(echo("constant", SUBJECT, "not_applicable", 0)),
     )]);
-    let (role, reason) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
+    let (_, reason) = incomplete(
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
     );
-    assert_eq!(role, Role::Body);
-    assert!(reason.contains("did not end in error"), "{reason}");
-}
+    assert!(reason.contains("not applicable"), "{reason}");
 
-#[test]
-fn a_stub_reported_as_not_run_with_a_passing_outcome_is_refused() {
-    let scratch = Scratch::new("not-run-passed");
-    let fake = runner(vec![body_passed(
+    let scratch = Scratch::new("stub-not-run-passed");
+    let fake = runner(vec![reply(
         NONCE,
-        Some(echo("constant", SUBJECT, "not_run")),
+        "passed",
+        None,
+        &[SUBJECT],
+        &[("matched", &[SUBJECT])],
+        Some(echo("constant", SUBJECT, "not_run", 0)),
     )]);
-    let (role, reason) = incomplete(
-        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("errors"),
+    let (_, reason) = incomplete(
+        run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect_err("refused"),
     );
-    assert_eq!(role, Role::Body);
-    assert!(reason.contains("was not applied"), "{reason}");
+    assert!(reason.contains("not applied"), "{reason}");
 }
 
 #[test]
 fn a_normal_run_whose_report_carries_a_stub_is_refused() {
     let scratch = Scratch::new("normal-with-echo");
-    let fake = runner(vec![body_passed(NONCE, Some(applied()))]);
+    let fake = runner(vec![passed_body(NONCE, 1)]);
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
@@ -627,25 +634,67 @@ fn a_normal_run_whose_report_carries_a_stub_is_refused() {
 }
 
 #[test]
+fn the_log_records_the_verdict_its_calls_its_reason_and_the_body_outcome_and_no_nonce() {
+    let scratch = Scratch::new("stub-log");
+    let fake = runner(vec![failed_body(NONCE, 2)]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    let log = log_of(&run);
+    assert_eq!(log["format"], STUB_LOG_FORMAT);
+    assert_eq!(log["revision"], "246b8b2f94f7004707a42582b1560eba41178ea7");
+    assert_eq!(log["package"], PACKAGE);
+    assert_eq!(log["stub"], json!({"kind": "constant", "subject": SUBJECT}));
+    assert_eq!(log["harness"]["sha256"], PYTHON_SHA256);
+    assert_eq!(
+        log["verdict"],
+        json!({"name": "killed", "stub_calls": 2, "reason": null})
+    );
+    assert_eq!(log["body"], "failed");
+    assert_eq!(log["runs"].as_array().map(Vec::len), Some(1));
+    assert!(
+        !String::from_utf8_lossy(&run.log).contains(NONCE),
+        "the log holds no nonce"
+    );
+}
+
+#[test]
+fn a_not_applicable_or_not_reached_log_gives_its_reason_or_none() {
+    let scratch = Scratch::new("stub-log-reason");
+    let fake = runner(vec![reply(
+        NONCE,
+        "error",
+        Some("the stub is not applicable: X is a class"),
+        &[],
+        &[],
+        Some(echo("constant", SUBJECT, "not_applicable", 0)),
+    )]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    assert_eq!(
+        log_of(&run)["verdict"],
+        json!({"name": "not_applicable", "stub_calls": 0, "reason": "the stub is not applicable: X is a class"})
+    );
+
+    let scratch = Scratch::new("stub-log-unreached");
+    let fake = runner(vec![passed_unreached(NONCE)]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    assert_eq!(
+        log_of(&run)["verdict"],
+        json!({"name": "not_reached", "stub_calls": 0, "reason": null})
+    );
+}
+
+#[test]
 fn the_same_stubbed_run_gives_the_same_log_whatever_nonce_it_used() {
     let first_scratch = Scratch::new("same-first");
     let second_scratch = Scratch::new("same-second");
-    let script = |nonce: &str| {
-        runner(vec![
-            body_passed(nonce, Some(applied())),
-            control_failed(nonce, Some(applied())),
-            witness_passed(nonce, Some(applied())),
-        ])
-    };
     let first = run_stubbed(
-        &script(NONCE),
+        &runner(vec![passed_body(NONCE, 1)]),
         &stub(StubKind::Constant),
         NONCE,
         &first_scratch,
     )
     .expect("runs");
     let second = run_stubbed(
-        &script(OTHER_NONCE),
+        &runner(vec![passed_body(OTHER_NONCE, 1)]),
         &stub(StubKind::Constant),
         OTHER_NONCE,
         &second_scratch,

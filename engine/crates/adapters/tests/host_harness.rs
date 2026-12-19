@@ -1080,3 +1080,393 @@ fn a_target_that_forges_the_facts_and_closes_the_descriptor_is_an_error_by_exit_
         "{report}"
     );
 }
+
+// Stubbed traces. The stub logic is the harness's own, so these run the harness directly on the host against a package
+// whose functions are small enough to read: `core.double` is the subject, `__init__` re-exports it, and `caller` and
+// `twice` call it from inside the package.
+
+const STUBPKG_INIT: &str = "from .core import Counter, double, untouched\n";
+
+const STUBPKG_CORE: &str = r#"import functools
+
+
+def double(value):
+    return value * 2
+
+
+def untouched(value):
+    return value + 1
+
+
+def caller(value):
+    return double(value=value)
+
+
+def twice(value):
+    return double(value) + double(value)
+
+
+async def later(value):
+    return value
+
+
+def generated(value):
+    yield value
+
+
+async def agen(value):
+    yield value
+
+
+def shield(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+@shield
+def shielded(value):
+    return value
+
+
+class Counter:
+    def __init__(self, start):
+        self._value = start
+
+    def bump(self, amount):
+        self._value += amount
+        return self._value
+
+    @staticmethod
+    def helper(value):
+        return value
+"#;
+
+/// A snapshot with the `stubpkg` fixture package under `src`.
+fn write_stub_fixtures(snapshot: &Path) {
+    let package = snapshot.join("src").join("stubpkg");
+    fs::create_dir_all(&package).expect("stub package");
+    fs::write(package.join("__init__.py"), STUBPKG_INIT).expect("stub init");
+    fs::write(package.join("core.py"), STUBPKG_CORE).expect("stub core");
+}
+
+/// A stubbed trace over `stubpkg` for `symbol`, with `kind`.
+fn stubbed_trace(symbol: &str, kind: &str, steps: Vec<Value>) -> Value {
+    serde_json::json!({
+        "format": "hypertrial-trace/1",
+        "package": "stubpkg",
+        "steps": steps,
+        "replace": {"symbol": symbol, "with": kind},
+    })
+}
+
+/// The harness's output for a stubbed trace over a fresh `stubpkg` snapshot.
+fn stubbed(trace: &Value) -> (Scratch, Harnessed) {
+    let scratch = Scratch::new("host-stub");
+    write_stub_fixtures(scratch.snapshot());
+    let snapshot = scratch.snapshot().to_path_buf();
+    let harnessed = run(&snapshot, trace, 10);
+    (scratch, harnessed)
+}
+
+#[test]
+fn each_kind_replaces_the_subject_with_its_fixed_body_and_counts_the_call() {
+    let cases: [(&str, Value); 5] = [
+        (
+            "empty",
+            step(
+                "core.double",
+                serde_json::json!([3]),
+                Value::Null,
+                serde_json::json!([]),
+            ),
+        ),
+        (
+            "constant",
+            step(
+                "core.double",
+                serde_json::json!([3]),
+                serde_json::json!(0),
+                serde_json::json!([]),
+            ),
+        ),
+        (
+            "identity",
+            step(
+                "core.double",
+                serde_json::json!([3]),
+                serde_json::json!(3),
+                serde_json::json!([]),
+            ),
+        ),
+        (
+            "always_reject",
+            raising("core.double", serde_json::json!([3]), "RuntimeError"),
+        ),
+        (
+            "always_abort",
+            raising("core.double", serde_json::json!([3]), "BaseException"),
+        ),
+    ];
+    for (kind, expectation) in cases {
+        let (_scratch, harnessed) = stubbed(&stubbed_trace(
+            "stubpkg.core.double",
+            kind,
+            vec![expectation],
+        ));
+        let report = report_of(&harnessed);
+        assert_eq!(report["outcome"], "passed", "{kind}: {report}");
+        assert_eq!(
+            report["stub"],
+            serde_json::json!({"kind": kind, "subject": "stubpkg.core.double", "status": "applied", "calls": 1}),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn a_stub_counts_every_call_including_one_made_with_a_keyword_argument() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![
+            step(
+                "core.twice",
+                serde_json::json!([3]),
+                serde_json::json!(0),
+                serde_json::json!([]),
+            ),
+            step(
+                "core.caller",
+                serde_json::json!([3]),
+                serde_json::json!(0),
+                serde_json::json!([]),
+            ),
+        ],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(
+        report["stub"]["calls"], 3,
+        "two calls in twice, one with a keyword in caller"
+    );
+}
+
+#[test]
+fn identity_takes_the_first_positional_argument_and_none_when_only_keywords_are_given() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "identity",
+        vec![
+            step(
+                "core.double",
+                serde_json::json!([3]),
+                serde_json::json!(3),
+                serde_json::json!([]),
+            ),
+            step(
+                "core.caller",
+                serde_json::json!([3]),
+                Value::Null,
+                serde_json::json!([]),
+            ),
+        ],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["stub"]["calls"], 2);
+}
+
+#[test]
+fn a_method_stub_skips_the_instance_and_identity_returns_its_argument() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.Counter.bump",
+        "identity",
+        vec![
+            construct_counter(5),
+            step(
+                "Counter.bump",
+                serde_json::json!([7]),
+                serde_json::json!(7),
+                serde_json::json!([]),
+            ),
+        ],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["stub"]["calls"], 1);
+}
+
+fn construct_counter(start: i64) -> Value {
+    step(
+        "Counter.__init__",
+        serde_json::json!([start]),
+        Value::Null,
+        serde_json::json!([]),
+    )
+}
+
+#[test]
+fn a_call_through_a_re_exported_copy_bypasses_the_stub_and_is_reported_with_zero_calls() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![step(
+            "double",
+            serde_json::json!([3]),
+            serde_json::json!(6),
+            serde_json::json!([]),
+        )],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["stub"]["calls"], 0, "the stub was never called");
+    assert_eq!(report["stub"]["status"], "applied");
+    let reached: Vec<&str> = report["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        reached.contains(&"stubpkg.core.double"),
+        "the real subject ran: {reached:?}"
+    );
+}
+
+#[test]
+fn a_subject_the_trace_never_calls_is_not_called_and_the_body_is_judged_as_usual() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "always_reject",
+        vec![step(
+            "core.untouched",
+            serde_json::json!([3]),
+            serde_json::json!(4),
+            serde_json::json!([]),
+        )],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["stub"]["calls"], 0);
+    let reached: Vec<&str> = report["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!reached.contains(&"stubpkg.core.double"), "{reached:?}");
+}
+
+#[test]
+fn a_body_that_fails_without_calling_the_stub_fails_with_zero_calls() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![step(
+            "core.untouched",
+            serde_json::json!([3]),
+            serde_json::json!(999),
+            serde_json::json!([]),
+        )],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["stub"]["calls"], 0);
+}
+
+#[test]
+fn the_stub_is_removed_when_its_run_ends() {
+    let (scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![step(
+            "core.double",
+            serde_json::json!([3]),
+            serde_json::json!(0),
+            serde_json::json!([]),
+        )],
+    ));
+    assert_eq!(report_of(&harnessed)["outcome"], "passed");
+    let normal = serde_json::json!({
+        "format": "hypertrial-trace/1",
+        "package": "stubpkg",
+        "steps": [step("core.double", serde_json::json!([3]), serde_json::json!(6), serde_json::json!([]))],
+    });
+    let again = run(scratch.snapshot(), &normal, 10);
+    let report = report_of(&again);
+    assert_eq!(
+        report["outcome"], "passed",
+        "a new run sees the real code: {report}"
+    );
+    assert!(
+        report.get("stub").is_none(),
+        "a normal report carries no stub"
+    );
+}
+
+#[test]
+fn definitions_a_stub_cannot_replace_are_not_applicable_and_no_step_runs() {
+    let cases = [
+        ("stubpkg.core.later", "coroutine function"),
+        ("stubpkg.core.generated", "generator"),
+        ("stubpkg.core.agen", "async generator"),
+        ("stubpkg.core.shielded", "decorated"),
+        ("stubpkg.core.Counter", "class"),
+        ("stubpkg.core.Counter.helper", "not a plain method"),
+    ];
+    for (symbol, why) in cases {
+        let (_scratch, harnessed) = stubbed(&stubbed_trace(
+            symbol,
+            "empty",
+            vec![step(
+                "core.untouched",
+                serde_json::json!([3]),
+                serde_json::json!(4),
+                serde_json::json!([]),
+            )],
+        ));
+        let report = report_of(&harnessed);
+        assert_eq!(report["outcome"], "error", "{symbol}: {report}");
+        assert!(
+            reason_of(&report).contains(why),
+            "{symbol}: {}",
+            reason_of(&report)
+        );
+        assert_eq!(report["stub"]["status"], "not_applicable", "{symbol}");
+        assert_eq!(report["stub"]["calls"], 0, "{symbol}");
+        assert_eq!(
+            report["steps"],
+            serde_json::json!([]),
+            "{symbol}: no step ran"
+        );
+    }
+}
+
+#[test]
+fn a_stub_the_harness_refuses_gives_a_refusal_and_no_echo() {
+    let cases = [
+        ("replay", "stubpkg.core.double", "replace.with"),
+        ("empty", "other.core.double", "replace.symbol"),
+    ];
+    for (kind, symbol, names) in cases {
+        let (_scratch, harnessed) = stubbed(&stubbed_trace(
+            symbol,
+            kind,
+            vec![step(
+                "core.untouched",
+                serde_json::json!([3]),
+                serde_json::json!(4),
+                serde_json::json!([]),
+            )],
+        ));
+        let report = report_of(&harnessed);
+        assert_eq!(report["outcome"], "error", "{kind} {symbol}: {report}");
+        assert!(reason_of(&report).contains(names), "{}", reason_of(&report));
+        assert!(
+            report.get("stub").is_none(),
+            "a refused trace names no stub"
+        );
+    }
+}

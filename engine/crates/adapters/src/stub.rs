@@ -1,7 +1,7 @@
-//! Stubbed checks: one check run with a fixed, engine-written stub in place of one subject. The pinned harness applies the
-//! stub inside the target's process, before the first step; the stub's five bodies are part of the harness source, so no
-//! model-written or caller-supplied code runs as a stub. A stubbed run has its own types and its own log, and it is never
-//! a [`CheckResult`](hypertrial_contracts::CheckResult): a normal check outcome cannot be read from one.
+//! Stubbed checks: the body of one check run with a fixed, engine-written stub in place of one subject. The pinned harness
+//! applies the stub inside the target's process, before the first step; the stub's five bodies are part of the harness
+//! source, so no model-written or caller-supplied code runs as a stub. A stubbed run has its own types and its own log,
+//! and it is never a [`CheckResult`](hypertrial_contracts::CheckResult): a normal check outcome cannot be read from one.
 
 use crate::error::AdapterError;
 use hypertrial_contracts::{RunOutcome, Symbol};
@@ -16,7 +16,8 @@ pub enum StubKind {
     Empty,
     /// Returns the integer `0`, whatever it is given.
     Constant,
-    /// Returns its first argument after the receiver, or `None` when it has none.
+    /// Returns its first positional argument after the receiver, or `None` when it has none. Keyword arguments are
+    /// ignored, so a call with only keyword arguments returns `None`.
     Identity,
     /// Raises `RuntimeError`.
     AlwaysReject,
@@ -61,9 +62,10 @@ impl StubKind {
 /// One stub: the subject it replaces and the kind that replaces it.
 ///
 /// The subject is a dotted name in the target package, such as `waiting_queue.queue.WaitingQueue.enqueue`. The harness
-/// replaces a plain function defined in its own module, or a public plain method defined in its class body. Any other
-/// subject, such as a class, a static or class method, an inherited method, a dunder or a name that does not exist, is
-/// not applicable: its run ends in [`StubVerdict::NotApplicable`].
+/// replaces the owner's attribute of that name when it is a plain function defined in its own module, or a public plain
+/// method defined in its class body. Any other subject, such as a class, a static or class method, an inherited method,
+/// a coroutine function, a generator, a decorated function, a dunder or a name that does not exist, is not applicable:
+/// its run ends in [`StubVerdict::NotApplicable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stub {
     /// The qualified name of the subject.
@@ -101,31 +103,32 @@ pub struct StubInputs<'a> {
     pub stub: &'a Stub,
 }
 
-/// What a stubbed check run says about the subject. It is not a check result, and it names the stub it was made under.
+/// What a stubbed run of a check's body says about the stub. It is not a check result, and it names the stub it was made
+/// under. The caller pairs it with the normal result of the same check at the same revision: this crate does not run or
+/// judge the control or the witness of a stubbed check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubVerdict {
-    /// The body passed with the stub in place. The check did not notice the stub, so it is too weak for this subject if
-    /// its control and witness also count (see [`StubVerdict::counts_as_evidence`]).
+    /// The body passed, and the stub received at least one call.
     Survives {
-        /// The outcome of the failing control, run under the stub.
-        control: RunOutcome,
-        /// Whether the witness passed and entered the subject, under the stub.
-        witness_reached: bool,
+        /// How many times the stub was called during the body run.
+        stub_calls: u64,
     },
-    /// The body failed with the stub in place. The check caught the stub.
+    /// The body failed (an expectation mismatched, or the body raised where a value was expected), and the stub received
+    /// at least one call. A failure of the body that makes no call to the stub is not a kill: see
+    /// [`StubVerdict::NotReached`].
     Killed {
-        /// The outcome of the failing control, run under the stub.
-        control: RunOutcome,
-        /// Whether the witness passed and entered the subject, under the stub.
-        witness_reached: bool,
+        /// How many times the stub was called during the body run.
+        stub_calls: u64,
     },
-    /// The harness could not replace the subject, so the stub was not applied and no step ran. The reason names why.
+    /// The stub does not apply to this check. Either the harness could not replace the subject, and no step ran; or the
+    /// stub received no call while the body entered the real subject, so the body reached the subject through a copy
+    /// that the stub does not replace. The reason says which.
     NotApplicable {
-        /// Why the subject cannot be stubbed.
+        /// Why the stub does not apply.
         reason: String,
     },
-    /// The body run never entered the subject, so the stub did not affect the body and the run says nothing about the
-    /// subject. The control and witness are not run.
+    /// The body ended with a passed or failed outcome, the stub received no call, and the body never entered the real
+    /// subject. The stub did not touch the body, so the run says nothing about the subject.
     NotReached,
 }
 
@@ -139,34 +142,22 @@ impl StubVerdict {
             Self::NotReached => "not_reached",
         }
     }
-
-    /// Whether the run counts: the body ran to a verdict under the stub, the control failed under it, and the witness
-    /// reached the subject. This is a reading of the facts, as [`CheckResult::counts_as_evidence`] is for a normal run.
-    ///
-    /// [`CheckResult::counts_as_evidence`]: hypertrial_contracts::CheckResult::counts_as_evidence
-    pub const fn counts_as_evidence(&self) -> bool {
-        matches!(
-            self,
-            Self::Survives {
-                control: RunOutcome::Failed,
-                witness_reached: true,
-            } | Self::Killed {
-                control: RunOutcome::Failed,
-                witness_reached: true,
-            }
-        )
-    }
 }
 
-/// One stubbed check run to completion: the stub, what it showed, and the log that backs it.
+/// One stubbed check body run to completion: the stub, what it showed, the body's outcome, and the log that backs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StubRun {
     /// The stub the run was made under.
     pub stub: Stub,
-    /// What the run showed about the subject.
+    /// What the run showed about the stub.
     pub verdict: StubVerdict,
-    /// The log, as canonical JSON bytes, with the format [`STUB_LOG_FORMAT`]. It records the stub and the harness digest.
+    /// The body's outcome under the stub. It is `passed` or `failed`, or `error` only for a [`StubVerdict::NotApplicable`]
+    /// run from the harness's refusal to apply the stub, where no step ran. A body that ends in `error` otherwise makes
+    /// no `StubRun`.
+    pub body: RunOutcome,
+    /// The log, as canonical JSON bytes, with the format [`STUB_LOG_FORMAT`]. It records the stub, the harness digest,
+    /// the verdict with its call count and reason, the body's outcome, and the body run.
     pub log: Vec<u8>,
-    /// The digest of the snapshot tree the runs read, as [`snapshot_digest`](crate::snapshot_digest) defines it.
+    /// The digest of the snapshot tree the run read, as [`snapshot_digest`](crate::snapshot_digest) defines it.
     pub snapshot_digest: hypertrial_contracts::Digest,
 }

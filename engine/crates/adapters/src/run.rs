@@ -304,15 +304,13 @@ pub fn run_check(
     })
 }
 
-/// Runs `check` with `inputs.stub` in place of its subject, in the same three traces as [`run_check`], and returns what
-/// the stubbed runs showed. The body runs first. When the harness cannot apply the stub, the run is
-/// [`StubVerdict::NotApplicable`]; when the body never enters the subject, it is [`StubVerdict::NotReached`]. Neither runs
-/// the control or the witness. Otherwise all three run under the stub, and the verdict is `Survives` when the body passed
-/// and `Killed` when it failed.
+/// Runs the body of `check` with `inputs.stub` in place of its subject, and returns what the stub showed. The control and
+/// the witness are not run: the caller pairs this result with the normal result of the same check at the same revision.
 ///
-/// The stub's subject is the check's only subject, so the control and witness rules of `run_check` apply to it. A run that
-/// cannot give a verdict is an error, and no [`StubRun`] is made. `work` is as for `run_check`: a directory the caller owns,
-/// in which the crate creates `body/`, `control/` and `witness/`, so a second stubbed run needs a fresh one.
+/// The verdict follows from the number of calls the stub received and the body's outcome; see [`StubVerdict`]. When the
+/// harness cannot apply the stub, the verdict is [`StubVerdict::NotApplicable`]. A run that cannot give a verdict is an
+/// error, and no [`StubRun`] is made. `work` is as for `run_check`: a directory the caller owns, in which the crate creates
+/// `body/`, so a second stubbed run needs a fresh one.
 pub fn run_check_stubbed(
     runner: &dyn Runner,
     harness: &dyn Harness,
@@ -342,93 +340,82 @@ pub fn run_check_stubbed(
         nonce: inputs.nonce,
         stub: Some(inputs.stub),
     };
-    let mut runs = Vec::with_capacity(3);
-    let verdict = stub_verdict(&session, check, inputs.stub, &mut runs)?;
+    let mut runs = Vec::with_capacity(1);
+    let (verdict, body) = stub_verdict(&session, check, inputs.stub, &mut runs)?;
 
-    // The same digest rule as `run_check`: a snapshot that changed during the runs makes no run.
+    // The same digest rule as `run_check`: a snapshot that changed during the run makes no run.
     if snapshot_digest(snapshot)? != snapshot_tree {
         return Err(AdapterError::Snapshot {
             detail: "the snapshot changed while the check ran".to_owned(),
         });
     }
-    let log = stub_log_bytes(harness, inputs, &verdict, &snapshot_tree, &runs)?;
+    let log = stub_log_bytes(harness, inputs, &verdict, body, &snapshot_tree, &runs)?;
     Ok(StubRun {
         stub: inputs.stub.clone(),
         verdict,
+        body,
         log,
         snapshot_digest: snapshot_tree,
     })
 }
 
-/// Runs the stubbed check's traces in order, stopping as soon as the verdict is settled, and pushes each run to `runs`.
+/// Runs the body of a stubbed check and reads its verdict. An error of the body is an error of the check, unless the
+/// harness reports that it could not apply the stub. Returns the verdict and the body's outcome.
 fn stub_verdict(
     session: &Session<'_>,
     check: &Check,
     stub: &Stub,
     runs: &mut Vec<RunRecord>,
-) -> Result<StubVerdict, AdapterError> {
-    let subject = std::slice::from_ref(&stub.subject);
+) -> Result<(StubVerdict, RunOutcome), AdapterError> {
     let body = session.run(Role::Body, &check.body)?;
-    let not_applicable = body.verdict.not_applicable;
-    if body.verdict.outcome == RunOutcome::Error && !not_applicable {
+    if body.verdict.outcome == RunOutcome::Error && !body.verdict.not_applicable {
         return Err(incomplete(Role::Body, &body.verdict));
     }
-    let body_outcome = body.verdict.outcome;
+    let outcome = body.verdict.outcome;
+    let calls = body.verdict.stub_calls;
     let entered = body.verdict.reached.binary_search(&stub.subject).is_ok();
-    let reason = body.verdict.reason.clone().unwrap_or_default();
-    runs.push(body);
-    if not_applicable {
-        return Ok(StubVerdict::NotApplicable { reason });
-    }
-    if !entered {
-        return Ok(StubVerdict::NotReached);
-    }
-
-    let control = session.run(Role::Control, &check.failing_control)?;
-    if control.verdict.outcome == RunOutcome::Error {
-        return Err(incomplete(Role::Control, &control.verdict));
-    }
-    if control.verdict.outcome == RunOutcome::Failed
-        && !mismatch_entered_subject(&control.verdict, subject)
-    {
-        return Err(AdapterError::Incomplete {
-            role: Role::Control,
-            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
-        });
-    }
-    let control_outcome = control.verdict.outcome;
-    runs.push(control);
-
-    let witness = session.run(Role::Witness, &check.witness)?;
-    if witness.verdict.outcome == RunOutcome::Error {
-        return Err(incomplete(Role::Witness, &witness.verdict));
-    }
-    let witness_reached = witness.verdict.outcome == RunOutcome::Passed
-        && witness.verdict.reached.binary_search(&stub.subject).is_ok();
-    runs.push(witness);
-
-    Ok(if body_outcome == RunOutcome::Passed {
-        StubVerdict::Survives {
-            control: control_outcome,
-            witness_reached,
+    let verdict = if body.verdict.not_applicable {
+        StubVerdict::NotApplicable {
+            reason: body.verdict.reason.clone().unwrap_or_default(),
         }
+    } else if calls == 0 && entered {
+        StubVerdict::NotApplicable {
+            reason: format!(
+                "{} was entered without a call to the stub, so the body reached the real code through a copy the stub does not replace, such as a re-export",
+                stub.subject
+            ),
+        }
+    } else if calls == 0 {
+        StubVerdict::NotReached
+    } else if outcome == RunOutcome::Passed {
+        StubVerdict::Survives { stub_calls: calls }
     } else {
-        StubVerdict::Killed {
-            control: control_outcome,
-            witness_reached,
-        }
-    })
+        StubVerdict::Killed { stub_calls: calls }
+    };
+    runs.push(body);
+    Ok((verdict, outcome))
 }
 
-/// The log of a stubbed run: its own format, the stub, the harness digest and the verdict, then each run as a normal log
-/// records it. Each run's report carries the stub's echo. Like the normal log, it has no nonce and no durations.
+/// The log of a stubbed run: its own format, the stub, the harness digest, the verdict with its call count and reason,
+/// the body's outcome, then the body run as a normal log records it. The body's report carries the stub's echo. Like the
+/// normal log, it has no nonce and no durations.
 fn stub_log_bytes(
     harness: &dyn Harness,
     inputs: &StubInputs<'_>,
     verdict: &StubVerdict,
+    body: RunOutcome,
     snapshot: &Digest,
     runs: &[RunRecord],
 ) -> Result<Vec<u8>, AdapterError> {
+    let verdict_record = match verdict {
+        StubVerdict::Survives { stub_calls } | StubVerdict::Killed { stub_calls } => {
+            json!({"name": verdict.name(), "stub_calls": stub_calls, "reason": null})
+        }
+        StubVerdict::NotApplicable { reason } => {
+            json!({"name": verdict.name(), "stub_calls": 0, "reason": reason})
+        }
+        StubVerdict::NotReached => json!({"name": verdict.name(), "stub_calls": 0, "reason": null}),
+    };
     let entries: Vec<Value> = runs.iter().map(run_entry).collect();
     let document = json!({
         "format": STUB_LOG_FORMAT,
@@ -437,7 +424,8 @@ fn stub_log_bytes(
         "stub": {"kind": inputs.stub.kind.name(), "subject": inputs.stub.subject.as_str()},
         "harness": {"name": harness.name(), "sha256": harness.pinned_sha256()},
         "snapshot": {"tree_sha256": snapshot.to_string()},
-        "verdict": verdict.name(),
+        "verdict": verdict_record,
+        "body": body.as_str(),
         "runs": entries,
     });
     serde_json_canonicalizer::to_vec(&document).map_err(|error| AdapterError::Log {
