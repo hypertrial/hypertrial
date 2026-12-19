@@ -2,6 +2,7 @@
 //! Anything that is not one well-formed report with this run's nonce and the pinned harness digest is `error`, never
 //! `passed` or `failed`.
 
+use crate::stub::Stub;
 use hypertrial_contracts::{RunOutcome, Symbol};
 use hypertrial_runner::{Outcome, RunResult};
 use serde_json::Value;
@@ -27,6 +28,10 @@ pub struct RunVerdict {
     pub(crate) steps: Vec<StepReach>,
     /// The report as parsed, without its `nonce` field, or `null` when none could be read. It is recorded in the log.
     pub report: Value,
+    /// True when the run was stubbed and the harness could not apply the stub to the subject. The outcome is `error`.
+    pub(crate) not_applicable: bool,
+    /// How many times the stub received a call during the run. Zero for a normal run, and for a stub that was not applied.
+    pub(crate) stub_calls: u64,
 }
 
 impl RunVerdict {
@@ -37,6 +42,8 @@ impl RunVerdict {
             reached: Vec::new(),
             steps: Vec::new(),
             report,
+            not_applicable: false,
+            stub_calls: 0,
         }
     }
 }
@@ -52,19 +59,21 @@ pub(crate) struct StepReach {
 }
 
 /// The verdict on one run. `nonce` is the nonce the run was given on standard input; `pinned_sha256` is the digest the
-/// harness must report. The report it returns has no `nonce` field: the nonce is checked here and then dropped, so a log
-/// that holds the report does not depend on the nonce, and the same runs give the same log whatever nonce they used.
-pub fn judge(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
-    let mut verdict = judge_run(run, nonce, pinned_sha256);
+/// harness must report. `stub` is the stub the run was given, or `None` for a normal run: a normal run's report must carry
+/// no stub, and a stubbed run's report must name its own stub. The report it returns has no `nonce` field: the nonce is
+/// checked here and then dropped, so a log that holds the report does not depend on the nonce, and the same runs give the
+/// same log whatever nonce they used.
+pub fn judge(run: &RunResult, nonce: &str, pinned_sha256: &str, stub: Option<&Stub>) -> RunVerdict {
+    let mut verdict = judge_run(run, nonce, pinned_sha256, stub);
     if let Some(fields) = verdict.report.as_object_mut() {
         fields.remove("nonce");
     }
     verdict
 }
 
-fn judge_run(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
+fn judge_run(run: &RunResult, nonce: &str, pinned_sha256: &str, stub: Option<&Stub>) -> RunVerdict {
     match run.outcome {
-        Outcome::Exited { code: 0 } => judge_report(run, nonce, pinned_sha256),
+        Outcome::Exited { code: 0 } => judge_report(run, nonce, pinned_sha256, stub),
         Outcome::Exited { code } => RunVerdict::error(
             format!("the harness exited with status {code}; a report is required"),
             Value::Null,
@@ -81,7 +90,12 @@ fn judge_run(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
     }
 }
 
-fn judge_report(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
+fn judge_report(
+    run: &RunResult,
+    nonce: &str,
+    pinned_sha256: &str,
+    stub: Option<&Stub>,
+) -> RunVerdict {
     if run.stdout_truncated {
         return RunVerdict::error("the report exceeded the output limit", Value::Null);
     }
@@ -120,12 +134,41 @@ fn judge_report(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict
             report,
         );
     }
+    // A refused run carries the harness's own reason, which says more than a missing echo does.
+    let refused = text_field("outcome") == Some("error") && fields.get("stub").is_none();
+    let (status, stub_calls) = match judge_echo(fields.get("stub"), stub) {
+        Ok(echoed) => echoed,
+        Err(_) if refused && text_field("reason").is_some() => {
+            let reason = text_field("reason").unwrap_or_default().to_owned();
+            return RunVerdict::error(reason, report);
+        }
+        Err(reason) => return RunVerdict::error(reason, report),
+    };
     let outcome = match text_field("outcome") {
         Some("passed") => RunOutcome::Passed,
         Some("failed") => RunOutcome::Failed,
         Some("error") => RunOutcome::Error,
         _ => return RunVerdict::error("the report has no known outcome", report),
     };
+    // The harness reports a stub's status with its outcome: `not_applicable` and `not_run` both end in `error`.
+    let mut not_applicable = false;
+    match (status, outcome) {
+        (Some("not_applicable"), RunOutcome::Error) => not_applicable = true,
+        (Some("not_applicable"), _) => {
+            return RunVerdict::error(
+                "the report says the stub is not applicable, but the run did not end in error",
+                report,
+            );
+        }
+        (Some("not_run"), RunOutcome::Error) | (Some("applied") | None, _) => {}
+        (Some("not_run"), _) => {
+            return RunVerdict::error(
+                "the report says the stub was not applied, but the run did not end in error",
+                report,
+            );
+        }
+        _ => {}
+    }
     let Some(steps) = step_reaches(fields.get("steps")) else {
         return RunVerdict::error("the report's steps are malformed", report);
     };
@@ -146,7 +189,55 @@ fn judge_report(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict
         reached,
         steps,
         report,
+        not_applicable,
+        stub_calls,
     }
+}
+
+/// The stub a report echoes, checked against the stub the run was given. A normal run's report echoes none, and returns
+/// no status and no calls. A stubbed run's report echoes exactly its own `kind`, `subject`, `status` and `calls`, where
+/// `calls` is a count of the stub's calls: zero unless the status is `applied`, since a stub that was not applied was
+/// never called. Returns the status and the calls, or the reason the echo is refused.
+fn judge_echo(
+    echo: Option<&Value>,
+    stub: Option<&Stub>,
+) -> Result<(Option<&'static str>, u64), String> {
+    let Some(stub) = stub else {
+        return match echo {
+            None => Ok((None, 0)),
+            Some(_) => Err("the report carries a stub, but this run was not given one".to_owned()),
+        };
+    };
+    let Some(echo) = echo else {
+        return Err("the report does not carry the stub this run was given".to_owned());
+    };
+    let Some(fields) = echo.as_object() else {
+        return Err("the report's stub is not an object".to_owned());
+    };
+    if fields.len() != 4 {
+        return Err(
+            "the report's stub has fields other than kind, subject, status and calls".to_owned(),
+        );
+    }
+    if fields.get("kind").and_then(Value::as_str) != Some(stub.kind.name()) {
+        return Err("the report's stub is not the kind this run was given".to_owned());
+    }
+    if fields.get("subject").and_then(Value::as_str) != Some(stub.subject.as_str()) {
+        return Err("the report's stub is not the subject this run was given".to_owned());
+    }
+    let status = match fields.get("status").and_then(Value::as_str) {
+        Some("applied") => "applied",
+        Some("not_applicable") => "not_applicable",
+        Some("not_run") => "not_run",
+        _ => return Err("the report's stub has no known status".to_owned()),
+    };
+    let Some(calls) = fields.get("calls").and_then(Value::as_u64) else {
+        return Err("the report's stub calls are not a count".to_owned());
+    };
+    if status != "applied" && calls != 0 {
+        return Err("the report's stub was not applied, so it cannot have calls".to_owned());
+    }
+    Ok((Some(status), calls))
 }
 
 /// The reached symbols of a report: each a symbol, sorted and without repeats. `None` when the field is not a list of

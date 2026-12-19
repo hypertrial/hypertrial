@@ -16,6 +16,11 @@ Two roles in one file:
   target can reach descriptor N and write its own facts: the facts channel is not a defence against a target that
   deliberately forges them. Anything the target does to its own process is a fact the target chose.
 
+A trace may carry `replace: {symbol, with}`, a stubbed run. Before its first step the executor replaces the named subject
+with one of five fixed stubs (`STUB_KINDS`), whose bodies are in this file. No caller or trace code runs as a stub. The
+parent echoes the stub in the report as `stub` (its kind, subject, status and the number of calls the stub received), and
+only in a stubbed run, so a normal report has no such field.
+
 Options that the crate never passes exist for host logic tests only: `--no-isolation` (the parent does not make itself
 non-dumpable), `--snapshot DIR` (default `/snapshot`), `--step-seconds N` and `--total-seconds N`. The crate refuses any
 report whose isolation is not `non-dumpable`, so a run with `--no-isolation` can never be read as evidence.
@@ -50,6 +55,10 @@ DEFAULT_TOTAL_SECONDS = 60
 KILL_GRACE_SECONDS = 5
 PR_SET_DUMPABLE = 4
 CO_OPTIMIZED = 0x1  # set on function bodies, not on module or class bodies
+STUB_KINDS = ("empty", "constant", "identity", "always_reject", "always_abort")
+STUB_CONSTANT = 0
+STUBS = []  # the stub functions this process installed; they count as the target's, so the trace may call them
+STUB_STATES = []  # the state of each installed stub, whose call counts the executor reports
 
 NONCE = re.compile(r"[0-9a-f]{32,128}\Z")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -78,6 +87,15 @@ class Unloadable(BaseException):
     """A target module that did not import while a name was resolved: a syntax error, an exception at import time, or a
     missing dependency. The run is an error. It is never a raise by the target, since no target callable ran. A
     BaseException, so the target's `except Exception` cannot turn it into an observation."""
+
+
+class StubAbort(BaseException):
+    """What the `always_abort` stub raises. It is not an Exception, so a trace's `raises: Exception` does not match it and
+    the target's `except Exception` cannot catch it. A trace matches it only by naming BaseException."""
+
+
+class Inapplicable(Exception):
+    """A subject the harness cannot replace with a stub. The stub is not applied, and no step runs."""
 
 
 def canonical(value):
@@ -110,15 +128,29 @@ def operation_name_ok(name, constructor_allowed):
     return True
 
 
+def validate_replace(replace, package):
+    """The stub a trace asks for: exactly a dotted name in the target package and one of the five kinds. Raises Refusal."""
+    if not isinstance(replace, dict) or set(replace) != {"symbol", "with"}:
+        raise Refusal("replace holds exactly symbol and with")
+    symbol = replace["symbol"]
+    if not isinstance(symbol, str) or not SYMBOL.match(symbol) or "." not in symbol or symbol.split(".")[0] != package:
+        raise Refusal("replace.symbol is a dotted name in the target package")
+    if replace["with"] not in STUB_KINDS:
+        raise Refusal(f"replace.with is not one of {', '.join(STUB_KINDS)}")
+
+
 def validate_trace(doc):
     """The trace document, checked for shape and names. Raises Refusal. Target code is not run to check it."""
-    if not isinstance(doc, dict) or set(doc) != {"format", "package", "steps"}:
-        raise Refusal("the trace must hold exactly format, package and steps")
+    keys = set(doc) if isinstance(doc, dict) else None
+    if keys not in ({"format", "package", "steps"}, {"format", "package", "steps", "replace"}):
+        raise Refusal("the trace must hold format, package and steps, and may hold replace")
     if doc["format"] != TRACE_FORMAT:
         raise Refusal(f"the trace format is not {TRACE_FORMAT}")
     package = doc["package"]
     if not isinstance(package, str) or not IDENTIFIER.match(package) or package.startswith("_"):
         raise Refusal("the package is not a public identifier")
+    if "replace" in doc:
+        validate_replace(doc["replace"], package)
     steps = doc["steps"]
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         raise Refusal(f"a trace has 1 to {MAX_STEPS} steps")
@@ -221,12 +253,13 @@ def unattempted(reason):
 def attempt(action):
     """Run one action. Returns ("returned", value) or ("raised", exception). An exception that is not an Exception, such
     as SystemExit or a step timeout, is not caught here: it ends the run. So are MemoryError and RecursionError, which
-    say the run ran out of resources, not what the target did."""
+    say the run ran out of resources, not what the target did. StubAbort is the one BaseException a trace observes: a
+    stub raises it on purpose."""
     try:
         return "returned", action()
     except (MemoryError, RecursionError):
         raise
-    except Exception as exc:
+    except (StubAbort, Exception) as exc:
         return "raised", exc
 
 
@@ -268,7 +301,10 @@ def untraced():
 
 
 def owned(obj, package):
-    """Whether a module, class or function is the target's own: its name or module is the package or under it."""
+    """Whether a module, class or function is the target's own: its name or module is the package or under it, or it is
+    a stub this process installed."""
+    if any(obj is stub for stub in STUBS):
+        return True
     if inspect.ismodule(obj):
         name = obj.__name__
     else:
@@ -460,6 +496,96 @@ def symbol_for(code, package, roots):
     return ".".join(parts + qualified)
 
 
+class StubState:
+    """What one installed stub has seen: the subject it replaces, and how many times it was called."""
+
+    def __init__(self, subject):
+        self.subject = subject
+        self.hits = 0
+
+
+def make_stub(kind, state, receiver):
+    """The stub for `kind`. `receiver` is True for a method, whose first argument is the instance: identity skips it. The
+    five bodies are fixed here. empty returns None; constant returns STUB_CONSTANT; identity returns its first positional
+    argument after the receiver, or None when there is none (keyword arguments are ignored); always_reject raises
+    RuntimeError; always_abort raises StubAbort. Every call counts in `state.hits`, whatever the arguments."""
+
+    def stub(*args, **kwargs):
+        state.hits += 1
+        arguments = args[1:] if receiver else args
+        if kind == "empty":
+            return None
+        if kind == "constant":
+            return STUB_CONSTANT
+        if kind == "identity":
+            return arguments[0] if arguments else None
+        if kind == "always_reject":
+            raise RuntimeError("stub: always_reject")
+        raise StubAbort("stub: always_abort")
+
+    return stub
+
+
+def refuse_definition(found, symbol):
+    """Raises Inapplicable when a function is not one a stub can replace: a coroutine function, a generator, an async
+    generator, or a value that carries `__wrapped__`, which functools.wraps sets. A decorator that leaves no such marker
+    is not detectable: its result is replaced as a whole, as an undecorated function would be."""
+    if inspect.iscoroutinefunction(found) or inspect.isgeneratorfunction(found) or inspect.isasyncgenfunction(found):
+        raise Inapplicable(f"{symbol} is a coroutine function, a generator or an async generator, which cannot be stubbed")
+    if hasattr(found, "__wrapped__"):
+        raise Inapplicable(f"{symbol} is decorated, and the attribute holds the decorator's result, which cannot be stubbed")
+
+
+def stub_owner(symbol, package):
+    """The owner, the name and whether it is a method, for a subject a stub can replace: a plain function defined in its
+    own module, or a public plain method defined in its class body. Anything else raises Inapplicable with the reason.
+    A name that reaches outside the package raises Refused, as it does for a call."""
+    *owner_parts, name = symbol.split(".")
+    if not PUBLIC_NAME.match(name):
+        raise Inapplicable(f"{name} is not a public name, so no trace can call it")
+    if owner_parts == [package]:
+        owner = sys.modules[package]
+    else:
+        located = locate(owner_parts, package)
+        if located is None or located[1]:
+            raise Inapplicable(f"{symbol} names nothing in the target package")
+        owner = located[0]
+    if inspect.ismodule(owner):
+        found = vars(owner).get(name, _MISSING)
+        if found is _MISSING:
+            raise Inapplicable(f"{symbol} names nothing in the target package")
+        if inspect.isclass(found):
+            raise Inapplicable(f"{symbol} is a class, and a class cannot be stubbed")
+        if not inspect.isfunction(found) or found.__module__ != owner.__name__ or found.__qualname__ != name:
+            raise Inapplicable(f"{symbol} is not a function defined in its own module")
+        refuse_definition(found, symbol)
+        return owner, name, False
+    if inspect.isclass(owner):
+        found = vars(owner).get(name, _MISSING)
+        if found is _MISSING:
+            if inspect.getattr_static(owner, name, _MISSING) is _MISSING:
+                raise Inapplicable(f"{symbol} names nothing in the target package")
+            raise Inapplicable(f"{name} is inherited by {owner.__qualname__}, and an inherited method cannot be stubbed")
+        if not inspect.isfunction(found) or found.__qualname__ != f"{owner.__qualname__}.{name}":
+            raise Inapplicable(f"{symbol} is not a plain method defined in its class body")
+        refuse_definition(found, symbol)
+        return owner, name, True
+    raise Inapplicable(f"{symbol} names nothing in the target package")
+
+
+def install_stub(replace, package):
+    """Replaces the subject named by a trace's `replace` with the stub for its kind, and returns the stub's state. Raises
+    Inapplicable when the subject cannot be replaced; then nothing is replaced. Only the owner's attribute named by the
+    subject is replaced: a copy of the function held under another name keeps the real code."""
+    owner, name, receiver = stub_owner(replace["symbol"], package)
+    state = StubState(replace["symbol"])
+    stub = make_stub(replace["with"], state, receiver)
+    STUBS.append(stub)
+    STUB_STATES.append(state)
+    setattr(owner, name, stub)
+    return state
+
+
 class Tracer:
     """Records the symbols of target functions entered while it is installed."""
 
@@ -502,6 +628,15 @@ def run_steps(doc, snapshot, step_seconds, facts):
     with step_alarm(step_seconds):
         classes, unresolved = expectation_classes(doc, package)
     facts["unresolved"] = unresolved
+    if "replace" in doc:
+        try:
+            with step_alarm(step_seconds):
+                install_stub(doc["replace"], package)
+        except Inapplicable as exc:
+            facts["abort"] = f"the stub is not applicable: {exc}"
+            facts["stub"] = "not_applicable"
+            return
+        facts["stub"] = "applied"
     tracer = Tracer(package, roots)
     bound = {}
     for step in doc["steps"]:
@@ -535,6 +670,8 @@ def executor(args):
         "complete": False,
         "abort": None,
         "import": "not attempted",
+        "stub": "not_run",
+        "stub_calls": 0,
         "unresolved": [],
         "steps": [],
         "reached": [],
@@ -552,6 +689,7 @@ def executor(args):
         facts["abort"] = f"the run ended early: {type(exc).__name__}"
     finally:
         sys.settrace(None)
+        facts["stub_calls"] = sum(state.hits for state in STUB_STATES)
         facts["reached"] = sorted({name for step in facts["steps"] for name in step["reached"]})
         write_facts(args.executor_fd, canonical(facts).encode("utf-8"))
     return 0
@@ -757,9 +895,14 @@ def parent(args):
         "interpreter": sys.version.split()[0],
     }
 
+    echo = None  # the stub of a stubbed run, as the report names it, with what the executor did with it
+
     def finish(outcome, reason, reached=(), steps=(), target=None):
-        emit({**base, "outcome": outcome, "reason": reason, "reached": sorted(set(reached)), "steps": list(steps),
-              "target": target})
+        report = {**base, "outcome": outcome, "reason": reason, "reached": sorted(set(reached)), "steps": list(steps),
+                  "target": target}
+        if echo is not None:
+            report["stub"] = echo
+        emit(report)
         return 0
 
     if isolation == "unavailable":
@@ -770,6 +913,8 @@ def parent(args):
         return finish("error", f"the trace is refused: {exc}")
     except (OSError, ValueError, RecursionError) as exc:
         return finish("error", f"the trace cannot be read: {exc}")
+    if "replace" in doc:
+        echo = {"kind": doc["replace"]["with"], "subject": doc["replace"]["symbol"], "status": "not_run", "calls": 0}
     with tempfile.TemporaryFile() as facts:
         code, out, err, timed_out = run_executor(args, args.trace, facts.fileno())
         sys.stderr.buffer.write(out + err)  # the target's output, kept off the report channel
@@ -788,6 +933,13 @@ def parent(args):
         facts_read = read_facts(facts)
         if facts_read is None:
             return finish("error", f"the executor left no facts (exit status {code})", target=target)
+        if echo is not None:
+            status = facts_read.get("stub") if isinstance(facts_read, dict) else None
+            echo["status"] = status if status in ("applied", "not_applicable") else "not_run"
+            # The calls the stub received. A stub that was not applied was never called, so its count is 0.
+            calls = facts_read.get("stub_calls") if isinstance(facts_read, dict) else None
+            counted = echo["status"] == "applied" and isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0
+            echo["calls"] = calls if counted else 0
         outcome, reason, steps = judge(doc, facts_read)
         reached = facts_read.get("reached", []) if isinstance(facts_read, dict) else []
         if not isinstance(reached, list):
