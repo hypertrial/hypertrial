@@ -16,6 +16,17 @@ use support::request;
 
 const ONE_DOLLAR: u64 = 1_000_000;
 
+/// The tests in this binary take turns. A lock is held on an open file, and a process spawned while it is held can
+/// briefly share that file until its own exec closes it. A test that spawns a child (or any test whose lock would be
+/// shared by it) therefore must not overlap another test that holds a log lock.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn log_file(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hypertrial-model-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -61,6 +72,7 @@ fn lines(file: &Path) -> usize {
 
 #[test]
 fn a_reopened_log_keeps_its_spend_and_refuses_a_reused_call_id_without_writing() {
+    let _serial = serial();
     let file = log_file("spend");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
     let done = gateway.call(&request_with("call-1")).expect("first call");
@@ -81,6 +93,7 @@ fn a_reopened_log_keeps_its_spend_and_refuses_a_reused_call_id_without_writing()
 
 #[test]
 fn a_bound_violation_stays_exhausted_after_a_restart_until_the_cap_is_overridden() {
+    let _serial = serial();
     let file = log_file("bound");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(100_000)]).expect("open");
     assert!(matches!(
@@ -106,6 +119,7 @@ fn a_bound_violation_stays_exhausted_after_a_restart_until_the_cap_is_overridden
 
 #[test]
 fn a_log_with_an_attempt_above_the_retry_limit_is_refused_on_open() {
+    let _serial = serial();
     let file = log_file("attempts");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
     gateway.call(&request_with("call-1")).expect("call");
@@ -119,6 +133,7 @@ fn a_log_with_an_attempt_above_the_retry_limit_is_refused_on_open() {
 
 #[test]
 fn an_unknown_field_inside_a_nested_record_refuses_the_log() {
+    let _serial = serial();
     let file = log_file("nested");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
     gateway.call(&request_with("call-1")).expect("call");
@@ -132,6 +147,7 @@ fn an_unknown_field_inside_a_nested_record_refuses_the_log() {
 
 #[test]
 fn a_refusal_naming_another_model_is_malformed_and_charged_the_worst_case() {
+    let _serial = serial();
     let file = log_file("refusal");
     let provider = FakeProvider::new("fake");
     provider.push(Step::Fail(ProviderError::Refused {
@@ -164,6 +180,7 @@ fn a_refusal_naming_another_model_is_malformed_and_charged_the_worst_case() {
 
 #[test]
 fn a_second_open_of_a_held_log_is_refused_and_the_lock_is_released_on_drop() {
+    let _serial = serial();
     let file = log_file("lock");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![]).expect("open");
     assert!(matches!(
@@ -176,6 +193,7 @@ fn a_second_open_of_a_held_log_is_refused_and_the_lock_is_released_on_drop() {
 
 #[test]
 fn a_child_process_is_refused_while_the_log_is_held() {
+    let _serial = serial();
     if let Ok(file) = std::env::var("HYPERTRIAL_MODEL_LOCK_CHILD") {
         let refused = matches!(
             open(Path::new(&file), 10 * ONE_DOLLAR, vec![]),
@@ -200,6 +218,7 @@ fn a_child_process_is_refused_while_the_log_is_held() {
 
 #[test]
 fn a_failed_reply_over_the_bound_is_a_bound_violation() {
+    let _serial = serial();
     let file = log_file("failed-bound");
     let gateway = open(
         &file,
@@ -243,6 +262,7 @@ fn collect_objects(value: &Value, pointer: String, out: &mut Vec<String>) {
 
 #[test]
 fn an_unknown_key_at_any_object_in_a_logged_entry_is_refused() {
+    let _serial = serial();
     let file = log_file("walk");
     let rule = AllowRule::with_globs(&["src/**"])
         .expect("glob")
@@ -292,6 +312,7 @@ fn an_unknown_key_at_any_object_in_a_logged_entry_is_refused() {
 
 #[test]
 fn a_log_renamed_while_held_stops_the_holders_next_call_before_anything_is_sent() {
+    let _serial = serial();
     let file = log_file("renamed");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
     gateway.call(&request_with("call-1")).expect("first call");
@@ -311,6 +332,7 @@ fn a_log_renamed_while_held_stops_the_holders_next_call_before_anything_is_sent(
 
 #[test]
 fn a_log_moved_between_runs_starts_a_new_ledger() {
+    let _serial = serial();
     let file = log_file("moved-between-runs");
     let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
     gateway.call(&request_with("call-1")).expect("first call");
@@ -322,6 +344,7 @@ fn a_log_moved_between_runs_starts_a_new_ledger() {
 
 #[test]
 fn a_symbolic_link_to_the_log_is_refused_without_creating_its_target() {
+    let _serial = serial();
     let file = log_file("symlink");
     let link = file.with_file_name("link.jsonl");
     let _ = std::fs::remove_file(&link);
