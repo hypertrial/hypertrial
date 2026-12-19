@@ -351,6 +351,7 @@ impl<'a> Run<'a> {
             Some(log) => stage_from_json(&self.store.get_log(&log)?)?,
             None => {
                 let out = work(self, state)?;
+                state.check_written(&out)?;
                 let payload = serde_json_canonicalizer::to_vec(&stage_to_json(name, &out)?)
                     .map_err(|error| BuildError::Invariant(error.to_string()))?;
                 let log = self.store.put_log(&payload)?;

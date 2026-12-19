@@ -3505,3 +3505,26 @@ fn an_unavailable_runner_at_the_first_or_last_check_stops_the_build_and_a_resume
     }
     assert_verifies(uninterrupted);
 }
+
+#[test]
+fn a_claim_that_cites_one_source_twice_is_built_and_resumes_to_the_same_network() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    let mut reply = stated_reply();
+    let citation = reply["claims"][0]["citations"][0].clone();
+    reply["claims"][0]["citations"] = json!([citation.clone(), citation]);
+    model.script("claims-stated", ok("call-stated", 10_000, reply));
+    happy_rest(&model);
+    let first = run(&fixture, &model, &Runner::default()).expect("the build completes");
+    assert_eq!(first.stopped, None);
+    let resumed = run_on(
+        &fixture,
+        &FakeModel::new(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("the completed build resumes");
+    assert_eq!(resumed.network, first.network);
+    assert_verifies(fixture);
+}

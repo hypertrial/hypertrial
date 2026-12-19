@@ -17,7 +17,7 @@ use hypertrial_contracts::{
     SourceRef, SourceRole, Statement, Symbol, Text,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A claim the model proposed, validated and not yet written.
 #[derive(Debug, Clone)]
@@ -239,6 +239,8 @@ pub(crate) fn write(
             statement,
         )?;
         out.written.push(Record::Claim(claim));
+        // A claim that cites one source twice, or two quotes that locate to the same lines, has one edge to that source.
+        let mut cited: BTreeSet<RecordId> = BTreeSet::new();
         for cite in &candidate.cites {
             let source_id = sources
                 .get(&source_key(&cite.path, cite.lines))
@@ -246,6 +248,9 @@ pub(crate) fn write(
                 .ok_or_else(|| {
                     super::BuildError::Invariant("a citation has no source".to_owned())
                 })?;
+            if !cited.insert(source_id.clone()) {
+                continue;
+            }
             let edge = Cites {
                 common: common(
                     RecordId::new(&format!("cites-{claim_id}-{source_id}"))?,

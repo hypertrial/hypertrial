@@ -4,7 +4,7 @@
 use super::BuildError;
 use hypertrial_contracts::{Claim, Digest, Record, RecordId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A refused item, with the stage that refused it and the reason in words. The rejected list of the report is these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,16 +193,27 @@ pub struct HeldClaim {
 }
 
 impl State {
-    /// Adds a stage's output. A written record whose identifier is already present is an error, since ids are never
-    /// reused.
-    pub fn absorb(&mut self, out: StageOut) -> Result<(), BuildError> {
-        for record in out.written {
-            let id = record.id().clone();
-            if self.records.insert(id.clone(), record).is_some() {
+    /// Refuses a stage whose records repeat an identifier, or repeat one the state holds. A stage is checked before it is
+    /// journaled, so a stage that fails here is not replayed on resume.
+    pub fn check_written(&self, out: &StageOut) -> Result<(), BuildError> {
+        let mut seen = BTreeSet::new();
+        for record in &out.written {
+            let id = record.id();
+            if self.records.contains_key(id) || !seen.insert(id) {
                 return Err(BuildError::Invariant(format!(
                     "record {id} was written twice"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Adds a stage's output. A written record whose identifier is already present is an error, since ids are never
+    /// reused.
+    pub fn absorb(&mut self, out: StageOut) -> Result<(), BuildError> {
+        self.check_written(&out)?;
+        for record in out.written {
+            self.records.insert(record.id().clone(), record);
         }
         self.held = out.held;
         self.rejected.extend(out.rejected);
