@@ -1,34 +1,70 @@
 # Orchestration and CLI: specification (Phase 1)
 
-Status: the store, ports and `verify` are built in the first slice. The build loop, the check and revision loop, the
-budget, and the report are specified here and not built. This document is the specification the later slices are
-written against. It was produced by a planning pass and then corrected against the crates on `main`, as noted in
-[Corrections](#corrections-to-the-planning-pass). Where a point is an assumption, it is marked and listed in
-[Open decisions](#open-decisions).
+Status: the store, ports and `verify` are built, and the review fixes D1 to D7 are applied in the follow-up slice. The
+build loop, the check and revision loop, the budget, and the report are specified here and not built. This document is
+the specification the later slices are written against. It was produced by a planning pass and then corrected against the
+crates on `main`, as noted in [Corrections](#corrections-to-the-planning-pass). Where a point is an assumption, it is
+marked and listed in [Open decisions](#open-decisions).
 
 The crate is `engine/crates/orchestration` (`hypertrial-orchestration`). The binary is `engine/crates/cli`
 (`hypertrial`). They implement [the prototype brief](v2-prototype.md) and [the plan](v2-plan.md).
 
 ## Decisions fixed by the orchestrator
 
-These nine decisions bound the design. The build made each one. Each is listed for the owner to accept or change in
-[Open decisions](#open-decisions).
+These nine decisions bound the design. The build made each one. Each is listed as F1 to F9 in
+[Open decisions](#open-decisions), for the owner to accept or change. They are separate from the review decisions D1 to D7
+below.
 
 1. The store lives in `orchestration::store`.
 2. A directory change has no commit, so its revision is its snapshot digest.
-3. Identifiers are per-target counters: `clm-0001`, `asm-0001`, `src-0001`, `obl-0001`, `chk-0001`. Result, edge and
-   call identifiers follow the rules in section 6.
+3. Identifiers are per-target counters for every record kind and for runs: `clm-0001`, `asm-0001`, `src-0001`,
+   `obl-0001`, `chk-0001`, `res-0001` and `run-0001`. Edge and call identifiers follow the rules in section 6.
 4. The basis of a claim (`stated` or `inferred`) is decided by the stage that produced it and the role of the files it
    cites, never by the model.
 5. The search for useless implementations (V2-007) uses fixed, engine-written stubs. The pinned harness applies them,
    selected by data. No model proposes an implementation. This needs a harness change in the adapters crate, which is a
    later change and is recorded here.
-6. Any non-empty change re-runs every check. An identical snapshot re-runs none.
+6. Any non-empty change re-runs every check. An identical snapshot re-runs none (D1 and D2).
 7. The recheck cost of a change is the total model cost of its `revise` run, read from the transfer log.
 8. The CLI emits its own neutral report. The mapping to the evaluation harness's result shape lives in the evaluation
    repository, not here.
 9. Orchestration depends on the adapters and model crates only through two ports that it owns, `CheckRunner` and
    `ModelCalls`. So orchestration never mints a verdict, and its tests run with fakes.
+
+## Review decisions D1 to D7
+
+These seven decisions correct the first slice after review. Each one changes text elsewhere in this document, and the
+section named is the one that now holds the rule.
+
+- **D1, no-op.** An identical snapshot digest is the same revision, so it is the same network. `revise` on it writes
+  nothing, makes no model calls, runs no checks, and reports 100% of the claims carried over. `carry_over` is never
+  called with equal revisions. The first slice's statement that a snapshot-digest revision avoids the refusal of equal
+  revisions was false, and it is removed. Section 3.
+- **D2, no reuse.** `reused_results` is removed from the network manifest, from its checks and from the format. There is
+  no reuse key and no lookup. Any non-empty change re-runs every check. `RunEnvironment` (the harness digest and image)
+  is recorded in the run manifest only. Sections 1 and 3.
+- **D3, identifiers.** Every record kind takes a counter-based identifier from the same per-target allocator, results
+  included: `res-0001`. Runs take `run-0001` from the same allocator. The model call identifier is `call-<run>-<n>`,
+  where `n` counts the calls of one run from 1. `ids.json` holds seven counters, one per kind. An edge's identifier is
+  derived from the nodes it joins: `succeeds-{claim}` as the decision crate emits it, and `<kind>-<from>-<to>` for every
+  other edge kind. Section 6.
+- **D4, log digest.** A result's `log_digest` is `Digest::of_bytes` of the stored log bytes. Those bytes are the
+  adapters' canonical log, which is RFC 8785 JSON. The adapters crate on `main` already does this
+  (`engine/crates/adapters/src/run.rs:157`). The runner's own digest, `hypertrial_runner::log_digest`, is a digest of a
+  framed encoding of the two streams. It is written inside the log, and it is never a result's `log_digest`. Sections 1
+  and 4.
+- **D5, cost and journal.** Orchestration does not estimate cost. The model crate owns the budget and its reservation,
+  and it reports the worst case and the outcome. A request for an orchestration-side estimate was considered and
+  rejected, because a second estimate would disagree with the reservation the model crate enforces. The journal's entry
+  types are concrete: `Intent { call, stage, worst_case }`, written before a call, and
+  `Transfer { call, stage, model, outcome, charged }`, written after it. Each has one JSON form, and a line that does not
+  match it is refused. Every check outcome is checked against its inputs with `CheckOutcome::validate_against`, which
+  orchestration must call before it uses an outcome. Section 5.
+- **D6, verification bars.** Section 4 restates the bars of [the prototype brief](v2-prototype.md#verification) verbatim.
+  The S5 rule that a failing body on an inferred claim is not written is an open decision (O14).
+- **D7, CLI.** On exit 1 and 2, stdout is empty and stderr is exactly one line, `error: <message>`. On exit 0 and 5,
+  stderr has one line per fault and per notice, `<level> <stage> <message>`, and the JSON on stdout carries the same
+  findings in its `faults` and `notices` arrays. Section 7.
 
 ## 1. Store
 
@@ -42,8 +78,8 @@ objects/<aa>/<sha256>.json   one record; the bytes are RFC 8785 canonical JSON; 
 logs/<aa>/<sha256>.log       one log; the bytes are stored verbatim; the name is SHA-256 of those bytes
 networks/<sha256>.json       one network manifest, `hypertrial-network/1` (below); the name is SHA-256 of its bytes
 revisions/<revision>/HEAD    the network digest that heads the revision: 64 hex digits, no newline
-ids.json                     the id counters, `hypertrial-ids/1`, canonical JSON
-.lock                        an advisory lock held by an open store
+ids.json                     the id counters, `hypertrial-ids/1`, canonical JSON, one counter per kind
+.lock                        an advisory lock held by an open store (exclusive) or by a read-only verify (shared)
 ```
 
 `<aa>` is the first two hex digits of the digest. The planned later additions (`search/`, `rejected/`, `runs/`) are not
@@ -59,9 +95,10 @@ Canonical JSON with exactly these fields:
 | `revision` | 40 or 64 lowercase hex | The revision the network is at. |
 | `origin` | `"commit"` or `"directory"` | Where the snapshot came from. |
 | `snapshot_digest` | 64 hex | The digest of the snapshot tree. |
-| `previous` | `null` or `{revision, network}` | The network this one was built from. |
+| `previous` | `null` or `{revision, network}` | The network this one was built from (see the head rule below). |
 | `records` | `[{id, digest}]` | Sorted by id, with no id repeated. |
-| `reused_results` | `[id]` | Sorted, with no id repeated. Each is a result in `records`. |
+
+The field `reused_results` of the first slice is removed (D2). A manifest that carries it is refused.
 
 ### Rules
 
@@ -69,38 +106,79 @@ Canonical JSON with exactly these fields:
   are canonical, and that the fields are exactly those above. Read each record object: its bytes must hash to its name,
   parse strictly with `Record::from_json`, and re-serialise to the same bytes. Each record's id must equal the id the
   manifest gives it. The records must form a valid network at the manifest's revision (`Network::new`). Every result's
-  `log_digest` must name a log in `logs/`. Every reused result must be a result of the network.
+  `log_digest` must name a log in `logs/`. `previous`, when present, must be a stored network that hashes to its name and
+  is at `previous.revision`.
+- **Every fault is reported.** A network with a corrupt object and a missing log reports both. Each walk of `verify`
+  finds the problems in its own entries, and identical faults found by two walks are listed once.
 - **Commit order.** Objects, then logs, then the manifest, then `HEAD`. The manifest and `HEAD` are the commit points. A
   crash before `HEAD` moves leaves the previous head in force.
+- **Head rule.** `HEAD` is not chained to the current head of its own revision. A network's `previous` names the network
+  it was built from: a network of an earlier revision, or the earlier network at the same revision when that revision is
+  checked again. So a revision can have more than one network, and `set_head` moves `HEAD` to the one it is given. Only
+  `previous` is checked here. Its earlier network's records are audited by that network's own verification.
 - **Status changes.** A changed status is a new record with the same id and a new digest. The manifest names the new
   digest and lists the head only.
 - **Atomic writes.** A temp sibling in the same directory is written, synced, renamed over the name, and the directory is
-  synced. Temp files have the form `.<name>.tmp-<pid>-<n>`. A temp file left by a crash is ignored by `verify` and listed
-  as ignored. It is not a fault.
+  synced. Temp files have the form `.<name>.tmp-<pid>-<n>`. A writer that opens the store sweeps the temp files left by a
+  crash and reports each as a notice. A temp file found by a read-only verify is a notice, and it is left in place.
 - **Idempotent objects.** Writing the same bytes under a name that exists writes nothing. Different bytes under an
   existing name are a conflict. The existing file is kept, and the write fails.
-- **Locking.** An open store holds `.lock` with an exclusive advisory lock (`File::try_lock`, stable since Rust 1.89).
-  Opening a target that another store holds fails at once. The lock is released when the store is dropped.
+- **Access.** A writer opens with `Store::open`, which takes the exclusive advisory lock on `.lock` (`File::try_lock`,
+  stable since Rust 1.89). Opening a target that is locked fails at once. The lock is released when the store is dropped.
+  A read-only verify opens with `Store::open_read_only`, which takes the shared lock. It runs beside other readers and
+  never beside a writer. It writes nothing, sweeps nothing, and creates no file. A target with no `.lock` file is checked
+  without a lock, and the check says so in a notice. Every write method checks that the store holds the exclusive lock
+  and fails with `ReadOnly` if it does not.
+- **Counters.** `Store::create` writes `ids.json` with zero counters when it is absent. `Store::open` refuses a target that
+  holds objects, networks or revisions but has no `ids.json`. `verify` faults a counter that is lower than an identifier
+  already issued (a counter-style `<prefix>-<digits>` with at least four digits, in an object or a network manifest).
 - **Symbolic links.** A symbolic link at any component below the target directory is refused. The state directory itself
   may be a link, because the operating system may place it behind one (macOS `/var`).
 - **Names.** A target name is one path component: a letter or digit, then letters, digits, `_`, `.` or `-`, at most 63
   bytes. A revision is validated by `Revision::new` before it becomes a path component. Together these keep `..` and
   separators out of every path.
-- **Directory changes.** A directory change has no commit, so its revision is its snapshot digest. The 64 hex digits
-  are a valid revision (`Revision::new` accepts 40 or 64). Decision 2.
+- **Size limits.** A file over its limit is never read. A file over the limit is a fault in `verify`, and a write over the
+  limit fails before any directory is created. The limits are the constants of `orchestration::store`:
+
+  | Object | Limit |
+  | --- | --- |
+  | record object | 4 MiB |
+  | log | 64 MiB |
+  | network manifest | 16 MiB |
+  | `ids.json` | 64 KiB |
+  | `HEAD` | 256 bytes |
+  | journal file | 256 MiB |
+  | journal line, without its newline | 1 MiB |
+
+- **Ignored names.** `.DS_Store` files are skipped everywhere, without a notice or a fault.
 - **Identifiers.** `allocate_id` reads `ids.json`, increments the kind's counter, writes the file atomically, and only
   then returns the identifier. A crash after the write leaves a gap, never a reused identifier. Ids are never reused for
-  the same target.
-- **Log digests.** A log is stored verbatim, and its name is `Digest::of_bytes` of its bytes. An adapter stores the
-  bytes it hashes, so a result's `log_digest` equals the digest of the stored log. The adapters crate stores each check's
-  log as RFC 8785 canonical JSON and sets `result.log_digest = Digest::of_bytes(&log)`, as coordinated in the adapters
-  branch. That branch is not on `main`, so this is not verified here.
+  the same target. Results and runs draw from the same counter file as the other kinds (D3).
+- **Log digests.** A log is stored verbatim, and its name is `Digest::of_bytes` of its bytes. A result's `log_digest` is
+  the digest of the stored log bytes. The adapters crate stores each check's log as RFC 8785 canonical JSON and sets
+  `result.log_digest = Digest::of_bytes(&log)`. The runner's framed digest is written inside that log and is never a
+  result's `log_digest` (D4).
+- **Journal.** The journal is an append-only JSON-lines file of two entry kinds, described in section 5. Each line is
+  canonical JSON, and a line that does not match its entry kind is refused. Lines split on `\n` only, and a `\r` is
+  refused. A torn last line (no `\n`) is refused on read. An append removes it first, and the removal is returned as a
+  notice.
+- **Included parts.** `Part::Included` carries the digest of the bytes it sends, computed when it is built. Callers
+  read the bytes through `Snapshot::read_source`, and `Included::from_source` takes the text it returns.
+- **Directory changes.** A directory change has no commit, so its revision is its snapshot digest. The 64 hex digits
+  are a valid revision (`Revision::new` accepts 40 or 64). Decision 2.
 
 ### Verification
 
-`Store::verify` walks the whole target and returns every fault, not only the first. It reports symbolic links, unexpected
-entries and names, corrupt objects and logs, and every network that does not load, including a head that names a
-network at another revision. Temp files are not faults. The CLI's `verify` command prints the report.
+`Store::verify` walks the whole target and returns a `StoreReport` with two lists.
+
+- **Faults** make the store invalid. They include symbolic links, unexpected entries and names, corrupt or oversized objects,
+  logs and manifests, networks that do not load (every problem of each one, not only the first), a head that names a network
+  at another revision, a `HEAD` file that is not 64 hex digits, and a counter below an issued identifier.
+- **Notices** do not make the store invalid. They include temp files, an object or log that no network names (a crash
+  between writing objects and writing a manifest leaves these), a revision directory with no `HEAD`, and a target with no
+  lock file in a read-only check.
+
+`verify` never writes. The CLI's `verify` command opens the store read-only and prints the report (section 7).
 
 ## 2. Build loop (revision 1)
 
@@ -117,7 +195,7 @@ still fails is listed in the report.
 | S3 obligations | `obligations/1`, one call per file | claims and the file | Subject equals the claim's subject, `Text::new`. Held until S3f. |
 | S3f fidelity | `fidelity/1`, one call per file | one claim and its obligations | Obligations are kept only when judged `part_of_claim`. |
 | S4 checks | `checks/1`, one call per file | obligations and the file | Parsed by `Record::from_value`, then held until S5. |
-| S5 execute | none | none | `CheckRunner::run_check`, then discharges, result, evidences and log. |
+| S5 execute | none | none | `CheckRunner::run_check`, then `validate_against`, then discharges, result, evidences and log. |
 | S6 status | none | none | `decision::corroborate_all` gives new claim objects. |
 | S7 search | none | none | `decision::judge_search`, into `search/`. |
 | S8 missing claims | `missing-claim/1`, one call per survivor | claim, obligations and subject source | S1 validation, then a claim with status `proposed`. |
@@ -143,7 +221,10 @@ checks: the body must differ from the control, and body and witness must call th
 
 **S5 acceptance (the Controls bar).** A check is written only if, at revision 1, the failing control failed and the
 witness reached the case. A failing body on an inferred claim is refused (V2-004). On a stated claim it becomes a Sources
-Disagree input.
+Disagree input. Whether the refusal should instead be a finding is open (O14).
+
+**S5 log rule.** Each check outcome is passed to `CheckOutcome::validate_against` with the inputs it was run with. The
+result's identifier and revision must match the inputs, and the log must hash to `log_digest` (D4).
 
 **S7 search (V2-007).** No model proposes an implementation, and no model-written code runs. The five degenerate
 implementations are fixed stubs, engine-written and selected by data in the trace document, for example
@@ -162,29 +243,47 @@ container runs. With `MAX_CONCURRENT_RUNS = 1` (`crates/runner/src/gate.rs:9`) t
 Not built. The loop runs against a revision-1 network, with no model calls except for orphans.
 
 1. `apply_change(base, Directory | Commit, out, &[&Python])` exports the changed tree and compares it with the base.
+   A change whose snapshot digest equals the base's is the no-op case below, and the loop stops there.
 2. `SymbolChanges::new(r1, r2, …)` lists every symbol of the inventory. A symbol not listed is `Unknown`, and it is
    treated as changed.
 3. The non-result records of revision 1 are re-stamped at revision 2, since a network holds one revision. Each
    `Source.content_digest` is recomputed. Lines are kept and their digest recomputed.
-4. **Runs (decision 6).** The reuse key is (snapshot digest, harness SHA-256, image id, check digest ignoring revision). A
-   hit gives a new result at revision 2 with the same `log_digest`, listed in `reused_results`. A miss calls
-   `run_check`. Any non-empty change re-runs every check. Narrowing by which symbols were reached is unsound, because
-   module-level state can change a result. An identical snapshot digest re-runs nothing.
+4. **Runs (decision 6, D2).** Any non-empty change re-runs every check. Each check is a `run_check` call, and each result
+   is a new record at revision 2 with a new identifier (D3). There is no reuse key and no lookup of an earlier result.
+   Narrowing by which symbols were reached is unsound, because module-level state can change a result.
 5. `carry_over` drops the orphans' records from the revision-2 network and lists them. The succeeds edges, `check_succeeds`,
    `carry_findings`, `corroborate_all` and `evidence(...).gaps` then run, and the network is written. `carry_over` refuses
-   equal revisions (`crates/decision/src/carry.rs:179`), which a snapshot-digest revision avoids.
+   equal revisions (`crates/decision/src/carry.rs:179`), so the loop never calls it with equal revisions (D1).
 6. Model calls happen only for orphans (`orphan-match/1`, then `judge_proposals`). Claims for added symbols are behind
    `--grow`, which is off by default.
 
-**No-op.** An equal snapshot digest makes zero model calls and zero container runs. Every result is re-issued and 100%
-carries over.
+**No-op (D1).** An identical snapshot digest is the same revision, so it is the same network. The loop writes nothing,
+makes zero model calls and runs zero checks. Every claim of revision 1 carries over, so the report says 100%.
 
 **Recheck cost (decision 7).** The total of `total_cost` over the transfer entries of that `revise` run, failed attempts
 included. Container runs and wall time are reported, not gated. Expected to be zero for most changes.
 
 ## 4. Pass bars
 
-The bars are fixed by [the prototype brief](v2-prototype.md). This section says which code computes each one.
+The bars are fixed by [the prototype brief](v2-prototype.md#verification), and this table restates them verbatim (D6). A
+later change to a bar is recorded in that brief, with its date and reason, and then restated here. The Gaps bar is
+conditional, as the brief notes.
+
+| Measure | Pass bar |
+| --- | --- |
+| Records | Every record validates. Every sentence regenerates exactly. Checked in the crate's tests on a fixture network |
+| Controls | No check is accepted without a failing control that fails and a witness. Checked by a test that submits a check with a passing control |
+| Identity | Applying a no-op change to revision 1's network: 100% of its claims carry over. Across the healthy and sound changes other than the unchanged one, pooled: at least 90% of revision 1's claims carry over, and every orphan is listed |
+| Detection | Every seeded defect that the target's own tests miss is reported in at least 2 of 3 runs, the 1.1.0 rule |
+| Recheck cost | Median model spend to check one change against an existing network is no more than the one-shot read's on the same change. The cost of building revision 1's network is reported separately and not gated |
+| False findings | No finding on the healthy and sound changes in at least 8 of 9 runs, the 1.1.0 result |
+| Gaps | On the 1.1.0 empty-requirement case, a survivor is reported as a proposed missing claim in at least 2 of 3 runs. Each of the five degenerate implementations is reported per claim as fails or survives |
+| Sources Disagree | On the contradictory-requirement case, where two documents disagree, a Sources Disagree finding naming both documents is reported in at least 2 of 3 runs, the 1.1.0 result. The page defines Sources Disagree as code against docs and tests, so this extends it to document against document. Added after review and accepted by the owner on 2026-12-18 |
+
+The brief's two limits on these bars also apply: the variants were written to seed defects, not to rename or move symbols, and
+the empty-requirement case is a vacuous sentence about the default capacity.
+
+The table below maps each bar to the code that computes it. It is not part of the bar.
 
 | Bar | Computed by | Emitted |
 | --- | --- | --- |
@@ -210,25 +309,31 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 ## 5. Budget and what may be sent
 
 - One budget per invocation: the lesser of `--max-dollars` and the phase cap less all spend recorded so far.
+- The model crate owns the budget and the reservation. Orchestration does not estimate cost (D5). The request for an
+  orchestration-side estimate was rejected, because a second estimate would disagree with the reservation.
 - The allowed set is the target's configured globs, plus a predicate that allows only this store's records. Nothing else
   leaves the machine.
-- The transfer sink is an append-only JSON-lines file that is synced on each write.
+- The transfer sink is the journal of section 1: an append-only JSON-lines file, synced on each write. Its entries are
+  `Intent { call, stage, worst_case }` before a call and `Transfer { call, stage, model, outcome, charged }` after it,
+  where `outcome` is `replied`, `refused` or `failed`. The JSON form has one `kind` field per entry kind.
 - The model port is `ModelCalls::call(&ModelRequest) -> Result<ModelReply, ModelCallError>`. A later model adapter
   implements it, and so does a cache. The response is written before it is parsed.
 - `ModelCallError` has three variants. `BudgetStop { spent }` means the call was not made. `Refused { charged }` and
   `Failed { charged }` carry what the attempt cost, so the spend of a refused or failed attempt is never lost.
 - A replay mode treats a cache miss as an error. No key is loaded.
-- **Resume.** Before each call, journal an intent with the worst-case cost. An intent with no transfer entry is charged in
-  full on resume, since a crash in the middle of an attempt leaves no entry. Completed stages replay from the cache at no
-  charge.
+- **Resume.** Before each call, journal an intent with the worst-case cost the model crate reports. An intent with no
+  transfer entry is charged in full on resume, since a crash in the middle of an attempt leaves no entry. Completed stages
+  replay from the cache at no charge.
 
 ## 6. Determinism
 
 - Given the response cache, every record except a result is byte-identical. Results may differ if the nonce reaches the
   log (an assumption, below).
-- Identifiers: per-target counters, allocated in sorted order after validation, never reused. The prefixes are `clm`,
-  `asm`, `src`, `obl` and `chk`. A result is `res-<check>-<revision first 12>`. Edges are `<kind>-<from>-<to>`, the
-  same form decision already uses (`succeeds-{claim}`). A call is `call-<run>-<stage>-<n>`.
+- Identifiers: per-target counters, allocated in sorted order after validation, never reused (D3). The prefixes are `clm`,
+  `asm`, `src`, `obl`, `chk`, `res` and `run`, and each has a counter in `ids.json`. A result is `res-NNNN` and a run is
+  `run-NNNN`. Edges are `succeeds-{claim}` as the decision crate emits them, and `<kind>-<from>-<to>` for every other edge
+  kind. A model call is `call-<run>-<n>`, where `<n>` counts the calls of one run from 1. The call identifier is minted by
+  the model crate's run, not by the store.
 - `Clock` and `NonceSource` are supplied by the caller. `Clock` feeds `recorded_at`-style fields and manifests only.
   Timestamps are a type of this crate (`ports::Timestamp`), because contracts has none.
 
@@ -246,15 +351,18 @@ hypertrial verify --state S --target N
 
 Built now: `--version --json` and `verify`. Each other command is unbuilt.
 
-- **Stdout.** One JSON object. For `verify`: `{"format":"hypertrial-cli/1","command":"verify","ok":bool,"faults":[{"path","reason"}]}`.
-  The planned build and revise objects also carry `run`, `revision`, `network`, `spent_usd`, `findings`, `suspected`,
-  `identity`, `search`, `gaps` and `error`.
-- **Stderr.** Diagnostics. Each line names the level, the stage and the message. `verify` also names each ignored temp
-  file.
-- **Exit codes.** `verify` uses 0 (valid), 1 (the store cannot be opened: missing, locked, or an I/O error), 2 (usage or
-  an invalid target name), and 5 (invalid store, with the faults on stdout). The planned codes are 3 (budget stop,
-  resumable) and 4 (runner unavailable). The design listed 1 as a general error. The build uses 1 for "cannot run" and 2
-  for usage.
+- **Stdout.** One JSON object on exit 0 and 5, and nothing on exit 1 and 2. For `verify`:
+  `{"format":"hypertrial-cli/1","command":"verify","ok":bool,"faults":[{"path","reason"}],"notices":[{"path","reason"}]}`.
+  `ok` is true when `faults` is empty. Notices do not change `ok`. The planned build and revise objects also carry `run`,
+  `revision`, `network`, `spent_usd`, `findings`, `suspected`, `identity`, `search`, `gaps` and `error`.
+- **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 0 and 5, one line per fault and per notice,
+  `<level> <stage> <message>`. The level is `fault` or `notice`, the stage is `verify`, and the message is `<path>: <reason>`,
+  or the reason alone when the problem concerns the target as a whole. Faults come first. The same findings appear in the
+  JSON arrays.
+- **Exit codes.** `verify` uses 0 (valid), 1 (the store cannot be opened: missing, locked, or an I/O error), 2 (usage or an
+  invalid target name), and 5 (invalid store). The planned codes are 3 (budget stop, resumable) and 4 (runner unavailable).
+  The first design listed 1 as a general error. The build uses 1 for "cannot run" and 2 for usage (O12).
+- **Read-only.** `verify` opens the store with `Store::open_read_only`, so it never writes, sweeps or creates a file.
 - The driver copies a built state for each run, calls `revise --change-dir`, and maps stdout.
 
 ## 8. Layout and build order
@@ -262,18 +370,21 @@ Built now: `--version --json` and `verify`. Each other command is unbuilt.
 `orchestration/src/`:
 
 - `lib.rs`: module docs, `Error`.
-- `ports.rs`: `Clock`, `NonceSource`, `IdSource`, `CheckRunner`, `ModelCalls` and their data types.
+- `ports.rs`: `Clock`, `NonceSource`, `IdSource`, `CheckRunner`, `ModelCalls` and their data types, including `Included`
+  and `OutcomeMismatch`.
 - `fake.rs` (feature `fake`): one fake per port.
-- `store/`: `mod.rs` (open, create, verify), `objects.rs`, `logs.rs`, `network.rs` (networks and heads), `manifest.rs`,
-  `ids.rs`, `lock.rs`, `journal.rs`, `run.rs` (the run manifest type), `report.rs`.
+- `store/`: `mod.rs` (create, open, open read-only, verify, size limits), `objects.rs`, `logs.rs`, `network.rs` (networks,
+  heads and the audit), `manifest.rs`, `ids.rs`, `lock.rs`, `journal.rs` (the journal and its entries), `run.rs` (the run
+  manifest type), `report.rs` (`StoreReport`, `Fault`, `Notice`).
 - Planned, not built: `prompt/*.rs`, `validate/{citations,subjects,traces}.rs`, `build/*.rs` (one per stage),
   `revise/{apply,restamp,select,carry,orphans}.rs`, `report.rs` for the engine report.
 
 Build order:
 
-1. **Store, ports, `verify`.** Built. Tests cover the round trip of the contracts fixture, the refusals, crash
-   simulation, temp files, id allocation, locking, symbolic links, target names, and a property test over hand-built
-   networks.
+1. **Store, ports, `verify`.** Built, with the review fixes D1 to D7. Tests cover the round trip of the contracts fixture,
+   the refusals, every fault of a network, crash simulation, temp files and their sweep, read-only access and locking,
+   id allocation and counters, the head rule, size limits, the journal's torn tail, symbolic links, target names, and a
+   property test over hand-built networks.
 2. **Check and revise loops, no model.** Hand-written network and `FakeChecks`. Tests: no-op (0 calls, 0 runs, 100%),
    Behavior Changed, orphan, and an errored check.
 3. **Build S0 to S6.** Scripted `FakeModel`. Tests: wrong quote, unresolved subject, passing control refused, budget stop,
@@ -285,9 +396,10 @@ Build order:
 ### Dependencies declared in the workspace
 
 `engine/Cargo.toml` declares `hypertrial-repository`, `hypertrial-runner`, `hypertrial-decision` and
-`hypertrial-orchestration` under `[workspace.dependencies]`. The first slice has no user of the runner and decision
-crates yet, so the workspace allows the `unused_workspace_dependencies` cargo lint. The adapters and model crates are not on
-`main`, so their two lines are not declared. Their own pull requests add them. Their lines are not placeholders.
+`hypertrial-orchestration` under `[workspace.dependencies]`. The workspace allows the `unused_workspace_dependencies` cargo
+lint, because `hypertrial-decision` has no member that uses it yet. Its comment says the allow is removed when every
+declared dependency has a user (O15). The adapters and model crates' own pull requests add their lines, and no placeholder
+is declared here.
 
 ## Assumptions to confirm
 
@@ -304,24 +416,24 @@ verified against code that exists.
 
 ## Corrections to the planning pass
 
-Found when the spec was checked against `main` (commit `c521357`):
+Found when the spec was checked against `main`, and again in the review fixes:
 
-- **Log digest (C2).** The planning pass said the store must hash logs in a framed encoding. Nothing on `main` provides a
-  framing function. `hypertrial_runner::log_digest` (`crates/runner/src/result.rs:55-75`) hashes a framed encoding of
-  stdout and stderr, which is not the SHA-256 of any stored log. The store uses `Digest::of_bytes` of the stored bytes,
-  as ruled. Adapters must set `log_digest` to the digest of the bytes they store. The runner's own digest does not follow
-  that rule, so the runner and adapters must agree before results from both are mixed.
+- **Log digest (C2, D4).** The planning pass said the store must hash logs in a framed encoding. Nothing on `main`
+  provides that as a log's name. `hypertrial_runner::log_digest` (`crates/runner/src/result.rs:55-75`) hashes a framed
+  encoding of stdout and stderr, and it is never a stored log's digest. The store uses `Digest::of_bytes` of the stored
+  bytes. The adapters crate on `main` does the same (`crates/adapters/src/run.rs:157`).
 - **Timestamp (C1).** Contracts has no timestamp type, and no field named `recorded_at`. `ports::Timestamp` is defined in
   this crate.
 - **Definition span (C5).** `Definition` exposes the lines of the whole definition, not its body
   (`crates/repository/src/language.rs:23-35`).
 - **Refusal cost (C7).** `ModelCallError::Refused` carries `charged`, so a refused attempt's spend is recorded.
-- **Store opening (C8).** `Store::create` creates the target directories. `Store::open` does not create them, and a write
-  creates the directory it needs. Both return `Result`, since opening can fail.
-- **Lock (C9).** The planning pass named `flock`. The store uses `File::try_lock`, which is stable on the pinned 1.100.1
-  toolchain, and the crate builds with it.
-- **Adapter signatures.** The planning pass cited adapters code in an uncommitted worktree. That code is not on `main`
-  and is not checked here.
+- **Store opening (C8).** `Store::create` creates the target directories. `Store::open` and `Store::open_read_only` do not
+  create them, and a write creates the directory it needs. Each returns `Result`, since opening can fail.
+- **Lock (C9).** The planning pass named `flock`. The store uses `File::try_lock` and `File::try_lock_shared`, which are
+  stable on the pinned 1.100.1 toolchain, and the crate builds with them.
+- **No-op (D1).** The first slice said a snapshot-digest revision avoids the refusal of equal revisions. That was wrong:
+  an identical snapshot gives the same revision, so the refusal applies, and the loop handles that case before it is
+  reached.
 
 ## Open decisions
 
@@ -331,25 +443,34 @@ owner to accept or change.
 
 | # | Decision or question | Build's choice | Cheapest check |
 | --- | --- | --- | --- |
-| D1 | The store lives in `orchestration::store`. | Yes (decision 1). | None. |
-| D2 | A directory change's revision is its snapshot digest. | Yes (decision 2). | None. |
-| D3 | Counter identifiers, per target. | Yes (decision 3). | None. |
-| D4 | Basis is decided by stage and cited file roles. | Yes (decision 4). | Unit test on two contradictory stated claims. |
-| D5 | Fixed engine stubs for V2-007, applied by the pinned harness. | Yes (decision 5). Needs an adapters change. | Stub `enqueue` in the adapters fixture. |
-| D6 | Any non-empty change re-runs every check. | Yes (decision 6). | None. |
-| D7 | Recheck cost is the `revise` run's total model cost. | Yes (decision 7). | None. |
-| D8 | The CLI emits a neutral report; the evaluation repository maps it. | Yes (decision 8). | None. |
-| D9 | Orchestration depends on adapters and model only through its two ports. | Yes (decision 9). | Compile without the adapters crate. |
+| D1 | No-op: an identical snapshot is the same revision, and nothing runs. | Adopted (section 3). | Lifecycle test on an unchanged network. |
+| D2 | No result reuse. `reused_results` removed; every non-empty change re-runs every check. | Adopted (sections 1 and 3). | Refusal test for the removed field. |
+| D3 | Counter identifiers for every kind, including `res` and `run`. Call ids `call-<run>-<n>`. Edge ids. | Adopted (section 6). | `ids.json` holds seven counters; tests in `access.rs` and `lifecycle.rs`. |
+| D4 | A result's `log_digest` is the digest of the stored log, never the runner's digest. | Adopted (sections 1 and 4). | `a_result_names_the_hash_of_its_stored_log_not_the_runner_digest`. |
+| D5 | Cost is the model crate's, with no orchestration estimate. Concrete journal entries. `validate_against` is required. | Adopted (section 5). The estimate request was rejected. | Journal tests and `an_outcome_is_refused...`. |
+| D6 | Bars restated verbatim. | Adopted (section 4). | Compare with the brief's table. |
+| D7 | CLI stdout, stderr and exit codes. | Adopted (section 7). | `tests/verify.rs`. |
+| F1 | The store lives in `orchestration::store`. | Yes (decision 1). | None. |
+| F2 | A directory change's revision is its snapshot digest. | Yes (decision 2). | None. |
+| F3 | Per-target counter identifiers. | Yes (decision 3, as extended by D3). | Covered by D3. |
+| F4 | Basis is decided by stage and cited file roles. | Yes (decision 4). | Unit test on two contradictory stated claims. |
+| F5 | Fixed engine stubs for V2-007, applied by the pinned harness. | Yes (decision 5). Needs an adapters change. | Stub `enqueue` in the adapters fixture. |
+| F6 | Any non-empty change re-runs every check. | Yes (decision 6, as made concrete by D1 and D2). | None. |
+| F7 | Recheck cost is the `revise` run's total model cost. | Yes (decision 7). | None. |
+| F8 | The CLI emits a neutral report; the evaluation repository maps it. | Yes (decision 8). | None. |
+| F9 | Orchestration depends on adapters and model only through its two ports. | Yes (decision 9). | Compile without the adapters crate. |
 | O1 | Survival needs a counting run, but a witness may not be reached under a stub, so survivors read `Inconclusive`. Do control and witness facts come from the revision-1 run? | Open. | The same fixture through `judge_search`. |
 | O2 | The Gaps bar: the V2-004 gate holds back survivors of inferred claims, and a vacuous claim may derive no obligation (`NoObligation`, decision D5). | Report a stated `ClaimWithoutObligation` as a suspected item, and amend the bar. | Hand-write the vacuous claim, then run the search. |
 | O3 | Decision has no `Finding::SourcesDisagree`, and a stated claim's failing check at revision 1 has no finding kind. | Add both to decision. Orchestration must not mint verdicts. | Unit test on two contradictory stated claims. |
 | O4 | "2 of 3 runs": `revise` is deterministic on one network. | Three independent builds. | None. |
-| O5 | Re-issued results on an identical snapshot. | Accept, and list them in the manifest. | None. |
+| O5 | Re-issued results on an identical snapshot. | Obsolete under D1 and D2: an identical snapshot re-issues nothing. | None. |
 | O6 | Correspondence. | Keep the adapters rule: `tested` when the subject was entered. | None. |
 | O7 | Re-stamping and line drift in sources. | Keep lines, and recompute the digest. | None. |
 | O8 | Identity is tested weakly (limit 1). | Add a rename case to the PR 2 tests, outside the bar. | None. |
-| O9 | Worst-case reservation is body bytes plus 8,192 tokens. | Size the cap for it. | Dry-run sum. |
+| O9 | Worst-case reservation is body bytes plus 8,192 tokens. | Owned by the model crate (D5). Size the cap for it. | Dry-run sum. |
 | O10 | Traces cannot express every obligation. | List as `ObligationWithoutCheck`. | None. |
 | O11 | `Timestamp` is defined in this crate because contracts has no timestamp type. | Keep it here. Move it to contracts only through the serialized contracts lane. | None. |
 | O12 | The planned exit codes 3 and 4, and the use of 1 for "cannot run". | As in section 7. | None. |
 | O13 | Assumptions A1 to A5 above. | Unverified. | Each is marked where it is used. |
+| O14 | S5: a failing body on an inferred claim is not written (V2-004). Should it instead be reported as a finding? | Not written, as section 2 says. Open. | Hand-written inferred claim with a failing body. |
+| O15 | The workspace allows `unused_workspace_dependencies` while `hypertrial-decision` has no user. | Allowed, with a comment. Remove the allow when every declared dependency has a user. | `cargo build` without the allow, after the decision crate is wired. |
