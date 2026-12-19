@@ -16,7 +16,6 @@ mod model;
 mod output;
 mod ports;
 
-pub use checks::UnavailableFlag;
 pub use commands::{Failure, Finish, Outcome};
 pub use env::{Environment, ModelSetup, Production};
 

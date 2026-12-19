@@ -5,7 +5,7 @@
 //! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
 //! runner or the model, because they are refused while the arguments are checked.
 
-use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, UnavailableFlag, execute_with};
+use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with};
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, Provenance, RecordId, RunOutcome, Text,
@@ -17,6 +17,7 @@ use hypertrial_orchestration::ports::{
 };
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -81,6 +82,8 @@ struct Fakes {
     fail_checks: bool,
     /// Whether every check reports a result that does not count: its failing control passes.
     non_counting: bool,
+    /// The check call (counted from 1) at which the runner becomes unavailable, and stays so.
+    outage_at: Option<usize>,
 }
 
 impl Fakes {
@@ -140,6 +143,17 @@ impl Fakes {
         }
     }
 
+    /// Every step of the happy path, with no budget stop: a build that completes in one invocation.
+    fn complete_run() -> Self {
+        let mut steps = Self::first_run().script;
+        steps.pop();
+        steps.extend(Self::resumed_run().script);
+        Self {
+            script: steps,
+            ..Self::default()
+        }
+    }
+
     fn with_gate(reason: &str) -> Self {
         Self {
             gate: Some(reason.to_owned()),
@@ -193,12 +207,13 @@ impl Environment for Fakes {
         _image: &str,
         _package: &str,
         _scratch: &Path,
-        _unavailable: &UnavailableFlag,
-    ) -> Box<dyn CheckRunner> {
-        Box::new(FixtureChecks {
+    ) -> Result<Box<dyn CheckRunner>, String> {
+        Ok(Box::new(FixtureChecks {
             fail: self.fail_checks,
             non_counting: self.non_counting,
-        })
+            outage_at: self.outage_at,
+            calls: Cell::new(0),
+        }))
     }
 }
 
@@ -207,6 +222,8 @@ impl Environment for Fakes {
 struct FixtureChecks {
     fail: bool,
     non_counting: bool,
+    outage_at: Option<usize>,
+    calls: Cell<usize>,
 }
 
 impl CheckRunner for FixtureChecks {
@@ -223,10 +240,15 @@ impl CheckRunner for FixtureChecks {
         check: &Check,
         inputs: &CheckInputs,
     ) -> Result<CheckOutcome, CheckRunError> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if self.outage_at.is_some_and(|at| call >= at) {
+            return Err(CheckRunError::unavailable("the fixture runner is down"));
+        }
         if self.fail {
-            return Err(CheckRunError {
-                reason: "the fixture runner cannot run this check".to_owned(),
-            });
+            return Err(CheckRunError::new(
+                "the fixture runner cannot run this check",
+            ));
         }
         let source = fs::read(snapshot.root().join(GUARDED_FILE)).unwrap_or_default();
         let guard_holds = source
@@ -254,11 +276,9 @@ impl CheckRunner for FixtureChecks {
             witness_reached: true,
             artifact: Artifact::Source,
             method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).map_err(
-                |error| CheckRunError {
-                    reason: error.to_string(),
-                },
-            )?,
+            // The run reached the subjects it was given, as a real run does: a counting result that reaches none is refused.
+            coverage: Coverage::new(CoverageDegree::Sampled, inputs.subjects.clone(), Vec::new())
+                .map_err(|error| CheckRunError::new(error.to_string()))?,
             correspondence: Correspondence::Tested,
             log_digest: Digest::of_bytes(&log),
         };
@@ -602,7 +622,7 @@ fn built(sandbox: &Sandbox) -> String {
         &Fakes::resumed_run(),
     );
     assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
-    stdout_of(&finished)["network"]
+    stdout_of(&finished)["report"]["network"]
         .as_str()
         .expect("network")
         .to_owned()
@@ -618,14 +638,16 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
 
     let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
     assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
-    let report = stdout_of(&stopped);
-    assert_eq!(report["format"], "hypertrial-cli/1");
-    assert_eq!(report["command"], "build");
+    let envelope = stdout_of(&stopped).clone();
+    assert_eq!(envelope["format"], "hypertrial-cli/1");
+    assert_eq!(envelope["command"], "build");
+    let report = &envelope["report"];
+    assert_eq!(report["format"], "hypertrial-engine-report/1");
     assert_eq!(report["run"], "run-0001");
     assert!(report["network"].is_null());
-    assert_eq!(report["stopped"]["stage"], "claims-inferred");
+    assert_eq!(report["error"]["stage"], "claims-inferred");
     assert!(
-        report["stopped"]["reason"]
+        report["error"]["reason"]
             .as_str()
             .expect("reason")
             .contains("budget")
@@ -650,11 +672,11 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
         &Fakes::resumed_run(),
     );
     assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
-    let report = stdout_of(&finished);
-    assert!(report["stopped"].is_null());
+    let report = &stdout_of(&finished)["report"];
+    assert!(report["error"].is_null());
     assert!(is_digest(&report["network"]), "{report}");
-    // The stated stage was completed and is restored from the index, so no call is made for it.
-    assert_eq!(report["calls"]["replayed"], 0);
+    // The stated stage was completed and is restored from the index, so no call is made for it: the script has no
+    // stated reply, and a call for it would stop the build.
     assert_eq!(report["spent_usd"], "0.037000");
     assert!(finished.stderr.is_empty());
     assert_eq!(sandbox.verify().code, 0);
@@ -694,9 +716,9 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
     );
 
     assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
-    let report = stdout_of(&run);
-    assert_eq!(report["command"], "revise");
-    assert_eq!(report["base"], sandbox.revision.as_str());
+    let envelope = stdout_of(&run);
+    assert_eq!(envelope["command"], "revise");
+    let report = &envelope["report"];
     assert_eq!(report["revision"], sandbox.revision.as_str());
     assert_eq!(
         report["network"],
@@ -704,10 +726,10 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
         "the network is the base network"
     );
     assert_eq!(
-        report["already_applied"], true,
+        envelope["already_applied"], true,
         "the base revision already has its head, so the report is rebuilt and nothing runs"
     );
-    assert_eq!(report["check_runs"], 0);
+    assert_eq!(envelope["check_runs"], 0);
     assert_eq!(report["spent_usd"], "0.000000");
     assert!(run.stderr.is_empty());
     assert_eq!(
@@ -734,10 +756,10 @@ fn a_defect_revision_reports_the_behavior_change_and_the_downgrades() {
     );
 
     assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
-    let report = stdout_of(&run);
-    assert_eq!(report["base"], sandbox.revision.as_str());
-    assert_eq!(report["check_runs"], 2);
-    assert_eq!(report["already_applied"], false);
+    let envelope = stdout_of(&run);
+    let report = &envelope["report"];
+    assert_eq!(envelope["check_runs"], 2);
+    assert_eq!(envelope["already_applied"], false);
     assert!(
         is_digest(&report["revision"]),
         "a directory change is revised at its snapshot digest"
@@ -749,7 +771,7 @@ fn a_defect_revision_reports_the_behavior_change_and_the_downgrades() {
         "a changed check result is a Behavior Changed finding: {}",
         report["findings"]
     );
-    let downgraded = report["downgraded"].as_array().expect("downgraded");
+    let downgraded = envelope["downgraded"].as_array().expect("downgraded");
     assert!(
         !downgraded.is_empty(),
         "the claims that depended on the guard lapse: {report}"
@@ -784,9 +806,11 @@ fn a_defect_committed_then_revised_by_commit_is_applied_at_the_commit() {
     );
 
     assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
-    let report = stdout_of(&run);
-    assert_eq!(report["revision"], defect_commit.as_str());
-    assert_eq!(report["check_runs"], 2);
+    assert_eq!(
+        stdout_of(&run)["report"]["revision"],
+        defect_commit.as_str()
+    );
+    assert_eq!(stdout_of(&run)["check_runs"], 2);
     assert_eq!(sandbox.verify().code, 0);
 }
 
@@ -1214,4 +1238,166 @@ fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_rea
         !sandbox.state.exists(),
         "nothing is created before the arguments are checked"
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The runner outage, the search setting and the head of a revision.
+
+#[test]
+fn an_outage_mid_build_exits_4_and_a_resume_completes_with_the_uninterrupted_network() {
+    // A sandbox holds the serial lock, so the uninterrupted build is made, and its sandbox dropped, before the outage.
+    let network = {
+        let uninterrupted = Sandbox::new();
+        let finished = call(&uninterrupted.build_args(&[]), &Fakes::complete_run());
+        assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+        let network = stdout_of(&finished)["report"]["network"].clone();
+        assert!(is_digest(&network), "{network}");
+        network
+    };
+
+    // The second check of the build finds the runner down. The first check's result is stored, and the build stops.
+    let sandbox = Sandbox::new();
+    let down = Fakes {
+        outage_at: Some(2),
+        ..Fakes::complete_run()
+    };
+    let stopped = call(&sandbox.build_args(&[]), &down);
+    assert_eq!(stopped.code, 4, "stderr: {:?}", stopped.stderr);
+    assert!(stopped.stdout.is_none(), "no report on stdout");
+    assert_eq!(stopped.stderr.len(), 1, "{:?}", stopped.stderr);
+    assert!(
+        stopped.stderr[0].starts_with("error: runner unavailable: the fixture runner is down"),
+        "{:?}",
+        stopped.stderr
+    );
+    assert!(
+        stopped.stderr[0].ends_with("; resume with --resume run-0001"),
+        "{:?}",
+        stopped.stderr
+    );
+    assert_eq!(sandbox.verify().code, 0);
+
+    // The resumed build runs the check that did not run, under the same identifiers, and needs no model call.
+    let resumed = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::default(),
+    );
+    assert_eq!(resumed.code, 0, "stderr: {:?}", resumed.stderr);
+    assert_eq!(
+        stdout_of(&resumed)["report"]["network"],
+        network,
+        "the network is the uninterrupted build's network"
+    );
+    assert!(stdout_of(&resumed)["report"]["error"].is_null());
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_resume_with_another_search_setting_exits_2_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let before = tree(&sandbox.state);
+
+    let other_settings: [&[&str]; 2] = [
+        &["--resume", "run-0001", "--no-search"],
+        &["--resume", "run-0001", "--max-stub-runs", "5"],
+    ];
+    for extra in other_settings {
+        let refused = call(&sandbox.build_args(extra), &Fakes::resumed_run());
+        assert_eq!(refused.code, 2, "{extra:?}: stderr {:?}", refused.stderr);
+        assert!(refused.stdout.is_none(), "{extra:?}");
+        assert_eq!(refused.stderr.len(), 1, "{:?}", refused.stderr);
+        assert!(
+            refused.stderr[0].contains("was started with search on:1000"),
+            "{:?}",
+            refused.stderr
+        );
+        assert_eq!(
+            tree(&sandbox.state),
+            before,
+            "{extra:?}: the refused resume wrote nothing"
+        );
+    }
+
+    // The same setting resumes the run as before.
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001", "--max-stub-runs", "1000"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+}
+
+#[test]
+fn a_fresh_build_over_an_existing_head_exits_1_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let before = tree(&sandbox.state);
+
+    let refused = call(&sandbox.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(refused.code, 1, "stderr: {:?}", refused.stderr);
+    assert!(refused.stdout.is_none());
+    assert_eq!(refused.stderr.len(), 1, "{:?}", refused.stderr);
+    assert!(
+        refused.stderr[0].starts_with("error: build: revision ")
+            && refused.stderr[0].contains(" has head "),
+        "{:?}",
+        refused.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+    assert!(!sandbox.scratch().exists(), "the scratch was removed");
+}
+
+#[test]
+fn a_check_with_the_runner_down_exits_4_and_commits_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let before = tree(&sandbox.state);
+
+    let down = Fakes {
+        outage_at: Some(1),
+        ..Fakes::default()
+    };
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &down,
+    );
+    assert_eq!(checked.code, 4, "stderr: {:?}", checked.stderr);
+    assert!(checked.stdout.is_none());
+    assert_eq!(checked.stderr.len(), 1, "{:?}", checked.stderr);
+    assert!(
+        checked.stderr[0].starts_with("error: runner unavailable: the fixture runner is down"),
+        "{:?}",
+        checked.stderr
+    );
+    // The identifier counters move, because the check's result is allocated before the runner is asked. No object,
+    // network or head is written.
+    let without_counters = |found: &BTreeMap<PathBuf, Option<Vec<u8>>>| {
+        found
+            .iter()
+            .filter(|(path, _)| !path.ends_with("ids.json"))
+            .map(|(path, content)| (path.clone(), content.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        without_counters(&tree(&sandbox.state)),
+        without_counters(&before),
+        "nothing was committed"
+    );
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_build_with_no_search_skips_the_search_and_the_missing_claims_and_runs_sources_disagree() {
+    let sandbox = Sandbox::new();
+    let finished = call(
+        &sandbox.build_args(&["--no-search"]),
+        &Fakes::complete_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    let report = &stdout_of(&finished)["report"];
+    assert_eq!(report["search"]["status"]["status"], "off", "{report}");
+    assert_eq!(report["missing_claims"], "off", "{report}");
+    assert_eq!(report["sources_disagree"], "ran", "{report}");
+    assert!(is_digest(&report["network"]), "{report}");
 }

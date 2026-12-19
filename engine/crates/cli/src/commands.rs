@@ -5,7 +5,7 @@
 //! only).
 
 use crate::args::{Build, Change, Check, ModelMode, Revise, Verify};
-use crate::checks::UnavailableFlag;
+use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
 use crate::model::{LiveModels, allow_rule};
 use crate::output;
@@ -15,9 +15,9 @@ use hypertrial_model::{
     ClaudeProvider, Gateway, PriceTable, SecretSource, SystemStore, load_api_key,
 };
 use hypertrial_orchestration::Error as StoreError;
-use hypertrial_orchestration::build::{BuildInput, build};
+use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
 use hypertrial_orchestration::ports::ModelCalls;
-use hypertrial_orchestration::revise::{self, Ports};
+use hypertrial_orchestration::revise::{self, Ports, ReviseError};
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
@@ -274,7 +274,28 @@ pub fn live_models(
     )))
 }
 
-/// `build`: runs stages S0 to S6 for one revision and package, in a new run or in the run named by `--resume`.
+/// The failure of a build that returned an error. An input the loop refuses is a usage error, such as a resume with another
+/// search setting. Anything else cannot run, and a head that would move is refused with nothing written.
+fn build_failure(error: BuildError) -> Failure {
+    match error {
+        BuildError::Input(_) => usage(error),
+        other => cannot_run(format!("build: {other}")),
+    }
+}
+
+/// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed.
+fn revise_failure(error: ReviseError, stage: &str) -> Failure {
+    match error {
+        ReviseError::Unavailable { reason, .. } => Failure {
+            code: UNAVAILABLE,
+            message: format!("runner unavailable: {reason}; nothing was committed"),
+        },
+        other => cannot_run(format!("{stage}: {other}")),
+    }
+}
+
+/// `build`: runs stages S0 to S9 for one revision and package, in a new run or in the run named by `--resume`. A runner
+/// that becomes unavailable during the run stops it, and the command exits 4 and names the run to resume.
 pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     valid_target(&args.target)?;
     Text::new(&args.model).map_err(|error| usage(format!("--model: {error}")))?;
@@ -312,12 +333,22 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     let models = env.models(&setup).map_err(cannot_run)?;
     let scratch = scratch_dir(&args.state, &args.target);
     let _scratch = ScratchGuard::new(&args.state, &args.target);
-    let flag: UnavailableFlag = Rc::default();
-    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
+    let checks = env
+        .checks(&args.image, &args.package, &scratch)
+        .map_err(cannot_run)?;
+    let unavailable: UnavailableFlag = Rc::default();
+    let watched = Watched::new(checks.as_ref(), Rc::clone(&unavailable));
     let nonces =
         OsNonce::new().map_err(|error| cannot_run(format!("the random source: {error}")))?;
     fs::create_dir_all(&scratch)
         .map_err(|error| cannot_run(format!("{}: {error}", scratch.display())))?;
+    let search = if args.no_search {
+        Search::Off
+    } else {
+        Search::On {
+            max_stub_runs: args.max_stub_runs,
+        }
+    };
     let input = BuildInput {
         repo: &args.repo,
         revision: &args.revision,
@@ -328,16 +359,22 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         target: &args.target,
         resume: args.resume.as_ref(),
         models: models.as_ref(),
-        checks: checks.as_ref(),
+        checks: &watched,
         nonces: &nonces,
+        search,
     };
-    let result = build(&input);
-    let unavailable_reason = flag.borrow().clone();
-    if let Some(reason) = unavailable_reason {
-        return Err(unavailable(reason));
+    let report = build(&input).map_err(build_failure)?;
+    if let Some(reason) = unavailable.borrow().clone() {
+        return Err(Failure {
+            code: UNAVAILABLE,
+            message: format!(
+                "runner unavailable: {reason}; resume with --resume {}",
+                report.run
+            ),
+        });
     }
-    let report = result.map_err(|error| cannot_run(format!("build: {error}")))?;
-    let stdout = output::build(&report, args.no_search);
+    let stdout = output::build(&report)
+        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     match &report.stopped {
         Some(stopped) => Ok(Finish {
             code: 3,
@@ -392,8 +429,9 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
     env.runner_gate().map_err(unavailable)?;
     let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
     let _scratch = ScratchGuard::new(&args.state, &args.target);
-    let flag: UnavailableFlag = Rc::default();
-    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
+    let checks = env
+        .checks(&args.image, &args.package, &scratch)
+        .map_err(cannot_run)?;
     let base = export(
         &repository,
         &base_revision,
@@ -410,13 +448,10 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         nonces: &nonces,
         languages: &languages,
     };
-    let result = revise::revise(&store, &base_revision, &base, change, &changed, &ports);
-    let unavailable_reason = flag.borrow().clone();
-    if let Some(reason) = unavailable_reason {
-        return Err(unavailable(reason));
-    }
-    let report = result.map_err(|error| cannot_run(format!("revise: {error}")))?;
-    let (stdout, stderr) = output::revise(&report);
+    let report = revise::revise(&store, &base_revision, &base, change, &changed, &ports)
+        .map_err(|error| revise_failure(error, "revise"))?;
+    let (stdout, stderr) = output::revise(&report)
+        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
         code: 0,
         stdout: Some(stdout),
@@ -433,8 +468,9 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
     let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
     let scratch = scratch_dir(&args.state, &args.target);
     let _scratch = ScratchGuard::new(&args.state, &args.target);
-    let flag: UnavailableFlag = Rc::default();
-    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
+    let checks = env
+        .checks(&args.image, &args.package, &scratch)
+        .map_err(cannot_run)?;
     let snapshot = export(
         &repository,
         &revision,
@@ -449,18 +485,21 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
         nonces: &nonces,
         languages: &languages,
     };
-    let result = revise::check(&store, &revision, &snapshot, &ports);
-    let unavailable_reason = flag.borrow().clone();
-    if let Some(reason) = unavailable_reason {
-        return Err(unavailable(reason));
-    }
-    let report = result.map_err(|error| cannot_run(format!("check: {error}")))?;
+    let report = revise::check(&store, &revision, &snapshot, &ports)
+        .map_err(|error| revise_failure(error, "check"))?;
     let (stdout, stderr) = output::check(&report);
     Ok(Finish {
         code: 0,
         stdout: Some(stdout),
         stderr,
     })
+}
+
+/// `report` is reserved. A report read back from the store is not built.
+pub fn report_command() -> Outcome {
+    Err(usage(
+        "report is not built yet: a report read back from the store waits for the store to keep the revise findings and identity (open decision O35)",
+    ))
 }
 
 /// `verify`: opens the store read-only and reports its faults and notices. Exit 5 when it has a fault.
@@ -474,13 +513,6 @@ pub fn verify(args: &Verify) -> Outcome {
         stdout: Some(output::verify(&report)),
         stderr: output::verify_lines(&report),
     })
-}
-
-/// `report` is reserved. The engine report needs stages that are not built.
-pub fn report_command() -> Outcome {
-    Err(usage(
-        "report is not built yet: it needs the engine report, which waits for search and the missing-claim and Sources Disagree stages",
-    ))
 }
 
 #[cfg(test)]

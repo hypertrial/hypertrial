@@ -64,9 +64,15 @@ pub struct Build {
     pub mode: ModelMode,
     /// The run to resume, when given.
     pub resume: Option<RecordId>,
-    /// Whether search was asked off. Recorded in the output, since search is not built.
+    /// Whether the search for useless implementations is asked off. It skips the search and the missing-claim stage, and
+    /// Sources Disagree still runs. Fixed for the run: a resume with another setting is refused.
     pub no_search: bool,
+    /// The most stub runs the search may make. The search is skipped whole when its plan is over this cap. Above zero.
+    pub max_stub_runs: u64,
 }
+
+/// The stub-run cap when `--max-stub-runs` is not given. The spec gives no value, so this is the build's choice.
+pub const DEFAULT_MAX_STUB_RUNS: u64 = 1000;
 
 /// What `revise` applies.
 #[derive(Debug, PartialEq, Eq)]
@@ -115,7 +121,7 @@ pub struct Check {
 
 const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
-const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search]";
+const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search | --max-stub-runs <n>]";
 const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 
@@ -187,10 +193,28 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
             "--max-dollars",
             "--model-mode",
             "--resume",
+            "--max-stub-runs",
         ],
         &["--no-search"],
         USAGE_BUILD,
     )?;
+    let no_search = flags.switch("--no-search");
+    let max_stub_runs = match flags.optional("--max-stub-runs") {
+        None => DEFAULT_MAX_STUB_RUNS,
+        Some(_) if no_search => {
+            return Err(format!(
+                "--max-stub-runs is not used with --no-search; {USAGE_BUILD}"
+            ));
+        }
+        Some(text) => match text.parse::<u64>() {
+            Ok(count) if count > 0 => count,
+            _ => {
+                return Err(format!(
+                    "--max-stub-runs is a whole number above zero, not {text:?}; {USAGE_BUILD}"
+                ));
+            }
+        },
+    };
     let mode = match flags.optional("--model-mode").as_deref() {
         None | Some("replay") => ModelMode::Replay,
         Some("live") => ModelMode::Live,
@@ -215,7 +239,8 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
         max_cost: flags.dollars("--max-dollars")?,
         mode,
         resume,
-        no_search: flags.switch("--no-search"),
+        no_search,
+        max_stub_runs,
     }))
 }
 
@@ -368,7 +393,10 @@ pub fn parse_dollars(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Build, Change, Check, Command, ModelMode, Revise, Verify, parse, parse_dollars};
+    use super::{
+        Build, Change, Check, Command, DEFAULT_MAX_STUB_RUNS, ModelMode, Revise, Verify, parse,
+        parse_dollars,
+    };
     use hypertrial_contracts::{Cost, RecordId};
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -469,6 +497,39 @@ mod tests {
         assert_eq!(build.mode, ModelMode::Live);
         assert!(build.no_search);
         assert_eq!(build.resume, Some(RecordId::new("run-0001").expect("run")));
+    }
+
+    #[test]
+    fn build_takes_a_stub_run_cap_and_refuses_it_with_no_search_or_a_bad_count() {
+        let mut words = build_words();
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build");
+        };
+        assert_eq!(build.max_stub_runs, DEFAULT_MAX_STUB_RUNS);
+        words.extend(["--max-stub-runs", "7"]);
+        let Ok(Command::Build(build)) = parse(&args(&words)) else {
+            panic!("a build with a cap");
+        };
+        assert_eq!(build.max_stub_runs, 7);
+        assert!(!build.no_search);
+
+        for bad in ["0", "-3", "many", "1.5"] {
+            let mut words = build_words();
+            words.extend(["--max-stub-runs", bad]);
+            let refused = parse(&args(&words));
+            assert!(
+                refused.is_err_and(|message| message.contains("--max-stub-runs")),
+                "{bad}"
+            );
+        }
+
+        let mut words = build_words();
+        words.extend(["--no-search", "--max-stub-runs", "7"]);
+        let refused = parse(&args(&words));
+        assert!(
+            refused.is_err_and(|message| message.contains("not used with --no-search")),
+            "the two search settings are one choice"
+        );
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! The stdout objects and the stderr lines of each command. This is the one module that maps the loops' reports to what the
 //! CLI prints, so the object can be replaced by the engine report later without touching the commands.
 //!
-//! Field names are the CLI's own. The section 7 fields the loops cannot fill yet are absent: `suspected` and `search`
-//! (stages S7 to S9 are not built), `error` (a stop is `stopped`), and `identity`, `findings` and `gaps` on a build, which
-//! the build loop does not compute. See `README.md`.
+//! A build and a revision print the engine report (`hypertrial-engine-report/1`) as their `report` object, in the envelope
+//! of `format` and `command`. A revision also names what the report does not carry: whether its head already existed,
+//! how many checks ran, and the claims it lapsed. A check has no engine report, so it keeps the CLI's own fields. See
+//! `README.md`.
 
 use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
+use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{CheckReport, FaultEntry, ReviseReport};
 use hypertrial_orchestration::store::StoreReport;
 use serde::Serialize;
@@ -16,25 +18,12 @@ use serde_json::{Value, json};
 pub const FORMAT: &str = "hypertrial-cli/1";
 
 /// The stdout object of a finished build, or of a build that stopped before it finished.
-pub fn build(report: &BuildReport, no_search: bool) -> Value {
-    json!({
+pub fn build(report: &BuildReport) -> Result<Value, serde_json::Error> {
+    Ok(json!({
         "format": FORMAT,
         "command": "build",
-        "run": report.run.as_str(),
-        "revision": report.revision.as_str(),
-        "network": report.network.map(|digest| digest.to_string()),
-        "stopped": report.stopped.as_ref().map(stopped_object),
-        "spent_usd": report.model_cost.to_string(),
-        "calls": value(&report.calls),
-        "claims": value(&report.claims),
-        "obligations": value(&report.obligations),
-        "checks": value(&report.checks),
-        "rejected": value(&report.rejected),
-        "held": value(&report.held),
-        "sources_disagree": value(&report.sources_disagree_inputs),
-        "limits": report.limits,
-        "no_search": no_search,
-    })
+        "report": engine_report(&EngineReport::from_build(report)?)?,
+    }))
 }
 
 /// The stderr line that names a stopped build and the run to resume it with.
@@ -45,37 +34,26 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId) -> String {
     )
 }
 
-fn stopped_object(stopped: &Stopped) -> Value {
-    json!({
-        "stage": stopped.stage,
-        "reason": stopped.reason,
-        "spent_usd": stopped.spent.to_string(),
-    })
-}
-
 /// The stdout object of a revision, and its stderr lines. `faults` holds the places the repository could not read and the
 /// checks that did not run, so a fault is never silent.
-pub fn revise(report: &ReviseReport) -> (Value, Vec<String>) {
+pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json::Error> {
     let faults = revise_faults(report);
     let lines = fault_lines(&faults, "revise");
     let object = json!({
         "format": FORMAT,
         "command": "revise",
-        "base": report.base.as_str(),
-        "revision": report.revision.as_str(),
-        "network": report.network.to_string(),
+        "report": engine_report(&EngineReport::from_revise(report)?)?,
         "already_applied": report.already_applied,
-        "spent_usd": report.model_cost.to_string(),
         "check_runs": report.check_runs,
-        "check_errors": value(&report.check_errors),
-        "identity": value(&report.identity),
-        "findings": value(&report.findings),
-        "gaps": value(&report.gaps),
         "downgraded": value(&report.downgraded),
-        "missing_sources": value(&report.missing_sources),
         "faults": faults,
     });
-    (object, lines)
+    Ok((object, lines))
+}
+
+/// The canonical engine report as a JSON value, so its bytes and its object are the same report.
+fn engine_report(report: &EngineReport) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice(&report.canonical_json()?)
 }
 
 /// The stdout object of a check, and its stderr lines.

@@ -3,14 +3,13 @@
 //! that replaces a port.
 
 use crate::args::ModelMode;
-use crate::checks::{DockerChecks, UnavailableFlag};
+use crate::checks::DockerChecks;
 use crate::commands;
 use crate::model::ReplayModels;
 use hypertrial_contracts::Cost;
 use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
 use hypertrial_runner::{DockerRunner, Runner};
 use std::path::Path;
-use std::rc::Rc;
 
 /// What a build needs to make its model port.
 pub struct ModelSetup<'a> {
@@ -40,14 +39,13 @@ pub trait Environment {
     /// The model port of a build. Called once the store is open, so a live transfer log can sit in the target directory.
     fn models(&self, setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String>;
 
-    /// The check runner of a command. The runner sets `unavailable` when it becomes unavailable during a run.
+    /// The check runner of a command, with the scratch directory it may use for work.
     fn checks(
         &self,
         image: &str,
         package: &str,
         scratch: &Path,
-        unavailable: &UnavailableFlag,
-    ) -> Box<dyn CheckRunner>;
+    ) -> Result<Box<dyn CheckRunner>, String>;
 }
 
 /// The real ports: Docker for the checks, and for the model a replay port or the live gateway.
@@ -81,13 +79,9 @@ impl Environment for Production {
         image: &str,
         package: &str,
         scratch: &Path,
-        unavailable: &UnavailableFlag,
-    ) -> Box<dyn CheckRunner> {
-        Box::new(DockerChecks::new(
-            image.to_owned(),
-            package.to_owned(),
-            scratch.join("work"),
-            Rc::clone(unavailable),
-        ))
+    ) -> Result<Box<dyn CheckRunner>, String> {
+        let checks = DockerChecks::new(image.to_owned(), package.to_owned(), scratch.join("work"))
+            .map_err(|error| format!("the random source: {error}"))?;
+        Ok(Box::new(checks))
     }
 }
