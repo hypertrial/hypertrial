@@ -160,8 +160,8 @@ have zero charge, and the journal refuses one that does.
 - Recovery is manual. Inspect the named file, correct or remove it under your own judgment, and then open again. A
   counter is never lowered to make a refusal go away, because lowering it lets an id be issued twice.
 - A run's index with a torn last line is not repaired by a build: `build --resume` refuses that run (exit 5) until the line
-  is repaired by hand. This document does not describe that repair. A torn complete entry is different: `report` gives exit
-  1 for it (the run has not completed), and it needs the same manual repair before `build --resume` can finish the run.
+  is repaired by hand. This document does not describe that repair. A torn complete entry is also refused by `build --resume`, and makes `report` exit 1 (the run has not completed).
+  It needs the same manual repair before `build --resume` can finish the run.
 
 ## Limits
 
