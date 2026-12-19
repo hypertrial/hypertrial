@@ -64,7 +64,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a head it may not replace (`HeadMoved`). | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), or a resume that would run a check under another harness or image than the run recorded. | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
@@ -87,8 +87,7 @@ the design document (`docs/v2-orchestration.md`).
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
 
-Exit 5 is not limited to `verify`. Section 7 gives it to `verify`. Here any command that finds the store invalid exits 5
-with one error line, so a caller can tell a damaged store from a missing one (exit 1).
+Exit 5 is not limited to `verify`. Any command that finds the store invalid exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
 ### Output fields
 
@@ -225,18 +224,15 @@ at the table level only.
 
 ## Departures from the spec
 
-- Exit 4 is the runner, and exit 3 is the model side. Section 7 gives exit 3 to every resumable stop and leaves 4 unused
-  (O12, O47).
-- Exit 5 is returned by every command that finds the store invalid. Section 7 gives it to `verify`.
 - `--max-stub-runs` defaults to 1000. The spec gives no default for the cap.
-- `revise` takes no `--max-dollars`, although section 7's synopsis lists one.
 - `check` prints no engine report, and its fields are the CLI's own. `build` and `revise` print the engine report.
 - The engine report also carries `missing_claims` and `sources_disagree`, which section 4 names and section 7's list
   omits.
 
 ## What is not built
 
-- `report` (exit 2): a report read back from the store waits for the store to keep the revise findings and identity.
+- `report` (exit 2): the command is not wired. The store keeps each check's and revise's report, and the orchestration
+  crate reads one back with `report::stored_report`.
 - `--grow` (exit 2): orphan matching for added symbols.
 - The engine report for `check`.
 
