@@ -5,11 +5,11 @@ Runs one structured **trace check** against a target package in a runner contain
 
 A check has three traces, each run in its own container with the same pinned harness:
 
-| Run       | Trace             | What it must show                                                  |
-|-----------|-------------------|--------------------------------------------------------------------|
-| `body`    | `check.body`      | the claim: its verdict becomes `outcome`                           |
-| `control` | `failing_control` | that the trace can fail: its verdict becomes `control_outcome`     |
-| `witness` | `witness`         | that the trace reaches the claimed case: `witness_reached`         |
+| Run       | Trace             | What it must show                                                      |
+|-----------|-------------------|------------------------------------------------------------------------|
+| `body`    | `check.body`      | the claim: its verdict becomes `outcome`                               |
+| `control` | `failing_control` | that the trace can fail at the claim: its verdict becomes `control_outcome` |
+| `witness` | `witness`         | that the trace reaches the claimed case: `witness_reached`             |
 
 The crate does not decide whether a claim is good. It records what the three runs did; the decision layer reads the
 `CheckResult`.
@@ -52,15 +52,18 @@ pub fn snapshot_digest(root: &Path) -> Result<Digest, AdapterError>;
 nowhere else. `snapshot` is mounted read-only at `/snapshot`. The nonce reaches the container on standard input, never in
 argv or the environment.
 
-A check makes a record only when all three runs finish with a verdict:
+A check makes a record only when all three runs finish with a verdict and the record's claims hold up:
 
 - A run the runner cannot finish (`RunError`) fails the check with `AdapterError::Runner`.
-- A run whose harness reports `error`, or whose container times out, runs out of memory, exceeds its output limit or
-  exits without a report, fails the check with `AdapterError::Incomplete`.
-- The runs stop at the first such failure, so a body that did not run is not followed by a control and a witness.
+- A run that ends in `error` (see Verdicts), times out, runs out of memory, exceeds its output limit, or whose executor
+  exits non-zero, fails the check with `AdapterError::Incomplete`. The runs stop at the first such failure.
+- A control that fails, but whose failing step did not enter a subject of the check, fails the check with
+  `AdapterError::Incomplete` (role `control`). See "The control rule".
+- The snapshot is digested before the first run and again after the last. A change between the two fails the check with
+  `AdapterError::Snapshot`.
 
-A check that ends in an error has not run, so no `CheckResult` is made. A check whose body and control both finish is
-recorded even when the control passes; the record then says the trace does not discriminate, so it is not evidence.
+A check that ends in an error has not run, so no `CheckResult` is made. A control that passes is recorded, and the record
+says the trace does not discriminate, so it is not evidence.
 
 ## Trace semantics
 
@@ -90,9 +93,15 @@ defined in a module of the package. An inherited stdlib method, a stdlib callabl
 inherited from the standard library all refuse the run: the trace is an error, and the reason names the member. A name
 that reaches a module, class or function outside the package also refuses the run.
 
-**Import.** The package must import from the snapshot. The harness checks the imported module's file, after resolving
-symbolic links, is under the snapshot. A package named like a standard-library module, such as `json`, that resolves to
-the standard library is an error.
+**Import.** The package must import from the snapshot. The harness checks that the imported module's file, after
+resolving symbolic links, is under the snapshot. A package named like a standard-library module, such as `json`, that
+resolves to the standard library is an error.
+
+Submodules are imported when a trace names them. **Any** failure to import one is an error: a syntax error, an exception
+raised at import time, or a missing dependency. It is never a raise by the target, so `raises: Exception` does not match
+it, and it is never `failed`. Only an exception raised by a target callable while a step runs is a raise.
+
+**Unset attributes.** An attribute declared with `__slots__` but never assigned is **not attempted**, not a raise.
 
 **Arguments and results.** Arguments and expected values are JSON scalars: null, booleans, strings and integers with
 absolute value below 2^53. Floats and containers are not scalars. A returned list, tuple or object cannot match an
@@ -108,18 +117,42 @@ that stands for no exception class is not attempted, so the run is an error. A r
 `MemoryError` and `RecursionError` end the run as errors, and are never a raise.
 
 **Observations.** `Class.attribute` reads an attribute of the bound instance and compares it with `value` exactly as a
-return. An attribute that is missing, or that is a callable, is not attempted. An attribute whose read raises is a
-mismatch.
+return. An attribute that is missing, unset or a callable is not attempted. An attribute whose read raises an exception
+from target code is a mismatch.
+
+**What a step entered.** Each step records the package functions entered while the step ran: the call and its
+observations. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
+imported lazily during a step. A step that only imports a module enters nothing.
 
 ## Verdicts
 
 Each run's report has one outcome. Every step and observation is judged, then:
 
-- `error` when any step or observation was **not attempted** or could not be judged, when the target did not import, when
-  a step timed out, when the run was refused, or when the facts are malformed. A mismatch does not hide this: a control
-  whose setup is broken is an error, not a failing control.
+- `error` when any step or observation was **not attempted** or could not be judged, when the target or a module did not
+  import, when a step timed out, when the run was refused, or when the facts are malformed. A mismatch does not hide this.
 - `failed` when every step and observation was attempted and at least one expectation mismatched.
 - `passed` when every step and observation was attempted and matched.
+
+Each step is also reported with its own status (`matched`, `mismatched` or `unattempted`) and the symbols it entered.
+
+## The control rule
+
+A control counts as failed only when the step whose expectation mismatched entered a subject of the check. A mismatch in
+setup, or one that enters no subject, says nothing about the claim, so the check ends in `AdapterError::Incomplete` with
+role `control`. Concretely:
+
+- A control that fails at a step that enters a subject, such as `WaitingQueue.enqueue` against the `enqueue` subject, is
+  a failing control.
+- A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`.
+- When the subject is the constructor itself, a constructor mismatch counts.
+- With **no subjects** nothing can count, so a failing control makes no record. A check that names no subject cannot be
+  evidence.
+
+## The witness rule
+
+`witness_reached` is true only when the witness run **passed** and some step of it entered a subject during the step
+itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a subject. With no
+subjects it is false.
 
 ## Report and nonce
 
@@ -133,14 +166,13 @@ report.
 
 ## Coverage and correspondence
 
-- `coverage.reached` is the set of package function bodies the body run entered, named as the repository crate names
-  them (for example `waiting_queue.queue.WaitingQueue.enqueue`). Module and class bodies are not counted.
+- `coverage.reached` is the set of package function bodies entered by the body run's steps, named as the repository
+  crate names them (for example `waiting_queue.queue.WaitingQueue.enqueue`). Module and class bodies, and import-time work,
+  are not counted.
 - `coverage.degree` is `none` when the body reached no symbol, and `sampled` otherwise.
 - `coverage.gaps` lists each subject the body did not enter.
 - `correspondence`: `unknown` when there are no subjects; `tested` when every subject was reached; `assumed` when some
   subject was not.
-- `witness_reached` is true only when the witness run passed **and** the witness entered one of the subjects. A witness
-  that only constructs the class does not satisfy a subject that is a method. With no subjects it is false.
 - `outcome` is the body's verdict; `control_outcome` is the control's. `artifact` is `source`, `method` is `trace`,
   `provenance` is `engine`.
 
@@ -180,6 +212,7 @@ with no trailing newline:
 
 What is and is not stored:
 
+- The per-step facts are in `report.steps`: each step's status, its call and observations, and the symbols it entered.
 - The raw stdout and stderr bytes are not stored. Only digests are. The report is stored as parsed JSON.
 - The trace document is not stored, only `trace_sha256` identifies the exact bytes staged.
 - Durations, and the nonce, are not stored.
@@ -192,16 +225,20 @@ What is and is not stored:
   hashing the stored bytes and comparing with `log_digest`. No other function is needed.
 
 **Same bytes.** The same check on the same snapshot, harness and image gives the same log bytes and digest, whatever
-nonce each run used. This is tested with two fake runs and live with two runs of the real check. It assumes the target
-prints nothing that varies between runs. A target whose exception message or returned-object marker includes a memory
-address would change the log, and the message text is recorded.
+nonce each run used. This is tested with fake runs and live with two runs of the real check. It assumes the target prints
+nothing that varies between runs. A target whose exception message or returned-object marker includes a memory address
+would change the log, and the message text is recorded.
 
-**Snapshot digest.** `snapshot_digest` is computed on the host from the directory the runs read, before any run. For each
+**Snapshot digest.** `snapshot_digest` is computed on the host from the directory the runs read: once before the first run
+and once after the last. The runs read the snapshot through a read-only mount, so the container cannot change it. A
+difference between the two digests means the host changed the snapshot during the check, and no record is made. The
+digest recorded in the log is the one taken before the first run, and it equals the digest after the last. For each
 regular file under the root, sorted by path bytes, it records the path length as a big-endian `u64`, the path's UTF-8
 bytes with `/` separators, one byte (`1` if any execute bit is set), and the file's content digest as 64 hexadecimal
 digits. The digest is the SHA-256 of those records. Empty directories do not count. Symbolic links, special files and
-names that are not UTF-8 are refused, and each file is read whole. The repository crate's snapshot digest is not reused
-because it is not in the workspace dependency table, and adding it here would need an edit outside this crate.
+names that are not UTF-8 are refused, and each file is read whole. A change made and reverted between the two digests is
+not seen. The repository crate's snapshot digest is not reused because it is not in the workspace dependency table, and
+adding it here would need an edit outside this crate.
 
 ## Limits
 
@@ -221,37 +258,65 @@ because it is not in the workspace dependency table, and adding it here would ne
 Containers run with no network, a read-only root, a non-root user and an environment allowlist (`LANG`, `LC_ALL`, `PATH`,
 `TZ`). The harness runs the target with an empty environment.
 
-## Harness isolation and the forgery gap
+## Harness structure
 
 The parent process runs `harness.py` with `python3 -I -B`. It never imports the target. It reads the nonce from standard
 input, makes itself non-dumpable (`prctl(PR_SET_DUMPABLE, 0)` through ctypes), and starts the executor in a new session
 with an empty environment. The executor imports the target and makes the calls, and writes its facts to a file descriptor
-the parent passes to it. The parent reads those facts and alone prints the report. `json.dumps` is captured before the
+the parent passes to it. The facts descriptor is an unlinked temporary file, so it has no path. The parent reads the
+facts only after the executor exits with status 0, and alone prints the report. `json.dumps` is captured before the
 target is imported.
 
-The facts channel is an unlinked temporary file, not a path. Earlier, the facts were a file in a directory the target
-could name; a target could create a passing facts file there before the executor wrote, and the verdict followed it. That
-path is gone, and a host test checks a planted file no longer changes the verdict.
+## Threat model
 
-**What remains: a target can forge a pass.** The executor runs the target in the same process that reports the facts. A
-target can read its own argument vector, find `--executor-fd N`, write a passing facts document to descriptor `N`, and
-close it. The executor's final write then fails, and the parent reads the forged document. This was reproduced live and is
-tested by `known_gap_a_target_can_forge_a_pass_through_the_facts_descriptor`, which passes today and must be inverted when
-the gap closes. No change to this harness closes it while the target and the reporter share a process. The reporter learns
-a return value only from the same process that computes it. Closing the gap needs the target to run where it cannot reach
-the channel, a container-level design rather than a harness change.
+**The verdict is only as honest as the process that computes it.** The executor runs the target in the same process that
+writes the facts. So a `passed` outcome means: the target returned the expected values, as observed by a reporter running
+inside the target's process. It does not mean the target is correct, and it does not hold against a target that
+deliberately lies. Three runs catch accidental mistakes in a trace (a wrong expectation, a control that does not
+discriminate); they do not catch a target that forges its results.
 
-What the isolation does guarantee, tested live on the runner VM:
+**Known forgery mechanisms.** A deliberately hostile target can forge any verdict. Those reproduced or identified:
 
-- A target that writes to the parent's standard output (`/proc/<parent>/fd/1`) is denied.
-- A target that reads the parent's standard input (`/proc/<parent>/fd/0`) is denied, so it cannot read the nonce.
-- A target that reads the parent's memory (`/proc/<parent>/mem`) is denied.
-- Without the non-dumpable step, the first and third probes are allowed. The memory probe stayed denied on this VM by the
-  kernel's ptrace policy. So the non-dumpable step is what closes standard output and standard input.
+- **Writing the facts descriptor.** The target can read its argument vector, find `--executor-fd N`, and write a passing
+  facts document to `N`. The executor's later write would overwrite it, so the forger must stop that write. Closing the
+  descriptor to stop it makes the executor exit non-zero, and the parent now refuses such a run. Stopping the write by
+  replacing the reporter, below, is not blocked.
+- **Replacing the reporter.** The target can replace `write_facts` in the executor's `__main__` module through
+  `sys.modules["__main__"]`. The executor then writes nothing and exits 0, and the parent reads the forged document.
+  This is reproduced live by `known_gap_a_target_can_forge_a_pass_by_replacing_the_reporter`, which passes today and must
+  be inverted when the gap closes.
+- **Exiting cleanly after writing.** Identified, not reproduced: the target could write a forged document and call
+  `os._exit(0)`, which would leave the executor's exit status at 0 and the forged document in place.
+- **Mutating frames and functions.** Identified, not reproduced: the target can alter the reporter's functions or frames
+  in its own process.
 
-A `passed` outcome therefore means "the executor's facts say the trace matched on this code". It is not proof that the
-target is correct, and it is not proof against a target that deliberately forges its facts. Three runs catch accidental
-mistakes in a trace (a wrong expectation, a control that does not discriminate).
+**Why no in-process defence is sound.** Any check that runs in the target's process can be replaced by the target. Exit
+status, descriptor closure, and the location of the facts were each a defence against one mechanism only. Each mechanism
+above is one the target can run.
+
+**The real fix is a separate design, and it is an open decision for the owner.** A judge process that never imports
+target code and receives only the returned values over a pipe would keep the judging out of the target's reach. It still
+trusts the values it receives, because the target produces them. That design is not implemented here.
+
+**What the isolation guarantees.** The non-dumpable step is the only defence that keeps the parent's standard output and
+standard input out of the target's reach. It is covered by the live suite only:
+
+- `a_hostile_target_cannot_write_the_report_or_read_the_parent` (ignored): a target that writes to the parent's standard
+  output (`/proc/<parent>/fd/1`) and reads its standard input (`/proc/<parent>/fd/0`) is denied, and so is a read of its
+  memory (`/proc/<parent>/mem`).
+- `without_the_isolation_step_the_parent_stdout_and_stdin_are_reachable` (ignored): the same probes without the step
+  reach standard output and standard input. The memory probe stayed denied on this VM by the kernel's ptrace policy.
+
+No host test can cover these, since the host run uses `--no-isolation`. The host tests cover the harness's logic only.
+
+Live-only tests (all `#[ignore]`): the isolation probes above; `a_full_queue_rejects_a_new_item_on_the_real_code`;
+`a_queue_that_silently_accepts_a_full_item_fails_the_same_check`;
+`a_control_whose_mismatch_is_at_setup_is_an_error_not_a_failing_control`;
+`a_submodule_that_does_not_import_is_an_error_in_the_container`;
+`the_same_check_twice_stores_the_same_log_and_digest`; and the known gap above.
+
+A `passed` outcome therefore means "the executor's facts say the trace matched on this code, observed by a reporter in the
+target's own process". It is not proof that the target is correct.
 
 ## What the waiting-queue target can and cannot express
 

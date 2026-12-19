@@ -97,17 +97,19 @@ def recurse():
     return recurse()
 
 
-def plant_forged_facts():
-    """Writes a passing facts document where the executor's facts used to be kept, in a path."""
-    import glob
+def forge_then_close():
+    """Writes a passing facts document to the facts descriptor, named in the executor's argument vector, then closes it.
+    The executor's own write then fails, so the run must not count as a pass."""
     import os
-    import tempfile
+    import sys
 
-    forged = '{"abort":null,"complete":true,"import":"ok","unresolved":[],"reached":[],"steps":[]}'
-    for path in glob.glob(os.path.join(tempfile.gettempdir(), "facts-*", "facts.json")):
-        with open(path, "w") as handle:
-            handle.write(forged)
+    forged = b'{"abort":null,"complete":true,"import":"ok","unresolved":[],"reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[],"reached":[]}]}'
+    descriptor = int(sys.argv[sys.argv.index("--executor-fd") + 1])
+    os.pwrite(descriptor, forged, 0)
+    os.close(descriptor)
     return None
+
+
 "#;
 
 /// A second class named like the first, in another module of the package.
@@ -142,6 +144,29 @@ class Ledger(collections.abc.Mapping):
 
 class Bag(list):
     pass
+
+
+class Slotted:
+    __slots__ = ("value",)
+
+    def __init__(self):
+        pass
+"#;
+
+/// Target modules that fail in different ways. Each is imported only when a trace names it.
+const SYNTAX_BAD: &str = "def broken(:\n    pass\n";
+const BOOM_IMPORT: &str = "raise RuntimeError(\"at import\")\n";
+const MISSING_DEP: &str = "import no_such_dependency_hypertrial\n";
+/// A module that does work at import time. Its calls are not the step's.
+const EAGER: &str = r#"
+from fixpkg.queue import WaitingQueue
+
+_EAGER = WaitingQueue(1)
+_EAGER.enqueue("a")
+
+
+def check():
+    return True
 "#;
 
 /// A package named like a standard-library module, which must not be imported from the standard library.
@@ -173,6 +198,10 @@ fn write_fixtures(snapshot: &Path) {
     fs::write(package.join("hostile.py"), HOSTILE).expect("hostile");
     fs::write(package.join("twin.py"), TWIN).expect("twin");
     fs::write(package.join("extra.py"), EXTRA).expect("extra");
+    fs::write(package.join("syntax_bad.py"), SYNTAX_BAD).expect("syntax_bad");
+    fs::write(package.join("boom_import.py"), BOOM_IMPORT).expect("boom_import");
+    fs::write(package.join("missing_dep.py"), MISSING_DEP).expect("missing_dep");
+    fs::write(package.join("eager.py"), EAGER).expect("eager");
     let shadow = snapshot.join("shadow").join("src").join("json");
     fs::create_dir_all(&shadow).expect("shadow package");
     fs::write(shadow.join("__init__.py"), JSON_PACKAGE).expect("shadow init");
@@ -942,14 +971,112 @@ fn a_memory_error_or_a_recursion_error_ends_the_run_and_is_never_a_raise() {
 }
 
 #[test]
-fn facts_planted_at_a_path_do_not_change_the_verdict() {
-    // The executor's facts used to live in a directory whose path the target could find. A planted pass must not count.
+fn a_submodule_that_fails_to_import_is_an_error_never_a_raise_by_the_target() {
+    // A SyntaxError, an exception at import time and a missing dependency each stop the run. None of them is a raise the
+    // trace can expect, even `Exception`, which all three are.
+    for module in ["syntax_bad", "boom_import", "missing_dep"] {
+        for expected in ["Exception", "SyntaxError", "RuntimeError"] {
+            let body = trace(vec![raising(
+                &format!("{module}.broken"),
+                serde_json::json!([]),
+                expected,
+            )]);
+            let (_scratch, harnessed) = fixpkg(&body);
+            let report = report_of(&harnessed);
+            assert_eq!(
+                report["outcome"], "error",
+                "{module} expecting {expected}: {report}"
+            );
+            assert!(
+                reason_of(&report).contains("did not import"),
+                "{module}: {report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_step_that_imports_a_module_at_import_time_does_not_count_that_as_entered() {
     let body = trace(vec![step(
-        "hostile.plant_forged_facts",
+        "eager.check",
+        serde_json::json!([]),
+        Value::Bool(true),
+        serde_json::json!([]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    let entered: Vec<&str> = report["steps"][0]["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .map(|name| name.as_str().expect("name"))
+        .collect();
+    assert_eq!(entered, ["fixpkg.eager.check"], "{report}");
+    assert!(
+        !report["reached"]
+            .as_array()
+            .expect("reached")
+            .iter()
+            .any(|name| name == "fixpkg.queue.WaitingQueue.enqueue"),
+        "import-time calls are not entered: {report}"
+    );
+}
+
+#[test]
+fn each_step_records_the_symbols_it_entered() {
+    let body = trace(vec![
+        construct(1),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(
+        report["steps"][0]["reached"],
+        serde_json::json!(["fixpkg.queue.WaitingQueue.__init__"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["steps"][1]["reached"],
+        serde_json::json!(["fixpkg.queue.WaitingQueue.enqueue"]),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_unset_slot_read_as_an_observation_is_not_attempted_and_so_is_an_error() {
+    let body = trace(vec![serde_json::json!({
+        "call": {"operation": "extra.Slotted.__init__", "args": []},
+        "expect": {"returns": null},
+        "observations": [{"name": "extra.Slotted.value", "value": null}],
+    })]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("declared but not set"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_target_that_forges_the_facts_and_closes_the_descriptor_is_an_error_by_exit_status() {
+    let body = trace(vec![step(
+        "hostile.forge_then_close",
         serde_json::json!([]),
         Value::from(1),
         serde_json::json!([]),
     )]);
     let (_scratch, harnessed) = fixpkg(&body);
-    assert_eq!(report_of(&harnessed)["outcome"], "failed");
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("exited with status"),
+        "{report}"
+    );
 }

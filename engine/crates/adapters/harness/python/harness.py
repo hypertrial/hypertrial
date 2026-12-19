@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 
 REPORT_KIND = "hypertrial-trace-report"
 REPORT_VERSION = 1
@@ -71,6 +72,12 @@ class StepTimeout(BaseException):
 
 class Refusal(Exception):
     """A trace the parent refuses before any target code runs. Its message is the report's reason."""
+
+
+class Unloadable(BaseException):
+    """A target module that did not import while a name was resolved: a syntax error, an exception at import time, or a
+    missing dependency. The run is an error. It is never a raise by the target, since no target callable ran. A
+    BaseException, so the target's `except Exception` cannot turn it into an observation."""
 
 
 def canonical(value):
@@ -248,6 +255,18 @@ def step_alarm(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+@contextlib.contextmanager
+def untraced():
+    """Stops the tracer while the harness imports a target module, so calls made at import time are not counted as the
+    step's."""
+    previous = sys.gettrace()
+    sys.settrace(None)
+    try:
+        yield
+    finally:
+        sys.settrace(previous)
+
+
 def owned(obj, package):
     """Whether a module, class or function is the target's own: its name or module is the package or under it."""
     if inspect.ismodule(obj):
@@ -273,11 +292,14 @@ def locate(parts, package):
         if child is _MISSING:
             dotted = f"{obj.__name__}.{name}"
             try:
-                child = importlib.import_module(dotted)
+                with untraced():
+                    child = importlib.import_module(dotted)
             except ModuleNotFoundError as exc:
                 if exc.name == dotted:
                     return None
-                raise
+                raise Unloadable(f"{dotted} did not import: {exception_name(exc)}: {message(exc)}")
+            except Exception as exc:
+                raise Unloadable(f"{dotted} did not import: {exception_name(exc)}: {message(exc)}")
         is_target_object = inspect.ismodule(child) or inspect.isclass(child) or inspect.isroutine(child)
         if is_target_object and not owned(child, package):
             raise Refused(f"{'.'.join(parts[: index + 1])} is outside the target package")
@@ -357,6 +379,9 @@ def read_attribute(name, package, bound):
     if inspect.getattr_static(instance, parts[-1], _MISSING) is _MISSING:
         return unattempted(f"{name} names no attribute")
     kind, value = attempt(lambda: getattr(instance, parts[-1]))
+    if kind == "raised" and isinstance(value, AttributeError):
+        if isinstance(inspect.getattr_static(instance, parts[-1], None), types.MemberDescriptorType):
+            return unattempted(f"{name} is declared but not set")
     if kind == "returned" and callable(value):
         return unattempted(f"{name} is a method, not an attribute")
     return outcome_of(kind, value, {})
@@ -456,7 +481,8 @@ class Tracer:
 
 
 def run_steps(doc, snapshot, step_seconds, facts):
-    """The executor's work: import the package, then make each step's calls. Fills `facts` as it goes."""
+    """The executor's work: import the package, then make each step's calls. Fills `facts` as it goes. Each step records
+    the symbols it entered while it ran; the import and the name resolution before the first step record none."""
     package = doc["package"]
     roots = target_roots(snapshot)
     for root in roots:
@@ -476,13 +502,21 @@ def run_steps(doc, snapshot, step_seconds, facts):
     with step_alarm(step_seconds):
         classes, unresolved = expectation_classes(doc, package)
     facts["unresolved"] = unresolved
+    tracer = Tracer(package, roots)
     bound = {}
     for step in doc["steps"]:
         call = step["call"]
-        with step_alarm(step_seconds):
-            call_outcome = invoke(call["operation"], call["args"], package, bound, classes)
-            observations = [read_attribute(item["name"], package, bound) for item in step["observations"]]
-        facts["steps"].append({"call": call_outcome, "observations": observations})
+        tracer.names = set()
+        sys.settrace(tracer)
+        try:
+            with step_alarm(step_seconds):
+                call_outcome = invoke(call["operation"], call["args"], package, bound, classes)
+                observations = [read_attribute(item["name"], package, bound) for item in step["observations"]]
+        finally:
+            sys.settrace(None)
+        facts["steps"].append(
+            {"call": call_outcome, "observations": observations, "reached": sorted(tracer.names)}
+        )
     facts["complete"] = True
 
 
@@ -495,25 +529,30 @@ def write_facts(fd, data):
 
 
 def executor(args):
-    """Writes the executor's facts to args.executor_fd. Every path ends in the facts, so the parent can tell an
-    aborted run from a finished one."""
-    facts = {"complete": False, "abort": None, "import": "not attempted", "unresolved": [], "steps": [], "reached": []}
-    tracer = None
+    """Writes the executor's facts to args.executor_fd. Every path ends in the facts, so the parent can tell an aborted
+    run from a finished one."""
+    facts = {
+        "complete": False,
+        "abort": None,
+        "import": "not attempted",
+        "unresolved": [],
+        "steps": [],
+        "reached": [],
+    }
     try:
         doc = validate_trace(read_json_file(args.trace))
-        tracer = Tracer(doc["package"], target_roots(args.snapshot))
-        sys.settrace(tracer)
         run_steps(doc, args.snapshot, args.step_seconds, facts)
     except Refused as exc:
         facts["abort"] = f"refused: {exc.args[0] if exc.args else 'a name is outside the target'}"
     except Refusal as exc:
         facts["abort"] = f"refused: {exc}"
+    except Unloadable as exc:
+        facts["abort"] = f"the target did not import: {exc.args[0] if exc.args else 'a module failed'}"
     except BaseException as exc:
         facts["abort"] = f"the run ended early: {type(exc).__name__}"
     finally:
         sys.settrace(None)
-        if tracer is not None:
-            facts["reached"] = sorted(tracer.names)
+        facts["reached"] = sorted({name for step in facts["steps"] for name in step["reached"]})
         write_facts(args.executor_fd, canonical(facts).encode("utf-8"))
     return 0
 
@@ -566,6 +605,10 @@ def facts_problem(facts, doc):
     reached = facts.get("reached")
     if not isinstance(reached, list) or not all(isinstance(name, str) and SYMBOL.match(name) for name in reached):
         return "the executor's reached symbols are malformed"
+    for fact in facts_steps:
+        entered = fact.get("reached")
+        if not isinstance(entered, list) or not all(isinstance(name, str) and SYMBOL.match(name) for name in entered):
+            return "a step's reached symbols are malformed"
     return None
 
 
@@ -602,7 +645,13 @@ def judge(doc, facts):
             status = "mismatched"
         else:
             status = "matched"
-        reports.append({"index": index, "status": status, "call": fact["call"], "observations": observed})
+        reports.append({
+            "index": index,
+            "status": status,
+            "call": fact["call"],
+            "observations": observed,
+            "reached": fact["reached"],
+        })
     if gap is not None:
         return "error", gap, reports
     if any(report["status"] == "mismatched" for report in reports):
@@ -734,6 +783,8 @@ def parent(args):
         }
         if timed_out:
             return finish("error", f"the target did not finish within {args.total_seconds} seconds", target=target)
+        if code != 0:
+            return finish("error", f"the executor exited with status {code}; its facts are not trusted", target=target)
         facts_read = read_facts(facts)
         if facts_read is None:
             return finish("error", f"the executor left no facts (exit status {code})", target=target)

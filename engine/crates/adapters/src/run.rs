@@ -120,9 +120,11 @@ fn redact(bytes: &[u8], nonce: &str) -> Vec<u8> {
 /// `work` must be an existing directory the caller owns; the crate writes three subdirectories into it and nowhere
 /// else. The three runs use the same harness: the body first, then the failing control and the witness.
 ///
-/// A check makes a record only when all three runs finish with a verdict. A run the runner cannot finish fails the
-/// check with [`AdapterError::Runner`]; a run whose harness reports `error` fails it with [`AdapterError::Incomplete`].
-/// Either way no record is made, since a check that ends in an error has not run.
+/// A check makes a record only when all three runs finish with a verdict, and the control's failure enters a subject.
+/// A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a run whose harness reports `error`, or
+/// a control that fails outside every subject, fails it with [`AdapterError::Incomplete`]; a snapshot that changes during
+/// the check fails it with [`AdapterError::Snapshot`]. No record is made in any case, since a check that ends in an error
+/// has not run.
 pub fn run_check(
     runner: &dyn Runner,
     harness: &dyn Harness,
@@ -177,9 +179,25 @@ pub fn run_check(
         });
     }
 
+    // The runs read the snapshot through a read-only mount, so it cannot change under them. A host-side change during the
+    // check is caught by digesting again: a changed snapshot makes no record.
+    if snapshot_digest(snapshot)? != snapshot_tree {
+        return Err(AdapterError::Snapshot {
+            detail: "the snapshot changed while the check ran".to_owned(),
+        });
+    }
+
     let body = &runs[0];
     let control = &runs[1];
     let witness = &runs[2];
+    if control.verdict.outcome == RunOutcome::Failed
+        && !mismatch_entered_subject(&control.verdict, inputs.subjects)
+    {
+        return Err(AdapterError::Incomplete {
+            role: Role::Control,
+            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
+        });
+    }
     let reached = body.verdict.reached.clone();
     let mut gaps: Vec<Symbol> = inputs
         .subjects
@@ -230,6 +248,17 @@ pub fn run_check(
         result,
         log,
         snapshot_digest: snapshot_tree,
+    })
+}
+
+/// Whether a step whose expectation mismatched entered one of the subjects. A control that fails anywhere else, such as
+/// in setup, does not count: its failure says nothing about the claim.
+fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
+    verdict.steps.iter().any(|step| {
+        step.mismatched
+            && subjects
+                .iter()
+                .any(|subject| step.reached.contains(subject))
     })
 }
 

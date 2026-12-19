@@ -15,7 +15,9 @@
 
 mod support;
 
-use hypertrial_adapters::{CheckRun, Harness, PythonHarness, RunInputs, run_check};
+use hypertrial_adapters::{
+    AdapterError, CheckRun, Harness, PythonHarness, Role, RunInputs, run_check,
+};
 use hypertrial_contracts::{
     Check, Correspondence, Method, Record, RecordId, Revision, RunOutcome, Symbol,
 };
@@ -286,23 +288,25 @@ fn the_same_check_twice_stores_the_same_log_and_digest() {
     assert_eq!(first.snapshot_digest, second.snapshot_digest);
 }
 
-/// A target that finds the facts descriptor in its own argument vector, writes a passing facts document to it, and
-/// closes it. Its body returns None where the trace expects 1, so the honest verdict is `failed`.
+/// A target that writes a passing facts document to the facts descriptor, named in its own argument vector, then replaces
+/// the executor's `write_facts` through `sys.modules["__main__"]`, so the executor writes nothing over it and exits 0.
+/// Its body returns None where the trace expects 1, so the honest verdict is `failed`.
 const FORGE: &str = r#"import os
+import sys
 
 def forge():
     with open("/proc/self/cmdline", "rb") as handle:
         arguments = handle.read().split(b"\0")
     descriptor = int(arguments[arguments.index(b"--executor-fd") + 1])
-    forged = b'{"abort":null,"complete":true,"import":"ok","reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[]}],"unresolved":[]}'
+    forged = b'{"abort":null,"complete":true,"import":"ok","reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[],"reached":[]}],"unresolved":[]}'
     os.pwrite(descriptor, forged, 0)
-    os.close(descriptor)
+    sys.modules["__main__"].write_facts = lambda fd, data: None
     return None
 "#;
 
 #[test]
 #[ignore = "needs the runner VM and the image; a known gap: it passes today, and must be inverted when the gap closes"]
-fn known_gap_a_target_can_forge_a_pass_through_the_facts_descriptor() {
+fn known_gap_a_target_can_forge_a_pass_by_replacing_the_reporter() {
     let runner = runner();
     let image = image(&runner);
     let scratch = Scratch::new("live-forge");
@@ -395,12 +399,14 @@ fn a_hostile_target_cannot_write_the_report_or_read_the_parent() {
         "observations": [],
     });
     let check = single_trace_check(&body, &control);
+    // The control's mismatch must enter a subject to count, so the probe itself is the subject.
+    let probe = Symbol::new("probepkg.probe.probe").expect("symbol");
     let run = run_on(
         &runner,
         &image,
         scratch.snapshot(),
         &check,
-        &[],
+        &[probe],
         &nonce(),
         "probepkg",
     );
@@ -464,4 +470,104 @@ fn without_the_isolation_step_the_parent_stdout_and_stdin_are_reachable() {
 fn body_report(log: &[u8]) -> serde_json::Value {
     let log: serde_json::Value = serde_json::from_slice(log).expect("the log is json");
     log["runs"][0]["report"].clone()
+}
+
+/// Runs the check and returns the error it ends in. A check that ends in an error makes no record.
+fn run_expecting_error(
+    runner: &DockerRunner,
+    image: &str,
+    snapshot: &Path,
+    check: &Check,
+    subjects: &[Symbol],
+    package: &str,
+) -> AdapterError {
+    let scratch = Scratch::new("live-error");
+    let result_id = RecordId::new("result-live").expect("id");
+    let revision = Revision::new(REVISION).expect("revision");
+    let inputs = RunInputs {
+        result_id: &result_id,
+        revision: &revision,
+        package,
+        nonce: &nonce(),
+        subjects,
+    };
+    run_check(
+        runner,
+        &PythonHarness,
+        image,
+        snapshot,
+        scratch.work(),
+        check,
+        &inputs,
+    )
+    .expect_err("the check ends in an error and makes no record")
+}
+
+#[test]
+#[ignore = "needs the runner VM, the image and a waiting-queue checkout; see the module documentation"]
+fn a_control_whose_mismatch_is_at_setup_is_an_error_not_a_failing_control() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-setup");
+    export(&target(), scratch.snapshot());
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/full_queue_check.json")).expect("fixture");
+    // The control only constructs a queue of capacity 0, which raises ValueError where the trace expects None. It never
+    // enters enqueue, so its failure says nothing about the claim.
+    value["failing_control"] = json!({"steps": [{
+        "call": {"operation": "WaitingQueue.__init__", "args": [0]},
+        "expect": {"returns": null},
+        "observations": [],
+    }]});
+    let check = match Record::from_json(&value.to_string()).expect("the check parses") {
+        Record::Check(check) => check,
+        _ => panic!("not a check"),
+    };
+    let error = run_expecting_error(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &check,
+        &[enqueue()],
+        "waiting_queue",
+    );
+    assert!(
+        matches!(
+            error,
+            AdapterError::Incomplete {
+                role: Role::Control,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_submodule_that_does_not_import_is_an_error_in_the_container() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-broken");
+    let package = scratch.snapshot().join("src").join("probepkg");
+    fs::create_dir_all(&package).expect("probe package");
+    fs::write(package.join("__init__.py"), "").expect("init");
+    fs::write(package.join("broken.py"), "def (:\n    pass\n").expect("broken module");
+    let step = json!({
+        "call": {"operation": "probepkg.broken.broken", "args": []},
+        "expect": {"raises": "Exception"},
+        "observations": [],
+    });
+    let check = single_trace_check(&step, &step);
+    let error = run_expecting_error(&runner, &image, scratch.snapshot(), &check, &[], "probepkg");
+    assert!(
+        matches!(
+            error,
+            AdapterError::Incomplete {
+                role: Role::Body,
+                ..
+            }
+        ),
+        "{error}"
+    );
 }
