@@ -120,8 +120,8 @@ pub enum BuildError {
         current: (String, String),
     },
     /// A resume of a run whose `run` line records no environment, which is a run started before the environment was
-    /// recorded. Such runs are not supported. A fresh build in the same state is refused only when the run moved its
-    /// revision's head (`HeadMoved`). Refused before any
+    /// recorded. Such runs are not supported. A fresh build of a revision that already has a head is refused
+    /// (`HeadMoved`). Refused before any
     /// call, check or write.
     LegacyRun {
         /// The run that records no environment.
@@ -185,7 +185,7 @@ impl fmt::Display for BuildError {
             ),
             Self::LegacyRun { run } => write!(
                 f,
-                "run {run} records no environment, so it cannot be resumed: runs started before the environment was recorded are not supported, and a fresh build in this state is refused only when the run moved its revision's head"
+                "run {run} records no environment, so it cannot be resumed: runs started before the environment was recorded are not supported, and a fresh build of a revision that already has a head is refused"
             ),
             Self::Repository(error) => write!(f, "repository: {error}"),
             Self::UnsupportedEntry { path, kind } => write!(
