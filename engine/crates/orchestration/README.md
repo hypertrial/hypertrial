@@ -20,8 +20,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   A completed run's manifest is a log that its `complete` entry names (O19).
 - **Store-side report** (`src/report.rs`, `src/build/stored.rs`). `report::stored_report(&store, &revision)` returns a
   revision's engine report as canonical JSON, from the store alone and read-only. A build's report is read back from its
-  run's manifest and stage logs. A check's or revise's report is the one stored under `reports/` when it committed the
-  head. The build's report fields outside the engine report are neither returned nor reconstructed (O35, O60).
+  run's manifest and stage logs. A check's or revise's report is the stored report its head names, returned only when it
+  verifies (O35, O64). A no-op's own report is not stored, so after a no-op the stored report is the one that moved the
+  head. The build's report fields outside the engine report are neither returned nor reconstructed (O60).
 - **Pass-bar quantities** (`src/bars.rs`). Pure functions that count, from engine reports, what each pass bar needs. They
   decide no bar, and the external driver compares the counts with its answer key (section 4 of the spec; O57, O58).
 - **Check and revision loops** (`src/revise/`). `check` runs a network's checks against its own snapshot and commits the
@@ -75,9 +76,9 @@ Below `<state>/targets/<target>/`:
 objects/<aa>/<sha256>.json   one record, RFC 8785 bytes; the name is SHA-256 of those bytes
 logs/<aa>/<sha256>.log       one log, verbatim; the name is SHA-256 of those bytes
 networks/<sha256>.json       one network manifest (hypertrial-network/1); the name is SHA-256 of its bytes
-revisions/<revision>/HEAD    the network digest heading the revision, 64 hex, no newline
+revisions/<revision>/HEAD    the network digest heading the revision, 64 hex, then for a check or a revise a space and the report digest
 ids.json                     id counters (hypertrial-ids/1), one per kind
-reports/<sha256>.json        engine report of a network that check or revise committed, named by the network's digest
+reports/<aa>/<sha256>.json    engine report of a check or a revise, named by the digest of its bytes
 .lock                        advisory lock: exclusive for an open writer, shared for a read-only verify
 ```
 
@@ -109,7 +110,11 @@ journal refuses one that does.
   at `previous.revision`. The manifest has no reuse field.
 - A write never overwrites an object with different bytes. It fails with a conflict.
 - A write needs the exclusive lock. A read-only store fails with `ReadOnly`.
-- A commit is the manifest, then HEAD. A crash before HEAD leaves the previous head in force.
+- A commit is the report, the manifest, then HEAD, which names the report. A crash before HEAD leaves the previous head in
+  force, and the report is a notice.
+- A stored report is returned only when its bytes hash to its name and it names the head's network and revision. A HEAD that
+  names no report is a fault when its network has a `previous` (a check or a revise made it). Editing a report and its HEAD
+  together is not detected: the store has no signatures.
 - Ids are never reused for a target. An id is persisted before it is returned. A counter below an id already issued is a
   fault.
 - A file over its size limit is refused before it is read. The limits are listed in the design. An append that would take
@@ -120,17 +125,22 @@ journal refuses one that does.
   index's size and line shape, refuses symbolic links, and notices any other file. A run directory name that is not a run
   identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file.
 - A completed run's manifest is stored before the run's `complete` entry, which names it. `verify` faults a completed run
-  whose manifest is missing, invalid, names another run or network, or has a spend that is not its journal's. An incomplete
-  run has no manifest and no notice. A stored engine report must name the network it is stored under.
-- Records are stored when their network is committed, so a clean build leaves no unreferenced object. A log that a run's
-  index names is not unreferenced.
+  whose manifest is missing, invalid, names another run or network, or has a spend that is not its journal's, and a
+  `complete` entry that names a network that is not stored. An incomplete run has no manifest, and `verify` does not report
+  it: a build's HEAD does not name its run (O68).
+- The run's `run` line records the harness digest and the image. A resume under another is refused before anything is
+  written.
+- A check's records are stored when the check completes, and its `check` line names them, with its outcome log. The
+  network's records are stored at commit. A log, record or report that a run's index names is referenced: `verify` fetches
+  each one, faults it when it is missing or fails its digest, and does not notice it. So a clean build, an outage after one
+  check, and a build with a refused check leave no notices, and an orphaned log or object still gives one.
 - A journal's entries pair by call: a transfer needs an intent before it, and a call has one intent and one transfer. An
   intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
 - Symbolic links are refused at and below the target directory.
 - `verify` returns every fault, and never writes. Temp files, objects that no network names, logs that no referenced result
-  names (`unreferenced log: no referenced result names it`), a revision with no HEAD, and a missing lock file are notices, not
-  faults.
+  names (`unreferenced log: no referenced result names it`), a report that no HEAD names, a revision with no HEAD, and a missing
+  lock file are notices, not faults.
 - The journal refuses a torn last line on read. An append removes it and returns a notice. A `\r` in a line is refused.
 - A run's identifier is counter-issued, and `verify` faults a run directory whose counter is behind it.
 
