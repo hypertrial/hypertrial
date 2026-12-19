@@ -240,22 +240,52 @@ container runs. With `MAX_CONCURRENT_RUNS = 1` (`crates/runner/src/gate.rs:9`) t
 
 ## 3. Check and revision loop
 
-Not built. The loop runs against a revision-1 network, with no model calls except for orphans.
+Built in `engine/crates/orchestration/src/revise/`, for revision 1 to revision 2, with no model calls. `check` runs the
+checks of one network against its own snapshot. `revise` applies a change to the base snapshot.
 
-1. `apply_change(base, Directory | Commit, out, &[&Python])` exports the changed tree and compares it with the base.
-   A change whose snapshot digest equals the base's is the no-op case below, and the loop stops there.
-2. `SymbolChanges::new(r1, r2, …)` lists every symbol of the inventory. A symbol not listed is `Unknown`, and it is
-   treated as changed.
+1. `apply_change(base, Directory | Commit, out, &[&Python])` exports the changed tree and compares it with the base. A
+   change whose snapshot digest equals the base's is the no-op case below, and the loop stops there. The report carries
+   `base_faults` and `changed_faults`, the places the repository could not read.
+2. **Symbols.** The repository lists the definitions and imports that were added, removed or whose body changed, and the
+   symbols it could not tell apart. Each symbol of the union of the two inventories, the claim subjects and the reached
+   symbols gets one state in `SymbolChanges::new(r1, r2, ...)`:
+   - a listed symbol is `Changed`, or `Unknown` when the repository could not tell;
+   - an unlisted symbol that still resolves at revision 2 is `Unknown`. The list names only definitions and imports, so a
+     module constant, a class attribute or a line of a non-Python file can change without its symbol appearing in it.
+     This step runs only when some file differs, so every unlisted symbol is `Unknown` here;
+   - a symbol that no longer resolves at revision 2 is `Changed`.
+
+   `Unknown` is safe because step 4 re-runs every check after any non-empty change, and decision's carry-over reads
+   resolution and runs, not these states. Corroboration judges revision 2 against itself (`same_at`): a symbol that
+   resolves there is `Same`, and the results it reads were made there.
 3. The non-result records of revision 1 are re-stamped at revision 2, since a network holds one revision. Each
-   `Source.content_digest` is recomputed. Lines are kept and their digest recomputed.
-4. **Runs (decision 6, D2).** Any non-empty change re-runs every check. Each check is a `run_check` call, and each result
-   is a new record at revision 2 with a new identifier (D3). There is no reuse key and no lookup of an earlier result.
-   Narrowing by which symbols were reached is unsound, because module-level state can change a result.
-5. `carry_over` drops the orphans' records from the revision-2 network and lists them. The succeeds edges, `check_succeeds`,
-   `carry_findings`, `corroborate_all` and `evidence(...).gaps` then run, and the network is written. `carry_over` refuses
-   equal revisions (`crates/decision/src/carry.rs:179`), so the loop never calls it with equal revisions (D1).
-6. Model calls happen only for orphans (`orphan-match/1`, then `judge_proposals`). Claims for added symbols are behind
-   `--grow`, which is off by default.
+   `Source.content_digest` is recomputed from its file, and its lines are kept. A source whose file is gone, or whose
+   cited lines are not in the new file, keeps its old digest and is listed (step 5).
+4. **Runs (decision 6, D2).** Any non-empty change re-runs every check. Each check is a `run_check` call. Each result is
+   a new record at revision 2, with an id from the store's allocator, `res-NNNN` (`IdKind::Result`), allocated before the
+   run. Its `evidences` edge is `evidences-<result>-<check>`, the `<kind>-<from>-<to>` form of section 6. An outcome that
+   does not validate against its inputs (`CheckOutcome::validate_against`), or whose method is not the check's, fails the
+   loop. A run that returns an error, or an outcome whose result is `error`, writes no result. It is listed in
+   `check_errors` with its reason. There is no reuse key and no lookup of an earlier result. Narrowing by which symbols
+   were reached is unsound, because module-level state can change a result.
+5. `carry_over` keeps the orphans in the revision-2 network and lists them with their reasons (`SubjectUnresolved`,
+   `NotRun`, `Errored`). The loop never drops them. `carry_over` refuses equal revisions
+   (`crates/decision/src/carry.rs:179`), so the loop never calls it with equal revisions (D1). The succeeds edges,
+   `check_succeeds`, `carry_findings`, `corroborate_all` and `evidence(...).gaps` then run, and the network is written.
+   A cited file that is missing is not an orphan. Decision has no reason for it, so its claims are listed under
+   `missing_sources` (open decision O16).
+6. **Held claims.** A claim is held observed, and the status rule's verdict for it is not written, when its subject does
+   not resolve at revision 2, when carry-over lists it as an orphan, or when it cites a missing source. A held claim stays
+   in the network. The report also lists the claims corroborated at revision 1 that are not corroborated at revision 2
+   (`downgraded`).
+7. Model calls happen only for orphans (`orphan-match/1`, then `judge_proposals`). Orphan matching is not built, so the
+   loop makes none. Claims for added symbols are behind `--grow`, which is off by default.
+
+**Commit.** `revise` never replaces a head. A revision whose head already exists from the same base is reported, not
+rewritten: nothing runs and nothing is written, and the report is rebuilt from the stored network with `already_applied`
+set. A head that appears between the check and the commit is refused before anything is written. `check` replaces the
+head of its own revision. Refusing `check` on a revision that a later network names as `previous` is not built, because
+the store lists no heads (open decision O17).
 
 **No-op (D1).** An identical snapshot digest is the same revision, so it is the same network. The loop writes nothing,
 makes zero model calls and runs zero checks. Every claim of revision 1 carries over, so the report says 100%.
@@ -474,3 +504,6 @@ owner to accept or change.
 | O13 | Assumptions A1 to A5 above. | Unverified. | Each is marked where it is used. |
 | O14 | S5: a failing body on an inferred claim is not written (V2-004). Should it instead be reported as a finding? | Not written, as section 2 says. Open. | Hand-written inferred claim with a failing body. |
 | O15 | The workspace allows `unused_workspace_dependencies` while `hypertrial-decision` has no user. | Allowed, with a comment. Remove the allow when every declared dependency has a user. | `cargo build` without the allow, after the decision crate is wired. |
+| O16 | A cited file is gone, or its cited lines are not in the new file. Decision's orphan reasons are subject unresolved, not run and errored, and none covers a missing source. | Listed under `missing_sources`. The claims are held observed and never corroborated. The network keeps the source with its old digest, and the loop does not fail. | The tests `deleted_cited_file_is_listed_and_its_claims_stay_observed` and `cited_lines_missing_from_the_new_file_are_listed`. Owner: add a source reason to decision (then it is an orphan), or make a stale source a gap kind in evidence. |
+| O17 | `check` on a revision that a later network names as `previous` must not rewrite that head. | Not built. `check` rewrites its own head. The store has no listing of heads, so the loop cannot find the successor. A read-only `Store::heads` would allow it. That is outside the revise write list. | A store test with a successor, once `heads` exists. |
+| O18 | Correspondence. `counts_as_evidence` does not read correspondence, and decision's chain rule accepts a result whose correspondence is unknown. Contracts has no "inconclusive" run outcome. | Follows decision's rule. | Owner: whether correspondence must be tested or proved for a result to count. The decision crate decides. |

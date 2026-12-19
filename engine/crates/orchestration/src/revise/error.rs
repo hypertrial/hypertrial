@@ -22,22 +22,27 @@ pub enum ReviseError {
     Evidence(EvidenceError),
     /// A record, network or identifier could not be built.
     Contracts(String),
-    /// The base snapshot or the given snapshot does not match the network it is used with.
+    /// The base snapshot or the given snapshot does not match the network it is used with, or the revision is already
+    /// committed from another base.
     Base {
         /// What does not match.
         reason: String,
     },
-    /// A check's outcome does not match its inputs, or its log does not match its digest. The outcome is refused.
+    /// A check's outcome does not belong to its inputs, or its method is not the check's. The outcome is refused, and
+    /// nothing is committed.
     Outcome {
         /// The check whose outcome was refused.
         check: RecordId,
         /// What is wrong with it.
         reason: String,
     },
-    /// A cited file is not in the snapshot, so its source cannot be stamped at the new revision.
-    MissingSource {
-        /// The cited path.
-        path: String,
+    /// `check` was asked to rewrite a revision that a later network names as its previous. Rewriting it would change
+    /// the network the later one was built from, so the head is not moved.
+    Superseded {
+        /// The revision that was asked to be checked.
+        revision: Revision,
+        /// The revision whose network names it as previous.
+        successor: Revision,
     },
     /// The changed tree is at the revision of the base.
     SameRevision(Revision),
@@ -55,7 +60,13 @@ impl fmt::Display for ReviseError {
             Self::Contracts(reason) => write!(f, "contracts: {reason}"),
             Self::Base { reason } => write!(f, "base: {reason}"),
             Self::Outcome { check, reason } => write!(f, "check {check}: {reason}"),
-            Self::MissingSource { path } => write!(f, "cited file is not in the snapshot: {path}"),
+            Self::Superseded {
+                revision,
+                successor,
+            } => write!(
+                f,
+                "revision {revision} is named as the previous revision by {successor}, so its head is not rewritten"
+            ),
             Self::SameRevision(revision) => {
                 write!(f, "the change is at the base revision {revision}")
             }

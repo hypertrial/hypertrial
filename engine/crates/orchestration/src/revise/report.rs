@@ -29,6 +29,52 @@ pub struct ReviseReport {
     /// What the model calls of this run cost. The loop makes no model call except for orphan matching, which is not
     /// built, so this is zero.
     pub model_cost: Cost,
+    /// Whether the revision already had a head committed from this base. Then nothing was run or written, and the report
+    /// is rebuilt from the stored network: `check_runs` is zero and `check_errors` is empty, because runner errors are not
+    /// stored.
+    pub already_applied: bool,
+    /// Source records whose file is gone, or whose cited lines are not in the new file. Their claims are held observed.
+    pub missing_sources: Vec<MissingSourceEntry>,
+    /// Claims corroborated at the base that are not corroborated at the new revision, sorted.
+    pub downgraded: Vec<RecordId>,
+    /// Places in the base that the repository could not read, in path order.
+    pub base_faults: Vec<FaultEntry>,
+    /// Places in the changed tree that the repository could not read, in path order.
+    pub changed_faults: Vec<FaultEntry>,
+}
+
+/// A place the repository could not read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct FaultEntry {
+    /// The file.
+    pub path: String,
+    /// The line, when one is known.
+    pub line: Option<u32>,
+    /// What went wrong.
+    pub message: String,
+}
+
+/// Why a cited source could not be carried to the new revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingReason {
+    /// The file is not in the new snapshot.
+    FileMissing,
+    /// The file is there, but the cited lines are not.
+    LinesMissing,
+    /// The file is there, but the repository cannot read it as text.
+    Unreadable,
+}
+
+/// A cited source that could not be carried to the new revision, with the claims that cite it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MissingSourceEntry {
+    /// The path the source names.
+    pub path: String,
+    /// Why it could not be carried.
+    pub reason: MissingReason,
+    /// The claims that cite it, sorted. Each is held observed and is never corroborated.
+    pub claims: Vec<RecordId>,
 }
 
 /// How the claims of the base network fared at the new revision.
@@ -55,6 +101,9 @@ pub struct OrphanEntry {
     pub reasons: Vec<OrphanReasonEntry>,
     /// The checks that passed before and fail now, sorted. A changed check is still listed on its orphan.
     pub behavior_changed: Vec<RecordId>,
+    /// The runs of this claim's checks that ended in an error, with the reason. Empty when a rebuilt report has no record
+    /// of them (see `ReviseReport::already_applied`).
+    pub check_errors: Vec<CheckError>,
 }
 
 /// One reason a claim did not carry over.
@@ -138,4 +187,6 @@ pub struct CheckReport {
     pub corroborated: Vec<RecordId>,
     /// The gaps in the network's evidence, sorted.
     pub gaps: Vec<GapEntry>,
+    /// Source records whose file is gone, or whose cited lines are not in it. Their claims are held observed.
+    pub missing_sources: Vec<MissingSourceEntry>,
 }

@@ -1,13 +1,15 @@
 //! The writes the loops make, behind one trait, so that a test can fail one of them in the middle of a run.
 
 use crate::Error;
+use crate::ports::IdSource;
 use crate::store::{NetworkManifest, Store};
 use hypertrial_contracts::{Digest, Network, Record, Revision};
 
 /// The store operations the loops use. [`Store`] implements it. A wrapper can fail one operation to simulate a crash.
 ///
-/// The order a loop calls them in is the commit order: records and logs first, then the manifest, then the head.
-pub trait Ledger {
+/// The order a loop calls them in is the commit order: records and logs first, then the manifest, then the head. The
+/// identifiers of results come from the same store, through [`IdSource`].
+pub trait Ledger: IdSource {
     /// The network digest that heads `revision`, or `None` when the revision has no head.
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, Error>;
 

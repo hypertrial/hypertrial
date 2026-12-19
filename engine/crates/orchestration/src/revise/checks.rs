@@ -1,14 +1,15 @@
 //! The check round: each check of a network runs once through the runner, and each outcome is validated against its
-//! inputs and its log, then stored with the `evidences` edge that joins it to its check.
+//! inputs and its log. An outcome that passes or fails is stored with the `evidences` edge that joins it to its check. A
+//! check that does not run, or whose outcome is an error, is listed and has no result.
 
 use super::Ports;
 use super::error::ReviseError;
 use super::ledger::Ledger;
 use super::report::CheckError;
-use crate::ports::{CheckInputs, CheckOutcome};
+use crate::ports::{CheckInputs, CheckOutcome, IdKind};
 use hypertrial_contracts::{
     Check, CheckRef, CheckResult, Common, Evidences, Provenance, Record, RecordId, ResultRef,
-    Revision,
+    Revision, RunOutcome,
 };
 use hypertrial_repository::Snapshot;
 use std::collections::BTreeMap;
@@ -17,19 +18,21 @@ use std::collections::BTreeMap;
 pub(super) struct Round {
     /// The result records and their `evidences` edges, in check order. Not yet stored as objects.
     pub(super) records: Vec<Record>,
-    /// The result of each check that ran, keyed by the check's identifier.
+    /// The result of each check that passed or failed, keyed by the check's identifier.
     pub(super) runs: BTreeMap<RecordId, CheckResult>,
-    /// How many times the runner was asked to run a check, including the runs that did not run.
+    /// How many times the runner was asked to run a check, including the runs that did not produce a result.
     pub(super) check_runs: usize,
-    /// The checks that did not run, with the reason the runner gave, in check order.
+    /// The checks that did not produce a result, with the reason, in check order.
     pub(super) errors: Vec<CheckError>,
 }
 
-/// Runs every check in `checks` against `snapshot` at `revision`, in the order given. A run that returns an error has
-/// not run, so it writes no result. A run whose outcome does not match its inputs, or whose log does not match the
-/// digest in its result, fails the round.
+/// Runs every check in `checks` against `snapshot` at `revision`, in the order given.
 ///
-/// Each validated log is stored at once. Results and edges are returned, and the caller stores them with the network.
+/// Each run's result identifier and `evidences` edge identifier are allocated before the runner is called, so a failure
+/// to allocate an identifier stops the round before any run it could not record. A run that returns an error, or an
+/// outcome whose result is `error`, has not run: it writes no result and is listed in `errors`. Its log, when there is
+/// one, is stored, and the reason names the log's digest. A run whose outcome does not belong to its inputs, or whose
+/// method is not the check's, fails the round with [`ReviseError::Outcome`].
 pub(super) fn run_all(
     ledger: &dyn Ledger,
     snapshot: &Snapshot,
@@ -45,8 +48,10 @@ pub(super) fn run_all(
     };
     for check in checks {
         let check_id = check.common.id.clone();
+        let result_id = ledger.allocate(IdKind::Result)?;
+        let edge_id = evidences_id(&result_id, &check_id)?;
         let inputs = CheckInputs {
-            result_id: result_id(&check_id, revision)?,
+            result_id: result_id.clone(),
             revision: revision.clone(),
             nonce: ports.nonces.next_nonce(),
         };
@@ -62,14 +67,21 @@ pub(super) fn run_all(
             }
         };
         validate(&outcome, check, &inputs)?;
-        ledger.put_log(&outcome.log)?;
+        let log_digest = ledger.put_log(&outcome.log)?;
+        if outcome.result.outcome == RunOutcome::Error {
+            round.errors.push(CheckError {
+                check: check_id,
+                reason: format!("the check ended in an error; its log is {log_digest}"),
+            });
+            continue;
+        }
         let edge = Evidences {
             common: Common {
-                id: evidences_id(&inputs.result_id)?,
+                id: edge_id,
                 revision: revision.clone(),
                 provenance: Provenance::Engine,
             },
-            from: ResultRef::new(inputs.result_id.clone()),
+            from: ResultRef::new(result_id),
             to: CheckRef::new(check_id.clone()),
         };
         round.records.push(Record::Result(outcome.result.clone()));
@@ -79,44 +91,31 @@ pub(super) fn run_all(
     Ok(round)
 }
 
-/// The identifier of a result: the check's identifier and the first twelve digits of the revision. A revision has at
-/// most one result per check, so the identifier is unique within a network.
-///
-/// The store's allocator has no kind for results, so the identifier is derived here.
-pub(super) fn result_id(check: &RecordId, revision: &Revision) -> Result<RecordId, ReviseError> {
-    let prefix = &revision.as_str()[..12];
-    RecordId::new(&format!("res-{check}-{prefix}"))
+/// The identifier of the `evidences` edge from a result to its check: `evidences-<result>-<check>`, the `<kind>-<from>-<to>`
+/// form of the spec.
+fn evidences_id(result: &RecordId, check: &RecordId) -> Result<RecordId, ReviseError> {
+    RecordId::new(&format!("evidences-{result}-{check}"))
         .map_err(|error| ReviseError::Contracts(error.to_string()))
 }
 
-/// The identifier of the `evidences` edge of a result. Each result has exactly one such edge.
-fn evidences_id(result: &RecordId) -> Result<RecordId, ReviseError> {
-    RecordId::new(&format!("evidences-{result}"))
-        .map_err(|error| ReviseError::Contracts(error.to_string()))
-}
-
-/// Refuses an outcome whose result is not the one its inputs asked for, whose method is not the check's, or whose log
-/// does not hash to the digest the result names.
+/// Refuses an outcome that does not belong to its inputs (the runner's own check, `validate_against`), or whose result's
+/// method is not the check's method, which `validate_against` does not test.
 fn validate(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,
 ) -> Result<(), ReviseError> {
-    let refuse = |reason: &str| ReviseError::Outcome {
-        check: check.common.id.clone(),
-        reason: reason.to_owned(),
-    };
-    if outcome.result.common.id != inputs.result_id {
-        return Err(refuse("the result is not the identifier its inputs gave"));
-    }
-    if outcome.result.common.revision != inputs.revision {
-        return Err(refuse("the result is not at the revision it was run at"));
-    }
+    outcome
+        .validate_against(inputs)
+        .map_err(|mismatch| ReviseError::Outcome {
+            check: check.common.id.clone(),
+            reason: mismatch.reason,
+        })?;
     if outcome.result.method != check.method {
-        return Err(refuse("the result's method is not the check's method"));
-    }
-    if !outcome.log_matches_result() {
-        return Err(refuse("the log does not hash to the result's log digest"));
+        return Err(ReviseError::Outcome {
+            check: check.common.id.clone(),
+            reason: "the result's method is not the check's method".to_owned(),
+        });
     }
     Ok(())
 }
