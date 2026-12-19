@@ -32,8 +32,7 @@ only calls it.
 - `--target` is one name of letters, digits, `_`, `.` or `-`, starting with a letter or digit, at most 63 bytes. Any
   other name is a usage error, so a target cannot name a path.
 - `--max-dollars` is the budget for `build`, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
-  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag (section 7's synopsis lists
-  one): it makes no model call.
+  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag: it makes no model call.
 - `--model-mode` is `replay` (the default) or `live`.
 - `--resume <run>` names a run such as `run-0001`. A run that does not exist in the target is exit 1. A run of another
   revision or package is exit 2.
@@ -54,7 +53,7 @@ only calls it.
 
 Every command reads its arguments and the repository first (target name, revision, base, change). Only then does it ask
 the runner whether it is available. Only after that does it touch the model's key, the transfer log, the store or the
-scratch directory. A refused command therefore writes nothing: no store skeleton, no export, no log.
+scratch directory. A command refused before the runner gate writes nothing; a later refusal can leave journaled calls.
 
 A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
 head. The refusal comes before a run is allocated, so nothing is written.
@@ -64,7 +63,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), or a resume that would run a check under another harness or image than the run recorded. | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, or a resume of a run that records no environment (`LegacyRun`). | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
@@ -160,7 +159,7 @@ run, which the search records as an error.
 With no network, no Docker and no key, these run:
 
 - `version`, `verify`, every usage error (exit 2), and `report` (exit 2).
-- Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write.
+- Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write. This is tested with the fake gate only.
 
 These need Docker, so without it they exit 4 at the gate:
 

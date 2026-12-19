@@ -24,7 +24,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   verifies (O35, O64). A no-op's own report is not stored, so after a no-op the stored report is the one that moved the
   head. The build's report fields outside the engine report are neither returned nor reconstructed (O60).
 - **Pass-bar quantities** (`src/bars.rs`). Pure functions that count, from engine reports, what each pass bar needs. They
-  decide no bar, and the external driver compares the counts with its answer key (section 4 of the spec; O57, O58).
+  decide no bar, and the external driver (external, not verified here) compares the counts with its answer key (section 4 of the spec; O57, O58).
 - **Check and revision loops** (`src/revise/`). `check` runs a network's checks against its own snapshot and commits the
   network. `revise` applies a change to a revision's snapshot, runs every check at the changed revision, carries the
   claims over, and commits the network. Both take the store, a `CheckRunner`, a `NonceSource` and the languages as ports.
@@ -131,7 +131,8 @@ journal refuses one that does.
   it: a build's HEAD does not name its run (O68).
 - The run's `run` line records the harness digest and the image. A resume under another is refused with
   `BuildError::ResumeEnvironment` at the first check or stub run it would make, before that run begins; a resume that only
-  replays and finishes is not refused. To finish a refused run, resume it under the recorded environment.
+  replays and finishes is not refused. To finish a refused run, resume it under the recorded environment. A run whose `run` line records no environment cannot be
+  resumed at all: a resume is refused at its start with `BuildError::LegacyRun`.
 - A check's records are stored when the check completes, and its `check` line names them, with its outcome log. The
   network's records are stored at commit. A log, record or report that a run's index names is referenced: `verify` fetches
   each one, faults it when it is missing or fails its digest, and does not notice it. So a clean build, an outage after one
@@ -173,7 +174,7 @@ journal refuses one that does.
 - A reply's duplicate keys cannot be seen here: the port hands over a parsed `serde_json::Value`, so the text is gone
   before the build reads it (open decision O31).
 - The journal is written only through a run directory. The build drives calls through `ModelCalls`, but only with a fake
-  port: no adapter exists yet, so no real model call is made.
+  port in the tests; the CLI's LiveModels is the live adapter; untested offline.
 - `Store::open` reads every network manifest to check the counters, which costs one read per network. It does not read
   objects, so a counter behind an object that no manifest names is found only by `verify`.
 - Durability of directory creation is by syncing the parent. No test can observe a missing sync without injecting a
