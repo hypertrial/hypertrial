@@ -176,7 +176,7 @@ new network gives a network that validates.
 | Orphans | `CarryoverReport::orphans()` | No: a listing |
 | Evidence gaps | `hypertrial_evidence::Evidence::gaps` | No: a listing |
 
-**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may (the brief's V2-004 calls that Sources Disagree; here it is raised as a finding, and the unjudged pairs below are a separate listing). The gate is applied to both findings. `inferred_from` is the `to_revision` of the claim's `succeeds`
+**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: the gate does not suppress its Behavior Changed or proposed-missing-claim finding. (The brief's V2-004 calls a disagreement between stated sources Sources Disagree; this crate lists those only as the unjudged candidates below, never as a finding.) The gate is applied to both findings. `inferred_from` is the `to_revision` of the claim's `succeeds`
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
 differs from the revision judged.
 
@@ -230,7 +230,8 @@ it is not counted.
   defines Behavior Changed for a carried-over claim. Kept as documented; for the owner.
 - **Build decisions for the owner, not in the brief.** (i) A claim already `corroborated` is judged again on both paths. It
   stays corroborated only with a passing, current chain and no failed check. Otherwise it lapses to `observed`, including when
-  no result exists at all, except in case (ii). (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
+  no result exists at all. On the change path an orphan reason takes precedence over a lapse: a corroborated claim that
+  `carry_over` orphans (its previous subject does not resolve, or case (ii)) is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
   (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no `CheckFailed` hold, so a claim
   can still corroborate on another check's counting chain. When it is the claim's only result, the obligation stays
   unsatisfied and is listed as an obligation hold.
