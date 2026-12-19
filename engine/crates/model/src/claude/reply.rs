@@ -84,7 +84,7 @@ pub(super) fn success(
         }
     }
     if text.is_empty() {
-        return Err(fail("the message has no text"));
+        return Err(fail("the message has no non-empty text"));
     }
     if leaks(&text, key) {
         return Err(unsafe_reply(body));
@@ -668,8 +668,13 @@ mod thinking_tests {
 
     /// A 200 reply whose `content` array holds `blocks`, the raw JSON of its elements.
     fn reply(blocks: &str) -> Vec<u8> {
+        reply_with(blocks, "end_turn")
+    }
+
+    /// The same reply, with the given `stop_reason`.
+    fn reply_with(blocks: &str, stop: &str) -> Vec<u8> {
         format!(
-            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{blocks}],"stop_reason":"end_turn","usage":{USAGE}}}"#
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{blocks}],"stop_reason":"{stop}","usage":{USAGE}}}"#
         )
         .into_bytes()
     }
@@ -764,8 +769,65 @@ mod thinking_tests {
     }
 
     #[test]
+    fn a_raw_key_in_a_thinking_block_or_in_redacted_data_refuses_the_reply() {
+        let in_thinking = reply(&format!(
+            r#"{{"type":"thinking","thinking":"{KEY}","signature":"s"}},{{"type":"text","text":"hi"}}"#
+        ));
+        let in_redacted = reply(&format!(
+            r#"{{"type":"redacted_thinking","data":"{KEY}"}},{{"type":"text","text":"hi"}}"#
+        ));
+        for body in [in_thinking, in_redacted] {
+            // The raw bytes hold the key, so the whole-body check refuses the reply before the blocks are read.
+            assert!(String::from_utf8_lossy(&body).contains(KEY));
+            let refused = success(&body, false, None, KEY).expect_err("refused");
+            assert_eq!(
+                refused,
+                ProviderError::Malformed {
+                    reason: "the reply contains the configured key",
+                    usage: billed(),
+                    model: None,
+                }
+            );
+            assert!(!format!("{refused:?} {refused}").contains(KEY));
+        }
+    }
+
+    #[test]
+    fn a_max_tokens_stop_whose_content_is_only_thinking_is_truncated_with_its_usage() {
+        let body = reply_with(
+            r#"{"type":"thinking","thinking":"","signature":"s"}"#,
+            "max_tokens",
+        );
+        let error = success(&body, false, None, KEY).expect_err("truncated");
+        assert_eq!(
+            error,
+            ProviderError::Truncated {
+                usage: billed(),
+                model: Some(MODEL.to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_structured_reply_whose_only_thinking_holds_json_is_refused_and_not_parsed() {
+        // The JSON sits in a thinking block, so it is not the answer: with no text block the reply is refused.
+        let body = reply(
+            r#"{"type":"thinking","thinking":"{\"answer\":\"yes\",\"n\":3}","signature":"s"}"#,
+        );
+        let refused = success(&body, true, None, KEY).expect_err("refused");
+        assert_eq!(
+            refused,
+            ProviderError::Malformed {
+                reason: "the message has no non-empty text",
+                usage: billed(),
+                model: Some(MODEL.to_owned()),
+            }
+        );
+    }
+
+    #[test]
     fn a_reply_with_only_thinking_blocks_is_malformed_and_keeps_its_usage() {
-        // A structured request needs an answer, so a reply with no text block is refused, and its usage is charged.
+        // Every request needs non-empty text, so a reply with no text block is refused, and its usage is charged.
         let body = reply(
             r#"{"type":"thinking","thinking":"","signature":"s"},{"type":"redacted_thinking","data":"d"}"#,
         );
@@ -773,7 +835,7 @@ mod thinking_tests {
         assert_eq!(
             refused,
             ProviderError::Malformed {
-                reason: "the message has no text",
+                reason: "the message has no non-empty text",
                 usage: billed(),
                 model: Some(MODEL.to_owned()),
             }

@@ -3,17 +3,19 @@
 //! money and reads the API key from the macOS Keychain. It is `#[ignore]`d, so the normal test run never makes a call,
 //! and it must be run once by an operator who accepts the charge.
 //!
-//! Every variable below must be set, or the probe panics before it reads any key:
+//! Every variable below must be set and valid, or the probe panics with its reason before it reads any key:
 //!
 //! - `HYPERTRIAL_LIVE_PROBE=1`
 //! - `HYPERTRIAL_LIVE_PROBE_MODEL`: one of the price table's ids, such as `claude-haiku-5-5`.
 //! - `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS`: a decimal dollar amount above 0 and at most 1.00, with at most six digits
-//!   after the point. It is the budget for the whole run, retries included, so a call whose worst case is above it is
-//!   refused before anything is sent.
-//! - `HYPERTRIAL_LIVE_PROBE_LOG`: an absolute path to a transfer log that does not exist yet. The gateway creates it,
-//!   and it is the only record of what was sent and charged, so keep it.
+//!   after the point. It is the gateway's cap. Each attempt's worst case is reserved from it before anything is sent,
+//!   and a call whose worst case is above what remains is refused before anything is sent. The cap bounds reservations,
+//!   not bills: a reply that reports more tokens than were reserved can spend past it (see the README's budget rule).
+//! - `HYPERTRIAL_LIVE_PROBE_LOG`: an absolute path to a transfer log that does not exist yet, in a directory that does.
+//!   The gateway creates it, and it is the only record of what was sent and charged, so keep it.
 //!
 //! The key comes only from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable.
+//! The probe makes one attempt, so it sends one HTTP request.
 //!
 //! Run it once, from the repository's `engine/` directory:
 //!
@@ -22,33 +24,36 @@
 //! HYPERTRIAL_LIVE_PROBE_MODEL=claude-haiku-5-5 \
 //! HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS=0.05 \
 //! HYPERTRIAL_LIVE_PROBE_LOG=/absolute/path/to/new-probe-log.jsonl \
-//! cargo test -p hypertrial-model --test live_probe -- --ignored --nocapture
+//! cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
 //! ```
 //!
-//! On success it prints one JSON object on stdout: the models requested and echoed, the stop reason, the request id as
-//! recorded, the usage, the cost, the reserved worst case per attempt, whether the structured answer validated, the
-//! attempts, and the log path. On an error it prints the error variant and what it was charged, then fails. It never
-//! prints the key, the request body, the headers or the answer.
+//! Before anything is sent, a failure of the guard, the Keychain read, opening the log, or the worst-case check panics
+//! with its reason. Only a call error prints a report: the error variant and what it was charged, and then the probe
+//! fails. A completed call prints one JSON object with the fields listed in `success_report`. Neither prints the key,
+//! the request body, the headers or the answer.
+
+mod support;
 
 use hypertrial_contracts::{Cost, RecordId, Text};
 use hypertrial_model::{
-    AllowRule, CallError, ClaudeProvider, Gateway, Message, Part, PriceTable, ProviderError,
-    Request, Role, SecretSource, SystemStore, load_api_key,
+    AllowRule, CallError, ClaudeProvider, Completion, Gateway, MemorySink, Message, Part,
+    PriceTable, ProviderError, Request, RetryPolicy, Role, SecretSource, SystemStore, load_api_key,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use support::{Reply, Stub};
 
 const ENABLE: &str = "HYPERTRIAL_LIVE_PROBE";
 const MODEL: &str = "HYPERTRIAL_LIVE_PROBE_MODEL";
 const MAX_DOLLARS: &str = "HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS";
 const LOG: &str = "HYPERTRIAL_LIVE_PROBE_LOG";
-/// The output limit for the probe's one call. The answer is two fields, and a smaller limit keeps the reserved worst case
-/// small. Thinking tokens count toward this limit, and whether it leaves room for them is one of the things the probe
-/// is meant to show. The orchestration prompt uses 8,192 for its own calls, which the probe does not test.
-const PROBE_MAX_OUTPUT_TOKENS: u32 = 4096;
+/// The output limit for the probe's one call: the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the live call answers
+/// whether that limit leaves room for an answer at the default effort. Thinking tokens count toward it.
+const PROBE_MAX_OUTPUT_TOKENS: u32 = 8192;
 /// The most the probe may be allowed to spend, in micro-dollars: one dollar.
 const MAX_CAP_MICRO_DOLLARS: u64 = 1_000_000;
 const PROMPT: &str =
@@ -88,6 +93,11 @@ fn read_settings(
         PathBuf::from(lookup(LOG).ok_or_else(|| format!("{LOG} is not set; nothing was sent"))?);
     if !log.is_absolute() {
         return Err(format!("{LOG} must be an absolute path; nothing was sent"));
+    }
+    if !log.parent().is_some_and(|dir| dir.is_dir()) {
+        return Err(format!(
+            "the directory of {LOG} does not exist; nothing was sent"
+        ));
     }
     if std::fs::symlink_metadata(&log).is_ok() {
         return Err(format!(
@@ -221,6 +231,40 @@ fn call_error_report(error: &CallError) -> (String, u64) {
     }
 }
 
+/// The one-object report of a completed call. It holds the listed fields only: no answer text, key, request body or
+/// header.
+fn success_report(
+    completion: &Completion,
+    model_requested: &str,
+    reserved: Cost,
+    log: &str,
+) -> Value {
+    json!({
+        "outcome": "completed",
+        "model_requested": model_requested,
+        "model_echoed": completion.response.model,
+        "stop_reason": completion.response.stop_reason,
+        "request_id": completion.response.provider_request_id,
+        "usage": completion.response.usage,
+        "cost_micro_dollars": completion.cost.micro_dollars(),
+        "reserved_worst_case_micro_dollars": reserved.micro_dollars(),
+        "structured_answer_validated": completion.response.json.is_some(),
+        "attempts": completion.attempts,
+        "transfer_log": log,
+    })
+}
+
+/// The one-object report of a call that failed: the error variant and what it was charged, and nothing else.
+fn error_report(error: &CallError, log: &str) -> Value {
+    let (variant, charged) = call_error_report(error);
+    json!({
+        "outcome": "error",
+        "error": variant,
+        "charged_micro_dollars": charged,
+        "transfer_log": log,
+    })
+}
+
 #[test]
 fn the_guard_refuses_each_missing_or_bad_setting_and_reads_only_probe_variables() {
     let prices = PriceTable::builtin().expect("the builtin price table");
@@ -297,6 +341,15 @@ fn the_guard_refuses_each_missing_or_bad_setting_and_reads_only_probe_variables(
     relative[3].1 = "probe-log.jsonl".to_owned();
     assert!(run(&relative).expect_err("relative").contains(LOG));
 
+    let mut no_directory = good().to_vec();
+    no_directory[3].1 =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/no-such-directory/probe.jsonl").to_owned();
+    assert!(
+        run(&no_directory)
+            .expect_err("the log's directory does not exist")
+            .contains(LOG)
+    );
+
     for dollars in [
         "0",
         "0.0",
@@ -355,7 +408,146 @@ fn the_probe_request_names_no_source_and_its_schema_is_supported() {
     request.validate().expect("the probe request is valid");
     let schema: &Value = request.schema.as_ref().expect("a schema");
     assert_eq!(schema["required"], json!(["answer", "n"]));
-    assert_eq!(request.max_output_tokens, 4096);
+    assert_eq!(request.max_output_tokens, 8192);
+}
+
+/// A 200 reply to the probe, holding the answer `{"answer":"yes","n":7}`, with `request_id` as its `request-id` header
+/// when one is given.
+fn probe_reply(request_id: Option<&str>) -> Reply {
+    let body = r#"{"id":"msg_probe","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\":\"yes\",\"n\":7}"}],"stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+    match request_id {
+        Some(id) => Reply::status_with(200, body, &[("request-id", id)]),
+        None => Reply::status_with(200, body, &[]),
+    }
+}
+
+/// A completion from the real provider path, against a loopback stub that answers with `reply`. Only tests build one.
+fn completion_from(reply: Reply) -> Completion {
+    let stub = Stub::start(vec![reply]);
+    let provider = ClaudeProvider::with_loopback_base_url_for_tests(support::key(), &stub.base_url)
+        .expect("a loopback base URL");
+    let gateway = Gateway::new(
+        Box::new(provider),
+        Arc::new(PriceTable::builtin().expect("the builtin price table")),
+        Cost::from_micro_dollars(1_000_000),
+        AllowRule::default(),
+        Arc::new(MemorySink::new()),
+        &[],
+    )
+    .expect("a new log");
+    gateway
+        .call(&probe_request(
+            "claude-haiku-5-5",
+            "2026-12-19T00:00:00Z".to_owned(),
+        ))
+        .expect("the stub answers the probe request")
+}
+
+#[test]
+fn the_success_report_holds_only_the_listed_fields_and_no_answer_text() {
+    let completion = completion_from(probe_reply(Some("req_probe_1")));
+    assert_eq!(completion.response.text, r#"{"answer":"yes","n":7}"#);
+    let report = success_report(
+        &completion,
+        "claude-haiku-5-5",
+        Cost::from_micro_dollars(2_900),
+        "/abs/probe.jsonl",
+    );
+
+    let keys: BTreeSet<&str> = report
+        .as_object()
+        .expect("the report is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from([
+            "outcome",
+            "model_requested",
+            "model_echoed",
+            "stop_reason",
+            "request_id",
+            "usage",
+            "cost_micro_dollars",
+            "reserved_worst_case_micro_dollars",
+            "structured_answer_validated",
+            "attempts",
+            "transfer_log",
+        ])
+    );
+    // A string in the report is serialized with its quotes escaped, so the answer would appear in that form.
+    let text = report.to_string();
+    assert!(!text.contains(&completion.response.text.replace('"', "\\\"")));
+    assert!(!text.contains(support::FAKE_KEY));
+    assert_eq!(report["request_id"], "req_probe_1");
+    assert_eq!(report["model_echoed"], "claude-haiku-5-5");
+    assert_eq!(report["structured_answer_validated"], true);
+    assert_eq!(report["attempts"], 1);
+    assert_eq!(
+        report["cost_micro_dollars"],
+        completion.cost.micro_dollars()
+    );
+}
+
+#[test]
+fn the_report_gives_null_for_a_missing_request_id_and_invalid_for_a_malformed_one() {
+    let reserved = Cost::from_micro_dollars(1);
+    let absent = success_report(
+        &completion_from(probe_reply(None)),
+        "claude-haiku-5-5",
+        reserved,
+        "/abs/a.jsonl",
+    );
+    assert_eq!(absent["request_id"], Value::Null);
+
+    let malformed = success_report(
+        &completion_from(probe_reply(Some("has spaces in it"))),
+        "claude-haiku-5-5",
+        reserved,
+        "/abs/a.jsonl",
+    );
+    assert_eq!(malformed["request_id"], "invalid");
+}
+
+#[test]
+fn the_error_report_names_the_variant_and_its_charge_only() {
+    let provider = error_report(
+        &CallError::Provider {
+            error: ProviderError::Malformed {
+                reason: "the reply was cut short",
+                usage: None,
+                model: None,
+            },
+            attempts: 1,
+            waits: Vec::new(),
+            cost: Cost::from_micro_dollars(27),
+        },
+        "/abs/p.jsonl",
+    );
+    let keys: BTreeSet<&str> = provider
+        .as_object()
+        .expect("the report is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["outcome", "error", "charged_micro_dollars", "transfer_log"])
+    );
+    assert_eq!(provider["outcome"], "error");
+    assert_eq!(
+        provider["error"],
+        "Provider (Malformed: the reply was cut short)"
+    );
+    assert_eq!(provider["charged_micro_dollars"], 27);
+
+    let unknown = error_report(
+        &CallError::UnknownModel("claude-unknown-9".to_owned()),
+        "/abs/p.jsonl",
+    );
+    assert_eq!(unknown["error"], "UnknownModel");
+    assert_eq!(unknown["charged_micro_dollars"], 0);
 }
 
 /// The one live call. Ignored: it spends real money and reads the Keychain. See the module documentation.
@@ -375,7 +567,11 @@ fn one_structured_call_to_the_live_provider() {
         AllowRule::default(),
         &settings.log,
     )
-    .unwrap_or_else(|error| panic!("the transfer log could not be opened: {error}"));
+    .unwrap_or_else(|error| panic!("the transfer log could not be opened: {error}"))
+    .with_retry(RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    });
     let log = settings.log.display().to_string();
 
     let request = probe_request(&settings.model, now_rfc3339());
@@ -384,31 +580,13 @@ fn one_structured_call_to_the_live_provider() {
         .unwrap_or_else(|error| panic!("the request was refused before sending: {error}"));
 
     match gateway.call(&request) {
-        Ok(completion) => {
-            let report = json!({
-                "outcome": "completed",
-                "model_requested": settings.model,
-                "model_echoed": completion.response.model,
-                "stop_reason": completion.response.stop_reason,
-                "request_id": completion.response.provider_request_id,
-                "usage": completion.response.usage,
-                "cost_micro_dollars": completion.cost.micro_dollars(),
-                "reserved_worst_case_micro_dollars": reserved.micro_dollars(),
-                "structured_answer_validated": completion.response.json.is_some(),
-                "attempts": completion.attempts,
-                "transfer_log": log,
-            });
-            println!("{report}");
-        }
+        Ok(completion) => println!(
+            "{}",
+            success_report(&completion, &settings.model, reserved, &log)
+        ),
         Err(error) => {
-            let (variant, charged) = call_error_report(&error);
-            let report = json!({
-                "outcome": "error",
-                "error": variant,
-                "charged_micro_dollars": charged,
-                "transfer_log": log,
-            });
-            println!("{report}");
+            println!("{}", error_report(&error, &log));
+            let (variant, _) = call_error_report(&error);
             panic!("the live probe did not complete: {variant}");
         }
     }
