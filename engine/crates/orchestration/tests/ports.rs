@@ -5,16 +5,17 @@ mod common;
 use common::*;
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
-    Method, RecordId, RunOutcome, Text, Trace,
+    Method, RecordId, RelPath, RunOutcome, Text, Trace,
 };
 use hypertrial_contracts::{Call, Expectation, Scalar, Step, Symbol};
 use hypertrial_orchestration::Error;
 use hypertrial_orchestration::fake::{CounterIds, CounterNonce, FakeChecks, FakeModel, FixedClock};
 use hypertrial_orchestration::ports::{
-    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, Clock, IdKind, IdSource, ModelCallError,
-    ModelCalls, ModelReply, ModelRequest, NonceSource, Part, RunEnvironment, Timestamp,
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, Clock, IdKind, IdSource, Included,
+    ModelCallError, ModelCalls, ModelReply, ModelRequest, NonceSource, Part, RunEnvironment,
+    Timestamp,
 };
-use hypertrial_orchestration::store::{Journal, RunManifest, RunMode};
+use hypertrial_orchestration::store::{RunManifest, RunMode};
 use hypertrial_repository::Snapshot;
 use serde_json::json;
 use std::fs;
@@ -221,22 +222,69 @@ fn fake_checks_count_runs_and_a_check_without_a_script_does_not_run() {
     assert_eq!(checks.environment(), environment());
 }
 
+fn inputs_for(result_id: &str) -> CheckInputs {
+    CheckInputs {
+        result_id: RecordId::new(result_id).expect("id"),
+        revision: revision(),
+        nonce: "nonce-000000".to_owned(),
+    }
+}
+
 #[test]
-fn the_journal_appends_canonical_lines_and_refuses_a_torn_tail() {
-    let dir = TempDir::new().expect("dir");
-    let path = dir.path().join("journal.jsonl");
-    let journal = Journal::at(&path);
-    assert!(journal.entries().expect("missing is empty").is_empty());
-    journal.append(&json!({"b": 2, "a": 1})).expect("append");
-    journal.append(&json!({"step": "build"})).expect("append");
-    assert_eq!(journal.entries().expect("entries").len(), 2);
-    assert_eq!(
-        fs::read_to_string(&path).expect("text"),
-        "{\"a\":1,\"b\":2}\n{\"step\":\"build\"}\n"
+fn an_outcome_is_refused_when_it_is_not_the_one_its_inputs_asked_for() {
+    let log = b"canonical log bytes";
+    let good = outcome("chk-0001", log, Digest::of_bytes(log));
+    assert!(good.validate_against(&inputs_for("res-chk-0001")).is_ok());
+
+    let wrong_id = good.validate_against(&inputs_for("res-chk-0002"));
+    assert!(
+        wrong_id.is_err_and(|mismatch| mismatch.reason.contains("not res-chk-0002")),
+        "the id is checked"
     );
 
-    fs::write(&path, "{\"a\":1}\n{\"b\":").expect("tear");
-    assert!(matches!(journal.entries(), Err(Error::Corrupt { .. })));
+    let mut moved = outcome("chk-0001", log, Digest::of_bytes(log));
+    moved.result.common.revision = other_revision();
+    let wrong_revision = moved.validate_against(&inputs_for("res-chk-0001"));
+    assert!(
+        wrong_revision.is_err_and(|mismatch| mismatch.reason.contains("revision")),
+        "the revision is checked"
+    );
+
+    let other_log = outcome("chk-0001", b"other bytes", Digest::of_bytes(log));
+    let wrong_log = other_log.validate_against(&inputs_for("res-chk-0001"));
+    assert!(
+        wrong_log.is_err_and(|mismatch| mismatch.reason.contains("log_digest")),
+        "the log is checked"
+    );
+}
+
+#[test]
+fn a_result_names_the_hash_of_its_stored_log_not_the_runner_digest() {
+    let runner = hypertrial_runner::log_digest(b"out", false, b"err", false);
+    let log = format!("{{\"stream_digest\":\"{runner}\"}}").into_bytes();
+    let named_by_runner = outcome("chk-0001", &log, runner);
+    assert!(!named_by_runner.log_matches_result());
+    let named_by_log = outcome("chk-0001", &log, Digest::of_bytes(&log));
+    assert!(named_by_log.log_matches_result());
+}
+
+#[test]
+fn an_included_part_carries_the_digest_of_the_bytes_it_sends() {
+    let dir = TempDir::new().expect("dir");
+    let source = dir.path().join("src");
+    fs::create_dir_all(&source).expect("src");
+    fs::write(source.join("a.py"), b"x = 1\n").expect("file");
+    let snapshot = Snapshot::copy_directory(&source, &dir.path().join("snap")).expect("snapshot");
+
+    let text = snapshot.read_source("a.py", None).expect("read");
+    let part = Included::from_source(&text);
+    assert_eq!(part.bytes(), b"x = 1\n");
+    assert_eq!(part.digest(), Digest::of_bytes(b"x = 1\n"));
+    assert_eq!(part.path(), &text.path);
+    assert_eq!(part.lines(), text.lines);
+
+    let built = Included::new(RelPath::new("b.py").expect("path"), None, b"y".to_vec());
+    assert_eq!(built.digest(), Digest::of_bytes(b"y"));
 }
 
 #[test]

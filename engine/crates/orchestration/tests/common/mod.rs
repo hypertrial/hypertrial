@@ -88,8 +88,8 @@ pub fn id_of(record: &Record) -> RecordId {
     record.id().clone()
 }
 
-/// A manifest for `records` at the fixture revision, with the given reused results. Records are sorted by id.
-pub fn manifest_for(records: &[Record], reused: Vec<RecordId>) -> NetworkManifest {
+/// A manifest for `records` at the fixture revision. Records are sorted by id.
+pub fn manifest_for(records: &[Record]) -> NetworkManifest {
     let mut refs: Vec<RecordRef> = records
         .iter()
         .map(|record| RecordRef {
@@ -98,15 +98,12 @@ pub fn manifest_for(records: &[Record], reused: Vec<RecordId>) -> NetworkManifes
         })
         .collect();
     refs.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut reused = reused;
-    reused.sort();
     NetworkManifest {
         revision: revision(),
         origin: NetworkOrigin::Commit,
         snapshot_digest: Digest::of_bytes(b"snapshot of the fixture"),
         previous: None,
         records: refs,
-        reused_results: reused,
     }
 }
 
@@ -119,10 +116,27 @@ pub fn commit(store: &Store, records: &[Record]) -> (NetworkManifest, Digest) {
             store.put_log(TEST_LOG).expect("put log");
         }
     }
-    let manifest = manifest_for(records, Vec::new());
+    let manifest = manifest_for(records);
     let digest = store.write_network(&manifest).expect("write network");
     store.set_head(&revision(), &digest).expect("set head");
     (manifest, digest)
+}
+
+/// The fixture records with one more claim, whose id is counter-style (`clm-0007`), so the id counters are checked.
+pub fn fixture_with_counter_claim() -> Vec<Record> {
+    let mut records = fixture_records();
+    records.push(claim(
+        "clm-0007",
+        "enqueue keeps the order",
+        Basis::Stated,
+        1,
+    ));
+    records
+}
+
+/// A revision the fixture is not at, for previous-network tests.
+pub fn other_revision() -> Revision {
+    Revision::new("0123456789abcdef0123456789abcdef01234567").expect("revision")
 }
 
 /// The network of `records`, validated.

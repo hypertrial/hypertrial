@@ -9,7 +9,7 @@ use crate::Error;
 use hypertrial_contracts::{
     Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Text,
 };
-use hypertrial_repository::Snapshot;
+use hypertrial_repository::{Snapshot, SourceText};
 use std::fmt;
 
 /// A UTC instant as `YYYY-MM-DDTHH:MM:SSZ`. Contracts has no timestamp type, so the orchestration crate defines this.
@@ -80,7 +80,8 @@ pub trait NonceSource {
     fn next_nonce(&self) -> String;
 }
 
-/// The kinds of record that take a counter-based identifier.
+/// The kinds that take a counter-based identifier: every record kind that is a node, and runs. Edges take identifiers
+/// derived from the nodes they join, as the decision crate emits them, so they have no kind here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum IdKind {
@@ -94,6 +95,10 @@ pub enum IdKind {
     Obligation,
     /// A check, `chk-NNNN`.
     Check,
+    /// A check result, `res-NNNN`.
+    Result,
+    /// A run, `run-NNNN`.
+    Run,
 }
 
 impl IdKind {
@@ -105,8 +110,21 @@ impl IdKind {
             Self::Source => "src",
             Self::Obligation => "obl",
             Self::Check => "chk",
+            Self::Result => "res",
+            Self::Run => "run",
         }
     }
+
+    /// Every kind, in the order the id counter file lists them.
+    pub const ALL: [IdKind; 7] = [
+        IdKind::Claim,
+        IdKind::Assumption,
+        IdKind::Source,
+        IdKind::Obligation,
+        IdKind::Check,
+        IdKind::Result,
+        IdKind::Run,
+    ];
 }
 
 /// Allocates identifiers that are never reused for the same target.
@@ -115,7 +133,8 @@ pub trait IdSource {
     fn allocate(&self, kind: IdKind) -> Result<RecordId, Error>;
 }
 
-/// What a check runner must hold fixed for a result to be reused: the harness and the image that ran it.
+/// The harness and the image that ran a check. The run manifest records them. No result is reused, so nothing else
+/// depends on them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunEnvironment {
     /// The SHA-256 of the pinned harness source.
@@ -137,7 +156,10 @@ pub struct CheckInputs {
 
 /// What a check run produced: the result record and the log the run wrote.
 ///
-/// The log's SHA-256 must equal `result.log_digest`. See [`CheckOutcome::log_matches_result`].
+/// The log rule: a result's `log_digest` is `Digest::of_bytes` of the stored log bytes. Those bytes are the adapter's
+/// canonical log (RFC 8785 JSON). The runner's own digest, `hypertrial_runner::log_digest`, is a digest of a framed
+/// encoding of the streams. It is recorded inside that log, and it is never a result's `log_digest`. See
+/// [`CheckOutcome::log_matches_result`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckOutcome {
     /// The result record.
@@ -148,12 +170,50 @@ pub struct CheckOutcome {
 
 impl CheckOutcome {
     /// Whether the log is the one the result names: `Digest::of_bytes(log)` equals `result.log_digest`.
-    ///
-    /// Every check result must satisfy this. The log is stored verbatim, so an adapter hashes the bytes it stores.
     pub fn log_matches_result(&self) -> bool {
         Digest::of_bytes(&self.log) == self.result.log_digest
     }
+
+    /// Checks that this outcome belongs to `inputs`: the result's identifier is `inputs.result_id`, its revision is
+    /// `inputs.revision`, and its log matches its digest. Orchestration calls this on every outcome it receives.
+    pub fn validate_against(&self, inputs: &CheckInputs) -> Result<(), OutcomeMismatch> {
+        let reason = if self.result.common.id != inputs.result_id {
+            format!(
+                "the result is {}, not {}",
+                self.result.common.id, inputs.result_id
+            )
+        } else if self.result.common.revision != inputs.revision {
+            format!(
+                "the result is at revision {}, not {}",
+                self.result.common.revision, inputs.revision
+            )
+        } else if !self.log_matches_result() {
+            "the log does not hash to the result's log_digest".to_owned()
+        } else {
+            return Ok(());
+        };
+        Err(OutcomeMismatch { reason })
+    }
 }
+
+/// A check outcome that does not belong to the inputs it was run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeMismatch {
+    /// What does not match, in words.
+    pub reason: String,
+}
+
+impl fmt::Display for OutcomeMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "check outcome does not match its inputs: {}",
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for OutcomeMismatch {}
 
 /// A check did not run. The brief's rule: a check that errors has not run, so it produces no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +232,7 @@ impl std::error::Error for CheckRunError {}
 
 /// Runs checks against a snapshot of the target.
 pub trait CheckRunner {
-    /// The harness and image this runner uses. Results are reused only when these match.
+    /// The harness and image this runner uses. Recorded in the run manifest.
     fn environment(&self) -> RunEnvironment;
 
     /// Runs `check` against `snapshot`. An `Err` means the check did not run.
@@ -189,15 +249,8 @@ pub trait CheckRunner {
 pub enum Part {
     /// Instruction text written by the engine.
     Instruction(String),
-    /// A file, or some of its lines, from the target. `bytes` are what is sent.
-    Included {
-        /// The file, relative to the target root.
-        path: RelPath,
-        /// The lines sent, or `None` for the whole file.
-        lines: Option<LineRange>,
-        /// The bytes sent.
-        bytes: Vec<u8>,
-    },
+    /// A file, or some of its lines, from the target.
+    Included(Included),
     /// A record already in the network, sent as canonical JSON text.
     Record {
         /// The record's identifier.
@@ -205,6 +258,61 @@ pub enum Part {
         /// The canonical JSON text.
         json: String,
     },
+}
+
+/// A file, or some of its lines, from the target, as it is sent to a model.
+///
+/// The digest of the bytes is computed when the value is built, and the fields cannot be changed afterwards. So a part
+/// cannot name a path and carry bytes that do not match its digest. The bytes should come from
+/// [`Snapshot::read_source`] through [`Included::from_source`], which reads the file from the pinned snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Included {
+    path: RelPath,
+    lines: Option<LineRange>,
+    bytes: Vec<u8>,
+    digest: Digest,
+}
+
+impl Included {
+    /// A part with `bytes` as what is sent. Its digest is the digest of `bytes`.
+    pub fn new(path: RelPath, lines: Option<LineRange>, bytes: Vec<u8>) -> Self {
+        let digest = Digest::of_bytes(&bytes);
+        Self {
+            path,
+            lines,
+            bytes,
+            digest,
+        }
+    }
+
+    /// A part built from text the snapshot returned, so the bytes sent are the bytes read.
+    pub fn from_source(source: &SourceText) -> Self {
+        Self::new(
+            source.path.clone(),
+            source.lines,
+            source.text.as_bytes().to_vec(),
+        )
+    }
+
+    /// The file, relative to the target root.
+    pub fn path(&self) -> &RelPath {
+        &self.path
+    }
+
+    /// The lines sent, or `None` for the whole file.
+    pub fn lines(&self) -> Option<LineRange> {
+        self.lines
+    }
+
+    /// The bytes sent.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The SHA-256 of the bytes sent.
+    pub fn digest(&self) -> Digest {
+        self.digest
+    }
 }
 
 /// A request to a model.

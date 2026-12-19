@@ -35,7 +35,7 @@ fn plant_manifest(state: &Path, value: &Value) -> Digest {
 /// The manifest of the fixture network as a JSON value, to be altered.
 fn fixture_manifest_value() -> Value {
     let records = fixture_records();
-    let manifest = manifest_for(&records, Vec::new());
+    let manifest = manifest_for(&records);
     let bytes = manifest.canonical_bytes().expect("canonical");
     serde_json::from_slice(&bytes).expect("json")
 }
@@ -181,14 +181,14 @@ fn a_manifest_naming_an_unknown_id_is_refused() {
 }
 
 #[test]
-fn a_reused_result_that_is_not_in_the_network_is_refused() {
+fn a_manifest_with_the_removed_reuse_field_is_refused() {
     let (_dir, state, store) = fresh();
     commit(&store, &fixture_records());
     let mut value = fixture_manifest_value();
-    value["reused_results"] = serde_json::json!(["claim-ghost"]);
+    value["reused_results"] = serde_json::json!([]);
     plant_manifest(&state, &value);
 
-    assert!(corrupt_reason(store.load_network(&revision())).contains("not one of the records"));
+    assert!(corrupt_reason(store.load_network(&revision())).contains("exactly"));
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn write_network_refuses_an_unsorted_manifest_before_writing() {
     for record in &records {
         store.put_record(record).expect("put");
     }
-    let mut manifest: NetworkManifest = manifest_for(&records, Vec::new());
+    let mut manifest: NetworkManifest = manifest_for(&records);
     manifest.records.reverse();
 
     assert!(matches!(
@@ -236,6 +236,57 @@ fn verify_reports_every_fault_not_only_the_first() {
     }
     let report = store.verify();
     assert!(report.faults.len() >= 2, "faults: {:?}", report.faults);
+}
+
+#[test]
+fn verify_reports_a_corrupt_object_and_a_missing_log_together() {
+    let (_dir, state, store) = fresh();
+    let records = fixture_records();
+    commit(&store, &records);
+    let digest = records[0].digest().expect("digest");
+    fs::write(object_path(&state, &digest), b"broken").expect("tamper");
+    fs::remove_file(
+        target_dir(&state)
+            .join("logs")
+            .join(&Digest::of_bytes(TEST_LOG).to_string()[..2])
+            .join(format!("{}.log", Digest::of_bytes(TEST_LOG))),
+    )
+    .expect("remove log");
+
+    let report = store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path.ends_with(&format!("{digest}.json"))),
+        "faults: {:?}",
+        report.faults
+    );
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path.ends_with(".log") && fault.reason == "missing"),
+        "faults: {:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn a_fault_found_by_two_walks_is_listed_once() {
+    let (_dir, state, store) = fresh();
+    let records = fixture_records();
+    commit(&store, &records);
+    let digest = records[0].digest().expect("digest");
+    fs::write(object_path(&state, &digest), b"broken").expect("tamper");
+
+    let report = store.verify();
+    let for_object = report
+        .faults
+        .iter()
+        .filter(|fault| fault.path.ends_with(&format!("{digest}.json")))
+        .count();
+    assert_eq!(for_object, 1, "faults: {:?}", report.faults);
 }
 
 #[test]
