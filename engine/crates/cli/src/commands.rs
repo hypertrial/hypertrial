@@ -58,6 +58,8 @@ const USAGE: u8 = 2;
 const CANNOT_RUN: u8 = 1;
 /// The exit code of a runner that is unavailable.
 const UNAVAILABLE: u8 = 4;
+/// The exit code of a store that does not hold what its name says: the states `verify` reports as faults.
+const INVALID_STORE: u8 = 5;
 
 fn cannot_run(message: impl std::fmt::Display) -> Failure {
     Failure {
@@ -80,10 +82,19 @@ fn unavailable(reason: impl std::fmt::Display) -> Failure {
     }
 }
 
-/// A store error: a target name the store refuses is a usage error, and anything else cannot run.
+/// A store error, whatever command met it. A target name the store refuses is a usage error. A store that holds a fault,
+/// which `verify` reports, is exit 5. A store that is absent, locked, or cannot be read or written is exit 1.
 fn store_failure(error: StoreError) -> Failure {
     match error {
         StoreError::InvalidTarget { .. } => usage(error),
+        StoreError::Corrupt { .. }
+        | StoreError::Missing { .. }
+        | StoreError::Conflict { .. }
+        | StoreError::Symlink { .. }
+        | StoreError::CounterBehind { .. } => Failure {
+            code: INVALID_STORE,
+            message: error.to_string(),
+        },
         other => cannot_run(other),
     }
 }
@@ -279,6 +290,7 @@ pub fn live_models(
 fn build_failure(error: BuildError) -> Failure {
     match error {
         BuildError::Input(_) => usage(error),
+        BuildError::Store(error) => store_failure(error),
         other => cannot_run(format!("build: {other}")),
     }
 }
@@ -290,6 +302,7 @@ fn revise_failure(error: ReviseError, stage: &str) -> Failure {
             code: UNAVAILABLE,
             message: format!("runner unavailable: {reason}; nothing was committed"),
         },
+        ReviseError::Store(error) => store_failure(error),
         other => cannot_run(format!("{stage}: {other}")),
     }
 }
@@ -518,19 +531,54 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Failure, cannot_run, resolve, store_failure, usage, valid_target};
+    use hypertrial_contracts::RecordId;
     use hypertrial_orchestration::Error as StoreError;
+    use hypertrial_orchestration::ports::IdKind;
+    use std::io;
     use std::path::PathBuf;
 
     #[test]
-    fn an_invalid_target_is_a_usage_error_and_other_store_errors_cannot_run() {
-        let invalid = store_failure(StoreError::InvalidTarget {
+    fn every_store_error_has_one_exit_code() {
+        let path = PathBuf::from("/state/targets/t/file");
+        let invalid_store = [
+            StoreError::Corrupt {
+                path: path.clone(),
+                reason: "not canonical".to_owned(),
+            },
+            StoreError::Missing { path: path.clone() },
+            StoreError::Conflict { path: path.clone() },
+            StoreError::Symlink { path: path.clone() },
+            StoreError::CounterBehind {
+                kind: IdKind::Check,
+                counter: 0,
+                issued: RecordId::new("chk-0001").expect("id"),
+            },
+        ];
+        for error in invalid_store {
+            let text = error.to_string();
+            let failure = store_failure(error);
+            assert_eq!(failure.code, 5, "{text}");
+            assert_eq!(failure.message, text);
+        }
+        let cannot_run_errors = [
+            StoreError::NoStore { path: path.clone() },
+            StoreError::Locked { path: path.clone() },
+            StoreError::ReadOnly { path: path.clone() },
+            StoreError::Io {
+                path: path.clone(),
+                source: io::Error::other("disk"),
+            },
+            StoreError::Encode {
+                reason: "a value".to_owned(),
+            },
+        ];
+        for error in cannot_run_errors {
+            assert_eq!(store_failure(error).code, 1);
+        }
+        let usage_error = store_failure(StoreError::InvalidTarget {
             name: "../x".to_owned(),
         });
-        assert_eq!(invalid.code, 2);
-        let missing = store_failure(StoreError::NoStore {
-            path: PathBuf::from("/nowhere"),
-        });
-        assert_eq!(missing.code, 1);
+        assert_eq!(usage_error.code, 2);
         assert_eq!(cannot_run("x").code, 1);
         assert_eq!(usage("x").code, 2);
     }

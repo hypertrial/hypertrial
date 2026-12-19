@@ -13,7 +13,7 @@ use hypertrial_contracts::{
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    RunEnvironment,
+    RunEnvironment, Stub, StubOutcome,
 };
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -84,6 +84,10 @@ struct Fakes {
     non_counting: bool,
     /// The check call (counted from 1) at which the runner becomes unavailable, and stays so.
     outage_at: Option<usize>,
+    /// Whether the check is weak: the empty implementation of enqueue survives it. Otherwise every stub is killed.
+    weak_check: bool,
+    /// The stub call (counted from 1) at which the runner becomes unavailable during the search, and stays so.
+    stub_outage_at: Option<usize>,
 }
 
 impl Fakes {
@@ -141,6 +145,21 @@ impl Fakes {
             ],
             ..Self::default()
         }
+    }
+
+    /// The happy path with a weak check. The empty implementation of enqueue survives it, so the search raises a survivor
+    /// for the stated claim, and the model proposes the missing claim for that survivor.
+    fn weak(mut self) -> Self {
+        self.weak_check = true;
+        let mut reply = stated_reply();
+        reply["claims"][0]["guarantee"] =
+            json!("enqueue leaves the queue as it was when it rejects an item");
+        self.script.push(Scripted::Reply {
+            stage: "missing-claim",
+            reply,
+            cost_micro: 4_000,
+        });
+        self
     }
 
     /// Every step of the happy path, with no budget stop: a build that completes in one invocation.
@@ -212,7 +231,10 @@ impl Environment for Fakes {
             fail: self.fail_checks,
             non_counting: self.non_counting,
             outage_at: self.outage_at,
+            weak: self.weak_check,
+            stub_outage_at: self.stub_outage_at,
             calls: Cell::new(0),
+            stub_calls: Cell::new(0),
         }))
     }
 }
@@ -223,7 +245,10 @@ struct FixtureChecks {
     fail: bool,
     non_counting: bool,
     outage_at: Option<usize>,
+    weak: bool,
+    stub_outage_at: Option<usize>,
     calls: Cell<usize>,
+    stub_calls: Cell<usize>,
 }
 
 impl CheckRunner for FixtureChecks {
@@ -283,6 +308,27 @@ impl CheckRunner for FixtureChecks {
             log_digest: Digest::of_bytes(&log),
         };
         Ok(CheckOutcome { result, log })
+    }
+
+    fn run_stub(
+        &self,
+        _snapshot: &Snapshot,
+        _check: &Check,
+        stub: &Stub,
+    ) -> Result<StubOutcome, CheckRunError> {
+        let call = self.stub_calls.get() + 1;
+        self.stub_calls.set(call);
+        if self.stub_outage_at.is_some_and(|at| call >= at) {
+            return Err(CheckRunError::unavailable("the fixture runner is down"));
+        }
+        // A weak check passes the empty implementation of enqueue. Every other stub is killed, as by a strong check.
+        let survives =
+            self.weak && stub.kind.name() == "empty" && stub.subject.as_str().ends_with("enqueue");
+        Ok(if survives {
+            StubOutcome::Survives
+        } else {
+            StubOutcome::Killed
+        })
     }
 }
 
@@ -646,6 +692,7 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
     assert_eq!(report["run"], "run-0001");
     assert!(report["network"].is_null());
     assert_eq!(report["error"]["stage"], "claims-inferred");
+    assert_eq!(report["error"]["spent"], "0.010000", "{report}");
     assert!(
         report["error"]["reason"]
             .as_str()
@@ -1400,4 +1447,138 @@ fn a_build_with_no_search_skips_the_search_and_the_missing_claims_and_runs_sourc
     assert_eq!(report["missing_claims"], "off", "{report}");
     assert_eq!(report["sources_disagree"], "ran", "{report}");
     assert!(is_digest(&report["network"]), "{report}");
+}
+
+#[test]
+fn a_store_whose_counter_is_behind_its_records_exits_5_for_every_store_command() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let ids = sandbox.target_dir().join("ids.json");
+    let mut document: Value =
+        serde_json::from_slice(&fs::read(&ids).expect("ids.json")).expect("json");
+    for value in document["counters"]
+        .as_object_mut()
+        .expect("counters")
+        .values_mut()
+    {
+        *value = json!(0);
+    }
+    fs::write(&ids, serde_json::to_vec(&document).expect("encode")).expect("tamper");
+    let before = tree(&sandbox.state);
+
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let runs = [
+        call(
+            &sandbox.build_args(&["--resume", "run-0001"]),
+            &Fakes::resumed_run(),
+        ),
+        call(
+            &sandbox.args("check", &["--revision", &sandbox.revision]),
+            &Fakes::resumed_run(),
+        ),
+        call(
+            &sandbox.args(
+                "revise",
+                &["--base", &sandbox.revision, "--change-dir", path(&defect)],
+            ),
+            &Fakes::resumed_run(),
+        ),
+    ];
+    for run in runs {
+        assert_eq!(run.code, 5, "stderr: {:?}", run.stderr);
+        assert!(run.stdout.is_none());
+        assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+        assert!(
+            run.stderr[0].starts_with("error: ") && run.stderr[0].contains("counter"),
+            "{:?}",
+            run.stderr
+        );
+    }
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "a refused store is not changed"
+    );
+}
+
+#[test]
+fn a_weak_check_raises_a_survivor_and_its_gap_and_a_strong_check_raises_none() {
+    // A sandbox holds the serial lock, so each build is made in its own scope.
+    {
+        let weak = Sandbox::new();
+        let finished = call(&weak.build_args(&[]), &Fakes::complete_run().weak());
+        assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+        let report = &stdout_of(&finished)["report"];
+        let survivors = report["search"]["survivors"].as_array().expect("survivors");
+        assert_eq!(survivors.len(), 1, "{report}");
+        let gaps = report["gaps"].as_array().expect("gaps");
+        assert_eq!(gaps.len(), 1, "{report}");
+        assert_eq!(gaps[0]["claim"], "clm-0001", "{report}");
+        assert_eq!(
+            gaps[0]["implementation"], "empty@waiting_queue.WaitingQueue.enqueue",
+            "{report}"
+        );
+        assert_eq!(gaps[0]["proposed"].as_array().expect("proposed").len(), 1);
+    }
+    let strong = Sandbox::new();
+    let finished = call(&strong.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    let report = &stdout_of(&finished)["report"];
+    assert_eq!(report["search"]["survivors"], json!([]), "{report}");
+    assert_eq!(report["gaps"], json!([]), "{report}");
+    assert_eq!(report["search"]["status"]["status"], "ran", "{report}");
+}
+
+#[test]
+fn a_runner_outage_during_the_search_exits_4_and_a_resume_completes_with_the_uninterrupted_network()
+{
+    let network = {
+        let uninterrupted = Sandbox::new();
+        let finished = call(
+            &uninterrupted.build_args(&[]),
+            &Fakes::complete_run().weak(),
+        );
+        assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+        stdout_of(&finished)["report"]["network"].clone()
+    };
+
+    let sandbox = Sandbox::new();
+    let down = Fakes {
+        stub_outage_at: Some(3),
+        ..Fakes::complete_run().weak()
+    };
+    let stopped = call(&sandbox.build_args(&[]), &down);
+    assert_eq!(stopped.code, 4, "stderr: {:?}", stopped.stderr);
+    assert!(stopped.stdout.is_none(), "no report on stdout");
+    assert_eq!(stopped.stderr.len(), 1, "{:?}", stopped.stderr);
+    assert!(
+        stopped.stderr[0].starts_with("error: runner unavailable: the fixture runner is down"),
+        "{:?}",
+        stopped.stderr
+    );
+    assert!(
+        stopped.stderr[0].ends_with("; resume with --resume run-0001"),
+        "{:?}",
+        stopped.stderr
+    );
+    assert_eq!(sandbox.verify().code, 0);
+
+    let resumed = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::default().weak(),
+    );
+    assert_eq!(resumed.code, 0, "stderr: {:?}", resumed.stderr);
+    assert_eq!(
+        stdout_of(&resumed)["report"]["network"],
+        network,
+        "the resumed network is the uninterrupted build's network"
+    );
+    assert_eq!(
+        stdout_of(&resumed)["report"]["gaps"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(sandbox.verify().code, 0);
 }

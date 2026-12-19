@@ -35,8 +35,8 @@ only calls it.
   above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag (section 7's synopsis lists
   one): it makes no model call.
 - `--model-mode` is `replay` (the default) or `live`.
-- `--resume <run>` names a run such as `run-0001`. The run must exist in the target, and be a run of the given revision
-  and package; otherwise the build is refused with exit 2.
+- `--resume <run>` names a run such as `run-0001`. A run that does not exist in the target is exit 1. A run of another
+  revision or package is exit 2.
 - `--no-search` skips the search for useless implementations (S7) and the missing-claim proposals (S8). Sources Disagree
   (S9) still runs. The report shows the search as `off`.
 - `--max-stub-runs <n>` caps the stub runs of the search: a whole number above zero. Its default is 1000, which the spec
@@ -64,27 +64,31 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: a repository, store, key, log or I/O error, a `--resume` run that does not exist, or a build over a head it may not replace (`HeadMoved`). | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a head it may not replace (`HeadMoved`). | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
-| 3 | A build stopped and can be resumed: the budget, a call that was refused or failed, or another stop the build loop allows. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
-| 4 | The runner is unavailable. | Nothing. | See below. |
-| 5 | `verify` found a fault in the store. | One JSON object with `"ok": false`. | `fault verify ...` lines, then `notice verify ...` lines. |
+| 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
+| 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
+| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. Any command that opens such a store exits 5. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
 Exit 4 has three cases:
 
 - At the gate, before anything is written: `error: runner unavailable: <reason>`.
 - A `build` that loses the runner after its run started: `error: runner unavailable: <reason>; resume with --resume
-  <run>`. The checks that finished are in the store. The check that did not run is run again on resume, under the same
-  identifiers, and the resumed build needs no model call for the stages already done.
+  <run>`. The checks that finished are in the store. The check or search run that did not finish is run again on
+  resume, under the same identifiers, and the resumed build needs no model call for the stages already done.
 - A `check` or `revise` that loses the runner before it commits: `error: runner unavailable: <reason>; nothing was
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
   result is numbered before the runner is asked.
 
-This is a departure from section 7, which gives exit 3 to every resumable stop and leaves 4 unused (open decisions O12
-and O47). The CLI uses 4 for the runner so that a caller can tell a runner outage from a budget stop.
+Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. This is a
+departure from section 7, which gives exit 3 to every resumable stop, the runner included, and leaves 4 unused (open
+decisions O12 and O47). The CLI uses 4 for the runner so that a caller can tell a runner outage from a model stop.
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
-before it was sent", "call <id> was refused by the model", or "call <id> failed".
+before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
+
+Exit 5 is not limited to `verify`. Section 7 gives it to `verify`. Here any command that finds the store invalid exits 5
+with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
 ### Output fields
 
@@ -97,16 +101,21 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   - `identity` is `null` on a build: a build has no previous network to compare with.
   - `search` has `status` (`off` under `--no-search`). When the search ran, it also has `cap`, `formula`, `object`,
     `outcomes` and `survivors`.
+  - `gaps` on a build lists each search survivor, as `{claim, implementation, proposed}`: the claim the implementation
+    survives, the implementation as `<kind>@<subject>`, and the identifiers of the claims proposed for it. A survivor
+    with no accepted proposal has an empty `proposed`.
   - `missing_claims` and `sources_disagree` are statuses, `ran` or `off`. Section 4 names them, and section 7's field
     list omits them.
-  - `error` is `null`, or the stop's `stage` and `reason`.
+  - `error` is `null`, or an object with `stage`, `spent` (a decimal string such as `"0.010000"`) and `reason`.
 - `revise`: `report`, the engine report of the revision, and beside it `already_applied`, `check_runs`, `downgraded` and
   `faults`. `already_applied` is true when the changed revision already had a head from this base: nothing runs, the
   report is rebuilt from the stored network, and `check_runs` is 0. `downgraded` lists the claims the status rule
-  lapsed.
+  lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
 - `check`: `revision`, `network`, `spent_usd` (always `0.000000`), `check_runs`, `check_errors`, `corroborated`,
   `downgraded`, `gaps`, `missing_sources` and `faults`. A check has no engine report, because orchestration builds one
-  only for `build` and `revise`. The fields are the CLI's own until the check report has one.
+  only for `build` and `revise`. The fields are the CLI's own until the check report has one. Its `gaps` are the
+  network's evidence gaps, each tagged by `kind`, such as `unreached_symbol` (a symbol of the code that no counting
+  result reaches) or `obligation_without_check`. A build's `gaps` are different: they are the search survivors.
 - `verify`: `ok`, `faults`, `notices`. Each fault and notice is `{"path", "reason"}`.
 
 `faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
@@ -171,40 +180,50 @@ library's end-to-end tests (`tests/e2e.rs`) call `execute_with` with their own `
 orchestration crate's `fake` feature, and a check runner that runs the fixture's guard instead of a container. The
 binary's `main` never calls either, and no environment variable selects them.
 
-To check that no build profile of the binary contains a seam:
+The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
+check this, and each exits 0 when the check passes:
 
 ```
-cargo build --release -p hypertrial-cli
-cargo test --release -p hypertrial-cli
-strings target/release/hypertrial | grep -c HYPERTRIAL_TEST_SCRIPT   # 0
+! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-orchestration feature "fake"'
+cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestration feature "fake"'
 ```
+
+The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
+dev-dependency does, so the first is not vacuous.
 
 The end-to-end tests cover:
 
 - A build that stops at the budget and resumes, then `check` and `verify`.
 - A runner outage in the middle of a build: exit 4 with the run to resume on stderr, and a resume that completes with the
   network of an uninterrupted build.
+- A runner outage during the search: exit 4, and a resume that completes with the network of an uninterrupted build.
+- A weak check, whose empty implementation of enqueue survives: the build's `search.survivors` and `gaps` name it, and the
+  proposed claim is written. A strong check, which kills every stub, raises no survivor and no gap.
 - A resume with another search setting, which exits 2 and writes nothing.
 - A fresh build over an existing head, which exits 1 and writes nothing.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
+- A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
 - A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
   reports `behavior_changed` findings and downgraded claims.
 - A `check` with the runner down, which exits 4 and commits nothing.
 - Checks that do not run, as fault lines, and a check whose control passes, which corroborates nothing.
 - An unavailable runner at the gate, which exits 4 and writes nothing; invalid targets and unknown runs, which write
   nothing; a `--change-dir` that overlaps the state, which is refused and clears nothing.
-- A live build over an earlier transfer log, which is refused, and a tampered store, which exits 5.
+- A live build over an earlier transfer log, which is refused, and a tampered store, which exits 5 from `verify`.
 
-The unit tests cover the stub mapping (every verdict, every adapter error, and every stub kind's name), and the argument
-parser covers `--max-stub-runs` and its conflicts. The binary tests cover `version`, the usage errors, and the live
-refusals for a missing or zero budget or a missing model.
+The unit tests cover the stub mapping (every verdict, and every adapter error, with only an unavailable runner flagged),
+every stub kind's name, every store error's exit code, and the argument parser's `--max-stub-runs` and its conflicts. The
+runner errors in the table are all eight variants of `RunError` at this version. The binary tests cover `version`, the
+usage errors, and the live refusals for a missing or zero budget or a missing model.
 
-Stub runs in Docker are not exercised offline: the fixture's runner refuses every stub, so the search records each stub
-run as an error. The stub mapping is tested at the table level only.
+Stub runs in Docker are not exercised offline: the fixture's runner decides every stub itself. The stub mapping is tested
+at the table level only.
 
 ## Departures from the spec
 
-- Exit 4 is the unavailable runner. Section 7 gives exit 3 to every resumable stop (O12, O47).
+- Exit 4 is the runner, and exit 3 is the model side. Section 7 gives exit 3 to every resumable stop and leaves 4 unused
+  (O12, O47).
+- Exit 5 is returned by every command that finds the store invalid. Section 7 gives it to `verify`.
 - `--max-stub-runs` defaults to 1000. The spec gives no default for the cap.
 - `revise` takes no `--max-dollars`, although section 7's synopsis lists one.
 - `check` prints no engine report, and its fields are the CLI's own. `build` and `revise` print the engine report.

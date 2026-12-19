@@ -329,6 +329,55 @@ mod tests {
                 },
                 false,
             ),
+            // The other runner errors, so that every `RunError` variant is in the table: each is a check that did not run,
+            // and none is an unavailable runner.
+            (
+                AdapterError::Runner {
+                    role: Role::Body,
+                    error: RunError::Request(RequestError::ImageNotPinned {
+                        image: "image:tag".to_owned(),
+                    }),
+                },
+                false,
+            ),
+            (
+                AdapterError::Runner {
+                    role: Role::Body,
+                    error: RunError::ImageRefused {
+                        image: "image".to_owned(),
+                        reason: "it declares volumes",
+                    },
+                },
+                false,
+            ),
+            (
+                AdapterError::Runner {
+                    role: Role::Body,
+                    error: RunError::NeverStarted {
+                        step: "create",
+                        detail: "no such command".to_owned(),
+                    },
+                },
+                false,
+            ),
+            (
+                AdapterError::Runner {
+                    role: Role::Body,
+                    error: RunError::Cancelled,
+                },
+                false,
+            ),
+            (
+                AdapterError::Runner {
+                    role: Role::Body,
+                    error: RunError::CleanupFailed {
+                        container: "container".to_owned(),
+                        detail: "still listed".to_owned(),
+                        verdict: None,
+                    },
+                },
+                false,
+            ),
             (
                 AdapterError::Incomplete {
                     role: Role::Control,
@@ -360,6 +409,12 @@ mod tests {
     /// Only an unavailable runner is flagged, and the port error carries the flag.
     #[test]
     fn only_an_unavailable_runner_is_flagged() {
+        // `RunError` has eight variants at this version, and each appears once in the table.
+        let runner_errors = adapter_errors()
+            .into_iter()
+            .filter(|(error, _)| matches!(error, AdapterError::Runner { .. }))
+            .count();
+        assert_eq!(runner_errors, 8);
         for (error, flagged) in adapter_errors() {
             assert_eq!(unavailable_reason(&error).is_some(), flagged, "{error}");
             assert_eq!(check_run_error(&error).unavailable, flagged, "{error}");
