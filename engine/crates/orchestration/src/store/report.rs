@@ -1,9 +1,9 @@
-//! The result of verifying a store: every fault found, and the temp files that were ignored.
+//! The result of verifying a store: the faults found, and the notices that are not faults.
 
 use crate::Error;
 use std::path::Path;
 
-/// One fault: a path under the target and what is wrong with it.
+/// One fault: a path under the target and what is wrong with it. A store with any fault is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fault {
     /// The path relative to the target directory. Empty for the target itself.
@@ -12,13 +12,23 @@ pub struct Fault {
     pub reason: String,
 }
 
+/// Something verification saw that is not a fault: a temp file, an object or log that no network names, a revision
+/// directory without a HEAD, or a missing lock file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Notice {
+    /// The path relative to the target directory.
+    pub path: String,
+    /// What was seen, in words.
+    pub reason: String,
+}
+
 /// What [`super::Store::verify`] found. The store is valid when there are no faults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreReport {
-    /// Every fault, sorted by path.
+    /// Every fault, sorted by path, with no fault repeated.
     pub faults: Vec<Fault>,
-    /// Temp files left by an interrupted write, relative to the target directory, sorted. They are not faults.
-    pub ignored: Vec<String>,
+    /// Every notice, sorted by path, with no notice repeated.
+    pub notices: Vec<Notice>,
 }
 
 impl StoreReport {
@@ -32,10 +42,6 @@ impl StoreReport {
             path,
             reason: reason.into(),
         });
-    }
-
-    pub(super) fn ignore(&mut self, path: String) {
-        self.ignored.push(path);
     }
 
     pub(super) fn push_error(&mut self, root: &Path, error: &Error) {
@@ -68,9 +74,12 @@ impl StoreReport {
         self.faults.push(fault);
     }
 
+    /// Sorts both lists and removes repeats, so a problem found by two walks is listed once.
     pub(super) fn sort(&mut self) {
         self.faults.sort();
-        self.ignored.sort();
+        self.faults.dedup();
+        self.notices.sort();
+        self.notices.dedup();
     }
 }
 

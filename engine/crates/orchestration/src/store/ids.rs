@@ -1,33 +1,30 @@
-//! Id counters: one per kind of record, persisted in `ids.json` and never reused for the same target.
+//! Id counters: one per kind of identifier, persisted in `ids.json` and never reused for the same target.
 //!
 //! Allocation writes the new counter before it returns the id, so an id is on disk before any record can use it. A
 //! crash after the write leaves a gap in the counter, never a reused id. The counter file is replaced atomically.
+//! Every kind in [`IdKind::ALL`] has a counter, including results and runs. Edge ids are derived from the nodes they
+//! join and have no counter.
 
-use super::IDS_FILE;
-use super::Store;
 use super::manifest::{canonical, expect_keys, parse_canonical, str_field};
-use super::objects::corrupt;
+use super::{IDS_FILE, MAX_IDS_BYTES, Store, corrupt};
 use crate::Error;
 use crate::ports::{IdKind, IdSource};
 use hypertrial_contracts::RecordId;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::fs;
 
 /// The format string of the counter file.
 const IDS_FORMAT: &str = "hypertrial-ids/1";
 
-/// Every kind, in the order the counters are listed.
-const KINDS: [IdKind; 5] = [
-    IdKind::Claim,
-    IdKind::Assumption,
-    IdKind::Source,
-    IdKind::Obligation,
-    IdKind::Check,
-];
+/// The fewest digits a counter-style identifier has.
+const MIN_DIGITS: usize = 4;
 
 impl Store {
-    /// Allocates the next identifier of `kind`. The counter is persisted before the id is returned.
+    /// Allocates the next identifier of `kind`. The counter is persisted before the id is returned. Requires the
+    /// exclusive lock.
     pub fn allocate_id(&self, kind: IdKind) -> Result<RecordId, Error> {
+        self.require_exclusive()?;
         let path = self.root().join(IDS_FILE);
         let prefix = kind.prefix();
         let mut counters = self.read_counters()?;
@@ -45,7 +42,7 @@ impl Store {
     /// The counters, one per kind. A missing file means every counter is zero.
     pub(super) fn read_counters(&self) -> Result<BTreeMap<&'static str, u64>, Error> {
         let path = self.root().join(IDS_FILE);
-        let bytes = match self.read_file(&path) {
+        let bytes = match self.read_capped(&path, MAX_IDS_BYTES) {
             Ok(bytes) => bytes,
             Err(Error::Missing { .. }) => return Ok(zero_counters()),
             Err(error) => return Err(error),
@@ -59,10 +56,10 @@ impl Store {
         let Some(Value::Object(counts)) = object.get("counters") else {
             return Err(corrupt(&path, "counters is not an object"));
         };
-        let prefixes: Vec<&str> = KINDS.iter().map(|kind| kind.prefix()).collect();
+        let prefixes: Vec<&str> = IdKind::ALL.iter().map(|kind| kind.prefix()).collect();
         expect_keys(counts, &prefixes).map_err(fail)?;
         let mut out = BTreeMap::new();
-        for kind in KINDS {
+        for kind in IdKind::ALL {
             let value = counts
                 .get(kind.prefix())
                 .and_then(Value::as_u64)
@@ -70,6 +67,19 @@ impl Store {
             out.insert(kind.prefix(), value);
         }
         Ok(out)
+    }
+
+    /// Writes zero counters when `ids.json` is absent. Requires the exclusive lock.
+    pub(super) fn ensure_counters(&self) -> Result<(), Error> {
+        let path = self.root().join(IDS_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                self.require_exclusive()?;
+                self.write_atomic(&path, &counters_bytes(&zero_counters())?)
+            }
+            Err(source) => Err(super::io_error(&path, source)),
+        }
     }
 }
 
@@ -79,9 +89,22 @@ impl IdSource for Store {
     }
 }
 
+/// The counter an identifier belongs to and its number, when the identifier has the counter form `<prefix>-<digits>`
+/// with a known prefix and at least four digits. Any other identifier, such as an edge's, returns `None`.
+pub(super) fn counter_of(id: &str) -> Option<(&'static str, u64)> {
+    let (prefix, digits) = id.split_once('-')?;
+    let kind = IdKind::ALL.iter().find(|kind| kind.prefix() == prefix)?;
+    let well_formed = digits.len() >= MIN_DIGITS && digits.bytes().all(|b| b.is_ascii_digit());
+    if !well_formed {
+        return None;
+    }
+    let number = digits.parse::<u64>().ok()?;
+    Some((kind.prefix(), number))
+}
+
 /// Every counter at zero.
 fn zero_counters() -> BTreeMap<&'static str, u64> {
-    KINDS.iter().map(|kind| (kind.prefix(), 0)).collect()
+    IdKind::ALL.iter().map(|kind| (kind.prefix(), 0)).collect()
 }
 
 /// The canonical bytes of the counter file.

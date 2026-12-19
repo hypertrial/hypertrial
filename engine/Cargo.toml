@@ -25,7 +25,9 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "deny"
 
-# The engine crates declared below for later branches have no user yet.
+# Some workspace dependencies are declared for crates on branches not yet merged, so no member uses them yet (for
+# example hypertrial-decision). This allow stops those declarations from failing the build. Remove it when every
+# declared dependency has a user, so an unused one is caught again.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"
 
