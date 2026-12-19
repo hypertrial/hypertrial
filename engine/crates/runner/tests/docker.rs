@@ -1,50 +1,68 @@
-//! Docker-dependent tests. They run only when the Docker daemon answers and `HYPERTRIAL_RUNNER_TEST_IMAGE` holds a
-//! digest reference to a small image that is already local and has a POSIX `sh`, `cat`, `head`, `sleep` and `id`.
+//! Live tests against the runner VM. Each property the runner promises has a test here, and each test runs a real
+//! container.
 //!
-//! When the daemon is down or the variable is unset, each test prints `SKIPPED` with the reason and returns. A skipped
-//! test verifies nothing: read the printed reasons, not the `ok`. A supplied image that is not local fails the test,
-//! because that is a misconfiguration rather than an absent runner.
+//! These tests are `#[ignore]`d so that `cargo test` never runs them. They do not skip: a test that cannot run its
+//! preconditions fails with the reason. Run them with:
+//!
+//! ```text
+//! HYPERTRIAL_RUNNER_TEST_IMAGE=sha256:<image id> \
+//! HYPERTRIAL_RUNNER_VOLUME_TEST_IMAGE=sha256:<image id of an image that declares a VOLUME> \
+//!   cargo test --locked -p hypertrial-runner --test docker -- --ignored --test-threads=1
+//! ```
+//!
+//! The image must be local; the tests never pull. The README describes how to build it.
 
-use hypertrial_runner::{DockerRunner, ImageRef, Limits, Outcome, RunError, RunRequest, Runner};
+use hypertrial_runner::{
+    DockerRunner, ImageRef, Limits, Outcome, RUNNER_CONTEXT, RunError, RunRequest, RunResult,
+    Runner,
+};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The environment variable that names the test image: a digest reference, `repository@sha256:<hex>` or
-/// `sha256:<id>`.
+/// The digest or ID of the runner image, `repository@sha256:<hex>` or `sha256:<id>`.
 const IMAGE_VARIABLE: &str = "HYPERTRIAL_RUNNER_TEST_IMAGE";
+/// The ID or digest of a local image that declares a volume. The refusal test needs it.
+const VOLUME_IMAGE_VARIABLE: &str = "HYPERTRIAL_RUNNER_VOLUME_TEST_IMAGE";
+/// The label every runner container carries.
+const LABEL_FILTER: &str = "label=org.hypertrial.runner";
 
-/// Docker tests share the daemon and the "no container left behind" check, so they run one at a time.
+/// Docker tests share the VM, so they run one at a time even when asked to run in parallel.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The test image, or `None` after printing why the test is skipped.
-fn test_image(test: &str) -> Option<ImageRef> {
+/// The runner image. Panics when the VM is not ready or the variable is missing: an ignored test that was asked to run
+/// must not pass without running.
+fn live_image(test: &str) -> ImageRef {
+    image_from_variable(test, IMAGE_VARIABLE)
+}
+
+fn image_from_variable(test: &str, variable: &str) -> ImageRef {
     let runner = DockerRunner::new();
     if let Err(reason) = runner.availability() {
-        eprintln!("SKIPPED {test}: the Docker runner is unavailable: {reason}");
-        return None;
+        panic!("{test}: the runner VM is not ready: {reason}");
     }
-    let Ok(text) = std::env::var(IMAGE_VARIABLE) else {
-        eprintln!("SKIPPED {test}: {IMAGE_VARIABLE} is not set to a digest-pinned image");
-        return None;
-    };
+    let text = std::env::var(variable)
+        .unwrap_or_else(|_| panic!("{test}: set {variable} to the ID or digest of a local image"));
     let image = ImageRef::parse(&text)
-        .unwrap_or_else(|error| panic!("{IMAGE_VARIABLE} is not a pinned reference: {error}"));
+        .unwrap_or_else(|error| panic!("{variable} is not a pinned reference: {error}"));
     match runner.image_present(&image) {
-        Ok(true) => Some(image),
-        Ok(false) => panic!("{IMAGE_VARIABLE} names an image that is not present locally: {image}"),
-        Err(error) => panic!("the image check failed: {error}"),
+        Ok(true) => image,
+        Ok(false) => {
+            panic!("{variable} names an image that is not present in the runner VM: {image}")
+        }
+        Err(error) => panic!("{test}: the image check failed: {error}"),
     }
 }
 
-/// A directory unique to one test, holding one file the snapshot tests read.
+/// A snapshot directory unique to one test, holding one file the tests read.
 fn snapshot() -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -57,7 +75,7 @@ fn snapshot() -> PathBuf {
     dir
 }
 
-fn request(image: &ImageRef, argv: &[&str], snapshot: &PathBuf) -> RunRequest {
+fn request(image: &ImageRef, argv: &[&str], snapshot: &Path) -> RunRequest {
     RunRequest::new(
         &image.to_string(),
         argv.iter().map(|arg| (*arg).to_owned()).collect(),
@@ -66,43 +84,94 @@ fn request(image: &ImageRef, argv: &[&str], snapshot: &PathBuf) -> RunRequest {
     .expect("valid request")
 }
 
-/// Containers the runner named `hypertrial-run-*` that are still listed, including stopped ones.
-fn runner_containers_left() -> String {
+/// The runner's containers that are still listed in the VM, stopped or not.
+fn labelled_containers_left() -> String {
     let output = Command::new("docker")
-        .args(["ps", "-aq", "--filter", "name=hypertrial-run-"])
+        .args([
+            "--context",
+            RUNNER_CONTEXT,
+            "ps",
+            "-aq",
+            "--filter",
+            LABEL_FILTER,
+        ])
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
         .output()
         .expect("docker ps runs");
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-#[test]
-fn a_command_exits_with_its_status_and_output() {
-    let _guard = serial();
-    let Some(image) = test_image("a_command_exits_with_its_status_and_output") else {
-        return;
-    };
-    let runner = DockerRunner::new();
-    let result = runner
-        .run(&request(
-            &image,
-            &["sh", "-c", "echo out; echo err >&2; exit 7"],
-            &snapshot(),
-        ))
-        .expect("run finishes");
-    assert_eq!(result.outcome, Outcome::Exited { code: 7 });
-    assert_eq!(result.stdout, b"out\n");
-    assert_eq!(result.stderr, b"err\n");
-    assert!(runner_containers_left().is_empty());
+/// The runner's volumes that are still listed in the VM.
+fn labelled_volumes_left() -> String {
+    let output = Command::new("docker")
+        .args([
+            "--context",
+            RUNNER_CONTEXT,
+            "volume",
+            "ls",
+            "--quiet",
+            "--filter",
+            LABEL_FILTER,
+        ])
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .output()
+        .expect("docker volume ls runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Runs a request and checks that no container or volume is left behind. Returns the result.
+fn run_checked(runner: &DockerRunner, request: &RunRequest) -> Result<RunResult, RunError> {
+    let result = runner.run(request);
+    let left = labelled_containers_left();
+    assert!(left.is_empty(), "runner containers left behind: {left}");
+    let volumes = labelled_volumes_left();
+    assert!(volumes.is_empty(), "runner volumes left behind: {volumes}");
+    result
+}
+
+fn stdout_text(result: &RunResult) -> String {
+    String::from_utf8_lossy(&result.stdout).into_owned()
 }
 
 #[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn the_vm_passes_its_checks() {
+    let _guard = serial();
+    DockerRunner::new()
+        .availability()
+        .unwrap_or_else(|reason| panic!("the VM is not ready: {reason}"));
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_command_exits_with_its_status_and_output() {
+    let _guard = serial();
+    let image = live_image("a_command_exits_with_its_status_and_output");
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(
+            &image,
+            &["sh", "-c", "echo out; echo err >&2; exit 7"],
+            &snapshot(),
+        ),
+    )
+    .expect("run finishes");
+    assert_eq!(result.outcome, Outcome::Exited { code: 7 });
+    assert_eq!(result.stdout, b"out\n");
+    assert_eq!(result.stderr, b"err\n");
+    assert_eq!(result.image_id, image_id(&image));
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
 fn the_network_has_only_loopback() {
     let _guard = serial();
-    let Some(image) = test_image("the_network_has_only_loopback") else {
-        return;
-    };
-    let result = DockerRunner::new()
-        .run(&request(
+    let image = live_image("the_network_has_only_loopback");
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(
             &image,
             &[
                 "sh",
@@ -110,159 +179,317 @@ fn the_network_has_only_loopback() {
                 "for i in /sys/class/net/*; do echo ${i##*/}; done",
             ],
             &snapshot(),
-        ))
-        .expect("run finishes");
+        ),
+    )
+    .expect("run finishes");
     assert_eq!(result.outcome, Outcome::Exited { code: 0 });
-    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "lo");
+    assert_eq!(stdout_text(&result).trim(), "lo");
 }
 
 #[test]
-fn the_snapshot_is_read_only_and_the_scratch_is_writable() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn the_snapshot_is_not_writable_by_the_target_and_the_scratch_is() {
     let _guard = serial();
-    let Some(image) = test_image("the_snapshot_is_read_only_and_the_scratch_is_writable") else {
-        return;
-    };
+    let image = live_image("the_snapshot_is_not_writable_by_the_target");
     let script = "echo x > /snapshot/probe 2>/dev/null && echo WROTE_SNAPSHOT; \
-                  echo y > /etc/probe 2>/dev/null && echo WROTE_ROOT; \
-                  echo z > /scratch/probe && echo WROTE_SCRATCH; \
+                  echo y > /snapshot/target.txt 2>/dev/null && echo REWROTE_TARGET; \
+                  echo z > /etc/probe 2>/dev/null && echo WROTE_ROOT; \
+                  echo w > /scratch/probe && echo WROTE_SCRATCH; \
+                  stat -c '%u %a' /snapshot/target.txt; \
                   cat /snapshot/target.txt";
-    let result = DockerRunner::new()
-        .run(&request(&image, &["sh", "-c", script], &snapshot()))
-        .expect("run finishes");
-    let out = String::from_utf8_lossy(&result.stdout).to_string();
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["sh", "-c", script], &snapshot()),
+    )
+    .expect("run finishes");
+    let out = stdout_text(&result);
     assert!(!out.contains("WROTE_SNAPSHOT"), "{out}");
+    assert!(!out.contains("REWROTE_TARGET"), "{out}");
     assert!(!out.contains("WROTE_ROOT"), "{out}");
     assert!(out.contains("WROTE_SCRATCH"), "{out}");
+    assert!(
+        out.contains("0 444"),
+        "the snapshot file must be root-owned and 0444: {out}"
+    );
     assert!(out.contains("target content"), "{out}");
 }
 
 #[test]
-fn the_container_runs_as_non_root_without_capabilities_and_with_only_the_allowed_environment() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn the_target_runs_as_non_root_with_no_capabilities_and_no_new_privileges() {
     let _guard = serial();
-    let Some(image) = test_image("the_container_runs_as_non_root") else {
-        return;
-    };
-    let request = request(
-        &image,
-        &["sh", "-c", "id -u; grep CapEff /proc/self/status; env"],
-        &snapshot(),
+    let image = live_image("the_target_runs_as_non_root");
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(
+            &image,
+            &[
+                "sh",
+                "-c",
+                "id -u; grep -E 'CapEff|NoNewPrivs' /proc/self/status",
+            ],
+            &snapshot(),
+        ),
     )
-    .with_env("TZ", "UTC")
-    .expect("TZ is allowlisted");
-    let result = DockerRunner::new().run(&request).expect("run finishes");
-    let out = String::from_utf8_lossy(&result.stdout).to_string();
-    assert!(out.lines().any(|line| line.trim() == "65534"), "{out}");
-    assert!(
-        out.contains("CapEff:\t0000000000000000") || out.contains("CapEff:       0000000000000000"),
-        "{out}"
+    .expect("run finishes");
+    let out = stdout_text(&result);
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 }, "{out}");
+    assert!(out.starts_with("65534\n"), "{out}");
+    assert!(out.contains("CapEff:\t0000000000000000"), "{out}");
+    assert!(out.contains("NoNewPrivs:\t1"), "{out}");
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn the_environment_is_the_allowlist_and_the_image_declared_variables() {
+    let _guard = serial();
+    let image = live_image("the_environment_is_the_allowlist");
+    let request = request(&image, &["env"], &snapshot())
+        .with_env("TZ", "UTC")
+        .expect("TZ is allowlisted");
+    let result = run_checked(&DockerRunner::new(), &request).expect("run finishes");
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+    let keys: BTreeSet<String> = stdout_text(&result)
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key.to_owned()))
+        .collect();
+    // Docker adds HOSTNAME; the runner adds HOME, TMPDIR and TZ; PATH and any other variable come from the image.
+    let allowed = image_environment_keys(&image);
+    for key in &keys {
+        assert!(
+            ["HOME", "TMPDIR", "TZ", "HOSTNAME"].contains(&key.as_str()) || allowed.contains(key),
+            "{key} reached the container but is neither runner-set nor declared by the image: {keys:?}"
+        );
+    }
+    assert!(stdout_text(&result).contains("TZ=UTC"));
+    assert!(stdout_text(&result).contains("HOME=/scratch"));
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_fork_bomb_is_contained_by_the_process_limit() {
+    let _guard = serial();
+    let image = live_image("a_fork_bomb_is_contained_by_the_process_limit");
+    let limits =
+        Limits::new(Duration::from_secs(60), 256, 1, 32, 64, 1024 * 1024).expect("valid limits");
+    // Each iteration prints the count of background sleeps started so far. The bomb must stop well short of 200.
+    let script =
+        "n=0; while [ $n -lt 200 ]; do sleep 30 >/dev/null 2>&1 & n=$((n+1)); echo $n; done";
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["sh", "-c", script], &snapshot()).with_limits(limits),
+    )
+    .expect("the bomb ends without a runner error");
+    assert_ne!(
+        result.outcome,
+        Outcome::TimedOut,
+        "the bomb must end, not hang"
     );
-    assert!(out.lines().any(|line| line == "HOME=/scratch"), "{out}");
-    assert!(out.lines().any(|line| line == "TZ=UTC"), "{out}");
+    let started: u64 = stdout_text(&result)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .next_back()
+        .unwrap_or(0);
     assert!(
-        !out.contains("/Users/"),
-        "a host path leaked into the environment: {out}"
+        started < 200,
+        "the process limit did not stop the bomb: {started} started"
     );
 }
 
 #[test]
-fn a_fork_bomb_is_stopped_by_the_process_limit_or_the_timeout_and_the_container_is_gone() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_memory_hog_is_reported_as_out_of_memory() {
     let _guard = serial();
-    let Some(image) = test_image("a_fork_bomb_is_stopped") else {
-        return;
-    };
-    let limits = Limits::new(Duration::from_secs(5), 256, 1, 16, 64, 1024).expect("valid limits");
-    let request = request(
-        &image,
-        &["sh", "-c", "while :; do sleep 60 & done"],
-        &snapshot(),
+    let image = live_image("a_memory_hog_is_reported_as_out_of_memory");
+    let limits =
+        Limits::new(Duration::from_secs(60), 64, 1, 64, 64, 1024 * 1024).expect("valid limits");
+    let script = "import sys\nx = []\nwhile True:\n    x.append(b'x' * (8 * 1024 * 1024))\n";
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["python3", "-I", "-c", script], &snapshot()).with_limits(limits),
     )
-    .with_limits(limits);
+    .expect("run finishes");
+    assert_eq!(result.outcome, Outcome::OutOfMemory);
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_sleep_is_stopped_by_the_timeout_and_its_container_is_gone() {
+    let _guard = serial();
+    let image = live_image("a_sleep_is_stopped_by_the_timeout");
+    let limits =
+        Limits::new(Duration::from_secs(2), 256, 1, 64, 64, 1024 * 1024).expect("valid limits");
     let started = Instant::now();
-    let result = DockerRunner::new()
-        .run(&request)
-        .expect("the bomb is a result");
-    assert!(
-        matches!(
-            result.outcome,
-            Outcome::TimedOut | Outcome::Exited { .. } | Outcome::OutOfMemory
-        ),
-        "{:?}",
-        result.outcome
-    );
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["sleep", "120"], &snapshot()).with_limits(limits),
+    )
+    .expect("timeout is a result");
+    assert_eq!(result.outcome, Outcome::TimedOut);
     assert!(
         started.elapsed() < Duration::from_secs(60),
-        "the bomb was not stopped promptly"
-    );
-    assert!(
-        runner_containers_left().is_empty(),
-        "a container was left behind"
+        "the sleep was not stopped promptly"
     );
 }
 
 #[test]
-fn a_sleep_past_the_timeout_is_killed_and_the_container_is_gone() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn output_past_the_limit_stops_the_run_and_is_truncated() {
     let _guard = serial();
-    let Some(image) = test_image("a_sleep_past_the_timeout") else {
-        return;
-    };
-    let limits = Limits::new(Duration::from_secs(2), 256, 1, 64, 64, 1024).expect("valid limits");
-    let started = Instant::now();
-    let result = DockerRunner::new()
-        .run(&request(&image, &["sleep", "60"], &snapshot()).with_limits(limits))
-        .expect("timeout is a result");
-    assert_eq!(result.outcome, Outcome::TimedOut);
-    assert!(started.elapsed() < Duration::from_secs(30));
-    assert!(
-        runner_containers_left().is_empty(),
-        "a container was left behind"
-    );
-}
-
-#[test]
-fn output_past_the_limit_is_truncated_and_stops_the_run() {
-    let _guard = serial();
-    let Some(image) = test_image("output_past_the_limit") else {
-        return;
-    };
-    let limits = Limits::new(Duration::from_secs(30), 256, 1, 64, 64, 1000).expect("valid limits");
-    let result = DockerRunner::new()
-        .run(
-            &request(&image, &["head", "-c", "100000", "/dev/zero"], &snapshot())
-                .with_limits(limits),
+    let image = live_image("output_past_the_limit_stops_the_run");
+    let limits = Limits::new(Duration::from_secs(60), 256, 1, 64, 64, 1000).expect("valid limits");
+    let result = run_checked(
+        &DockerRunner::new(),
+        &request(
+            &image,
+            &["sh", "-c", "head -c 5000000 /dev/zero"],
+            &snapshot(),
         )
-        .expect("output limit is a result");
+        .with_limits(limits),
+    )
+    .expect("output limit is a result");
     assert_eq!(result.outcome, Outcome::OutputLimitExceeded);
     assert_eq!(result.stdout.len(), 1000);
     assert!(result.stdout_truncated);
-    assert!(runner_containers_left().is_empty());
 }
 
 #[test]
-fn standard_input_reaches_the_command() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn standard_input_is_delivered_to_the_command() {
     let _guard = serial();
-    let Some(image) = test_image("standard_input_reaches_the_command") else {
-        return;
-    };
-    let result = DockerRunner::new()
-        .run(&request(&image, &["cat"], &snapshot()).with_stdin(b"hello".to_vec()))
-        .expect("run finishes");
-    assert_eq!(result.stdout, b"hello");
+    let image = live_image("standard_input_is_delivered");
+    let request = request(&image, &["cat"], &snapshot()).with_stdin(b"payload".to_vec());
+    let result = run_checked(&DockerRunner::new(), &request).expect("run finishes");
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+    assert_eq!(result.stdout, b"payload");
 }
 
 #[test]
-fn an_image_that_is_not_local_is_an_error_and_nothing_starts() {
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn inputs_are_delivered_read_only_beside_the_snapshot() {
+    let _guard = serial();
+    let image = live_image("inputs_are_delivered_read_only");
+    let inputs = snapshot();
+    fs::write(inputs.join("input.txt"), b"input content\n").expect("write inputs file");
+    let script = "cat /inputs/input.txt; \
+                  echo x > /inputs/probe 2>/dev/null && echo WROTE_INPUTS; \
+                  stat -c '%u %a' /inputs/input.txt";
+    let request = request(&image, &["sh", "-c", script], &snapshot())
+        .with_inputs(&inputs)
+        .expect("inputs are valid");
+    let result = run_checked(&DockerRunner::new(), &request).expect("run finishes");
+    let out = stdout_text(&result);
+    assert_eq!(result.outcome, Outcome::Exited { code: 0 }, "{out}");
+    assert!(out.contains("input content"), "{out}");
+    assert!(!out.contains("WROTE_INPUTS"), "{out}");
+    assert!(out.contains("0 444"), "{out}");
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_missing_program_is_a_runner_error_not_a_target_exit() {
+    let _guard = serial();
+    let image = live_image("a_missing_program_is_a_runner_error");
+    let error = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["/no/such/program-hypertrial"], &snapshot()),
+    )
+    .expect_err("a program that cannot start is not an exit status");
+    assert!(
+        matches!(error, RunError::NeverStarted { step: "start", .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn a_refused_create_is_a_runner_error_not_a_target_exit() {
+    let _guard = serial();
+    let image = live_image("a_refused_create_is_a_runner_error");
+    // The VM has 8 CPUs; the request is valid for the runner's own limits but the daemon refuses it at create.
+    let limits =
+        Limits::new(Duration::from_secs(60), 256, 64, 64, 64, 1024 * 1024).expect("valid limits");
+    let error = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["true"], &snapshot()).with_limits(limits),
+    )
+    .expect_err("a create the daemon refuses is not an exit status");
+    assert!(
+        matches!(error, RunError::NeverStarted { step: "create", .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the runner VM and a local image; see the module documentation"]
+fn an_image_that_declares_a_volume_is_refused() {
+    let _guard = serial();
+    let image = image_from_variable(
+        "an_image_that_declares_a_volume_is_refused",
+        VOLUME_IMAGE_VARIABLE,
+    );
+    let error = run_checked(
+        &DockerRunner::new(),
+        &request(&image, &["true"], &snapshot()),
+    )
+    .expect_err("a volume-declaring image is refused");
+    assert!(
+        matches!(error, RunError::ImageRefused { reason, .. } if reason.contains("volumes")),
+        "{error:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the runner VM; see the module documentation"]
+fn a_missing_image_is_reported_and_never_pulled() {
     let _guard = serial();
     let runner = DockerRunner::new();
-    if let Err(reason) = runner.availability() {
-        eprintln!(
-            "SKIPPED an_image_that_is_not_local_is_an_error: the Docker runner is unavailable: {reason}"
-        );
-        return;
-    }
-    let absent = ImageRef::parse(&format!("sha256:{}", "0".repeat(64))).expect("well-formed ID");
-    assert_eq!(runner.image_present(&absent).ok(), Some(false));
-    let error = runner
-        .run(&request(&absent, &["true"], &snapshot()))
-        .expect_err("a missing image is an error");
+    runner
+        .availability()
+        .unwrap_or_else(|reason| panic!("the VM is not ready: {reason}"));
+    let image = ImageRef::parse(&format!("sha256:{}", "f".repeat(64))).expect("valid id form");
+    let error = run_checked(&runner, &request(&image, &["true"], &snapshot()))
+        .expect_err("an image that is not present is refused");
     assert!(matches!(error, RunError::ImageMissing { .. }), "{error:?}");
+}
+
+/// The ID of a local image, as `sha256:<hex>`.
+fn image_id(image: &ImageRef) -> String {
+    let output = Command::new("docker")
+        .args([
+            "--context",
+            RUNNER_CONTEXT,
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            &image.to_string(),
+        ])
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .output()
+        .expect("docker image inspect runs");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// The variable names the image declares in its configuration.
+fn image_environment_keys(image: &ImageRef) -> BTreeSet<String> {
+    let output = Command::new("docker")
+        .args([
+            "--context",
+            RUNNER_CONTEXT,
+            "image",
+            "inspect",
+            "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+            &image.to_string(),
+        ])
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        .output()
+        .expect("docker image inspect runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key.to_owned()))
+        .collect()
 }

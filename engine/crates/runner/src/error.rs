@@ -1,4 +1,5 @@
-//! Typed errors: refusals of a request before anything runs, and failures of the runner.
+//! Typed errors: refusals of a request before anything runs, why the runner is unavailable, and failures of a run
+//! that do not say what the target did.
 
 use std::fmt;
 
@@ -40,11 +41,13 @@ pub enum RequestError {
         /// The operating system's description.
         reason: String,
     },
-    /// A host path has a comma, a double quote, a control character or non-UTF-8 bytes, which the `--mount` syntax
-    /// cannot carry.
-    PathNotMountable {
-        /// `snapshot` or `inputs`.
-        role: &'static str,
+    /// A host directory holds something that cannot be delivered: a symbolic link, a special file, a name that is not
+    /// UTF-8 or too long for the archive format, or a total size over the staging cap.
+    UnstageableEntry {
+        /// The entry's path inside the archive, such as `snapshot/sub/file`.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
     },
     /// The argument list is empty.
     EmptyArgv,
@@ -70,6 +73,12 @@ pub enum RequestError {
         /// The key.
         key: &'static str,
     },
+    /// A `PATH` value has an empty entry or a relative one. A relative entry would resolve programs from the
+    /// working directory.
+    EnvPathNotAbsolute {
+        /// The value as given.
+        value: String,
+    },
     /// The working directory is not an absolute path, or it has characters a flag cannot carry.
     WorkdirInvalid {
         /// The path as given.
@@ -83,11 +92,6 @@ pub enum RequestError {
         min: u64,
         /// The largest allowed value.
         max: u64,
-    },
-    /// The Docker context name is not a plain name.
-    ContextInvalid {
-        /// The name as given.
-        name: String,
     },
 }
 
@@ -107,10 +111,9 @@ impl fmt::Display for RequestError {
             Self::PathUnusable { role, reason } => {
                 write!(f, "the {role} path cannot be read: {reason}")
             }
-            Self::PathNotMountable { role } => write!(
-                f,
-                "the {role} path has a comma, a double quote, a control character or non-UTF-8 bytes"
-            ),
+            Self::UnstageableEntry { path, reason } => {
+                write!(f, "entry {path:?} cannot be delivered: {reason}")
+            }
             Self::EmptyArgv => f.write_str("the argument list is empty"),
             Self::EmptyProgram => f.write_str("the program (argv[0]) is empty"),
             Self::ArgumentContainsNul { index } => {
@@ -125,6 +128,12 @@ impl fmt::Display for RequestError {
             Self::EnvValueContainsNul { key } => {
                 write!(f, "environment value for {key} contains a NUL byte")
             }
+            Self::EnvPathNotAbsolute { value } => {
+                write!(
+                    f,
+                    "PATH {value:?} must hold only non-empty absolute entries"
+                )
+            }
             Self::WorkdirInvalid { path } => write!(
                 f,
                 "working directory {path:?} must be an absolute path without commas, quotes or control characters"
@@ -132,33 +141,51 @@ impl fmt::Display for RequestError {
             Self::LimitOutOfRange { limit, min, max } => {
                 write!(f, "limit {limit} must be between {min} and {max}")
             }
-            Self::ContextInvalid { name } => write!(
-                f,
-                "Docker context {name:?} must be a name of letters, digits, '.', '_' or '-', not starting with '-'"
-            ),
         }
     }
 }
 
 impl std::error::Error for RequestError {}
 
-/// Why the runner cannot run containers right now. The reason is precise so the caller can say what to fix.
+/// Why the runner cannot run containers right now. Each reason names what the operator must fix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unavailable {
-    /// The `docker` program is not installed or not on `PATH`.
+    /// A program the runner needs (`docker` or `colima`) is not installed or not on `PATH`.
     CliNotFound {
         /// The program that was looked for.
         program: String,
     },
-    /// The CLI could not be run, or it failed in a way that is not a daemon answer.
+    /// A command could not be run, or it failed in a way that is not a daemon answer.
     CliFailed {
         /// What happened.
         detail: String,
     },
-    /// The CLI ran but the daemon did not answer, for example because Colima is stopped.
+    /// The CLI ran but the daemon did not answer.
     DaemonUnreachable {
         /// The first line of the CLI's diagnostic, or what timed out.
+        detail: String,
+    },
+    /// The runner VM is missing, stopped, or its status cannot be read. Start it with the Colima profile
+    /// `hypertrial-runner`, as v1 does.
+    VmNotRunning {
+        /// What to do.
+        detail: String,
+    },
+    /// The VM or its Docker context does not match the pinned profile: the endpoint, or a resource that is known and
+    /// differs from the pin.
+    VmMismatch {
+        /// What differs.
+        detail: String,
+    },
+    /// The VM shares a host directory, or its mounts could not be verified.
+    HostMounts {
+        /// What was found.
+        detail: String,
+    },
+    /// The engine is not Linux on arm64, or it cannot enforce memory, CPU and process limits.
+    EngineUnsuitable {
+        /// What is missing.
         detail: String,
     },
 }
@@ -173,14 +200,22 @@ impl fmt::Display for Unavailable {
             Self::DaemonUnreachable { detail } => {
                 write!(f, "the Docker daemon is not reachable: {detail}")
             }
+            Self::VmNotRunning { detail } => write!(f, "the runner VM is not running: {detail}"),
+            Self::VmMismatch { detail } => {
+                write!(f, "the runner VM does not match its pin: {detail}")
+            }
+            Self::HostMounts { detail } => {
+                write!(f, "the runner VM may share host directories: {detail}")
+            }
+            Self::EngineUnsuitable { detail } => write!(f, "the engine is unsuitable: {detail}"),
         }
     }
 }
 
 impl std::error::Error for Unavailable {}
 
-/// Why a run did not happen, or did not finish cleanly enough to report. A run that started and ended, whatever its
-/// exit status, is reported as a [`crate::RunResult`] instead.
+/// Why a run did not produce a result about the target. A run whose command ran and exited, whatever its status, is
+/// an [`crate::RunResult`]. Everything here means the runner cannot say what the target did, or the target never ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunError {
@@ -193,11 +228,29 @@ pub enum RunError {
         /// The image reference.
         image: String,
     },
-    /// The Docker client could not be run, or it ended without an exit status.
-    ClientFailed {
-        /// What happened.
+    /// The image is present but the runner refuses it: it is not linux/arm64, or it declares volumes.
+    ImageRefused {
+        /// The image reference.
+        image: String,
+        /// The rule it breaks.
+        reason: &'static str,
+    },
+    /// The container was created or staged, but the target's command never began. This is a runner or image problem,
+    /// not an exit status: for example the program is missing or cannot be executed, or the create was refused.
+    NeverStarted {
+        /// The step that failed: `create`, `stage` or `start`.
+        step: &'static str,
+        /// The daemon's or the runtime's diagnostic.
         detail: String,
     },
+    /// The run ended without a trustworthy result: the client ended while the container was still running, the
+    /// container state could not be read, or the output could not be read. Nothing the target did can be relied on.
+    Undetermined {
+        /// What was seen.
+        detail: String,
+    },
+    /// The run was cancelled through its runner's cancel handle. The container was killed and removed.
+    Cancelled,
     /// The container could not be shown to be gone. It may still exist.
     CleanupFailed {
         /// The container's name.
@@ -216,7 +269,14 @@ impl fmt::Display for RunError {
                 f,
                 "image {image} is not present locally; the runner does not pull, so load it first"
             ),
-            Self::ClientFailed { detail } => write!(f, "the Docker client failed: {detail}"),
+            Self::ImageRefused { image, reason } => write!(f, "image {image} is refused: {reason}"),
+            Self::NeverStarted { step, detail } => {
+                write!(f, "the command never started (failed at {step}): {detail}")
+            }
+            Self::Undetermined { detail } => {
+                write!(f, "the run has no trustworthy result: {detail}")
+            }
+            Self::Cancelled => f.write_str("the run was cancelled"),
             Self::CleanupFailed { container, detail } => write!(
                 f,
                 "container {container} could not be confirmed removed, so it may still exist: {detail}"

@@ -81,7 +81,7 @@ impl Runner for FakeRunner {
             });
         }
         locked(&self.results).pop_front().unwrap_or_else(|| {
-            Err(RunError::ClientFailed {
+            Err(RunError::Undetermined {
                 detail: "the fake runner has no scripted result left".to_owned(),
             })
         })
@@ -118,12 +118,13 @@ mod tests {
     fn result(code: i32) -> RunResult {
         RunResult {
             outcome: Outcome::Exited { code },
+            image_id: format!("sha256:{}", "0".repeat(64)),
             stdout: Vec::new(),
             stdout_truncated: false,
             stderr: Vec::new(),
             stderr_truncated: false,
             duration: Duration::ZERO,
-            log_digest: log_digest(&[], &[]),
+            log_digest: log_digest(&[], false, &[], false),
         }
     }
 
@@ -142,7 +143,7 @@ mod tests {
         );
         assert!(matches!(
             runner.run(&request()),
-            Err(RunError::ClientFailed { .. })
+            Err(RunError::Undetermined { .. })
         ));
         assert_eq!(runner.requests().len(), 3);
     }

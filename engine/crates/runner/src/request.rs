@@ -8,9 +8,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Where the snapshot appears inside the container. It is mounted read-only.
+/// Where the snapshot appears inside the container. Its contents are copied in and are read-only.
 pub const SNAPSHOT_PATH: &str = "/snapshot";
-/// Where the optional inputs directory appears inside the container. It is mounted read-only.
+/// Where the optional inputs directory appears inside the container. Its contents are copied in and are read-only.
 pub const INPUTS_PATH: &str = "/inputs";
 /// Where the writable scratch tmpfs appears. It is the default working directory, and `HOME` and `TMPDIR` point at it.
 pub const SCRATCH_PATH: &str = "/scratch";
@@ -126,7 +126,7 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
-    /// A request to run `argv` in `image` with the directory `snapshot` mounted read-only at [`SNAPSHOT_PATH`].
+    /// A request to run `argv` in `image` whose contents are delivered read-only at [`SNAPSHOT_PATH`].
     ///
     /// The image must be pinned by digest. `argv` is run as given, with no shell. The snapshot must be an absolute
     /// path to an existing directory; symbolic links are resolved once, here.
@@ -176,6 +176,12 @@ impl RunRequest {
         if value.contains('\0') {
             return Err(RequestError::EnvValueContainsNul { key: allowed });
         }
+        // A relative PATH entry would resolve programs from the working directory, which is target-controlled.
+        if allowed == "PATH" && !value.split(':').all(|entry| entry.starts_with('/')) {
+            return Err(RequestError::EnvPathNotAbsolute {
+                value: value.to_owned(),
+            });
+        }
         self.env.push((allowed, value.to_owned()));
         Ok(self)
     }
@@ -215,7 +221,7 @@ impl RunRequest {
         &self.snapshot
     }
 
-    /// The canonical host path of the inputs directory, if one is mounted.
+    /// The canonical host path of the inputs directory, if one is given.
     pub fn inputs(&self) -> Option<&Path> {
         self.inputs.as_deref()
     }
@@ -254,7 +260,8 @@ fn check_argv(argv: &[String]) -> Result<(), RequestError> {
     }
 }
 
-/// Resolves a host directory to its canonical absolute path, refusing anything the mount syntax cannot carry.
+/// Resolves a host directory to its canonical absolute path. Its contents are copied in when the run starts; the
+/// directory itself is never mounted.
 fn host_directory(path: &Path, role: &'static str) -> Result<PathBuf, RequestError> {
     if !path.is_absolute() {
         return Err(RequestError::PathNotAbsolute { role });
@@ -268,12 +275,6 @@ fn host_directory(path: &Path, role: &'static str) -> Result<PathBuf, RequestErr
     })?;
     if !canonical.is_dir() {
         return Err(RequestError::PathNotDirectory { role });
-    }
-    let mountable = canonical
-        .to_str()
-        .is_some_and(|text| !text.chars().any(|c| c.is_control() || c == ',' || c == '"'));
-    if !mountable {
-        return Err(RequestError::PathNotMountable { role });
     }
     Ok(canonical)
 }
@@ -352,14 +353,6 @@ mod tests {
         fs::write(&file, b"x").expect("write test file");
         let error = RunRequest::new(&image(), argv(), &file).expect_err("file must be refused");
         assert_eq!(error, RequestError::PathNotDirectory { role: "snapshot" });
-    }
-
-    #[test]
-    fn refuses_a_snapshot_path_the_mount_syntax_cannot_carry() {
-        let dir = temp_dir("comma").join("a,b");
-        fs::create_dir_all(&dir).expect("create comma directory");
-        let error = RunRequest::new(&image(), argv(), &dir).expect_err("comma must be refused");
-        assert_eq!(error, RequestError::PathNotMountable { role: "snapshot" });
     }
 
     #[test]
