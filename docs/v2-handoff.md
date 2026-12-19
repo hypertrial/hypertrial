@@ -1,6 +1,6 @@
 # Hypertrial v2 handoff: end of the first orchestration session
 
-Written 2026-12-19 by the agent that orchestrated Phase 1 up to this point, for the agent that takes over. It records state that the other documents do not: what is merged, what is left of Phase 1, what was not checked, and which decisions wait for the owner. It is a snapshot. When it disagrees with the code or with a later document, they are right.
+Written 2026-12-19 by the agent that orchestrated Phase 1 up to this point, and revised 2026-12-20 for `aa72550`, for the agent that takes over. It records state that the other documents do not: what is merged, what is left of Phase 1, what was not checked, and which decisions wait for the owner. It is a snapshot. When it disagrees with the code or with a later document, they are right.
 
 Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), [the plan](v2-plan.md), [the Phase 1 brief](v2-prototype.md), [the orchestration design](v2-orchestration.md) with its Open decisions table, then the README of each crate under `engine/crates/` (`publication` has none).
 
@@ -15,7 +15,7 @@ These come from [the plan](v2-plan.md) and from the owner's instructions during 
 
 - **Merging.** The orchestrator merges its own pull requests that touch only `engine/`, `ui/` or `docs/`, once accepted: an independent code review with every must-fix closed, a verifier's acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Merge as soon as that holds. Do not stack accepted pull requests. Report each merge in one or two lines.
 - **Waits for the owner.** Anything touching v1 (`src/hypertrial`, `duke/`, their tests), CI configuration, `tests/test_lean_ci.py`, `AGENTS.md` or `PROJECT_AGENT.md`; anything in another repository; tags; anything that spends model credit.
-- **Spend.** No model call has been made and no real key has been read. No credit is spent until the owner gives a dollar cap for the phase. For Phase 1 the owner is asked once, with an estimate, for the cap and for one supervised live call.
+- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). The dollar cap bounds spent plus reserved: a call whose worst case exceeds what remains is refused before it is sent, but a reply that reports more usage than was reserved can spend past it. The owner's cap for Phase 1 is $60; later phases have none yet. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
 - **Parallel work.** Up to eight agents. Each writer has its own worktree and its own directories. Two agents never write the same files.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`). One agent at a time uses it. Do not stop or reconfigure it, pull or build images, or remove containers, volumes or images an agent did not create. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds the evaluator's sealed material.
@@ -34,10 +34,10 @@ The Rust workspace is under `engine/` (toolchain pinned in `engine/rust-toolchai
 | `model` | Gateway, Claude provider, pricing, budget reservation, transfer log, a fake provider. Never run against the real provider |
 | `evidence`, `decision` | Results and gaps; pure decision rules |
 | `orchestration` | Store, `verify`, build stages S0 to S9, check and revise loops, engine report, run manifest, reports read back from the store, pass-bar arithmetic, an offline end-to-end test |
-| `cli` | `build`, `revise`, `check`, `verify`, `version`. `report` is reserved and exits 2 |
+| `cli` | `build`, `revise`, `check`, `verify`, `version`, `report` (#269) |
 | `publication` | Empty |
 
-`main` was at `613cb67` when this was written. The last comment on each merged pull request (#249 to #267) records what was verified on its tip and what was not.
+`main` was at `613cb67` when this was first written; this revision reflects `aa72550`. The last comment on most merged pull requests (#249 to #267) records what was verified on its tip and what was not. #249, #250 and #252 have no comment.
 
 ## Gates
 
@@ -59,18 +59,19 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
 In order. Each is its own pull request.
 
-1. **CLI `report`.** Wire the command to `orchestration::report::stored_report`. Give `check` the engine report (`EngineReport::from_check`) in place of its interim shape.
-2. **Spend estimate.** The number of model calls depends on how many claims the model returns, so there is no exact worst case before a build. The ceiling is `--max-dollars`: the gateway reserves each call's worst case before sending. Give the owner the per-call worst case at the chosen model's prices and a range for the call count, then ask once for the Phase 1 cap and the one supervised live call.
-3. **The supervised live call.** It confirms what has only been assumed from documentation. The model crate's README lists the items to confirm.
-4. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
-5. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
-6. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
+1. **CLI `report`. Done in #269 (`1891d06`).** `report` prints the stored engine report for one revision, and `check` prints `EngineReport::from_check`.
+2. **Spend estimate. Done.** The estimate was prepared on 2026-12-19 and kept outside the repository. The owner answered the same day: Phase 1 cap $60, build model `claude-opus-5-5`, and one supervised live call with a $1 cap. The basis, and a correction to the estimate's worst-case figures, are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
+3. **The supervised live call. Run** on 2026-12-19, on engine `aa72550`, with the `ant` sign-in: one attempt, completed, $0.001404. Checklist items 3 (thinking behaviour), 4 (Sonnet and Haiku 5.5 echo), 6 (the price table against the published list, and cache prices) and 7 (zero-charge statuses) are still open. The results are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
+4. **Wire the `ant` sign-in into the CLI live path. Not done at `aa72550`; next step.** At `aa72550`, `build --model-mode live` reads only the Keychain key. No production code constructs `Credential::Ant`; only tests do (the probe, `ant_credentials.rs`, and the unit tests in `credentials.rs`).
+5. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
+6. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
+7. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
 
 Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accepted by the owner. Notes for later phases are in [`v2-notes-lean.md`](v2-notes-lean.md) and [`v2-notes-go.md`](v2-notes-go.md).
 
 ## Not checked
 
-- No live model call, in any form. Everything on the model side ran against the fake provider.
+- No build or check against a real model. The one live call is the supervised probe of 2026-12-19 (one attempt). Checklist items 3, 4, 6 and 7 of the model README's "Before the first live call" list are still open, as the brief records. Other model-side tests ran against the fake provider or a loopback stub.
 - The Detection, Recheck cost and False findings bars are unmeasured. They need the runner and the model.
 - On the real runner: a `revise`, and an outage in the middle of a build. A `build` through the CLI's production check adapter was run there once, with a scripted model.
 - Real `SIGKILL` and torn writes. Crash tests kill in-process. Crashes at each step of a commit were last probed before reports were bound to heads, and the revise path's crash states were not probed.
@@ -92,17 +93,17 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 None blocks work. The full list with reasons is the Open decisions table in [the orchestration design](v2-orchestration.md) and the decisions sections of the briefs. The ones most likely to be changed:
 
 - `--max-dollars` caps the cumulative spend recorded for a target, not one invocation.
-- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for an invalid store from every command.
+- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. `build --resume` exits 1, not 5, on a run-index line that passes the store's line checks but is not JSON; an empty, carriage-return, over-long or torn line exits 5 (a known follow-up).
 - A build over an existing head is refused.
 - Stub runs execute only the check's body. A stub verdict is read from its call count, the body's outcome and whether the real subject ran, and counts only with its check's normal result.
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
 - The end-to-end test reuses the build fixture rather than a new `tiny_queue` target (O61).
 - Whether the judge runs as a separate process in `adapters`.
-- Acceptance of the Phase 2 brief; tree-sitter for Go; the Lean axiom rule; hosted CI for the engine; the gap-cohort targets; the dollar cap for each phase; blind reviewers.
+- Acceptance of the Phase 2 brief; tree-sitter for Go; the Lean axiom rule; hosted CI for the engine; the gap-cohort targets; the dollar cap for each phase after Phase 1 (Phase 1 is $60, decided 2026-12-19); blind reviewers.
 - `hypertrial-targets-eval` pull request #9.
 
 ## Housekeeping
 
 - Agent worktrees are under `.claude/worktrees/`. Those whose branches are merged can be removed.
-- About 3,800 `hypertrial-*` scratch directories from early test runs remain in the system temporary directory. They were not attributed to one agent, so they were not removed. The owner can delete them.
+- On 2026-12-20, 14,563 `hypertrial-*` directories from early test runs remained in the system temporary directory (about 3,800 when this was first written). They were not attributed to one agent, so they were not removed. The owner can delete them.
 - Lessons that cost rounds in this session: a documentation sentence must be read against the code line it describes before it is written, and a claim about "every" or "only" must be checked case by case. Verifiers rejected several such sentences that the orchestrator wrote from inference.
