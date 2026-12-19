@@ -1,0 +1,292 @@
+//! The ports, their fakes, the journal and the run manifest, offline.
+
+mod common;
+
+use common::*;
+use hypertrial_contracts::{
+    Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
+    Method, RecordId, RunOutcome, Text, Trace,
+};
+use hypertrial_contracts::{Call, Expectation, Scalar, Step, Symbol};
+use hypertrial_orchestration::Error;
+use hypertrial_orchestration::fake::{CounterIds, CounterNonce, FakeChecks, FakeModel, FixedClock};
+use hypertrial_orchestration::ports::{
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, Clock, IdKind, IdSource, ModelCallError,
+    ModelCalls, ModelReply, ModelRequest, NonceSource, Part, RunEnvironment, Timestamp,
+};
+use hypertrial_orchestration::store::{Journal, RunManifest, RunMode};
+use hypertrial_repository::Snapshot;
+use serde_json::json;
+use std::fs;
+use tempfile::TempDir;
+
+fn reply(stage_cost: u64) -> ModelReply {
+    ModelReply {
+        value: json!({"claims": []}),
+        call: RecordId::new("call-0001").expect("call"),
+        model: Text::new("claude-haiku-5-5").expect("model"),
+        cost: Cost::from_micro_dollars(stage_cost),
+    }
+}
+
+fn request(stage: &str) -> ModelRequest {
+    ModelRequest {
+        stage: Text::new(stage).expect("stage"),
+        prompt_version: Text::new("claims-stated-1").expect("prompt"),
+        parts: vec![
+            Part::Instruction("list the claims".to_owned()),
+            Part::Record {
+                id: RecordId::new("claim-0001").expect("id"),
+                json: "{}".to_owned(),
+            },
+        ],
+        schema: json!({"type": "object"}),
+        max_output_tokens: 8192,
+    }
+}
+
+#[test]
+fn timestamps_have_one_shape_and_valid_fields() {
+    assert!(Timestamp::new("2026-12-19T10:00:00Z").is_ok());
+    for bad in [
+        "2026-13-01T00:00:00Z",
+        "2026-12-19 10:00:00Z",
+        "2026-12-19T10:00:00+00:00",
+        "2026-12-19T24:00:00Z",
+        "2026-12-19T10:60:00Z",
+        "26-12-19T10:00:00Z",
+    ] {
+        assert!(Timestamp::new(bad).is_err(), "accepted {bad}");
+    }
+    let clock = FixedClock(Timestamp::new("2026-12-19T10:00:00Z").expect("ts"));
+    assert_eq!(clock.now().as_str(), "2026-12-19T10:00:00Z");
+}
+
+#[test]
+fn counter_nonces_never_repeat_and_counter_ids_count_per_kind() {
+    let nonces = CounterNonce::default();
+    assert_ne!(nonces.next_nonce(), nonces.next_nonce());
+    let ids = CounterIds::default();
+    assert_eq!(
+        ids.allocate(IdKind::Claim).expect("id").as_str(),
+        "clm-0001"
+    );
+    assert_eq!(
+        ids.allocate(IdKind::Claim).expect("id").as_str(),
+        "clm-0002"
+    );
+    assert_eq!(
+        ids.allocate(IdKind::Source).expect("id").as_str(),
+        "src-0001"
+    );
+}
+
+#[test]
+fn fake_model_replies_by_stage_and_records_every_request() {
+    let model = FakeModel::new();
+    model.script("claims-stated", Ok(reply(12_345)));
+    model.script(
+        "edges",
+        Err(ModelCallError::Refused {
+            charged: Cost::from_micro_dollars(7),
+        }),
+    );
+
+    let first = model
+        .call(&request("claims-stated"))
+        .expect("scripted reply");
+    assert_eq!(first.cost, Cost::from_micro_dollars(12_345));
+    assert_eq!(
+        model.call(&request("edges")),
+        Err(ModelCallError::Refused {
+            charged: Cost::from_micro_dollars(7)
+        })
+    );
+    assert!(
+        matches!(
+            model.call(&request("claims-stated")),
+            Err(ModelCallError::Failed { .. })
+        ),
+        "a script is used once"
+    );
+    assert_eq!(model.requests().len(), 3);
+    assert_eq!(model.requests()[0].parts.len(), 2);
+    assert!(matches!(model.requests()[0].parts[0], Part::Instruction(_)));
+}
+
+#[test]
+fn a_budget_stop_is_a_distinct_error_that_reports_spend() {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(900),
+        }),
+    );
+    assert_eq!(
+        model.call(&request("claims-stated")),
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(900)
+        })
+    );
+}
+
+fn check_for(id: &str) -> Check {
+    let trace = Trace::new(vec![Step {
+        call: Call {
+            operation: Symbol::new("waiting_queue.WaitingQueue.enqueue").expect("symbol"),
+            args: vec![Scalar::Null],
+        },
+        expect: Expectation::Returns(Scalar::Null),
+        observations: Vec::new(),
+    }])
+    .expect("trace");
+    Check {
+        common: Common {
+            id: RecordId::new(id).expect("id"),
+            revision: revision(),
+            provenance: hypertrial_contracts::Provenance::Engine,
+        },
+        method: Method::Trace,
+        body: trace.clone(),
+        failing_control: trace.clone(),
+        witness: trace,
+    }
+}
+
+fn outcome(check_id: &str, log: &[u8], log_digest: Digest) -> CheckOutcome {
+    CheckOutcome {
+        result: CheckResult {
+            common: Common {
+                id: RecordId::new(&format!("res-{check_id}")).expect("id"),
+                revision: revision(),
+                provenance: hypertrial_contracts::Provenance::Engine,
+            },
+            outcome: RunOutcome::Passed,
+            control_outcome: RunOutcome::Failed,
+            witness_reached: true,
+            artifact: Artifact::Source,
+            method: Method::Trace,
+            coverage: Coverage::new(CoverageDegree::None, Vec::new(), Vec::new())
+                .expect("coverage"),
+            correspondence: Correspondence::Unknown,
+            log_digest,
+        },
+        log: log.to_vec(),
+    }
+}
+
+fn environment() -> RunEnvironment {
+    RunEnvironment {
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "sha256:0000".to_owned(),
+    }
+}
+
+#[test]
+fn a_log_matches_its_result_only_when_the_stored_bytes_hash_to_log_digest() {
+    let log = b"canonical log bytes";
+    let matching = outcome("chk-0001", log, Digest::of_bytes(log));
+    assert!(matching.log_matches_result());
+    let other = outcome("chk-0001", b"other", Digest::of_bytes(log));
+    assert!(!other.log_matches_result());
+}
+
+#[test]
+fn fake_checks_count_runs_and_a_check_without_a_script_does_not_run() {
+    let dir = TempDir::new().expect("dir");
+    let source = dir.path().join("src");
+    fs::create_dir_all(&source).expect("src");
+    fs::write(source.join("a.py"), b"x = 1\n").expect("file");
+    let snapshot = Snapshot::copy_directory(&source, &dir.path().join("snap")).expect("snapshot");
+
+    let log = b"ran";
+    let checks = FakeChecks::new(environment());
+    checks.script(
+        "chk-0001",
+        Ok(outcome("chk-0001", log, Digest::of_bytes(log))),
+    );
+    let inputs = CheckInputs {
+        result_id: RecordId::new("res-1").expect("id"),
+        revision: revision(),
+        nonce: "nonce-000000".to_owned(),
+    };
+    let ran = checks
+        .run_check(&snapshot, &check_for("chk-0001"), &inputs)
+        .expect("scripted outcome");
+    assert!(ran.log_matches_result());
+    let not_run = checks.run_check(&snapshot, &check_for("chk-0002"), &inputs);
+    assert!(matches!(not_run, Err(CheckRunError { .. })));
+    assert_eq!(checks.calls(), 2);
+    assert_eq!(checks.environment(), environment());
+}
+
+#[test]
+fn the_journal_appends_canonical_lines_and_refuses_a_torn_tail() {
+    let dir = TempDir::new().expect("dir");
+    let path = dir.path().join("journal.jsonl");
+    let journal = Journal::at(&path);
+    assert!(journal.entries().expect("missing is empty").is_empty());
+    journal.append(&json!({"b": 2, "a": 1})).expect("append");
+    journal.append(&json!({"step": "build"})).expect("append");
+    assert_eq!(journal.entries().expect("entries").len(), 2);
+    assert_eq!(
+        fs::read_to_string(&path).expect("text"),
+        "{\"a\":1,\"b\":2}\n{\"step\":\"build\"}\n"
+    );
+
+    fs::write(&path, "{\"a\":1}\n{\"b\":").expect("tear");
+    assert!(matches!(journal.entries(), Err(Error::Corrupt { .. })));
+}
+
+#[test]
+fn a_run_manifest_round_trips_and_refuses_an_empty_image() {
+    let manifest = RunManifest {
+        engine_commit: revision(),
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "sha256:0000".to_owned(),
+        models: vec![Text::new("claude-haiku-5-5").expect("model")],
+        price_table: Digest::of_bytes(b"prices"),
+        price_effective: "2026-12-18".to_owned(),
+        cap: Cost::parse("5.000000").expect("cap"),
+        mode: RunMode::Replay,
+    };
+    let bytes = manifest.canonical_bytes().expect("canonical");
+    assert_eq!(RunManifest::from_bytes(&bytes).expect("parse"), manifest);
+
+    let empty_image = RunManifest {
+        image_id: String::new(),
+        ..manifest
+    };
+    assert!(matches!(
+        empty_image.canonical_bytes(),
+        Err(Error::Encode { .. })
+    ));
+}
+
+#[test]
+fn a_run_manifest_with_spaces_in_its_json_is_refused() {
+    let manifest = RunManifest {
+        engine_commit: revision(),
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "sha256:0000".to_owned(),
+        models: Vec::new(),
+        price_table: Digest::of_bytes(b"prices"),
+        price_effective: "2026-12-18".to_owned(),
+        cap: Cost::parse("0.000001").expect("cap"),
+        mode: RunMode::Live,
+    };
+    let bytes = manifest.canonical_bytes().expect("canonical");
+    let spaced = String::from_utf8(bytes).expect("utf8").replace(':', ": ");
+    assert!(RunManifest::from_bytes(spaced.as_bytes()).is_err());
+}
+
+#[test]
+fn the_store_is_an_id_source() {
+    let (_dir, _state, store) = fresh();
+    let source: &dyn IdSource = &store;
+    assert_eq!(
+        source.allocate(IdKind::Check).expect("id").as_str(),
+        "chk-0001"
+    );
+}

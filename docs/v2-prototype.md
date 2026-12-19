@@ -132,6 +132,8 @@ Results are adjudicated as in 1.1.0, by an adjudicator who does not know which t
 - Add a hosted CI job that runs them. Hosted CI today checks Python syntax and whitespace, and Duke on changes under `duke/`. Deferred on 2026-12-18: `tests/test_lean_ci.py` holds hosted CI to two lightweight workflows, so adding an engine job is the owner's decision. Until then the cargo checks run locally through `make check`.
 - Point `AGENTS.md` at this brief for changes under `engine/`
 
+The design for orchestration and the CLI, with the store and ports built first and the build and revision loops specified after them, is in [v2-orchestration.md](v2-orchestration.md).
+
 ## Corrections to the Notion page
 
 Found while writing this brief and applied to the page on 2026-12-18: the V2-004, V2-007 and V2-009 criteria, the origins of the SCL and IVL loops, where V11-014 applies, what v1 staleness follows, the Paper Review heading on trivial code, and the wording of step 1. Two items remain open:

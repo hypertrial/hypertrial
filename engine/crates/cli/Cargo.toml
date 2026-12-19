@@ -9,5 +9,13 @@ publish.workspace = true
 name = "hypertrial"
 path = "src/main.rs"
 
+[dependencies]
+hypertrial-orchestration.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hypertrial-contracts.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

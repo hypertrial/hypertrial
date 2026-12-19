@@ -382,6 +382,12 @@ dependencies = [
 [[package]]
 name = "hypertrial-cli"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "hypertrial-orchestration",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "hypertrial-contracts"
@@ -430,6 +436,15 @@ dependencies = [
 [[package]]
 name = "hypertrial-orchestration"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "hypertrial-orchestration",
+ "hypertrial-repository",
+ "proptest",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "tempfile",
+]
 
 [[package]]
 name = "hypertrial-publication"
