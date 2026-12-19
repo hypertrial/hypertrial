@@ -3,6 +3,7 @@
 
 use crate::provider::ProviderError;
 use crate::response::{Response, StopReason, Usage};
+use crate::strict;
 use hypertrial_contracts::Digest;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -23,7 +24,7 @@ pub(super) fn success(
         return Err(unsafe_reply(body));
     }
     let root: Value =
-        serde_json::from_slice(body).map_err(|_| malformed("the reply is not JSON", None, None))?;
+        strict::parse(body).map_err(|flaw| malformed(strict::reply_reason(flaw), None, None))?;
     if value_has_key(&root, key) {
         return Err(unsafe_reply(body));
     }
@@ -87,7 +88,7 @@ pub(super) fn success(
     }
     let json = if structured {
         let parsed: Value =
-            serde_json::from_str(&text).map_err(|_| fail("the structured answer is not JSON"))?;
+            strict::parse_str(&text).map_err(|flaw| fail(strict::answer_reason(flaw)))?;
         if value_has_key(&parsed, key) {
             return Err(unsafe_reply(body));
         }
@@ -118,7 +119,7 @@ pub(super) fn failure(
     let message = if leaks(&String::from_utf8_lossy(body), key) {
         INVALID.to_owned()
     } else {
-        error_message(body, key)
+        error_message(status, body, key)
     };
     match status {
         400 | 404 | 413 | 422 => ProviderError::InvalidRequest {
@@ -156,7 +157,7 @@ fn value_has_key(value: &Value, key: &str) -> bool {
 /// A reply that contains the configured key is refused, and its content is dropped. Its usage is still read, so the
 /// attempt is charged as an answered reply.
 fn unsafe_reply(body: &[u8]) -> ProviderError {
-    let usage = serde_json::from_slice::<Value>(body)
+    let usage = strict::parse(body)
         .ok()
         .and_then(|root| usage(root.get("usage")).ok());
     ProviderError::Malformed {
@@ -232,14 +233,27 @@ fn usage(value: Option<&Value>) -> Result<Usage, &'static str> {
     })
 }
 
-fn error_message(body: &[u8], key: &str) -> String {
-    let raw = serde_json::from_slice::<Value>(body)
-        .ok()
-        .as_ref()
-        .and_then(|value| value.pointer("/error/message"))
-        .and_then(Value::as_str)
-        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-    plain_text(&raw, key)
+/// The message of an error reply. Provider text reaches the message only when the body parses strictly, and the parsed
+/// value holds no key in any decoded string or object key. Any other body gives a fixed phrase with the status, the
+/// length and the digest of the body, so no body text is echoed.
+fn error_message(status: u16, body: &[u8], key: &str) -> String {
+    let unreadable = || {
+        format!(
+            "the provider returned HTTP {status} with a body that cannot be read ({} bytes, digest {})",
+            body.len(),
+            Digest::of_bytes(body)
+        )
+    };
+    let Ok(value) = strict::parse(body) else {
+        return unreadable();
+    };
+    if value_has_key(&value, key) {
+        return INVALID.to_owned();
+    }
+    match value.pointer("/error/message").and_then(Value::as_str) {
+        Some(text) => plain_text(text, key),
+        None => format!("the provider returned HTTP {status} without an error message"),
+    }
 }
 
 /// Removes the key and anything shaped like one, then shortens the text.
@@ -482,5 +496,160 @@ mod key_echo_tests {
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
         let refused = success(&body, true, None, KEY).expect_err("refused");
         assert!(!format!("{refused:?} {refused}").contains(KEY));
+    }
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+    use crate::strict::MAX_DEPTH;
+
+    const MODEL: &str = "claude-haiku-5-5";
+    const USAGE: &str = r#"{"input_tokens":3,"output_tokens":1}"#;
+
+    /// A 200 reply whose one text block is `text`, with `usage` as the raw JSON of the usage object.
+    fn reply(text: &str, usage: &str) -> Vec<u8> {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{escaped}"}}],"stop_reason":"end_turn","usage":{usage}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn nested(depth: usize) -> String {
+        format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    #[test]
+    fn a_duplicate_key_at_the_top_level_is_malformed_and_its_usage_is_not_read() {
+        let body = format!(
+            r#"{{"id":"msg_1","id":"msg_2","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#
+        );
+        let error = success(body.as_bytes(), false, None, "").expect_err("refused");
+        assert_eq!(
+            error,
+            ProviderError::Malformed {
+                reason: "the reply repeats an object key",
+                usage: None,
+                model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_duplicate_key_nested_in_the_reply_is_malformed_and_its_usage_is_not_read() {
+        let in_usage = reply(
+            "hi",
+            r#"{"input_tokens":3,"input_tokens":9,"output_tokens":1}"#,
+        );
+        let in_block = format!(
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#
+        );
+        for body in [in_usage, in_block.into_bytes()] {
+            let error = success(&body, false, None, "").expect_err("refused");
+            assert_eq!(
+                error,
+                ProviderError::Malformed {
+                    reason: "the reply repeats an object key",
+                    usage: None,
+                    model: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_duplicate_key_in_the_structured_answer_is_malformed_and_keeps_the_usage() {
+        let top = reply(r#"{"answer":true,"answer":false}"#, USAGE);
+        let nested = reply(r#"{"outer":{"k":[{"x":1,"x":2}]}}"#, USAGE);
+        for body in [top, nested] {
+            let error = success(&body, true, None, "").expect_err("refused");
+            assert_eq!(
+                error,
+                ProviderError::Malformed {
+                    reason: "the structured answer repeats an object key",
+                    usage: Some(Usage {
+                        input_tokens: 3,
+                        output_tokens: 1,
+                        ..Usage::default()
+                    }),
+                    model: Some(MODEL.to_owned()),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn free_text_is_not_parsed_so_its_keys_are_not_checked() {
+        let text = r#"{"a":1,"a":2}"#;
+        let response = success(&reply(text, USAGE), false, None, "").expect("free text parses");
+        assert_eq!(response.text, text, "the text is kept exactly");
+        assert_eq!(response.json, None);
+    }
+
+    #[test]
+    fn a_structured_answer_nested_to_the_bound_parses_and_one_deeper_is_refused() {
+        let response = success(&reply(&nested(MAX_DEPTH), USAGE), true, None, "")
+            .expect("a structured answer at the bound parses");
+        assert_eq!(response.text, nested(MAX_DEPTH));
+        assert!(response.json.is_some());
+
+        let error = success(&reply(&nested(MAX_DEPTH + 1), USAGE), true, None, "")
+            .expect_err("one level past the bound is refused");
+        assert!(
+            matches!(
+                error,
+                ProviderError::Malformed {
+                    reason: "the structured answer nests too deeply",
+                    usage: Some(_),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_nested_past_the_bound_is_malformed_and_its_usage_is_not_read() {
+        let body = format!(
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","extra":{},"content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#,
+            nested(MAX_DEPTH)
+        );
+        let error = success(body.as_bytes(), false, None, "").expect_err("refused");
+        assert_eq!(
+            error,
+            ProviderError::Malformed {
+                reason: "the reply nests too deeply",
+                usage: None,
+                model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_valid_structured_answer_keeps_its_exact_text_and_its_parse() {
+        let text = r#"{"answer": true, "note": "a\"b", "n": 1.50}"#;
+        let response = success(&reply(text, USAGE), true, None, "").expect("parses");
+        assert_eq!(response.text, text);
+        assert_eq!(
+            response.json,
+            Some(serde_json::json!({"answer": true, "note": "a\"b", "n": 1.5}))
+        );
+    }
+
+    #[test]
+    fn a_duplicate_key_in_an_error_body_keeps_the_status_class() {
+        let body = br#"{"error":{"message":"first","message":"second"}}"#;
+        let error = failure(400, body, None, "");
+        assert!(
+            matches!(
+                error,
+                ProviderError::InvalidRequest {
+                    status: Some(400),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 }
