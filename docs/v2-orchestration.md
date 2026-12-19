@@ -1,8 +1,10 @@
 # Orchestration and CLI: specification (Phase 1)
 
 Status: the store, ports and `verify` are built, and the review fixes D1 to D7 are applied in the follow-up slice. The
-build loop (stages S0 to S9, section 2) and the check and revision loops (section 3) are built and tested offline. The CLI has `--version` and `verify` only; the build, revise, check and report commands are specified and
-not built. This document is
+build loop (stages S0 to S9, section 2) and the check and revision loops (section 3) are built and tested offline. The run
+manifest (O19), the engine report read from the store (O35), the pass-bar quantities (`orchestration::bars`, section 4) and
+the end-to-end test (O45) are built too. The CLI has `--version` and `verify` only; the build, revise, check and report
+commands are specified and not built. This document is
 the specification the later slices are written against. It was produced by a planning pass and then corrected against the
 crates on `main`, as noted in [Corrections](#corrections-to-the-planning-pass). Where a point is an assumption, it is
 marked and listed in [Open decisions](#open-decisions).
@@ -82,12 +84,14 @@ revisions/<revision>/HEAD    the network digest that heads the revision: 64 hex 
 runs/<run>/journal.jsonl     one run's model calls: JSON lines of intents and transfers (section 5)
 runs/<run>/index.jsonl       one run's index: opaque JSON lines written by the build loop
 ids.json                     the id counters, `hypertrial-ids/1`, canonical JSON, one counter per kind
+reports/<sha256>.json        the engine report of a network that `check` or `revise` committed, named by that network's digest
 .lock                        an advisory lock held by an open store (exclusive) or by a read-only verify (shared)
 ```
 
 `<aa>` is the first two hex digits of the digest. The additions `search/` and `rejected/` are written by the build (section 2).
-`runs/<run>/` holds the journal and the index, and only those two files are checked. A run manifest type exists, and
-nothing writes it yet.
+`runs/<run>/` holds the journal and the index, and only those two files are checked. A completed run's manifest is a log under
+`logs/`, and its `complete` entry in the index names it (Run manifest, below). `reports/` holds the engine report of each
+network a `check` or `revise` committed (section 3, and O59).
 
 ### Network manifest, `hypertrial-network/1`
 
@@ -167,6 +171,9 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   new line. So a torn tail does not count against the limit.
 
 - **Ignored names.** `.DS_Store` files are skipped everywhere, without a notice or a fault.
+- **Engine reports (O59).** `Store::put_report(&network, bytes)` writes the canonical bytes of a check's or a revise's engine
+  report under `reports/`, named by the network's digest, before the head moves. `Store::get_report` reads it. A build's
+  report is not stored: it is read back from its run (section 2, O35).
 - **Identifiers.** `allocate_id` reads `ids.json`, increments the kind's counter, writes the file atomically, and only
   then returns the identifier. A crash after the write leaves a gap, never a reused identifier. Ids are never reused for
   the same target. Results and runs draw from the same counter file as the other kinds (D3).
@@ -181,6 +188,14 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   target. A transfer with outcome `not_sent` has zero charge, and the journal refuses a charged one on write and on read.
   The entries must pair (section 5). A `journal.jsonl` or `index.jsonl` that is not a regular file is a fault in
   `verify`, and a read or an append of it is refused with `Corrupt`; the store leaves it in place.
+- **Run manifest (O19).** A completed build writes its run manifest, `hypertrial-run/1`, as canonical JSON in a log under
+  `logs/`, and then appends its `complete` entry, which names the network and the manifest's digest. So a completed run
+  always has its manifest, and a crash between the two leaves an unreferenced log. The manifest holds the run, revision,
+  package, build key, snapshot digest, network, harness digest, image identifier, models (sorted), total spend, call counts
+  (`attempted`, `billed`, `failed`), the search setting (`off` or `on:<cap>`) and the statuses of the search-dependent stages.
+  It holds no budget cap and no engine commit, because the build receives neither (O56). `Store::put_run_manifest` writes
+  it, and `Store::run_manifest_of(&network)` reads the one that a completed run made. An incomplete run has no manifest and
+  no notice about it.
 - **Run directories.** `Store::run_dir(&RecordId) -> Result<RunDir, Error>` is the only way the loops reach a run's files.
   The identifier must be `run-NNNN`, and nothing is created until the first write. `RunDir` has four methods:
   `append_journal`, `journal_entries` and `unsettled` for the journal, and `append_index` and `index_lines` for the index.
@@ -211,10 +226,11 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
 - **Notices** do not make the store invalid. They include temp files, an object that no network names (a crash
   between writing objects and writing a manifest leaves these, and so does a record that a later stage rewrote), a log that no result in a network names, a revision directory with no `HEAD`, a target with no
   lock file in a read-only check, a torn last line in a run's journal or index, and any file or directory in a run
-  directory other than the journal and the index. The notice names the file relative to the target. A completed build with no fault gives notices too. The `logs` area
-  also holds the build's reply logs, stage logs and check logs, which no result names, so each is an unreferenced-log
-  notice. A claim is written `observed` and written again when it is corroborated, so the first object is no longer named
-  by the network and is an unreferenced-object notice.
+  directory other than the journal and the index. The notice names the file relative to the target. A log that a run's index
+  names (a reply, a stage, a check or the run manifest) is not unreferenced. Records are stored when their network is
+  committed, not when their stage completes (O62), so a claim written `observed` and corroborated at commit leaves no
+  superseded object. A clean completed build therefore gives no notices, and an orphaned log or object still gives one.
+  A stored engine report that names no stored network is a fault, and so is one whose `network` is another digest.
 
 `verify` never writes. The CLI's `verify` command opens the store read-only and prints the report (section 7).
 
@@ -375,7 +391,7 @@ as begun, with its result identifier and nonce, and a resumed build runs it agai
 entry is in the index is restored from its log and not run again. So a build killed during its checks resumes the remaining
 checks, and writes the network an uninterrupted build writes. One window remains: a kill between the allocation of a result
 identifier and the append of its begun entry leaves that identifier unused (open decision O33). When a run completes, the
-index records the network digest. A resume of a completed run runs no model call and no check, writes nothing to the store,
+index records the network digest and the digest of the run manifest (Run manifest, above). A resume of a completed run runs no model call and no check, writes nothing to the store,
 and checks that its rebuilt network has the digest it recorded.
 
 **Report.** `BuildReport` gives the revision and the run, the network digest or `None`, claim counts by status and basis,
@@ -462,7 +478,8 @@ revisions (`crates/decision/src/carry.rs:221`), so the loop never calls it with
 7. Model calls happen only for orphans (`orphan-match/1`, then `judge_proposals`). Orphan matching is not built, so the
    loop makes none. Claims for added symbols are behind `--grow`, which is off by default.
 
-**Commit.** `revise` never replaces a head. A revision whose head already exists from the same base runs nothing and writes
+**Commit.** A `check` or `revise` stores the engine report of the network it commits under `reports/` before it moves the head.
+`revise` never replaces a head. A revision whose head already exists from the same base runs nothing and writes
 nothing. Its report is recomputed from the stored per-run records and marked `already_applied`. If the recomputation is not
 the stored network, the loop refuses, because the stored network was changed after it was made. `check` replaces the head
 of its own revision, and it refuses, before running anything, when a stored network names that head as its `previous`
@@ -498,7 +515,8 @@ conditional, as the brief notes.
 The brief's two limits on these bars also apply: the variants were written to seed defects, not to rename or move symbols, and
 the empty-requirement case is a vacuous sentence about the default capacity.
 
-The table below maps each bar to the code that computes it. It is not part of the bar.
+The quantities that a bar needs are computed from engine reports by `orchestration::bars`, which decides no bar: the driver
+compares them with its answer key. The table below maps each bar to the code that computes it. It is not part of the bar.
 
 | Bar | Computed by | Emitted |
 | --- | --- | --- |
@@ -591,6 +609,9 @@ hypertrial report --state S --target N --revision REV
 hypertrial verify --state S --target N
 ```
 
+`orchestration::report::stored_report(&store, &revision)` returns a revision's engine report as canonical JSON, read from the
+store alone and read-only, for the `report` command (O35, O60). It is not a CLI command yet.
+
 Built now: `--version --json` and `verify`. Each other command is unbuilt. `--no-search` skips S7 and S8 and nothing else: Sources
 Disagree (S9) runs. The run's first line records the search setting, so a resume with another setting is refused (O48, O52). `verify` reports the run directories' faults and
 notices (section 1) in the same arrays and on stderr, so a torn journal tail exits 0 with a notice, and a malformed journal
@@ -622,11 +643,14 @@ line exits 5.
 - `fake.rs` (feature `fake`): one fake per port.
 - `store/`: `mod.rs` (create, open, open read-only, verify, size limits), `objects.rs`, `logs.rs`, `network.rs` (networks,
   heads and the audit), `manifest.rs`, `ids.rs`, `lock.rs`, `journal.rs` (the journal and its entries), `run.rs` (the run
-  manifest type and `RunDir`), `report.rs` (`StoreReport`, `Fault`, `Notice`).
+  manifest and `RunDir`), `report.rs` (`StoreReport`, `Fault`, `Notice`).
 - Built: `prompt/*.rs` (one module per stage prompt), `validate/{citations,subjects,traces}.rs`, `build/*.rs` (stages S0 to S9,
   the journal and the report), `revise/*.rs` (the loops, the ledger and the report), `report.rs` (`EngineReport`), and the search
-  and rejected records under `search/` and `rejected/` in `store/blobs.rs`.
-- Not built: a store-side engine report (O35), the CLI, and the revise steps of the end-to-end test (O45).
+  and rejected records under `search/` and `rejected/` in `store/blobs.rs`. Also built: `report::stored_report` and
+  `build/stored.rs` (the build's report read back from the store), `bars.rs` (the pass-bar quantities), the engine reports
+  of `check` and `revise` in `store/blobs.rs`, and `tests/end_to_end.rs`.
+- Built since: the store-side engine report (O35), the run manifest (O19), the end-to-end test (O45) and `bars` (section 4).
+- Not built: the CLI, and the driver mapping in the evaluation repository.
 
 Build order:
 
@@ -638,10 +662,9 @@ Build order:
    Behavior Changed, orphan, and an errored check.
 3. **Build S0 to S6** (built; S7 to S9 are item 4). Scripted `FakeModel`. Tests: wrong quote, unresolved subject, passing control refused, budget stop,
    and resume without double spend.
-4. **S7 to S9, report, driver mapping.** Built: S7 to S9, the engine report, and the build half of the end-to-end test. Not built:
-   the revise steps of that test (no-op, unrelated, defect), the fixture `tiny_queue`, and the driver mapping. The plan was an
-   end-to-end offline test on a small fixture target: build, no-op, defect, golden
-   report.
+4. **S7 to S9, report, driver mapping.** Built: S7 to S9, the engine report, the store-side report, the pass-bar quantities
+   and the end-to-end test (build, check, no-op, unrelated, defect and removed subject) on the build fixture (O45, O61). Not
+   built: the driver mapping, which is in the evaluation repository.
 5. **Live, `#[ignore]`.** The real harness on the VM, one capped live model call, and the Gaps precondition.
 
 ### Dependencies declared in the workspace
@@ -738,15 +761,16 @@ owner to accept or change.
 | O16 | `Store::open` checks the counters from the network manifests and the run directory names. Objects are not read. | Built: one read per network manifest, no object read. A counter behind an object that no manifest names is found by `verify` only. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest`. |
 | O17 | `ModelCallError::BudgetStop` carries no call. | Built. The journal's `not_sent` transfer takes its call from the request, and the spec's rule is that only errors that report a charge echo the call. | None. |
 | O18 | The gateway has no public worst-case method. The adapter must delegate to the model crate's reservation (D5). | Not built. `Gateway::call` computes the figure privately. A model-crate change adds a public method, and it is out of this slice. | Once the method exists: `worst_case` equals the amount `Budget::reserve` takes for the same request. |
-| O19 | Where a run manifest lives. | Not written. Its fields are harness, image, price-table and mode facts that the build does not receive, so a manifest here would need values the build does not have. The location stays open for the owner. | None. |
+| O19 | Where a run manifest lives. | Built: `logs/`, named by the run's `complete` entry (section 1, Run manifest). The manifest holds the facts the build receives, and no budget cap or engine commit (O56). | `a_completed_build_writes_a_run_manifest_that_verifies`, `a_completed_run_whose_manifest_is_removed_is_a_fault`, `a_completed_entry_with_no_manifest_is_a_fault`, `a_manifest_whose_spend_is_not_the_journal_sum_is_a_fault`, `a_crash_before_the_complete_entry_resumes_to_a_complete_run_with_its_manifest`, `a_stopped_build_writes_no_manifest`. |
 | O20 | The counter refusal is a typed error. | Built: `Error::CounterBehind { kind, counter, issued }` in `lib.rs`, the one enum change this slice makes. A `runs/` entry that cannot be a run is `Corrupt` on that entry. | `a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest`, `a_file_or_symbolic_link_named_like_a_run_is_its_own_fault_not_a_counter_fault`. |
 | O21 | `Store::run_dir` returns `Result<RunDir, Error>`, and `RunDir` borrows the store. The brief's `journal()` is replaced by `append_journal` and `journal_entries`. `Journal` is not public. | Built. A bare `Journal` could be written without the store's lock, so every write goes through `RunDir`, which requires the exclusive lock. | `writes_need_the_exclusive_lock`. |
-| O22 | What the store checks in `index.jsonl`. | Built: the size limit, UTF-8, non-empty lines with no line break or carriage return, the line limit, and a torn last line as a notice. Replies and stage records are opaque and not parsed. | `index_lines_round_trip_in_order`, `a_torn_index_line_is_a_notice_...`. |
+| O22 | What the store checks in `index.jsonl`. | Built: the size limit, UTF-8, non-empty lines with no line break or carriage return, the line limit, and a torn last line as a notice. Replies and stage records are opaque, except that the store reads the `kind`, `log` and `manifest` fields of the lines it
+recognises, best effort (O63). | `index_lines_round_trip_in_order`, `a_torn_index_line_is_a_notice_...`. |
 | O23 | A run directory name counts as an issued identifier. | Built. A loop allocates `run-NNNN` from the counter before it calls `run_dir`, so a run directory with no allocation is a counter fault. | `a_writer_refuses_a_counter_below_a_run_directory_name`, and the CLI test `verify_faults_a_run_counter_below_its_run_directory`. |
 | O24 | A cited source is gone, or its cited lines are not in the new file. Decision has no hold for a missing source, so its claims are judged on their checks and can corroborate. | Built as decision returns it: the claims are judged like any other, and `missing_sources` lists them with the claims that cite them. The loop does not invent a hold. | The tests `deleted_cited_document_is_listed_and_decision_decides_its_claim` and `cited_lines_missing_from_the_new_file_are_listed`. Owner: whether decision should hold a claim whose cited source is missing; that needs a hold kind in decision.
 | O26 | Correspondence. `counts_as_evidence` does not read correspondence, and decision's chain rule accepts a result whose correspondence is unknown. Contracts has no "inconclusive" run outcome. | Follows decision's rule. | Owner: whether correspondence must be tested or proved for a result to count. The decision crate decides. |
 | O34 | Search cap. A plan over the stub-run cap: does the search run part of it? | Adopted: the search is skipped whole and reported with its planned count and its cap. No partial search. | `a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make`. |
-| O35 | A store-side engine report, made from a revision. | Not built. `EngineReport::from_build` and `from_revise` are built from the loop's reports. A report read back from the store is not built. A resumed completed build gives the same bytes. | `the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_resumed`. |
+| O35 | A store-side engine report, made from a revision. | Built: `report::stored_report`. A build's report is read back from its run's manifest and stage logs. A check's or revise's report is stored under `reports/` (O59). Equal bytes to the returned report, for each step of the end-to-end test. Fields outside the engine report are not reconstructed (O60). | `the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returned`, `the_stored_report_of_a_check_and_of_a_revise_is_the_report_each_returned`, `end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from_scratch`. |
 | O36 | Sources Disagree: the product text names "a Sources Disagree finding naming both documents" (`docs/v2-prototype.md`, line 115), and section 4 names `suspected[]`. | Built as `suspected[]`, naming both sources, because decision has no finding kind (O3), and orchestration does not mint verdicts. Owner decides: either decision gains a finding kind, or the product text is amended. | `two_stated_claims_citing_different_documents_are_judged_as_sources_disagree`. |
 | O37 | `decision::judge_search` takes a `CheckResult`, but a stubbed run reports a `StubOutcome`. | Not called by the build. Orchestration makes the verdicts from the stub outcome and the normal result (O1). Wanted from decision, not done here: a stub-typed input to `judge_search`, so the verdict rule lives in one place. | `the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivor`. |
 | O38 | Adapters must implement `CheckRunner::run_stub`. | Built with a default that refuses every stub with an ordinary error, so that stub is inconclusive and the search does not fail. An adapter opts in. The adapters crate is not edited here. | None in this crate. |
@@ -756,7 +780,7 @@ owner to accept or change.
 | O42 | An outage during revise, and the counter file. The store persists each identifier as it is allocated, so `ids.json` changes though no record, network or head is written. | Built as stated. An outage at the first check leaves every file but `ids.json` unchanged. An outage at a later check also leaves the logs of the checks that finished: they are content-addressed, and no result names them. `verify` reports each as `unreferenced log: no referenced result names it`, a notice and not a fault. A rerun commits, and it is not `already_applied`. Making the counter file identical would need its writes deferred to the commit, which is a store change. | `an_unavailable_runner_during_revise_commits_nothing_and_a_rerun_applies_the_change`; `an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced_logs_and_a_rerun_applies_the_change`; `an_unavailable_runner_at_the_first_check_of_a_check_commits_nothing`; `an_unavailable_runner_at_a_later_check_leaves_only_unreferenced_logs_and_a_rerun_commits`. |
 | O43 | `CheckInputs.subjects`, and whether `validate_against` should compare them. | Built: the build takes the subject of the claim a check discharges, and revise takes the subjects of its claims. `validate_against` does not compare them. | `each_check_is_run_with_the_subject_of_the_claim_it_discharges`; `each_check_of_a_revise_is_run_with_the_subject_it_is_about`. |
 | O44 | An unavailable runner during the build: which records stay. | Built: the begun entry stays, so a resumed build runs the check again under the same identifiers. Nothing else is indexed for it, the run is not complete, and no head moves. | `an_unavailable_runner_at_the_first_or_last_check_stops_the_build_and_a_resume_reaches_the_same_network`. The build's middle check is not tested: the build fixture has two checks, so the first and last are the only ones. A middle stub run during the search is tested, by `an_unavailable_runner_during_the_search_stops_it_and_a_resume_reaches_the_same_search` (stub run 3 of 10). |
-| O45 | Scope of the end-to-end test. | Built for the build path only, in `tests/build.rs`, with the golden report under `tests/fixtures/build/golden/`. Not built: `tests/end_to_end.rs`, the fixture `tiny_queue`, and the revise steps (no-op, unrelated, defect). | `end_to_end_build_matches_the_golden_report_and_is_identical_in_a_fresh_store`. |
+| O45 | Scope of the end-to-end test. | Built: `tests/end_to_end.rs` runs build, check, a no-op revise, an unrelated change, a defect and a removed subject, with golden reports under `tests/fixtures/end_to_end/golden/`. It reuses the build fixture target rather than a new `tiny_queue` (O61). | `end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from_scratch`. |
 | O46 | `--max-dollars` caps the cumulative spend recorded in the target's transfer log, not one invocation. | Decided in section 5, for the owner. Not enforced in this crate: the model crate's gateway owns the budget. | None in this crate. |
 | O47 | Exit code 3 means any resumable stop, not only a budget stop. | Decided in section 7, for the owner. The CLI is not built, so no exit code is tested. | None. |
 | O48 | `--no-search` skips S7 and S8 and nothing else. | Adopted (owner's decision). S8's listing of stated claims that derive no obligation is part of S8, so it is skipped too, and S9 runs. The build reports each stage's status (section 4). | `no_search_skips_the_search_and_the_missing_claims_and_still_runs_sources_disagree`. |
@@ -767,3 +791,11 @@ owner to accept or change.
 | O53 | A reply indexed before its transfer is written. | A kill between the two leaves an intent with no transfer. A resume settles the replayed reply once, at the cost its log records, and not at the worst case. | `a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_on_resume`. |
 | O54 | A claim that cites one source twice. | Its citations are one edge per source. A stage whose records repeat an identifier is refused before it is indexed (`State::check_written`), so such a stage cannot wedge a resume. | `a_claim_that_cites_one_source_twice_is_built_and_resumes_to_the_same_network`. |
 | O55 | Two claims citing two line ranges of one file. | Not a Sources Disagree pair: the pair is skipped with no call, so no item names one file twice. | `two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree`. |
+| O56 | The run manifest holds no budget cap and no engine commit. | Built as stated. The build receives neither: the cap is the model crate's reservation and the CLI's `--max-dollars`, and the build has no commit identifier. Adding either needs a `BuildInput` field, which the CLI is written against. For the owner: whether the manifest carries them, and how the CLI supplies them. The manifest's own status and spend are recorded. | `a_completed_build_writes_a_run_manifest_that_verifies`. |
+| O57 | The Gaps bar, read strictly. **For the owner.** | Adopted in `bars::gaps`: a verdict that is not `fails` or `survives` is not evaluated, which includes `inconclusive` and `no_obligation`. A search that did not run evaluates nothing. The bar needs every verdict evaluated, so one that is not evaluated fails it. The alternative reads the bar as counting only the verdicts it names. | `a_search_that_ran_counts_fails_and_survives_and_leaves_the_rest_not_evaluated`, `a_search_that_did_not_run_evaluates_nothing`. |
+| O58 | The Sources Disagree bar, read strictly. **For the owner.** | Adopted in `bars::names_both_sources`: a suspected item must name exactly the two documents, not merely include them. The alternative accepts a third source. | `sources_disagree_names_both_documents_only_when_they_are_exactly_the_sources`. |
+| O59 | Engine reports of `check` and `revise` are stored, not reconstructed. **For the owner.** | Built. Their findings, identity and gaps need the changed snapshot, which the store does not hold, so each report is stored under `reports/<network>.json` before the head moves. This adds a directory and a fault rule (section 1). The alternative is to keep each snapshot, which is larger. | `the_stored_report_of_a_check_and_of_a_revise_is_the_report_each_returned`, `a_stored_report_that_names_another_network_is_a_fault`. |
+| O60 | The scope of the store-side report. | The engine report only. The build's other fields (claim and check counts, refused items, held claims, sources-disagree inputs, the stop) are outside the engine report, and are neither reconstructed nor returned. The run manifest stores the spend and the call counts, which `stored_report` does not return. A no-op revise writes nothing, so its returned report is not stored: the report of its head is the one already stored, and the end-to-end test asserts that nothing changed. | `the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returned`. |
+| O61 | The end-to-end fixture. **For the owner.** | The build fixture target is reused, not a new `tiny_queue`: the scripted replies quote its lines, so a new target would need new scripts. Its scripted replies and check runner are copied into `tests/end_to_end.rs`, not shared with `tests/build.rs`. The alternative is a shared `tests/common` module, which edits `tests/build.rs`. Golden files are written with `HYPERTRIAL_WRITE_GOLDEN=1`. | `end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from_scratch`. |
+| O62 | Records are stored at commit, not when their stage completes. | Built. A stage's records were stored when it completed, so a claim written `observed` and corroborated at commit left a superseded object, which was two notices on a clean build. A build that is killed before its commit now leaves no network records, only its logs and its completed checks' records. | `a_clean_build_has_no_notices_and_an_orphaned_log_or_object_is_one`. |
+| O63 | What `verify` reads in a run's index. | The store parses the `kind`, `log` and `manifest` fields of index lines, best effort, and leaves other lines alone (O22). It recognises the logs of replies, stages, checks and the run manifest as referenced. It faults a completed run whose manifest is missing, not a log, names another run or network, or has a spend other than the journal's. A journal does not name logs, so none is recognised from it. | The tests named under O19. |

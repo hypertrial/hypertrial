@@ -15,8 +15,15 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never
   mints a verdict.
-- **Store** (`src/store/`). Records, logs, network manifests, heads, id counters and a journal for one target, under a
-  state directory. A writer opens it exclusively. A read-only open takes a shared lock and writes nothing.
+- **Store** (`src/store/`). Records, logs, network manifests, heads, id counters, engine reports and a journal for one
+  target, under a state directory. A writer opens it exclusively. A read-only open takes a shared lock and writes nothing.
+  A completed run's manifest is a log that its `complete` entry names (O19).
+- **Store-side report** (`src/report.rs`, `src/build/stored.rs`). `report::stored_report(&store, &revision)` returns a
+  revision's engine report as canonical JSON, from the store alone and read-only. A build's report is read back from its
+  run's manifest and stage logs. A check's or revise's report is the one stored under `reports/` when it committed the
+  head. The build's report fields outside the engine report are neither returned nor reconstructed (O35, O60).
+- **Pass-bar quantities** (`src/bars.rs`). Pure functions that count, from engine reports, what each pass bar needs. They
+  decide no bar, and the external driver compares the counts with its answer key (section 4 of the spec; O57, O58).
 - **Check and revision loops** (`src/revise/`). `check` runs a network's checks against its own snapshot and commits the
   network. `revise` applies a change to a revision's snapshot, runs every check at the changed revision, carries the
   claims over, and commits the network. Both take the store, a `CheckRunner`, a `NonceSource` and the languages as ports.
@@ -30,7 +37,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 ## What does not exist yet
 
 - Matching an orphan to a new claim after a change.
-- The store-side engine report (open decision O35). The run directory (`runs/<run>/`) exists for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
+- The controls and records bars as numbers. The engine report carries no check counts, so `bars` does not count them.
 - The `build`, `revise`, `check` and `report` commands.
 - Any use of `hypertrial-runner` in the crate itself. It is a test-only dependency, used to show that the runner's digest
   is not a result's log digest.
@@ -70,6 +77,7 @@ logs/<aa>/<sha256>.log       one log, verbatim; the name is SHA-256 of those byt
 networks/<sha256>.json       one network manifest (hypertrial-network/1); the name is SHA-256 of its bytes
 revisions/<revision>/HEAD    the network digest heading the revision, 64 hex, no newline
 ids.json                     id counters (hypertrial-ids/1), one per kind
+reports/<sha256>.json        engine report of a network that check or revise committed, named by the network's digest
 .lock                        advisory lock: exclusive for an open writer, shared for a read-only verify
 ```
 
@@ -111,6 +119,11 @@ journal refuses one that does.
 - `verify` reads a run directory's journal strictly (a torn tail is a notice, a malformed line a fault), checks the
   index's size and line shape, refuses symbolic links, and notices any other file. A run directory name that is not a run
   identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file.
+- A completed run's manifest is stored before the run's `complete` entry, which names it. `verify` faults a completed run
+  whose manifest is missing, invalid, names another run or network, or has a spend that is not its journal's. An incomplete
+  run has no manifest and no notice. A stored engine report must name the network it is stored under.
+- Records are stored when their network is committed, so a clean build leaves no unreferenced object. A log that a run's
+  index names is not unreferenced.
 - A journal's entries pair by call: a transfer needs an intent before it, and a call has one intent and one transfer. An
   intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
