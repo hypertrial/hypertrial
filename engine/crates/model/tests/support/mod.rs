@@ -178,7 +178,7 @@ pub fn closed_base_url() -> String {
 }
 
 use hypertrial_contracts::{RecordId, Text};
-use hypertrial_model::{ApiKey, Included, Message, Request, Role, Sleeper};
+use hypertrial_model::{ApiKey, Included, Message, Part, Request, Role, Sleeper};
 use serde_json::json;
 use std::time::Duration as StdDuration;
 
@@ -198,7 +198,13 @@ pub fn request() -> Request {
         system: "You judge claims.".to_owned(),
         messages: vec![Message {
             role: Role::User,
-            content: "Is 2 < 3?".to_owned(),
+            parts: vec![
+                Part::Text("Is 2 < 3?".to_owned()),
+                Part::Source {
+                    source: Included::Path("src/queue.py".to_owned()),
+                    bytes: "print(1)".to_owned(),
+                },
+            ],
         }],
         schema: Some(json!({
             "type": "object",
@@ -207,13 +213,12 @@ pub fn request() -> Request {
             "additionalProperties": false
         })),
         max_output_tokens: 256,
-        inclusions: vec![Included::Path("src/queue.py".to_owned())],
         recorded_at: "2026-12-19T10:00:00Z".to_owned(),
     }
 }
 
 /// The body `request()` must encode to: sorted keys, and `minLength` removed.
-pub const GOLDEN_BODY: &str = r#"{"max_tokens":256,"messages":[{"content":"Is 2 < 3?","role":"user"}],"model":"claude-haiku-5-5","output_config":{"format":{"schema":{"additionalProperties":false,"properties":{"answer":{"type":"boolean"}},"required":["answer"],"type":"object"},"type":"json_schema"}},"system":"You judge claims."}"#;
+pub const GOLDEN_BODY: &str = r#"{"max_tokens":256,"messages":[{"content":"Is 2 < 3?--- source path: src/queue.py ---\nprint(1)\n","role":"user"}],"model":"claude-haiku-5-5","output_config":{"format":{"schema":{"additionalProperties":false,"properties":{"answer":{"type":"boolean"}},"required":["answer"],"type":"object"},"type":"json_schema"}},"system":"You judge claims."}"#;
 
 /// Records every sleep instead of sleeping.
 #[derive(Debug, Default)]
@@ -236,4 +241,15 @@ impl Sleeper for Recorder {
 /// Seconds as a `Duration`, for readable expectations.
 pub fn secs(n: u64) -> StdDuration {
     StdDuration::from_secs(n)
+}
+
+/// Each wait lies between half of its backoff and all of it: the jitter the gateway applies to backoffs.
+pub fn assert_jittered(waits: &[StdDuration], bases: &[StdDuration]) {
+    assert_eq!(waits.len(), bases.len(), "one wait per retry");
+    for (wait, base) in waits.iter().zip(bases) {
+        assert!(
+            *wait >= *base / 2 && *wait <= *base,
+            "{wait:?} is outside the jitter of {base:?}"
+        );
+    }
 }

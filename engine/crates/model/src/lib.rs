@@ -19,6 +19,7 @@ mod provenance;
 mod provider;
 mod request;
 mod response;
+mod schema;
 mod transfer;
 
 #[cfg(any(test, feature = "fake"))]
@@ -35,9 +36,9 @@ pub use gateway::{CallError, Completion, Gateway, RetryPolicy, Sleeper, ThreadSl
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
 pub use provider::{Attempt, Provider, ProviderError};
-pub use request::{Included, InvalidRequest, Message, Request, Role};
+pub use request::{Included, InvalidRequest, MAX_OUTPUT_TOKENS, Message, Part, Request, Role};
 pub use response::{Response, StopReason, Usage};
 pub use transfer::{
-    FailureClass, JsonLinesSink, MemorySink, Outcome, RefusalReason, SinkError, TransferEntry,
-    TransferSink,
+    FailureClass, JsonLinesSink, LedgerError, LogEvent, MemorySink, Outcome, RefusalReason,
+    SinkError, TransferEntry, TransferIntent, TransferSink, spend_so_far,
 };

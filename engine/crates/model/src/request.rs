@@ -15,13 +15,51 @@ pub enum Role {
     Assistant,
 }
 
+/// A piece of a turn. Free text and included sources are different kinds, so the request can name every source it
+/// sends: the declared inclusions are derived from these parts, not written beside them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Part {
+    /// Free prompt text written by the caller. It names no source.
+    Text(String),
+    /// A source the request includes, with the bytes sent for it.
+    Source {
+        /// What the bytes are: a repository path or a record.
+        source: Included,
+        /// The bytes sent. They are encoded after a header that names the source.
+        bytes: String,
+    },
+}
+
+impl Part {
+    /// The text this part contributes to the encoded message.
+    fn encoded(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Source { source, bytes } => match source {
+                Included::Path(path) => format!("--- source path: {path} ---\n{bytes}\n"),
+                Included::Record(id) => {
+                    format!("--- source record: {} ---\n{bytes}\n", id.as_str())
+                }
+            },
+        }
+    }
+}
+
 /// One turn of the conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
     /// Who wrote the turn.
     pub role: Role,
-    /// The text of the turn. Must not be empty.
-    pub content: String,
+    /// The parts of the turn, in order. Must not be empty.
+    pub parts: Vec<Part>,
+}
+
+impl Message {
+    /// The text sent for this turn: its parts, in order.
+    pub fn content(&self) -> String {
+        self.parts.iter().map(Part::encoded).collect()
+    }
 }
 
 /// Something the caller declares as included in a request. The allow rule checks the declared list before anything
@@ -29,7 +67,7 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Included {
-    /// A repository-relative path. It must not be absolute and must not contain `..`.
+    /// A repository-relative path. It must not be absolute and must not contain `..`. The allow rule checks it.
     Path(String),
     /// A record identifier.
     Record(RecordId),
@@ -50,13 +88,15 @@ pub struct Request {
     pub messages: Vec<Message>,
     /// A JSON Schema the answer must follow, as a JSON object. `None` asks for free text.
     pub schema: Option<Value>,
-    /// The output limit in tokens. Must be at least 1.
+    /// The output limit in tokens. Must be at least 1 and at most [`MAX_OUTPUT_TOKENS`].
     pub max_output_tokens: u32,
-    /// What the caller declares as included in this request.
-    pub inclusions: Vec<Included>,
     /// The caller's timestamp for the transfer log, such as RFC 3339 text. This crate reads no clock.
     pub recorded_at: String,
 }
+
+/// The largest output limit for a non-streaming request. The API refuses longer non-streaming calls, and a call this
+/// long could run past the per-attempt limit. The value is a cap this crate sets, not a figure the API documents.
+pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 /// A request that cannot be sent as written. The reason is a fixed phrase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,29 +120,51 @@ impl fmt::Display for InvalidRequest {
 impl std::error::Error for InvalidRequest {}
 
 impl Request {
-    /// Checks what must hold before a request can be encoded or sent: at least one message, no empty message, a
-    /// positive output limit, a schema that is an object, and a recorded timestamp without control characters.
+    /// The sources this request includes, in order, derived from its message parts.
+    pub fn inclusions(&self) -> Vec<Included> {
+        self.messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .filter_map(|part| match part {
+                Part::Source { source, .. } => Some(source.clone()),
+                Part::Text(_) => None,
+            })
+            .collect()
+    }
+
+    /// Checks what must hold before a request can be encoded or sent: at least one message, no empty turn, no empty
+    /// source, a positive output limit within the cap, a schema inside the supported subset, and a recorded timestamp
+    /// without control characters.
     pub fn validate(&self) -> Result<(), InvalidRequest> {
         let fail = |reason| Err(InvalidRequest { reason });
         if self.messages.is_empty() {
             return fail("a request needs at least one message");
         }
-        if self
-            .messages
-            .iter()
-            .any(|message| message.content.is_empty())
-        {
-            return fail("a message has no content");
+        for message in &self.messages {
+            if message.parts.is_empty() || message.content().is_empty() {
+                return fail("a message has no content");
+            }
+            let empty_source = message
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::Source { bytes, .. } if bytes.is_empty()));
+            if empty_source {
+                return fail("an included source has no bytes");
+            }
         }
         if self.max_output_tokens == 0 {
             return fail("the output limit must be at least 1 token");
         }
-        if self
-            .schema
-            .as_ref()
-            .is_some_and(|schema| !schema.is_object())
-        {
-            return fail("the schema must be a JSON object");
+        if self.max_output_tokens > MAX_OUTPUT_TOKENS {
+            return fail("the output limit is above the cap for non-streaming calls");
+        }
+        if let Some(schema) = &self.schema {
+            if !schema.is_object() {
+                return fail("the schema must be a JSON object");
+            }
+            if crate::schema::check_supported(schema).is_err() {
+                return fail("the schema uses a keyword outside the supported subset");
+            }
         }
         if self.recorded_at.is_empty() || self.recorded_at.chars().any(char::is_control) {
             return fail("the timestamp must be non-empty text without control characters");

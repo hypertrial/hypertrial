@@ -14,6 +14,16 @@ pub trait Provider: Send + Sync {
     /// The provider's name for the transfer log, such as `anthropic`.
     fn name(&self) -> &str;
 
+    /// The host, and port if not the default, that requests are sent to. It is recorded in the transfer log.
+    fn destination(&self) -> String {
+        String::from("not recorded")
+    }
+
+    /// The longest one attempt can take. The gateway counts this against the overall deadline before each attempt.
+    fn time_limit(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
@@ -157,10 +167,13 @@ impl ProviderError {
             | Self::Auth { .. }
             | Self::RateLimited { .. }
             | Self::Overloaded { .. }
-            | Self::Api { .. }
             | Self::Transport {
                 before_send: true, ..
             } => Billing::Nothing,
+            // A server error may have been raised after the work was done, so it is charged at the worst case. Only 503
+            // (overload) is known to have done no work.
+            Self::Api { status, .. } if *status >= 500 => Billing::WorstCase,
+            Self::Api { .. } => Billing::Nothing,
             Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
                 usage.map_or(Billing::WorstCase, Billing::Reported)
             }

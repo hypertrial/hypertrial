@@ -4,8 +4,35 @@
 use hypertrial_model::{PriceError, PriceTable, Usage};
 use proptest::prelude::*;
 
+/// The builtin table with every model's cache prices marked confirmed. The builtin table does not confirm them yet, so
+/// tests of the arithmetic use this one; a test below pins the builtin refusal.
 fn haiku() -> PriceTable {
-    PriceTable::builtin().expect("builtin prices parse")
+    let text = include_str!("../data/prices.json")
+        .replace(
+            "\"claude-haiku-5-5\": {",
+            "\"claude-haiku-5-5\": { \"cache_confirmed\": true,",
+        )
+        .replace(
+            "\"claude-sonnet-5-5\": {",
+            "\"claude-sonnet-5-5\": { \"cache_confirmed\": true,",
+        )
+        .replace(
+            "\"claude-opus-5-5\": {",
+            "\"claude-opus-5-5\": { \"cache_confirmed\": true,",
+        );
+    PriceTable::from_json(&text).expect("the confirmed test table parses")
+}
+
+#[test]
+fn the_builtin_table_refuses_cache_usage_until_its_cache_prices_are_confirmed() {
+    let table = PriceTable::builtin().expect("builtin prices parse");
+    let price = table.price("claude-haiku-5-5").expect("priced");
+    let cached = Usage {
+        cache_read_tokens: 1,
+        ..Usage::default()
+    };
+    assert_eq!(price.cost(&cached), Err(PriceError::CacheUnconfirmed));
+    assert_eq!(price.cost(&input(1_000)).unwrap().micro_dollars(), 100);
 }
 
 fn input(tokens: u64) -> Usage {

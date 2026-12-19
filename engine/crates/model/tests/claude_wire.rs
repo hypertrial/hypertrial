@@ -11,7 +11,8 @@ use hypertrial_model::{
 use std::sync::Arc;
 use std::time::Duration;
 use support::{
-    FAKE_KEY, GOLDEN_BODY, Recorder, Reply, Stub, closed_base_url, haiku_answer, key, request, secs,
+    FAKE_KEY, GOLDEN_BODY, Recorder, Reply, Stub, assert_jittered, closed_base_url, haiku_answer,
+    key, request, secs,
 };
 
 /// A gateway over the Claude provider at `base_url`, with a generous budget, an allow rule for the request's
@@ -24,7 +25,7 @@ fn gateway_with_timeout(
     base_url: &str,
     timeout: Duration,
 ) -> (Gateway, Arc<Recorder>, Arc<MemorySink>) {
-    let provider = ClaudeProvider::with_base_url(key(), base_url)
+    let provider = ClaudeProvider::with_loopback_base_url_for_tests(key(), base_url)
         .expect("loopback base URL")
         .with_timeout(timeout);
     let sleeper = Arc::new(Recorder::default());
@@ -48,6 +49,7 @@ fn expect_provider_error(
             error,
             attempts,
             waits,
+            ..
         }) => (error, attempts, waits),
         other => panic!("expected a provider error, got {other:?}"),
     }
@@ -203,7 +205,7 @@ fn the_provider_message_is_carried_in_the_error() {
 fn an_invalid_request_is_never_retried() {
     let stub = Stub::start(vec![
         Reply::json(400, r#"{"error":{"message":"bad"}}"#),
-        haiku_answer("{}", 1, 1),
+        haiku_answer("{\"answer\": true}", 1, 1),
     ]);
     let (gateway, sleeper, _) = gateway(&stub.base_url);
     let (_, attempts, waits) = expect_provider_error(gateway.call(&request()));
@@ -245,7 +247,7 @@ fn a_retry_after_longer_than_the_cap_ends_the_call_without_waiting() {
             r#"{"error":{"message":"later"}}"#,
             &[("retry-after", "3600")],
         ),
-        haiku_answer("{}", 1, 1),
+        haiku_answer("{\"answer\": true}", 1, 1),
     ]);
     let (gateway, sleeper, _) = gateway(&stub.base_url);
     let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
@@ -268,13 +270,13 @@ fn overload_backs_off_exponentially_and_stops_at_the_attempt_limit() {
         Reply::json(529, r#"{"error":{"message":"busy"}}"#),
         Reply::json(529, r#"{"error":{"message":"busy"}}"#),
         Reply::json(529, r#"{"error":{"message":"busy"}}"#),
-        haiku_answer("{}", 1, 1),
+        haiku_answer("{\"answer\": true}", 1, 1),
     ]);
     let (gateway, sleeper, _) = gateway(&stub.base_url);
     let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
     assert!(matches!(error, ProviderError::Overloaded { .. }));
     assert_eq!(attempts, 4, "the policy allows four attempts");
-    assert_eq!(waits, vec![secs(1), secs(2), secs(4)]);
+    assert_jittered(&waits, &[secs(1), secs(2), secs(4)]);
     assert_eq!(sleeper.sleeps(), waits);
     assert_eq!(
         stub.received().len(),
@@ -286,7 +288,8 @@ fn overload_backs_off_exponentially_and_stops_at_the_attempt_limit() {
 #[test]
 fn a_custom_retry_policy_is_respected() {
     let stub = Stub::start(vec![Reply::json(529, "{}"), Reply::json(529, "{}")]);
-    let provider = ClaudeProvider::with_base_url(key(), &stub.base_url).expect("loopback");
+    let provider =
+        ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url).expect("loopback");
     let sleeper = Arc::new(Recorder::default());
     let gateway = Gateway::new(
         Box::new(provider),
@@ -302,7 +305,7 @@ fn a_custom_retry_policy_is_respected() {
     .with_sleeper(sleeper.clone());
     let (_, attempts, _) = expect_provider_error(gateway.call(&request()));
     assert_eq!(attempts, 2);
-    assert_eq!(sleeper.sleeps(), vec![secs(1)]);
+    assert_jittered(&sleeper.sleeps(), &[secs(1)]);
 }
 
 #[test]
@@ -321,14 +324,14 @@ fn a_refused_connection_is_retried_as_before_send() {
         "{error:?}"
     );
     assert_eq!(attempts, 4);
-    assert_eq!(waits, vec![secs(1), secs(2), secs(4)]);
+    assert_jittered(&waits, &[secs(1), secs(2), secs(4)]);
     assert_eq!(sleeper.sleeps().len(), 3);
 }
 
 #[test]
 fn a_slow_reply_times_out_and_is_not_retried() {
     let stub = Stub::start(vec![
-        haiku_answer("{}", 1, 1).delayed(Duration::from_secs(3)),
+        haiku_answer("{\"answer\": true}", 1, 1).delayed(Duration::from_secs(3)),
     ]);
     let (gateway, sleeper, _) = gateway_with_timeout(&stub.base_url, Duration::from_millis(300));
     let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
@@ -401,7 +404,7 @@ fn malformed_replies_are_errors_and_never_successes() {
 #[test]
 fn a_reply_reporting_more_tokens_than_allowed_is_malformed_and_charged_as_reported() {
     // 9999 output tokens against a limit of 256 is a contract violation: it is refused, and its usage is charged.
-    let stub = Stub::start(vec![haiku_answer("{}", 100, 9999)]);
+    let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 9999)]);
     let (gateway, _, sink) = gateway(&stub.base_url);
     let (error, _, _) = expect_provider_error(gateway.call(&request()));
     assert!(
@@ -470,17 +473,41 @@ fn a_redirect_is_not_followed_so_the_key_is_not_resent() {
 }
 
 #[test]
-fn an_endpoint_that_would_send_the_key_in_plain_text_is_refused() {
-    assert!(ClaudeProvider::with_base_url(key(), "http://example.com").is_err());
-    assert!(ClaudeProvider::with_base_url(key(), "http://10.0.0.5:8080").is_err());
-    assert!(ClaudeProvider::with_base_url(key(), "https://proxy.example.com/anthropic/").is_ok());
-    assert!(ClaudeProvider::with_base_url(key(), "http://127.0.0.1:9000").is_ok());
-    assert!(ClaudeProvider::with_base_url(key(), "http://localhost").is_ok());
+fn the_test_constructor_accepts_only_loopback_origins() {
+    for url in [
+        "http://127.0.0.1:9000",
+        "http://localhost",
+        "http://[::1]:9000",
+        "HTTP://LOCALHOST:8080/",
+    ] {
+        assert!(
+            ClaudeProvider::with_loopback_base_url_for_tests(key(), url).is_ok(),
+            "{url} should be accepted"
+        );
+    }
+    for url in [
+        "http://example.com",
+        "http://10.0.0.5:8080",
+        "https://proxy.example.com/anthropic/",
+        "http://localhost:8080@evil.com",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com:9000",
+        "http://localhost/path",
+        "http://localhost?x=1",
+        "http://localhost.",
+        "ftp://127.0.0.1",
+    ] {
+        assert!(
+            ClaudeProvider::with_loopback_base_url_for_tests(key(), url).is_err(),
+            "{url} should be refused"
+        );
+    }
 }
 
 #[test]
 fn the_provider_debug_output_does_not_show_the_key() {
-    let provider = ClaudeProvider::with_base_url(key(), "http://127.0.0.1:9000").unwrap();
+    let provider =
+        ClaudeProvider::with_loopback_base_url_for_tests(key(), "http://127.0.0.1:9000").unwrap();
     let debug = format!("{provider:?}");
     assert!(!debug.contains(FAKE_KEY));
     assert!(debug.contains("ApiKey(<redacted>)"));

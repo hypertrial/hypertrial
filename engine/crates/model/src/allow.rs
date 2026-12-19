@@ -7,7 +7,7 @@ use std::fmt;
 const OPTIONS: MatchOptions = MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,
-    require_literal_leading_dot: false,
+    require_literal_leading_dot: true,
 };
 
 type Predicate = Box<dyn Fn(&Included) -> bool + Send + Sync>;

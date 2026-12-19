@@ -17,6 +17,8 @@ const PER_MILLION: u128 = 1_000_000;
 /// Why a price table is unusable, or why a model has no price.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PriceError {
+    /// The reply reports cache tokens, and the table does not yet confirm the cache prices for this model.
+    CacheUnconfirmed,
     /// The model id has no entry in the table. An unknown model is an error, never a zero cost.
     UnknownModel(String),
     /// The table text is not a valid price table. The reason is a fixed phrase.
@@ -30,6 +32,9 @@ impl fmt::Display for PriceError {
         match self {
             Self::UnknownModel(model) => write!(f, "no price is known for model {model}"),
             Self::Malformed(reason) => write!(f, "the price table is invalid: {reason}"),
+            Self::CacheUnconfirmed => {
+                f.write_str("the cache prices for this model are not confirmed")
+            }
             Self::Overflow => f.write_str("a cost is too large to represent"),
         }
     }
@@ -59,6 +64,10 @@ struct LongPrompt {
 struct RawPrice {
     standard: Rates,
     long_prompt: Option<LongPrompt>,
+    /// Whether the cache write and read rates are confirmed against the provider's price list. Until they are, a
+    /// reply that reports cache tokens is charged the worst case.
+    #[serde(default)]
+    cache_confirmed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +84,7 @@ struct RawTable {
 pub struct Price {
     standard: Rates,
     long_prompt: Option<LongPrompt>,
+    cache_confirmed: bool,
 }
 
 impl Price {
@@ -88,6 +98,9 @@ impl Price {
 
     /// The cost of a call that reported `usage`, rounded up to a whole micro-dollar.
     pub fn cost(&self, usage: &Usage) -> Result<Cost, PriceError> {
+        if (usage.cache_write_tokens > 0 || usage.cache_read_tokens > 0) && !self.cache_confirmed {
+            return Err(PriceError::CacheUnconfirmed);
+        }
         charge(self.tier(usage), usage)
     }
 
@@ -198,6 +211,7 @@ impl PriceTable {
                 Price {
                     standard: price.standard,
                     long_prompt: price.long_prompt,
+                    cache_confirmed: price.cache_confirmed,
                 },
             );
         }

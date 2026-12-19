@@ -32,6 +32,18 @@ impl Budget {
         }
     }
 
+    /// A budget that starts with `prior` already spent, such as the spend [`crate::spend_so_far`] reads from a transfer
+    /// log. A restarted run cannot spend past `cap` in total.
+    pub fn resumed(cap: Cost, prior: Cost) -> Self {
+        let budget = Self::new(cap);
+        budget
+            .ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spent = prior.micro_dollars();
+        budget
+    }
+
     /// The cap the budget was created with.
     pub fn cap(&self) -> Cost {
         Cost::from_micro_dollars(self.lock().cap)

@@ -53,7 +53,8 @@ fn stub_gateway(
     sleeper: Arc<Recorder>,
 ) -> (Gateway, Arc<Budget>) {
     let budget = Arc::new(Budget::new(Cost::from_micro_dollars(budget_micro)));
-    let provider = ClaudeProvider::with_base_url(key(), base_url).expect("loopback");
+    let provider =
+        ClaudeProvider::with_loopback_base_url_for_tests(key(), base_url).expect("loopback");
     let gateway = Gateway::new(
         Box::new(provider),
         prices(),
@@ -197,7 +198,7 @@ fn each_retry_is_its_own_entry_with_the_wait_before_it() {
             r#"{"error":{"message":"slow"}}"#,
             &[("retry-after", "2")],
         ),
-        haiku_answer("{}", 10, 5),
+        haiku_answer("{\"answer\": true}", 10, 5),
     ]);
     let sink = Arc::new(MemorySink::new());
     let (gateway, _) = stub_gateway(
@@ -223,10 +224,10 @@ fn each_retry_is_its_own_entry_with_the_wait_before_it() {
 #[test]
 fn a_timeout_writes_a_failed_entry_charged_its_worst_case() {
     let stub = Stub::start(vec![
-        haiku_answer("{}", 1, 1).delayed(Duration::from_secs(3)),
+        haiku_answer("{\"answer\": true}", 1, 1).delayed(Duration::from_secs(3)),
     ]);
     let sink = Arc::new(MemorySink::new());
-    let provider = ClaudeProvider::with_base_url(key(), &stub.base_url)
+    let provider = ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url)
         .expect("loopback")
         .with_timeout(Duration::from_millis(300));
     let budget = Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR)));
@@ -261,7 +262,12 @@ fn a_call_outside_the_allow_rule_is_refused_and_logged_and_never_sent() {
     let stub = Stub::start(vec![]);
     let sink = Arc::new(MemorySink::new());
     let mut secret = request();
-    secret.inclusions = vec![Included::Path("secrets/key.pem".to_owned())];
+    secret.messages[0]
+        .parts
+        .push(hypertrial_model::Part::Source {
+            source: Included::Path("secrets/key.pem".to_owned()),
+            bytes: "x".to_owned(),
+        });
     let (gateway, budget) = stub_gateway(
         &stub.base_url,
         ONE_DOLLAR,
@@ -284,14 +290,22 @@ fn a_call_outside_the_allow_rule_is_refused_and_logged_and_never_sent() {
     assert_eq!(entries[0].attempt, 0);
     assert_eq!(
         entries[0].inclusions,
-        vec![Included::Path("secrets/key.pem".to_owned())]
+        vec![
+            Included::Path("src/queue.py".to_owned()),
+            Included::Path("secrets/key.pem".to_owned()),
+        ]
     );
 }
 
 #[test]
 fn a_path_with_dot_dot_is_refused_even_under_a_matching_glob() {
     let mut escaping = request();
-    escaping.inclusions = vec![Included::Path("src/../secrets/key.pem".to_owned())];
+    escaping.messages[0]
+        .parts
+        .push(hypertrial_model::Part::Source {
+            source: Included::Path("src/../secrets/key.pem".to_owned()),
+            bytes: "x".to_owned(),
+        });
     let sink = Arc::new(MemorySink::new());
     let gateway = Gateway::new(
         Box::new(Canned {
@@ -315,7 +329,14 @@ fn a_path_with_dot_dot_is_refused_even_under_a_matching_glob() {
 #[test]
 fn a_predicate_can_allow_records_that_no_glob_matches() {
     let mut with_record = request();
-    with_record.inclusions = vec![Included::Record(RecordId::new("claim-1").expect("id"))];
+    // Only the record is included: the request's own source is a path, which this rule does not allow.
+    with_record.messages[0].parts.remove(1);
+    with_record.messages[0]
+        .parts
+        .push(hypertrial_model::Part::Source {
+            source: Included::Record(RecordId::new("claim-1").expect("id")),
+            bytes: "x".to_owned(),
+        });
     let gateway = Gateway::new(
         Box::new(Canned {
             usage: Usage {
@@ -393,7 +414,7 @@ fn an_invalid_request_is_refused_before_anything_is_encoded_or_logged() {
 
 #[test]
 fn a_completed_call_gives_provenance_and_its_cost_counts_once_in_a_total() {
-    let stub = Stub::start(vec![haiku_answer("{}", 100, 20)]);
+    let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 20)]);
     let sink = Arc::new(MemorySink::new());
     let (gateway, _) = stub_gateway(
         &stub.base_url,
@@ -482,19 +503,20 @@ struct BrokenSink;
 impl TransferSink for BrokenSink {
     fn record(
         &self,
-        _entry: &hypertrial_model::TransferEntry,
+        _event: &hypertrial_model::LogEvent,
     ) -> Result<(), hypertrial_model::SinkError> {
         Err(hypertrial_model::SinkError::new("disk full"))
     }
 }
 
 #[test]
-fn a_log_failure_between_retries_releases_the_reservation_without_charging_it() {
-    // A rate-limited attempt is unbilled. If the log then fails before the retry, nothing was spent, and the
-    // reservation must not be charged its worst case.
-    let stub = Stub::start(vec![Reply::json(429, r#"{"error":{"message":"slow"}}"#)]);
+fn a_failed_intent_write_sends_nothing_and_charges_nothing() {
+    // The intent is written before the send. When it cannot be written, the request must not reach the provider, and
+    // the reservation must not be charged its worst case.
+    let stub = Stub::start(vec![Reply::json(200, "{}")]);
     let budget = Arc::new(Budget::new(Cost::from_micro_dollars(ONE_DOLLAR)));
-    let provider = ClaudeProvider::with_base_url(key(), &stub.base_url).expect("loopback");
+    let provider =
+        ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url).expect("loopback");
     let gateway = Gateway::new(
         Box::new(provider),
         prices(),
@@ -503,7 +525,8 @@ fn a_log_failure_between_retries_releases_the_reservation_without_charging_it() 
         Arc::new(BrokenSink),
     );
     let result = gateway.call(&request());
-    assert!(matches!(result, Err(CallError::Log(_))), "{result:?}");
+    assert!(matches!(result, Err(CallError::Log { .. })), "{result:?}");
+    assert!(stub.received().is_empty(), "nothing may be sent");
     assert_eq!(budget.spent().micro_dollars(), 0);
     assert_eq!(budget.remaining().micro_dollars(), ONE_DOLLAR);
 }
@@ -511,7 +534,7 @@ fn a_log_failure_between_retries_releases_the_reservation_without_charging_it() 
 #[test]
 fn request_validation_rejects_the_empty_and_the_impossible() {
     let mut empty_content = request();
-    empty_content.messages[0].content = String::new();
+    empty_content.messages[0].parts = Vec::new();
     assert!(empty_content.validate().is_err());
     assert!(request().validate().is_ok());
 }
@@ -520,7 +543,7 @@ fn request_validation_rejects_the_empty_and_the_impossible() {
 fn json_lines_writes_one_parseable_object_per_entry_and_no_key() {
     let stub = Stub::start(vec![
         Reply::json(400, r#"{"error":{"message":"bad"}}"#),
-        haiku_answer("{}", 10, 5),
+        haiku_answer("{\"answer\": true}", 10, 5),
     ]);
     let sink = Arc::new(JsonLinesSink::new(Vec::<u8>::new()));
     let (gateway, _) = stub_gateway(
@@ -530,20 +553,26 @@ fn json_lines_writes_one_parseable_object_per_entry_and_no_key() {
         Arc::new(Recorder::default()),
     );
     assert!(gateway.call(&request()).is_err());
-    assert!(gateway.call(&request()).is_ok());
+    // A call id may be used once per gateway, so the second call has its own id.
+    let mut second = request();
+    second.call_id = RecordId::new("call-2").expect("id");
+    assert!(gateway.call(&second).is_ok());
     drop(gateway);
     let bytes = Arc::try_unwrap(sink).expect("sole owner").into_inner();
     let text = String::from_utf8(bytes).expect("utf-8");
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
+    // Each call writes an intent and an outcome: two calls, four lines.
+    assert_eq!(lines.len(), 4);
     for line in &lines {
         let value: serde_json::Value = serde_json::from_str(line).expect("each line is JSON");
         assert_eq!(value["provider"], "anthropic");
         assert!(value["request_digest"].as_str().unwrap().len() == 64);
     }
     assert!(!text.contains(FAKE_KEY));
-    assert!(lines[0].contains("\"failed\":\"invalid_request\""));
-    assert!(lines[1].contains("\"succeeded\""));
+    assert!(lines[0].contains("\"event\":\"intent\""));
+    assert!(lines[1].contains("\"failed\":\"invalid_request\""));
+    assert!(lines[2].contains("\"event\":\"intent\""));
+    assert!(lines[3].contains("\"succeeded\""));
 }
 
 #[test]

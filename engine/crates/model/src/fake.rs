@@ -138,7 +138,7 @@ mod tests {
     use crate::budget::Budget;
     use crate::gateway::{CallError, Gateway};
     use crate::pricing::PriceTable;
-    use crate::request::{Message, Role};
+    use crate::request::{Message, Part, Role};
     use crate::transfer::{MemorySink, Outcome};
     use hypertrial_contracts::{Cost, RecordId, Text};
     use std::sync::Arc;
@@ -151,11 +151,10 @@ mod tests {
             system: String::new(),
             messages: vec![Message {
                 role: Role::User,
-                content: "go".to_owned(),
+                parts: vec![Part::Text("go".to_owned())],
             }],
             schema,
             max_output_tokens: 64,
-            inclusions: Vec::new(),
             recorded_at: "2026-12-19T00:00:00Z".to_owned(),
         }
     }

@@ -33,8 +33,9 @@ pub(super) fn success(
     }
     let message_id = text_field(object, "id").ok_or_else(|| fail("the message has no id"))?;
     let model = text_field(object, "model").ok_or_else(|| fail("the message names no model"))?;
+    // A reply from another model is priced by a different table, so its usage cannot be trusted for this request.
     if model != requested_model {
-        return Err(fail("the reply names a different model"));
+        return Err(malformed("the reply names a different model", None));
     }
     match object.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn") => {}
