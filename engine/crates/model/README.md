@@ -6,7 +6,8 @@ log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1)
 
 The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
 File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it. Its only network access is the
-provider's HTTPS call, which tests never make.
+provider's HTTPS call. The normal test run never makes that call. The tests that send a request use a loopback stub, and
+the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 
 **The API is unstable** until the schema freeze at the end of Phase 2 of `docs/v2-plan.md`.
 
@@ -83,7 +84,13 @@ provider's HTTPS call, which tests never make.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
-  panics the parser.
+  panics the parser. A content block of type `thinking` or `redacted_thinking` is accepted and skipped: it does not
+  contribute to `Response::text`, and no thinking text is stored. The key check and the strict parse still cover the whole
+  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. For a reply the
+  gateway accepts, the transfer log records the reply digest, which covers the whole body, thinking included. Any other
+  block type that is not `text` is refused as malformed. A reply with no non-empty text, whether it has no `text` block or
+  only empty ones, such as one with only thinking blocks, is refused as malformed for every request, structured or not,
+  and its usage is charged when it reads, as for any malformed reply.
 - **Strict JSON.** Every provider reply body, every structured answer, every transfer-log line and the price table is read
   by one strict parser (`src/strict.rs`), and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
   escapes are decoded, so `"a"` and `"\u0061"` are one key. A parser that keeps the last of two keys would read the same
@@ -98,7 +105,9 @@ provider's HTTPS call, which tests never make.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Response headers are not read at all, except `request-id`, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Two response headers are read: `request-id`, checked as an identifier as above, and `retry-after`, parsed as whole seconds.
+A `retry-after` that is not a whole number is ignored. No other header is read, so a key echoed in another header is not
+checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
@@ -107,9 +116,12 @@ provider's HTTPS call, which tests never make.
   the request, because the API rejects them, and checked against the reply here. Keywords are removed only where a schema
   is expected, so a property named `minimum` is kept.
 - **Endpoint.** `ClaudeProvider::new` sends only to `https://api.anthropic.com`. The constructor that sends to a loopback
-  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature, which only this crate's own
-  dev-dependency enables. A normal build does not contain it. It accepts `127.0.0.1`, `::1` and `localhost`, and nothing
-  else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
+  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature. The feature trees show the
+  following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
+  `hypertrial-model`. `cargo tree -p hypertrial-cli --edges normal,dev -e features` lists `default` and `fake`, and not
+  `loopback-test`. `cargo tree --workspace --edges normal,dev -e features` also lists `loopback-test` on `hypertrial-model`,
+  enabled by this crate's own dev-dependency. These trees show feature sets. They do not show what a particular build
+  compiles. The constructor accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
 - **No redirects, no proxies.** Redirects are not followed, so the key is never resent elsewhere. Proxy environment
   variables (`ALL_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are not read.
 - **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` is not
@@ -177,7 +189,7 @@ journal. That is the orchestration crate's job, and the gateway's transfer log i
 - **Output cap.** A non-streaming request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
   the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation.
 - **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured.
-- **Non-streaming only.** The request has no thinking, effort or tools.
+- **Non-streaming only.** The request sends no thinking or effort field and no tools.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
   `CallError::Log` carries the cost. The intent for that attempt stays in the log, so `spend_so_far` charges it its
   reserved worst case, which is at least what was billed.
@@ -199,7 +211,15 @@ in the phase notes:
    the chosen model, and the reply's JSON matches the schema.
 2. The request-id response header name (`request-id`) is the one the API sends, and the value is within the pattern
    above. Otherwise the id is recorded as `invalid`.
-3. Extended thinking is off by default for the chosen models, and no thinking field is sent.
+3. Thinking blocks are accepted and skipped, and the live call must confirm the documented thinking behaviour. Per
+   Anthropic's documentation, to be confirmed by the live call: the three models run adaptive thinking by default; Opus
+   5.5 and Sonnet 5.5 cannot turn it off; the default display is `omitted`, so a `thinking` block has an empty `thinking`
+   text and a `signature`, and a `redacted_thinking` block may appear; and thinking tokens are billed as output tokens and
+   count toward `max_tokens`. The live call must confirm on the reply: the block types and fields; whether the thinking
+   tokens are in `usage.output_tokens`, and so in the cost; and whether 8,192 output tokens (the orchestration prompt's
+   limit, `MAX_OUTPUT_TOKENS` in `engine/crates/orchestration/src/prompt/mod.rs`) leaves room for the answer at the
+   default effort. No thinking or effort field is sent, so the model's default applies. The probe's output limit is that
+   same 8,192, so the probe is where this last question is answered.
 4. Each model id (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) is accepted, and the reply's `model` field
    echoes the id requested. If the API returns a dated id for an alias, list that id under `accepted_model_ids` for the
    model in the price table. Until the live call confirms it, the list is empty, and an echo other than the requested id
@@ -210,6 +230,45 @@ in the phase notes:
 7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
    list above, and `zero_status_confirmed` is set for a model only after this is confirmed. Until then, every such status
    is charged the worst case.
+
+## Live probe
+
+`tests/live_probe.rs` holds the one supervised live call. It is an `#[ignore]` test, so `cargo test` does not run it. It
+sends one structured-output request through `Gateway`, with the production `ClaudeProvider::new`, so it reaches
+`https://api.anthropic.com`. The key comes only from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from
+an environment variable. It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's
+retry policy allows one attempt. `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` is the gateway's cap. It bounds reservations, and a
+reply that reports more tokens than were reserved can spend past it (see the budget rule above).
+
+The probe panics with its reason, before it reads any key, unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`,
+`HYPERTRIAL_LIVE_PROBE_MODEL` (an id in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00,
+with at most six digits after the point), and `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory,
+which does not exist yet). The gateway creates the log, and it records what was sent and charged. A failure of the
+Keychain read, of opening the log, or of the worst-case check also panics with its reason, and it does so before anything
+is sent.
+
+The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
+that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
+limit is 8,192 tokens, the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the live call answers whether that limit leaves
+room for an answer at the default effort. Thinking tokens count toward it. One call on a short prompt is one observation,
+not a measure of every call.
+
+Run it once, from `engine/`:
+
+```text
+HYPERTRIAL_LIVE_PROBE=1 \
+HYPERTRIAL_LIVE_PROBE_MODEL=claude-haiku-5-5 \
+HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS=0.05 \
+HYPERTRIAL_LIVE_PROBE_LOG=/absolute/path/to/new-probe-log.jsonl \
+cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
+```
+
+On success it prints one JSON object on stdout with these fields and no others: the outcome, the model requested and the
+model echoed, the stop reason, the request id, the usage, the cost, the reserved worst case for one attempt, whether the
+structured answer validated, the attempts, and the log path. The request id is `null` when the reply has no `request-id`
+header, and `invalid` when the value does not match the pattern above. On a call error it prints one object with the error
+variant and its charge, then fails. It never prints the key, the request body, the headers or the answer. Record the
+answers against the "Before the first live call" list.
 
 ## Models and prices
 
