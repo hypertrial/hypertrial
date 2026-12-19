@@ -15,7 +15,7 @@ use hypertrial_contracts::{
     Symbol,
 };
 use hypertrial_evidence::{
-    ClaimEvidence, Freshness, ObligationEvidence, ResultView, SymbolChanges, evidence,
+    ClaimEvidence, Freshness, ObligationEvidence, ResultView, SymbolChange, SymbolChanges, evidence,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -191,13 +191,13 @@ pub fn corroborate_all(
 /// for any claim. A claim whose subject is not in `resolving` is held with [`Hold::SubjectUnresolved`]. Outcomes are sorted
 /// by claim, and cover the claims that `recorded` and `current` both hold.
 ///
-/// Symbol changes: `symbols` must go from the revision of `recorded` to the revision of `current`, which is the same revision.
+/// A fresh build has no change, so the symbol changes are derived here: every symbol the two networks name (a claim's
+/// subject, or a symbol a result reached) is `Same`. A symbol that is not named is not read by freshness.
 ///
 /// Fails when `current` has no revision, when `recorded` is at another revision, or when the evidence view refuses its input.
 pub fn corroborate_built(
     recorded: &Network,
     current: &Network,
-    symbols: &SymbolChanges,
     resolving: &BTreeSet<Symbol>,
 ) -> Result<Vec<(RecordId, Corroboration)>, DecisionError> {
     let revision = current.revision().ok_or(DecisionError::NoRevision)?;
@@ -207,7 +207,8 @@ pub fn corroborate_built(
             current: Some(revision.clone()),
         });
     }
-    let view = evidence(recorded, current, symbols, &BTreeSet::new())?;
+    let symbols = unchanged_symbols(recorded, current, revision);
+    let view = evidence(recorded, current, &symbols, &BTreeSet::new())?;
     let mut outcomes = Vec::new();
     for claim_evidence in &view.claims {
         let Some(claim) = judged_claim(recorded, current, &claim_evidence.claim)? else {
@@ -223,6 +224,27 @@ pub fn corroborate_built(
         outcomes.push((claim_evidence.claim.clone(), outcome));
     }
     Ok(outcomes)
+}
+
+/// The symbol changes of a build at `revision` in which nothing changed: every symbol the two networks name is `Same`.
+fn unchanged_symbols(recorded: &Network, current: &Network, revision: &Revision) -> SymbolChanges {
+    let mut states = BTreeMap::new();
+    for network in [recorded, current] {
+        for record in network.records() {
+            match record {
+                Record::Claim(claim) => {
+                    states.insert(claim.subject().clone(), SymbolChange::Same);
+                }
+                Record::Result(result) => {
+                    for symbol in result.coverage.reached() {
+                        states.insert(symbol.clone(), SymbolChange::Same);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    SymbolChanges::new(revision.clone(), revision.clone(), states)
 }
 
 /// The claim `id` as `recorded` holds it, when `current` also holds a claim with that identifier. `None` when the claim is

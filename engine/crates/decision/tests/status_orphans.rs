@@ -8,8 +8,9 @@ use hypertrial_decision::{
     Attempt, CarryClass, Corroboration, DecisionError, Hold, ObligationBlock, OrphanReason,
     Rejection, RevisionFacts, carry_over, corroborate_all, corroborate_built,
 };
-use serde_json::json;
-use std::collections::BTreeSet;
+use hypertrial_evidence::{SymbolChange, SymbolChanges};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 
 const FULL: &str = "claim-full-rejects";
@@ -748,13 +749,8 @@ fn a_failure_that_does_not_count_does_not_hold_the_claim() {
 #[test]
 fn a_fresh_build_holds_a_claim_whose_subject_does_not_resolve() {
     let values = network_of(&judged_values());
-    let outcomes = corroborate_built(
-        &values,
-        &values,
-        &same_symbols(NEW_REV, NEW_REV),
-        &symbols(&[DEQUEUE, WAITING_QUEUE]),
-    )
-    .expect("built");
+    let outcomes =
+        corroborate_built(&values, &values, &symbols(&[DEQUEUE, WAITING_QUEUE])).expect("built");
     let outcome = outcomes
         .into_iter()
         .find(|(claim, _)| claim == &id(FULL))
@@ -766,13 +762,7 @@ fn a_fresh_build_holds_a_claim_whose_subject_does_not_resolve() {
 #[test]
 fn a_fresh_build_judges_a_check_with_no_result_as_no_result_and_never_as_an_orphan() {
     let values = network_of(&next_revision(&fixture_values()));
-    let outcomes = corroborate_built(
-        &values,
-        &values,
-        &same_symbols(NEW_REV, NEW_REV),
-        &all_resolve(),
-    )
-    .expect("built");
+    let outcomes = corroborate_built(&values, &values, &all_resolve()).expect("built");
     let outcome = outcomes
         .into_iter()
         .find(|(claim, _)| claim == &id(FULL))
@@ -793,12 +783,7 @@ fn a_fresh_build_refuses_a_recorded_network_at_another_revision() {
     let recorded = network_of(&fixture_values());
     let current = network_of(&judged_values());
     assert!(matches!(
-        corroborate_built(
-            &recorded,
-            &current,
-            &same_symbols(REV, NEW_REV),
-            &all_resolve()
-        ),
+        corroborate_built(&recorded, &current, &all_resolve()),
         Err(DecisionError::NotOneRevision { .. })
     ));
 }
@@ -898,4 +883,83 @@ fn carry_over_refuses_a_run_that_disagrees_with_a_recorded_result() {
             result: id(RESULT)
         })
     );
+}
+
+#[test]
+fn a_claim_resubjected_to_an_unresolved_symbol_is_carried_but_held_not_orphaned() {
+    // The new record names DEQUEUE as its subject, which does not resolve. The previous subject ENQUEUE still resolves, so
+    // carry-over (which judges identity on the previous subject) carries the claim. The status rule holds it on the subject
+    // of the record it judges, so it is not corroborated.
+    let previous = network_of(&fixture_values());
+    let mut values = judged_values();
+    // A claim's subject must equal the subject of the obligation it derives, so the obligation moves with it.
+    edit(&mut values, FULL, resubject);
+    edit(&mut values, "obligation-size-unchanged", resubject);
+    let current = network_of(&values);
+    let facts = facts(&[ENQUEUE, WAITING_QUEUE], &[(CHECK, passing())]);
+    assert_eq!(
+        carry_class(&previous, &current, &facts, FULL),
+        CarryClass::Carried
+    );
+    assert_eq!(
+        outcome_of(&previous, &current, &facts, FULL),
+        Corroboration::Stays(vec![Hold::SubjectUnresolved])
+    );
+}
+
+/// Moves a record's subject from ENQUEUE to DEQUEUE, in its fields and its sentence.
+fn resubject(record: &mut Value) {
+    if record.get("subject").is_some() {
+        record["subject"] = json!(DEQUEUE);
+    }
+    record["statement"]["subject"] = json!(DEQUEUE);
+    let sentence = record["sentence"]
+        .as_str()
+        .expect("a sentence")
+        .replace(ENQUEUE, DEQUEUE);
+    record["sentence"] = json!(sentence);
+}
+
+/// The judged network's symbol changes from its revision to itself, with the subject ENQUEUE in the given state, or unlisted
+/// when `state` is `None`.
+fn enqueue_changes(state: Option<SymbolChange>) -> SymbolChanges {
+    let mut states = BTreeMap::new();
+    for name in [DEQUEUE, WAITING_QUEUE] {
+        states.insert(symbol(name), SymbolChange::Same);
+    }
+    if let Some(state) = state {
+        states.insert(symbol(ENQUEUE), state);
+    }
+    SymbolChanges::new(revision(NEW_REV), revision(NEW_REV), states)
+}
+
+#[test]
+fn a_corroborated_claim_lapses_when_its_subject_changed_or_is_unknown_and_stays_when_it_is_same() {
+    let previous = network_of(&fixture_values());
+    let mut values = judged_values();
+    edit(&mut values, FULL, |claim| {
+        claim["status"] = json!("corroborated")
+    });
+    let current = network_of(&values);
+    let facts = facts(&all(), &[(CHECK, passing())]);
+    let judge = |changes: &SymbolChanges| {
+        corroborate_all(&previous, &current, &current, changes, &facts)
+            .expect("judged")
+            .into_iter()
+            .find(|(claim, _)| claim == &id(FULL))
+            .expect("judged")
+            .1
+    };
+    assert!(matches!(
+        judge(&enqueue_changes(Some(SymbolChange::Same))),
+        Corroboration::Moved(_)
+    ));
+    assert!(matches!(
+        judge(&enqueue_changes(Some(SymbolChange::Changed))),
+        Corroboration::Lapsed { .. }
+    ));
+    assert!(matches!(
+        judge(&enqueue_changes(None)),
+        Corroboration::Lapsed { .. }
+    ));
 }

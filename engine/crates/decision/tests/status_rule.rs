@@ -19,17 +19,12 @@ fn outcome_of(
     current: &[serde_json::Value],
     claim: &str,
 ) -> Corroboration {
-    corroborate_built(
-        &network_of(recorded),
-        &network_of(current),
-        &same_symbols(REV, REV),
-        &all_resolve(),
-    )
-    .expect("corroborated")
-    .into_iter()
-    .find(|(name, _)| name == &id(claim))
-    .expect("the claim is judged")
-    .1
+    corroborate_built(&network_of(recorded), &network_of(current), &all_resolve())
+        .expect("corroborated")
+        .into_iter()
+        .find(|(name, _)| name == &id(claim))
+        .expect("the claim is judged")
+        .1
 }
 
 fn block_of(outcome: &Corroboration) -> Vec<Attempt> {
