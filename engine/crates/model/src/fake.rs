@@ -1,0 +1,302 @@
+//! A scripted provider for other crates' tests. It is built with the `fake` feature.
+//!
+//! Its calls go through [`Gateway`](crate::Gateway) like any provider's, so the budget, the allow rule and the transfer
+//! log all apply. It answers from a queue of [`Step`]s and records the body of every attempt it receives.
+
+use crate::provider::{Attempt, Provider, ProviderError};
+use crate::request::Request;
+use crate::response::{Response, StopReason, Usage};
+use hypertrial_contracts::Digest;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
+
+/// One scripted outcome, used by the next attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Answer with `text` and report `usage`. The text is parsed as JSON when the request asked for structured output.
+    Answer {
+        /// The answer's text.
+        text: String,
+        /// The usage to report.
+        usage: Usage,
+    },
+    /// Fail with this error.
+    Fail(ProviderError),
+}
+
+/// A provider that answers from a script.
+#[derive(Debug)]
+pub struct FakeProvider {
+    name: String,
+    steps: Mutex<VecDeque<Step>>,
+    bodies: Mutex<Vec<Vec<u8>>>,
+}
+
+impl FakeProvider {
+    /// A fake named `name`, with an empty script.
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            steps: Mutex::new(VecDeque::new()),
+            bodies: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Queues the outcome of a later attempt.
+    pub fn push(&self, step: Step) {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(step);
+    }
+
+    /// The body of every attempt that reached the provider, in order.
+    pub fn bodies(&self) -> Vec<Vec<u8>> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// How many attempts reached the provider.
+    pub fn attempts(&self) -> usize {
+        self.bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+impl Provider for FakeProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
+        let messages = serde_json::to_value(&request.messages).unwrap_or(Value::Null);
+        serde_json::to_vec(&json!({
+            "model": request.model.as_str(),
+            "max_tokens": request.max_output_tokens,
+            "system": request.system,
+            "messages": messages,
+            "schema": request.schema,
+        }))
+        .map_err(|_| ProviderError::InvalidRequest {
+            status: None,
+            message: "the request cannot be encoded".to_owned(),
+        })
+    }
+
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        self.bodies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(attempt.body().to_vec());
+        let step = self
+            .steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        match step {
+            None => Err(ProviderError::Malformed {
+                reason: "the fake provider has no scripted step",
+                usage: None,
+            }),
+            Some(Step::Fail(error)) => Err(error),
+            Some(Step::Answer { text, usage }) => {
+                let structured = attempt.request().schema.is_some();
+                let json = if structured {
+                    Some(
+                        serde_json::from_str(&text).map_err(|_| ProviderError::Malformed {
+                            reason: "the structured answer is not JSON",
+                            usage: Some(usage),
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                Ok(Response {
+                    json,
+                    stop_reason: StopReason::EndTurn,
+                    usage,
+                    provider_request_id: Some("fake-request".to_owned()),
+                    message_id: "fake-message".to_owned(),
+                    model: attempt.request().model.to_string(),
+                    response_digest: Digest::of_bytes(text.as_bytes()),
+                    text,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::allow::AllowRule;
+    use crate::budget::Budget;
+    use crate::gateway::{CallError, Gateway};
+    use crate::pricing::PriceTable;
+    use crate::request::{Message, Role};
+    use crate::transfer::{MemorySink, Outcome};
+    use hypertrial_contracts::{Cost, RecordId, Text};
+    use std::sync::Arc;
+
+    fn request(schema: Option<Value>) -> Request {
+        Request {
+            call_id: RecordId::new("fake-call").expect("id"),
+            model: Text::new("claude-haiku-5-5").expect("model"),
+            prompt_version: Text::new("fake-v1").expect("prompt"),
+            system: String::new(),
+            messages: vec![Message {
+                role: Role::User,
+                content: "go".to_owned(),
+            }],
+            schema,
+            max_output_tokens: 64,
+            inclusions: Vec::new(),
+            recorded_at: "2026-12-19T00:00:00Z".to_owned(),
+        }
+    }
+
+    fn gateway(fake: FakeProvider) -> (Gateway, Arc<MemorySink>, Arc<Budget>) {
+        let sink = Arc::new(MemorySink::new());
+        let budget = Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000)));
+        let gateway = Gateway::new(
+            Box::new(fake),
+            Arc::new(PriceTable::builtin().expect("prices")),
+            budget.clone(),
+            AllowRule::default(),
+            sink.clone(),
+        );
+        (gateway, sink, budget)
+    }
+
+    #[test]
+    fn a_scripted_answer_goes_through_the_gateway_and_is_logged() {
+        let fake = FakeProvider::new("fake");
+        fake.push(Step::Answer {
+            text: "{\"ok\":true}".to_owned(),
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 4,
+                ..Usage::default()
+            },
+        });
+        let (gateway, sink, budget) = gateway(fake);
+        let completion = gateway
+            .call(&request(Some(serde_json::json!({"type": "object"}))))
+            .expect("completes");
+        assert_eq!(
+            completion.response.json,
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(sink.entries()[0].outcome, Outcome::Succeeded);
+        assert_eq!(budget.spent(), completion.cost);
+    }
+
+    #[test]
+    fn a_scripted_failure_is_returned_and_retried_when_retryable() {
+        let fake = FakeProvider::new("fake");
+        fake.push(Step::Fail(ProviderError::Overloaded {
+            message: "busy".to_owned(),
+        }));
+        fake.push(Step::Answer {
+            text: "free text".to_owned(),
+            usage: Usage::default(),
+        });
+        let (gateway, _, _) = gateway(fake);
+        let gateway = gateway.with_sleeper(Arc::new(NoWait));
+        let completion = gateway.call(&request(None)).expect("the retry answers");
+        assert_eq!(completion.attempts, 2);
+    }
+
+    #[test]
+    fn an_empty_script_is_a_malformed_failure_charged_the_worst_case() {
+        let (gateway, _, budget) = gateway(FakeProvider::new("fake"));
+        let result = gateway.call(&request(None));
+        assert!(matches!(
+            result,
+            Err(CallError::Provider {
+                error: ProviderError::Malformed { .. },
+                ..
+            })
+        ));
+        assert!(
+            budget.spent().micro_dollars() > 0,
+            "an unknown outcome is charged its worst case"
+        );
+    }
+
+    #[test]
+    fn a_structured_answer_that_is_not_json_is_malformed_with_its_usage() {
+        let fake = FakeProvider::new("fake");
+        fake.push(Step::Answer {
+            text: "not json".to_owned(),
+            usage: Usage {
+                input_tokens: 2,
+                output_tokens: 2,
+                ..Usage::default()
+            },
+        });
+        let (gateway, _, _) = gateway(fake);
+        let result = gateway.call(&request(Some(serde_json::json!({}))));
+        assert!(matches!(
+            result,
+            Err(CallError::Provider {
+                error: ProviderError::Malformed { usage: Some(_), .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_fake_records_the_bodies_it_received() {
+        let fake = Arc::new(FakeProvider::new("fake"));
+        fake.push(Step::Answer {
+            text: "x".to_owned(),
+            usage: Usage::default(),
+        });
+        // The gateway owns its provider, so the test keeps a second handle to read what it received.
+        let sink = Arc::new(MemorySink::new());
+        let gateway = Gateway::new(
+            Box::new(SharedFake(Arc::clone(&fake))),
+            Arc::new(PriceTable::builtin().expect("prices")),
+            Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+            AllowRule::default(),
+            sink,
+        );
+        gateway.call(&request(None)).expect("completes");
+        assert_eq!(fake.attempts(), 1);
+        let body = String::from_utf8_lossy(&fake.bodies()[0]).into_owned();
+        assert!(
+            body.contains("claude-haiku-5-5"),
+            "the body names the model: {body}"
+        );
+    }
+
+    /// Skips the backoff, so a retry test does not wait.
+    struct NoWait;
+
+    impl crate::gateway::Sleeper for NoWait {
+        fn sleep(&self, _duration: std::time::Duration) {}
+    }
+
+    /// Lets a test keep a handle on a fake that the gateway owns.
+    struct SharedFake(Arc<FakeProvider>);
+
+    impl Provider for SharedFake {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
+            self.0.encode(request)
+        }
+
+        fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+            self.0.exchange(attempt)
+        }
+    }
+}

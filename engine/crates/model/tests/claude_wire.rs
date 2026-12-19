@@ -1,0 +1,498 @@
+//! The Claude provider against a local stub server: request shape, error classes, retries, timeouts, malformed and
+//! truncated replies, and redaction. Every test is offline.
+
+mod support;
+
+use hypertrial_contracts::Cost;
+use hypertrial_model::{
+    AllowRule, Budget, CallError, ClaudeProvider, Completion, Gateway, MemorySink, PriceTable,
+    Provider, ProviderError, RetryPolicy, Usage,
+};
+use std::sync::Arc;
+use std::time::Duration;
+use support::{
+    FAKE_KEY, GOLDEN_BODY, Recorder, Reply, Stub, closed_base_url, haiku_answer, key, request, secs,
+};
+
+/// A gateway over the Claude provider at `base_url`, with a generous budget, an allow rule for the request's
+/// inclusion, and a recording sleeper. Returns the sleeper and the sink so tests can inspect them.
+fn gateway(base_url: &str) -> (Gateway, Arc<Recorder>, Arc<MemorySink>) {
+    gateway_with_timeout(base_url, Duration::from_secs(30))
+}
+
+fn gateway_with_timeout(
+    base_url: &str,
+    timeout: Duration,
+) -> (Gateway, Arc<Recorder>, Arc<MemorySink>) {
+    let provider = ClaudeProvider::with_base_url(key(), base_url)
+        .expect("loopback base URL")
+        .with_timeout(timeout);
+    let sleeper = Arc::new(Recorder::default());
+    let sink = Arc::new(MemorySink::new());
+    let gateway = Gateway::new(
+        Box::new(provider),
+        Arc::new(PriceTable::builtin().expect("builtin prices")),
+        Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink.clone(),
+    )
+    .with_sleeper(sleeper.clone());
+    (gateway, sleeper, sink)
+}
+
+fn expect_provider_error(
+    result: Result<Completion, CallError>,
+) -> (ProviderError, u32, Vec<Duration>) {
+    match result {
+        Err(CallError::Provider {
+            error,
+            attempts,
+            waits,
+        }) => (error, attempts, waits),
+        other => panic!("expected a provider error, got {other:?}"),
+    }
+}
+
+#[test]
+fn request_body_matches_the_golden_bytes_and_headers_are_sent() {
+    let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 20)]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    gateway.call(&request()).expect("the answer completes");
+
+    let received = stub.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].path, "/v1/messages");
+    assert_eq!(
+        String::from_utf8(received[0].body.clone()).unwrap(),
+        GOLDEN_BODY
+    );
+    assert_eq!(received[0].header("x-api-key"), Some(FAKE_KEY));
+    assert_eq!(received[0].header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(received[0].header("content-type"), Some("application/json"));
+}
+
+#[test]
+fn encoding_is_deterministic() {
+    let provider = ClaudeProvider::new(key());
+    let first = provider.encode(&request()).expect("encodes");
+    let second = provider.encode(&request()).expect("encodes");
+    assert_eq!(first, second);
+    assert_eq!(String::from_utf8(first).unwrap(), GOLDEN_BODY);
+}
+
+#[test]
+fn a_success_reply_is_parsed_with_usage_request_id_and_digest() {
+    let stub = Stub::start(vec![haiku_answer("{\"answer\": true}", 100, 20)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let completion = gateway.call(&request()).expect("completes");
+
+    assert_eq!(completion.response.text, "{\"answer\": true}");
+    assert_eq!(
+        completion.response.json,
+        Some(serde_json::json!({"answer": true}))
+    );
+    assert_eq!(
+        completion.response.usage,
+        Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            ..Usage::default()
+        }
+    );
+    assert_eq!(
+        completion.response.provider_request_id.as_deref(),
+        Some("req_test_123")
+    );
+    assert_eq!(completion.response.message_id, "msg_01");
+    // 100 input tokens at $0.10 per million, plus 20 output tokens at $0.50 per million: exactly 20 micro-dollars.
+    assert_eq!(completion.cost.micro_dollars(), 20);
+    assert_eq!(completion.attempts, 1);
+    assert!(completion.waits.is_empty());
+    assert_eq!(sink.entries().len(), 1);
+}
+
+#[test]
+fn status_codes_map_to_their_error_classes() {
+    type IsClass = fn(&ProviderError) -> bool;
+    let cases: Vec<(u16, IsClass)> = vec![
+        (400, |e| {
+            matches!(
+                e,
+                ProviderError::InvalidRequest {
+                    status: Some(400),
+                    ..
+                }
+            )
+        }),
+        (404, |e| {
+            matches!(
+                e,
+                ProviderError::InvalidRequest {
+                    status: Some(404),
+                    ..
+                }
+            )
+        }),
+        (413, |e| {
+            matches!(
+                e,
+                ProviderError::InvalidRequest {
+                    status: Some(413),
+                    ..
+                }
+            )
+        }),
+        (422, |e| {
+            matches!(
+                e,
+                ProviderError::InvalidRequest {
+                    status: Some(422),
+                    ..
+                }
+            )
+        }),
+        (401, |e| {
+            matches!(e, ProviderError::Auth { status: 401, .. })
+        }),
+        (403, |e| {
+            matches!(e, ProviderError::Auth { status: 403, .. })
+        }),
+        (503, |e| matches!(e, ProviderError::Overloaded { .. })),
+        (529, |e| matches!(e, ProviderError::Overloaded { .. })),
+        (500, |e| matches!(e, ProviderError::Api { status: 500, .. })),
+        (502, |e| matches!(e, ProviderError::Api { status: 502, .. })),
+        (418, |e| matches!(e, ProviderError::Api { status: 418, .. })),
+    ];
+    for (status, is_class) in cases {
+        let body = r#"{"type":"error","error":{"type":"x","message":"nope"}}"#;
+        // Overload is retried up to the attempt limit, so it needs one scripted reply per attempt.
+        let retried = status == 503 || status == 529;
+        let replies = (0..if retried { 4 } else { 1 })
+            .map(|_| Reply::json(status, body))
+            .collect();
+        let stub = Stub::start(replies);
+        let (gateway, _, _) = gateway(&stub.base_url);
+        let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+        assert!(is_class(&error), "status {status} gave {error:?}");
+        assert_eq!(
+            attempts,
+            if retried { 4 } else { 1 },
+            "status {status} attempts"
+        );
+    }
+}
+
+#[test]
+fn the_provider_message_is_carried_in_the_error() {
+    let stub = Stub::start(vec![Reply::json(
+        400,
+        r#"{"error":{"message":"max_tokens: too large"}}"#,
+    )]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::InvalidRequest {
+            status: Some(400),
+            message: "max_tokens: too large".to_owned()
+        }
+    );
+}
+
+#[test]
+fn an_invalid_request_is_never_retried() {
+    let stub = Stub::start(vec![
+        Reply::json(400, r#"{"error":{"message":"bad"}}"#),
+        haiku_answer("{}", 1, 1),
+    ]);
+    let (gateway, sleeper, _) = gateway(&stub.base_url);
+    let (_, attempts, waits) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(attempts, 1);
+    assert!(waits.is_empty());
+    assert!(sleeper.sleeps().is_empty());
+    assert_eq!(stub.received().len(), 1, "no second attempt was sent");
+}
+
+#[test]
+fn rate_limit_honours_retry_after_then_succeeds() {
+    let stub = Stub::start(vec![
+        Reply::status_with(
+            429,
+            r#"{"error":{"message":"slow down"}}"#,
+            &[("retry-after", "2")],
+        ),
+        haiku_answer("{\"answer\": false}", 10, 5),
+    ]);
+    let (gateway, sleeper, sink) = gateway(&stub.base_url);
+    let completion = gateway.call(&request()).expect("the retry succeeds");
+    assert_eq!(completion.attempts, 2);
+    assert_eq!(completion.waits, vec![secs(2)]);
+    assert_eq!(sleeper.sleeps(), vec![secs(2)]);
+    assert_eq!(stub.received().len(), 2);
+
+    let entries = sink.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].attempt, 1);
+    assert_eq!(entries[1].attempt, 2);
+    assert_eq!(entries[1].wait_before_ms, 2000);
+}
+
+#[test]
+fn a_retry_after_longer_than_the_cap_ends_the_call_without_waiting() {
+    let stub = Stub::start(vec![
+        Reply::status_with(
+            429,
+            r#"{"error":{"message":"later"}}"#,
+            &[("retry-after", "3600")],
+        ),
+        haiku_answer("{}", 1, 1),
+    ]);
+    let (gateway, sleeper, _) = gateway(&stub.base_url);
+    let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::RateLimited {
+            retry_after: Some(secs(3600)),
+            message: "later".to_owned()
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert!(waits.is_empty());
+    assert!(sleeper.sleeps().is_empty());
+}
+
+#[test]
+fn overload_backs_off_exponentially_and_stops_at_the_attempt_limit() {
+    let stub = Stub::start(vec![
+        Reply::json(529, r#"{"error":{"message":"busy"}}"#),
+        Reply::json(529, r#"{"error":{"message":"busy"}}"#),
+        Reply::json(529, r#"{"error":{"message":"busy"}}"#),
+        Reply::json(529, r#"{"error":{"message":"busy"}}"#),
+        haiku_answer("{}", 1, 1),
+    ]);
+    let (gateway, sleeper, _) = gateway(&stub.base_url);
+    let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
+    assert!(matches!(error, ProviderError::Overloaded { .. }));
+    assert_eq!(attempts, 4, "the policy allows four attempts");
+    assert_eq!(waits, vec![secs(1), secs(2), secs(4)]);
+    assert_eq!(sleeper.sleeps(), waits);
+    assert_eq!(
+        stub.received().len(),
+        4,
+        "the fifth scripted reply was never requested"
+    );
+}
+
+#[test]
+fn a_custom_retry_policy_is_respected() {
+    let stub = Stub::start(vec![Reply::json(529, "{}"), Reply::json(529, "{}")]);
+    let provider = ClaudeProvider::with_base_url(key(), &stub.base_url).expect("loopback");
+    let sleeper = Arc::new(Recorder::default());
+    let gateway = Gateway::new(
+        Box::new(provider),
+        Arc::new(PriceTable::builtin().unwrap()),
+        Arc::new(Budget::new(Cost::from_micro_dollars(1_000_000))),
+        AllowRule::with_globs(&["src/**"]).unwrap(),
+        Arc::new(MemorySink::new()),
+    )
+    .with_retry(RetryPolicy {
+        max_attempts: 2,
+        ..RetryPolicy::default()
+    })
+    .with_sleeper(sleeper.clone());
+    let (_, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(attempts, 2);
+    assert_eq!(sleeper.sleeps(), vec![secs(1)]);
+}
+
+#[test]
+fn a_refused_connection_is_retried_as_before_send() {
+    let base = closed_base_url();
+    let (gateway, sleeper, _) = gateway(&base);
+    let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(
+            error,
+            ProviderError::Transport {
+                before_send: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 4);
+    assert_eq!(waits, vec![secs(1), secs(2), secs(4)]);
+    assert_eq!(sleeper.sleeps().len(), 3);
+}
+
+#[test]
+fn a_slow_reply_times_out_and_is_not_retried() {
+    let stub = Stub::start(vec![
+        haiku_answer("{}", 1, 1).delayed(Duration::from_secs(3)),
+    ]);
+    let (gateway, sleeper, _) = gateway_with_timeout(&stub.base_url, Duration::from_millis(300));
+    let (error, attempts, waits) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(error, ProviderError::Timeout);
+    assert_eq!(attempts, 1);
+    assert!(waits.is_empty());
+    assert!(sleeper.sleeps().is_empty());
+}
+
+#[test]
+fn a_refusal_reply_is_refused_and_keeps_its_usage() {
+    let body = r#"{"id":"msg_r","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":"refusal","usage":{"input_tokens":50,"output_tokens":3}}"#;
+    let stub = Stub::start(vec![Reply::json(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Refused {
+            usage: Some(Usage {
+                input_tokens: 50,
+                output_tokens: 3,
+                ..Usage::default()
+            })
+        }
+    );
+    assert_eq!(attempts, 1);
+    // The refused reply was billed: 50 input at $0.10 and 3 output at $0.50 per million is 6.5 micro-dollars, rounded up.
+    assert_eq!(sink.entries()[0].cost.micro_dollars(), 7);
+}
+
+#[test]
+fn a_reply_that_hits_the_output_limit_is_truncated() {
+    let body = r#"{"id":"msg_t","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\""}],"stop_reason":"max_tokens","usage":{"input_tokens":5,"output_tokens":256}}"#;
+    let stub = Stub::start(vec![Reply::json(200, body)]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Truncated { usage: Some(_) }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn malformed_replies_are_errors_and_never_successes() {
+    let ok_usage = r#""usage":{"input_tokens":5,"output_tokens":5}"#;
+    let cases: Vec<String> = vec![
+        "not json at all".to_owned(),
+        "[1,2,3]".to_owned(),
+        format!(r#"{{"id":"m","type":"error","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{{}}"}}],"stop_reason":"end_turn",{ok_usage}}}"#),
+        format!(r#"{{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{{"type":"tool_use","id":"t","name":"x","input":{{}}}}],"stop_reason":"end_turn",{ok_usage}}}"#),
+        format!(r#"{{"id":"m","type":"message","model":"claude-haiku-5-5","content":[],"stop_reason":"end_turn",{ok_usage}}}"#),
+        format!(r#"{{"id":"m","type":"message","model":"claude-sonnet-5-5","content":[{{"type":"text","text":"{{}}"}}],"stop_reason":"end_turn",{ok_usage}}}"#),
+        format!(r#"{{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{{}}"}}],"stop_reason":"stop_sequence",{ok_usage}}}"#),
+        r#"{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn"}"#.to_owned(),
+        r#"{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":1.5,"output_tokens":1}}"#.to_owned(),
+        r#"{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"this is not json"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#.to_owned(),
+    ];
+    for body in cases {
+        let stub = Stub::start(vec![Reply::json(200, &body)]);
+        let (gateway, _, _) = gateway(&stub.base_url);
+        let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+        assert!(
+            matches!(error, ProviderError::Malformed { .. }),
+            "{body} gave {error:?}"
+        );
+        assert_eq!(attempts, 1, "a malformed reply is not retried: {body}");
+    }
+}
+
+#[test]
+fn a_reply_reporting_more_tokens_than_allowed_is_malformed_and_charged_as_reported() {
+    // 9999 output tokens against a limit of 256 is a contract violation: it is refused, and its usage is charged.
+    let stub = Stub::start(vec![haiku_answer("{}", 100, 9999)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Malformed { usage: Some(_), .. }),
+        "{error:?}"
+    );
+    // 100 input at $0.10 and 9999 output at $0.50 per million: 10 + 4999.5, rounded up to 5010 micro-dollars.
+    assert_eq!(sink.entries()[0].cost.micro_dollars(), 5010);
+}
+
+#[test]
+fn a_truncated_body_is_malformed_not_a_success() {
+    // The headers promise 500 bytes; the server sends a few and closes.
+    let stub = Stub::start(vec![Reply::raw(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"id\":",
+    )]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Malformed { usage: None, .. }),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn the_key_never_appears_in_any_error_text_even_when_the_provider_echoes_it() {
+    let echo = format!(
+        r#"{{"error":{{"message":"invalid key {FAKE_KEY} and also sk-ant-other-SECRET-VALUE-0123456789"}}}}"#
+    );
+    let stub = Stub::start(vec![Reply::json(401, &echo)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let result = gateway.call(&request());
+    let rendered = format!("{result:?}");
+    let (error, _, _) = expect_provider_error(result);
+    let shown = format!("{error} {error:?}");
+    for text in [&rendered, &shown] {
+        assert!(!text.contains(FAKE_KEY), "key leaked: {text}");
+        assert!(
+            !text.contains("SECRET-VALUE"),
+            "key-shaped text leaked: {text}"
+        );
+    }
+    assert!(shown.contains("[redacted]"));
+    let log = format!("{:?}", sink.entries());
+    assert!(!log.contains(FAKE_KEY));
+    // The key was really sent: the test is not vacuous.
+    assert_eq!(stub.received()[0].header("x-api-key"), Some(FAKE_KEY));
+}
+
+#[test]
+fn a_redirect_is_not_followed_so_the_key_is_not_resent() {
+    let stub = Stub::start(vec![Reply::status_with(
+        302,
+        "",
+        &[("location", "http://127.0.0.1:1/elsewhere")],
+    )]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Api { status: 302, .. }),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(stub.received().len(), 1);
+}
+
+#[test]
+fn an_endpoint_that_would_send_the_key_in_plain_text_is_refused() {
+    assert!(ClaudeProvider::with_base_url(key(), "http://example.com").is_err());
+    assert!(ClaudeProvider::with_base_url(key(), "http://10.0.0.5:8080").is_err());
+    assert!(ClaudeProvider::with_base_url(key(), "https://proxy.example.com/anthropic/").is_ok());
+    assert!(ClaudeProvider::with_base_url(key(), "http://127.0.0.1:9000").is_ok());
+    assert!(ClaudeProvider::with_base_url(key(), "http://localhost").is_ok());
+}
+
+#[test]
+fn the_provider_debug_output_does_not_show_the_key() {
+    let provider = ClaudeProvider::with_base_url(key(), "http://127.0.0.1:9000").unwrap();
+    let debug = format!("{provider:?}");
+    assert!(!debug.contains(FAKE_KEY));
+    assert!(debug.contains("ApiKey(<redacted>)"));
+}
+
+#[test]
+fn the_provider_name_is_anthropic() {
+    assert_eq!(ClaudeProvider::new(key()).name(), "anthropic");
+}
+
+#[test]
+fn the_provider_is_shareable_across_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ClaudeProvider>();
+}

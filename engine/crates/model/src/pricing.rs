@@ -1,0 +1,232 @@
+//! Prices and the integer cost of a call.
+//!
+//! A price table is data. The crate ships one in `data/prices.json`, and a caller may load another with
+//! [`PriceTable::from_json`]. Rates are integers in micro-dollars per million tokens: `100000` is $0.10 per million
+//! tokens. A call's cost is the exact sum of its token counts times their rates, rounded up to a whole micro-dollar.
+
+use crate::response::Usage;
+use hypertrial_contracts::Cost;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt;
+
+const BUILTIN: &str = include_str!("../data/prices.json");
+const UNIT: &str = "micro_usd_per_million_tokens";
+const PER_MILLION: u128 = 1_000_000;
+
+/// Why a price table is unusable, or why a model has no price.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PriceError {
+    /// The model id has no entry in the table. An unknown model is an error, never a zero cost.
+    UnknownModel(String),
+    /// The table text is not a valid price table. The reason is a fixed phrase.
+    Malformed(&'static str),
+    /// A cost does not fit in the integer type.
+    Overflow,
+}
+
+impl fmt::Display for PriceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownModel(model) => write!(f, "no price is known for model {model}"),
+            Self::Malformed(reason) => write!(f, "the price table is invalid: {reason}"),
+            Self::Overflow => f.write_str("a cost is too large to represent"),
+        }
+    }
+}
+
+impl std::error::Error for PriceError {}
+
+/// Rates for one tier, in micro-dollars per million tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rates {
+    input: u64,
+    output: u64,
+    cache_write: u64,
+    cache_read: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LongPrompt {
+    above_tokens: u64,
+    rates: Rates,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPrice {
+    standard: Rates,
+    long_prompt: Option<LongPrompt>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTable {
+    unit: String,
+    effective_date: String,
+    source: String,
+    models: BTreeMap<String, RawPrice>,
+}
+
+/// The price of one model: a standard tier, and optionally a higher tier for prompts above a token count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Price {
+    standard: Rates,
+    long_prompt: Option<LongPrompt>,
+}
+
+impl Price {
+    /// The rates that apply to a call with this usage. A prompt above the long-prompt threshold uses the long tier.
+    fn tier(&self, usage: &Usage) -> &Rates {
+        match &self.long_prompt {
+            Some(long) if prompt_tokens(usage) > u128::from(long.above_tokens) => &long.rates,
+            _ => &self.standard,
+        }
+    }
+
+    /// The cost of a call that reported `usage`, rounded up to a whole micro-dollar.
+    pub fn cost(&self, usage: &Usage) -> Result<Cost, PriceError> {
+        charge(self.tier(usage), usage)
+    }
+
+    /// The most a call can cost when its prompt is at most `input_tokens` and its output at most `max_output_tokens`.
+    ///
+    /// Cost is linear in each token count, so the worst case is at one of the corners: all the prompt as uncached
+    /// input, as cache writes, or as cache reads, with all the output. The tier depends on the actual prompt length, so
+    /// the standard tier is always tried, and the long tier only when the prompt bound can exceed its threshold.
+    pub fn worst_case(
+        &self,
+        input_tokens: u64,
+        max_output_tokens: u64,
+    ) -> Result<Cost, PriceError> {
+        let long = self
+            .long_prompt
+            .as_ref()
+            .filter(|long| input_tokens > long.above_tokens)
+            .map(|long| &long.rates);
+        let tiers = std::iter::once(&self.standard).chain(long);
+        let mut worst: u128 = 0;
+        for rates in tiers {
+            for usage in [
+                Usage {
+                    input_tokens,
+                    output_tokens: max_output_tokens,
+                    ..Usage::default()
+                },
+                Usage {
+                    cache_write_tokens: input_tokens,
+                    output_tokens: max_output_tokens,
+                    ..Usage::default()
+                },
+                Usage {
+                    cache_read_tokens: input_tokens,
+                    output_tokens: max_output_tokens,
+                    ..Usage::default()
+                },
+            ] {
+                worst = worst.max(numerator(rates, &usage));
+            }
+        }
+        to_cost(worst)
+    }
+}
+
+/// Every token of the prompt, as a wide integer so the sum cannot overflow.
+fn prompt_tokens(usage: &Usage) -> u128 {
+    u128::from(usage.input_tokens)
+        + u128::from(usage.cache_write_tokens)
+        + u128::from(usage.cache_read_tokens)
+}
+
+/// The exact cost in micro-dollars times one million, before rounding.
+fn numerator(rates: &Rates, usage: &Usage) -> u128 {
+    u128::from(usage.input_tokens) * u128::from(rates.input)
+        + u128::from(usage.output_tokens) * u128::from(rates.output)
+        + u128::from(usage.cache_write_tokens) * u128::from(rates.cache_write)
+        + u128::from(usage.cache_read_tokens) * u128::from(rates.cache_read)
+}
+
+fn charge(rates: &Rates, usage: &Usage) -> Result<Cost, PriceError> {
+    to_cost(numerator(rates, usage))
+}
+
+/// Rounds a numerator up to whole micro-dollars.
+fn to_cost(numerator: u128) -> Result<Cost, PriceError> {
+    let micro = u64::try_from(numerator.div_ceil(PER_MILLION)).map_err(|_| PriceError::Overflow)?;
+    Ok(Cost::from_micro_dollars(micro))
+}
+
+/// A price table: the rates of each model, and where they came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PriceTable {
+    effective_date: String,
+    source: String,
+    models: BTreeMap<String, Price>,
+}
+
+impl PriceTable {
+    /// The table shipped with the crate, in `data/prices.json`.
+    pub fn builtin() -> Result<Self, PriceError> {
+        Self::from_json(BUILTIN)
+    }
+
+    /// Reads a price table from JSON text. Unknown fields, an unknown unit, an empty table, an empty model id or a zero
+    /// long-prompt threshold are refused.
+    pub fn from_json(text: &str) -> Result<Self, PriceError> {
+        let raw: RawTable = serde_json::from_str(text)
+            .map_err(|_| PriceError::Malformed("it is not the expected JSON"))?;
+        if raw.unit != UNIT {
+            return Err(PriceError::Malformed(
+                "the unit is not micro-dollars per million tokens",
+            ));
+        }
+        if raw.models.is_empty() {
+            return Err(PriceError::Malformed("it names no model"));
+        }
+        let mut models = BTreeMap::new();
+        for (model, price) in raw.models {
+            if model.is_empty() {
+                return Err(PriceError::Malformed("a model id is empty"));
+            }
+            if price.long_prompt.is_some_and(|long| long.above_tokens == 0) {
+                return Err(PriceError::Malformed("a long-prompt threshold is zero"));
+            }
+            models.insert(
+                model,
+                Price {
+                    standard: price.standard,
+                    long_prompt: price.long_prompt,
+                },
+            );
+        }
+        Ok(Self {
+            effective_date: raw.effective_date,
+            source: raw.source,
+            models,
+        })
+    }
+
+    /// The date the prices took effect, as recorded in the table.
+    pub fn effective_date(&self) -> &str {
+        &self.effective_date
+    }
+
+    /// Where the prices came from, as recorded in the table.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The price of `model`. An unknown model is an error.
+    pub fn price(&self, model: &str) -> Result<&Price, PriceError> {
+        self.models
+            .get(model)
+            .ok_or_else(|| PriceError::UnknownModel(model.to_owned()))
+    }
+
+    /// The model ids the table prices, in sorted order.
+    pub fn model_ids(&self) -> impl Iterator<Item = &str> {
+        self.models.keys().map(String::as_str)
+    }
+}
