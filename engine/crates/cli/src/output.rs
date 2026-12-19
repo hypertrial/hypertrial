@@ -34,15 +34,13 @@ pub fn build(report: &BuildReport, no_search: bool) -> Value {
         "sources_disagree": value(&report.sources_disagree_inputs),
         "limits": report.limits,
         "no_search": no_search,
-        "faults": [],
-        "notices": [],
     })
 }
 
 /// The stderr line that names a stopped build and the run to resume it with.
 pub fn build_stop_line(stopped: &Stopped, run: &RecordId) -> String {
     format!(
-        "stopped {} {}; resume with --resume {run}",
+        "stopped {}: {}; resume with --resume {run}",
         stopped.stage, stopped.reason
     )
 }
@@ -76,7 +74,6 @@ pub fn revise(report: &ReviseReport) -> (Value, Vec<String>) {
         "downgraded": value(&report.downgraded),
         "missing_sources": value(&report.missing_sources),
         "faults": faults,
-        "notices": [],
     });
     (object, lines)
 }
@@ -98,7 +95,6 @@ pub fn check(report: &CheckReport) -> (Value, Vec<String>) {
         "gaps": value(&report.gaps),
         "missing_sources": value(&report.missing_sources),
         "faults": faults,
-        "notices": [],
     });
     (object, lines)
 }

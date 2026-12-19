@@ -90,6 +90,9 @@ impl CheckRunner for DockerChecks {
             revision: &inputs.revision,
             package: &self.package,
             nonce: &inputs.nonce,
+            // TODO(orchestration port): `CheckInputs` does not carry the claim's subjects yet. Until it does, this passes
+            // none, and the adapter then counts no failing control as evidence. Replace `&[]` with the claim's subjects
+            // (and take the package from the port) when the port change lands; see README.md "Port gap".
             subjects: &[],
         };
         let outcome = run_check(

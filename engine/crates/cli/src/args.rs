@@ -94,8 +94,6 @@ pub struct Revise {
     pub base: String,
     /// What changed.
     pub change: Change,
-    /// The budget, in micro-dollars. Always above zero. `revise` makes no model call, so nothing is spent from it yet.
-    pub max_cost: Cost,
 }
 
 /// The arguments of `check`.
@@ -115,9 +113,10 @@ pub struct Check {
     pub revision: String,
 }
 
+const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
 const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search]";
-const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) --max-dollars <usd>";
+const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 
 /// Parses the arguments after the program name. The error is the usage message to print.
@@ -130,6 +129,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         return Err(commands_help());
     };
     match command.to_str() {
+        Some("version") if rest.is_empty() => Ok(Command::Version),
+        Some("version") => Err(USAGE_VERSION.to_owned()),
         Some("verify") => {
             let flags = Flags::take(rest, &["--state", "--target"], &[], USAGE_VERIFY)?;
             Ok(Command::Verify(Verify {
@@ -168,7 +169,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
 }
 
 fn commands_help() -> String {
-    "usage: hypertrial <version --json | build | revise | check | verify | report> ...; see README.md".to_owned()
+    "usage: hypertrial <version | build | revise | check | verify | report> ...; see README.md"
+        .to_owned()
 }
 
 fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
@@ -234,7 +236,6 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
             "--base",
             "--change-dir",
             "--change-commit",
-            "--max-dollars",
         ],
         &[],
         USAGE_REVISE,
@@ -259,7 +260,6 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
         target: flags.text("--target")?,
         base: flags.text("--base")?,
         change,
-        max_cost: flags.dollars("--max-dollars")?,
     }))
 }
 
@@ -505,6 +505,16 @@ mod tests {
     }
 
     #[test]
+    fn version_is_a_bare_command_and_takes_no_arguments() {
+        assert_eq!(parse(&args(&["version"])), Ok(Command::Version));
+        assert_eq!(parse(&args(&["--version", "--json"])), Ok(Command::Version));
+        assert_eq!(
+            parse(&args(&["version", "--json"])),
+            Err(super::USAGE_VERSION.to_owned())
+        );
+    }
+
+    #[test]
     fn revise_needs_exactly_one_change_and_refuses_grow() {
         let base = [
             "revise",
@@ -520,8 +530,6 @@ mod tests {
             "t",
             "--base",
             "abc",
-            "--max-dollars",
-            "1",
         ];
         let mut dir = base.to_vec();
         dir.extend(["--change-dir", "/d"]);
@@ -535,7 +543,6 @@ mod tests {
                 target: "t".to_owned(),
                 base: "abc".to_owned(),
                 change: Change::Directory(PathBuf::from("/d")),
-                max_cost: Cost::from_micro_dollars(1_000_000),
             }))
         );
         let mut commit = base.to_vec();

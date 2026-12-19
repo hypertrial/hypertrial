@@ -1,29 +1,30 @@
-//! The commands. Each one checks the runner before it writes anything, opens the store, runs its loop, and returns what
-//! `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run, 2 usage, 3 a build that stopped and can be
-//! resumed, 4 the runner is unavailable, and 5 an invalid store (from `verify` only).
+//! The commands. Each one checks its arguments and the repository first, then asks the runner whether it is available, and
+//! only then touches the model's key and transfer log, the store and the scratch directory. A command that is refused
+//! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run,
+//! 2 usage, 3 a build that stopped and can be resumed, 4 the runner is unavailable, and 5 an invalid store (from `verify`
+//! only).
 
 use crate::args::{Build, Change, Check, ModelMode, Revise, Verify};
-use crate::checks::{DockerChecks, UnavailableFlag};
-use crate::model::{LiveModels, ReplayModels, allow_rule};
+use crate::checks::UnavailableFlag;
+use crate::env::{Environment, ModelSetup};
+use crate::model::{LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
-use crate::seam;
-use hypertrial_contracts::Cost;
-use hypertrial_contracts::{Revision, Text};
+use hypertrial_contracts::{Cost, Revision, Text};
 use hypertrial_model::{
     ClaudeProvider, Gateway, PriceTable, SecretSource, SystemStore, load_api_key,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildInput, build};
-use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
+use hypertrial_orchestration::ports::ModelCalls;
 use hypertrial_orchestration::revise::{self, Ports};
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
 };
-use hypertrial_runner::{DockerRunner, Runner};
 use serde_json::Value;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,15 +32,20 @@ use std::sync::Arc;
 /// What a command prints when it finishes: its exit code, its stdout object, and its stderr lines.
 #[derive(Debug, PartialEq)]
 pub struct Finish {
+    /// The exit code.
     pub code: u8,
+    /// The one JSON object on stdout, when there is one.
     pub stdout: Option<Value>,
+    /// The lines on stderr.
     pub stderr: Vec<String>,
 }
 
 /// A command that did not finish: its exit code and the one message on stderr.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Failure {
+    /// The exit code.
     pub code: u8,
+    /// The message, printed as `error: <message>`.
     pub message: String,
 }
 
@@ -82,104 +88,135 @@ fn store_failure(error: StoreError) -> Failure {
     }
 }
 
-/// `build`, `revise` and `check` make their checks in the runner. It is asked whether it is available before the
-/// command writes anything, so an unavailable runner leaves the store as it was. The test seam replaces the runner.
-fn gate_runner() -> Result<(), Failure> {
-    if seam::active() {
-        return Ok(());
-    }
-    DockerRunner::new().availability().map_err(unavailable)
-}
-
-/// The check runner of a command: the scripted fake under the seam, or Docker. The flag records the runner becoming
-/// unavailable during the run, which the command turns into exit 4 after the loop returns.
-fn checks_for(
-    image: &str,
-    package: &str,
-    scratch: &Path,
-    flag: &UnavailableFlag,
-) -> Box<dyn CheckRunner> {
-    seam::checks().unwrap_or_else(|| {
-        Box::new(DockerChecks::new(
-            image.to_owned(),
-            package.to_owned(),
-            scratch.join("work"),
-            Rc::clone(flag),
-        ))
-    })
-}
-
-/// The scratch directory of a target. Exports and check work directories live here, outside the store's target directory.
-fn scratch_dir(state: &Path, target: &str) -> PathBuf {
-    state.join("scratch").join(target)
-}
-
-/// The model port of a build: the scripted fake under the seam, the replay port, or the live gateway.
-fn models_for(
-    mode: ModelMode,
-    model: &str,
-    max_cost: Cost,
-    state: &Path,
-    target: &str,
-) -> Result<Box<dyn ModelCalls>, Failure> {
-    if let Some(models) = seam::models() {
-        return models.map_err(cannot_run);
-    }
-    match mode {
-        ModelMode::Replay => Ok(Box::new(ReplayModels)),
-        ModelMode::Live => live_models(model, max_cost, state, target),
-    }
-}
-
-/// The live port. The key comes from the Keychain item through the model crate, and the budget is the transfer log of this
-/// target, so its recorded spend counts against `max_cost` on every run.
-fn live_models(
-    model: &str,
-    max_cost: Cost,
-    state: &Path,
-    target: &str,
-) -> Result<Box<dyn ModelCalls>, Failure> {
-    let model = Text::new(model).map_err(|error| usage(format!("--model: {error}")))?;
-    let prices =
-        PriceTable::builtin().map_err(|error| cannot_run(format!("the price table: {error}")))?;
-    let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-        .map_err(|error| cannot_run(format!("the API key: {error}")))?;
-    let log_dir = state.join("transfer-logs");
-    fs::create_dir_all(&log_dir)
-        .map_err(|error| cannot_run(format!("{}: {error}", log_dir.display())))?;
-    let log = log_dir.join(format!("{target}.jsonl"));
-    let gateway = Gateway::open(
-        Box::new(ClaudeProvider::new(key)),
-        Arc::new(prices),
-        max_cost,
-        allow_rule(),
-        &log,
-    )
-    .map_err(|error| cannot_run(format!("the transfer log {}: {error}", log.display())))?;
-    Ok(Box::new(LiveModels::new(
-        gateway,
-        model,
-        Box::new(SystemClock),
-    )))
-}
-
-/// Empties `path` so an export can write it: removes it when it exists.
-fn clear(path: &Path) -> Result<(), Failure> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => fs::remove_dir_all(path)
-            .map_err(|error| cannot_run(format!("{}: {error}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(cannot_run(format!("{}: {error}", path.display()))),
-    }
-}
-
 fn repository_failure(error: RepositoryError) -> Failure {
     cannot_run(format!("repository: {error}"))
 }
 
-/// Exports `revision` of `repository` to a fresh `dir`, and returns the snapshot.
-fn export(repository: &Repository, revision: &Revision, dir: &Path) -> Result<Snapshot, Failure> {
-    clear(dir)?;
+/// The store's rule for a target name: one path component, a letter or digit, then letters, digits, `_`, `.` or `-`, at
+/// most 63 bytes. The store keeps its own copy private, so the CLI checks the same rule before anything is touched.
+pub fn valid_target(name: &str) -> Result<(), Failure> {
+    let mut chars = name.chars();
+    let valid = name.len() <= 63
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(usage(format!(
+            "--target {name:?}: a target is one name of letters, digits, '_', '.' or '-', starting with a letter or digit, at most 63 bytes"
+        )))
+    }
+}
+
+/// The path with its links and its `.` and `..` resolved, for a path that may not exist yet: the longest existing prefix
+/// is canonicalized, and the rest is appended. A `..` in the part that does not exist is an error.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = std::path::absolute(path)?;
+    loop {
+        match fs::canonicalize(&current) {
+            Ok(mut base) => {
+                for name in rest.iter().rev() {
+                    base.push(name);
+                }
+                return Ok(base);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+                    return Err(error);
+                };
+                rest.push(name.to_owned());
+                current = parent.to_path_buf();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Whether two resolved paths are the same, or one lies inside the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// The directory of a target's scratch: exports and check work directories, outside the store's files.
+fn scratch_dir(state: &Path, target: &str) -> PathBuf {
+    state.join("scratch").join(target)
+}
+
+/// The directory of one run of a target, which `--resume` names.
+fn run_dir(state: &Path, target: &str, run: &hypertrial_contracts::RecordId) -> PathBuf {
+    state
+        .join("targets")
+        .join(target)
+        .join("runs")
+        .join(run.as_str())
+}
+
+/// The transfer log of a target, which records the spend of its live calls. It sits outside the store, whose `verify`
+/// faults any entry it does not know. A live build refuses to start a new store while this log exists, so a recreated
+/// store cannot reuse call identifiers that the log already charges.
+fn transfer_log(state: &Path, target: &str) -> PathBuf {
+    state.join("transfer-logs").join(format!("{target}.jsonl"))
+}
+
+/// The scratch of one command. It removes the target's scratch when it ends, and the scratch root too when the command
+/// created it, so a command leaves no export behind and says so in the README.
+struct ScratchGuard {
+    target_scratch: PathBuf,
+    root: PathBuf,
+    root_existed: bool,
+}
+
+impl ScratchGuard {
+    fn new(state: &Path, target: &str) -> Self {
+        let root = state.join("scratch");
+        Self {
+            target_scratch: scratch_dir(state, target),
+            root_existed: root.exists(),
+            root,
+        }
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.target_scratch);
+        if !self.root_existed {
+            let _ = fs::remove_dir(&self.root);
+        }
+    }
+}
+
+/// Empties `path` so an export can write it. It is removed only when it lies inside `scratch`, after both are resolved,
+/// so an input directory is never cleared.
+fn clear(path: &Path, scratch: &Path) -> Result<(), Failure> {
+    let inside =
+        resolve(path).map_err(|error| cannot_run(format!("{}: {error}", path.display())))?;
+    let root =
+        resolve(scratch).map_err(|error| cannot_run(format!("{}: {error}", scratch.display())))?;
+    if !inside.starts_with(&root) {
+        return Err(cannot_run(format!(
+            "refusing to clear {}: it is not inside the scratch directory {}",
+            path.display(),
+            scratch.display()
+        )));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_dir_all(path)
+            .map_err(|error| cannot_run(format!("{}: {error}", path.display()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(cannot_run(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// Exports `revision` of `repository` to a fresh `dir` inside `scratch`, and returns the snapshot.
+fn export(
+    repository: &Repository,
+    revision: &Revision,
+    dir: &Path,
+    scratch: &Path,
+) -> Result<Snapshot, Failure> {
+    clear(dir, scratch)?;
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| cannot_run(format!("{}: {error}", parent.display())))?;
@@ -187,32 +224,96 @@ fn export(repository: &Repository, revision: &Revision, dir: &Path) -> Result<Sn
     repository.export(revision, dir).map_err(repository_failure)
 }
 
-/// `verify`: opens the store read-only and reports its faults and notices. Exit 5 when it has a fault.
-pub fn verify(args: &Verify) -> Outcome {
-    let store = Store::open_read_only(&args.state, &args.target).map_err(store_failure)?;
-    let report = store.verify();
-    let code = if report.ok() { 0 } else { 5 };
-    Ok(Finish {
-        code,
-        stdout: Some(output::verify(&report)),
-        stderr: output::verify_lines(&report),
-    })
+/// The model setup of a build, from its arguments.
+fn model_setup(args: &Build) -> ModelSetup<'_> {
+    ModelSetup {
+        mode: args.mode,
+        model: &args.model,
+        max_cost: args.max_cost,
+        state: &args.state,
+        target: &args.target,
+    }
+}
+
+/// The live model's preflight: the key is read and the prices load, and nothing is written.
+pub fn live_preflight() -> Result<(), String> {
+    PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
+    load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
+        .map_err(|error| format!("the API key: {error}"))?;
+    Ok(())
+}
+
+/// The live model port. The key comes from the Keychain item through the model crate. The budget is the transfer log of
+/// the target, so the spend it records counts against `max_cost` on every run.
+pub fn live_models(
+    model: &str,
+    max_cost: Cost,
+    state: &Path,
+    target: &str,
+) -> Result<Box<dyn ModelCalls>, String> {
+    let model = Text::new(model).map_err(|error| format!("--model: {error}"))?;
+    let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
+    let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
+        .map_err(|error| format!("the API key: {error}"))?;
+    let log = transfer_log(state, target);
+    if let Some(dir) = log.parent() {
+        fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    let gateway = Gateway::open(
+        Box::new(ClaudeProvider::new(key)),
+        Arc::new(prices),
+        max_cost,
+        allow_rule(),
+        &log,
+    )
+    .map_err(|error| format!("the transfer log {}: {error}", log.display()))?;
+    Ok(Box::new(LiveModels::new(
+        gateway,
+        model,
+        Box::new(SystemClock),
+    )))
 }
 
 /// `build`: runs stages S0 to S6 for one revision and package, in a new run or in the run named by `--resume`.
-pub fn build_command(args: &Build) -> Outcome {
-    gate_runner()?;
+pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
+    valid_target(&args.target)?;
+    Text::new(&args.model).map_err(|error| usage(format!("--model: {error}")))?;
+    let repository = Repository::open(&args.repo).map_err(repository_failure)?;
+    repository.pin(&args.revision).map_err(repository_failure)?;
+    if let Some(run) = args
+        .resume
+        .as_ref()
+        .filter(|run| !run_dir(&args.state, &args.target, run).is_dir())
+    {
+        return Err(cannot_run(format!(
+            "no run {run} in target {} under {}",
+            args.target,
+            args.state.display()
+        )));
+    }
+    env.runner_gate().map_err(unavailable)?;
+    let setup = model_setup(args);
+    env.model_preflight(&setup).map_err(cannot_run)?;
+    let log = transfer_log(&args.state, &args.target);
+    if args.mode == ModelMode::Live
+        && !args.state.join("targets").join(&args.target).exists()
+        && log.exists()
+    {
+        return Err(cannot_run(format!(
+            "the transfer log {} is left from an earlier store of this target: a new store cannot start over its spend, so remove the log to start over",
+            log.display()
+        )));
+    }
+    let store = match args.resume {
+        Some(_) => Store::open(&args.state, &args.target),
+        None => Store::create(&args.state, &args.target),
+    }
+    .map_err(store_failure)?;
+    let models = env.models(&setup).map_err(cannot_run)?;
     let scratch = scratch_dir(&args.state, &args.target);
+    let _scratch = ScratchGuard::new(&args.state, &args.target);
     let flag: UnavailableFlag = Rc::default();
-    let models = models_for(
-        args.mode,
-        &args.model,
-        args.max_cost,
-        &args.state,
-        &args.target,
-    )?;
-    let checks = checks_for(&args.image, &args.package, &scratch, &flag);
-    let store = Store::create(&args.state, &args.target).map_err(store_failure)?;
+    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
     let nonces =
         OsNonce::new().map_err(|error| cannot_run(format!("the random source: {error}")))?;
     fs::create_dir_all(&scratch)
@@ -252,28 +353,55 @@ pub fn build_command(args: &Build) -> Outcome {
 }
 
 /// `revise`: applies the change to the base revision and commits the network at the changed revision.
-pub fn revise_command(args: &Revise) -> Outcome {
-    gate_runner()?;
-    let scratch = scratch_dir(&args.state, &args.target);
-    let flag: UnavailableFlag = Rc::default();
-    let checks = checks_for(&args.image, &args.package, &scratch, &flag);
-    let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
+pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
+    valid_target(&args.target)?;
     let repository = Repository::open(&args.repo).map_err(repository_failure)?;
     let base_revision = repository.pin(&args.base).map_err(repository_failure)?;
+    let state = resolve(&args.state)
+        .map_err(|error| cannot_run(format!("{}: {error}", args.state.display())))?;
+    let scratch = scratch_dir(&args.state, &args.target);
+    let scratch_resolved =
+        resolve(&scratch).map_err(|error| cannot_run(format!("{}: {error}", scratch.display())))?;
+    let change = match &args.change {
+        Change::Directory(dir) => {
+            let canonical = fs::canonicalize(dir)
+                .map_err(|error| usage(format!("--change-dir {}: {error}", dir.display())))?;
+            if !canonical.is_dir() {
+                return Err(usage(format!(
+                    "--change-dir {} is not a directory",
+                    dir.display()
+                )));
+            }
+            if overlaps(&canonical, &state) || overlaps(&canonical, &scratch_resolved) {
+                return Err(usage(format!(
+                    "--change-dir {} must not be, contain or lie inside the state directory {} or its scratch",
+                    dir.display(),
+                    args.state.display()
+                )));
+            }
+            ChangeSource::Directory(dir)
+        }
+        Change::Commit(sha) => {
+            repository.pin(sha).map_err(repository_failure)?;
+            ChangeSource::Commit {
+                repository: &repository,
+                revision: sha,
+            }
+        }
+    };
+    env.runner_gate().map_err(unavailable)?;
+    let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
+    let _scratch = ScratchGuard::new(&args.state, &args.target);
+    let flag: UnavailableFlag = Rc::default();
+    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
     let base = export(
         &repository,
         &base_revision,
         &scratch.join("base").join(base_revision.as_str()),
+        &scratch,
     )?;
     let changed = scratch.join("changed");
-    clear(&changed)?;
-    let change = match &args.change {
-        Change::Directory(dir) => ChangeSource::Directory(dir),
-        Change::Commit(sha) => ChangeSource::Commit {
-            repository: &repository,
-            revision: sha,
-        },
-    };
+    clear(&changed, &scratch)?;
     let nonces =
         OsNonce::new().map_err(|error| cannot_run(format!("the random source: {error}")))?;
     let languages: [&dyn Language; 1] = [&Python];
@@ -297,18 +425,21 @@ pub fn revise_command(args: &Revise) -> Outcome {
 }
 
 /// `check`: runs every check of the revision's network against its own snapshot, and commits the network again.
-pub fn check_command(args: &Check) -> Outcome {
-    gate_runner()?;
-    let scratch = scratch_dir(&args.state, &args.target);
-    let flag: UnavailableFlag = Rc::default();
-    let checks = checks_for(&args.image, &args.package, &scratch, &flag);
-    let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
+pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
+    valid_target(&args.target)?;
     let repository = Repository::open(&args.repo).map_err(repository_failure)?;
     let revision = repository.pin(&args.revision).map_err(repository_failure)?;
+    env.runner_gate().map_err(unavailable)?;
+    let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
+    let scratch = scratch_dir(&args.state, &args.target);
+    let _scratch = ScratchGuard::new(&args.state, &args.target);
+    let flag: UnavailableFlag = Rc::default();
+    let checks = env.checks(&args.image, &args.package, &scratch, &flag);
     let snapshot = export(
         &repository,
         &revision,
         &scratch.join("check").join(revision.as_str()),
+        &scratch,
     )?;
     let nonces =
         OsNonce::new().map_err(|error| cannot_run(format!("the random source: {error}")))?;
@@ -332,6 +463,19 @@ pub fn check_command(args: &Check) -> Outcome {
     })
 }
 
+/// `verify`: opens the store read-only and reports its faults and notices. Exit 5 when it has a fault.
+pub fn verify(args: &Verify) -> Outcome {
+    valid_target(&args.target)?;
+    let store = Store::open_read_only(&args.state, &args.target).map_err(store_failure)?;
+    let report = store.verify();
+    let code = if report.ok() { 0 } else { 5 };
+    Ok(Finish {
+        code,
+        stdout: Some(output::verify(&report)),
+        stderr: output::verify_lines(&report),
+    })
+}
+
 /// `report` is reserved. The engine report needs stages that are not built.
 pub fn report_command() -> Outcome {
     Err(usage(
@@ -341,7 +485,7 @@ pub fn report_command() -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure, cannot_run, store_failure, usage};
+    use super::{Failure, cannot_run, resolve, store_failure, usage, valid_target};
     use hypertrial_orchestration::Error as StoreError;
     use std::path::PathBuf;
 
@@ -368,5 +512,36 @@ mod tests {
                 message: "boom".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn the_target_rule_matches_the_store_rule() {
+        for good in ["waiting-queue", "a", "A1.b_c-d", &"x".repeat(63)] {
+            assert!(valid_target(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "-x",
+            ".x",
+            "_x",
+            "../x",
+            "a/b",
+            "/abs",
+            "a b",
+            &"x".repeat(64),
+        ] {
+            assert_eq!(valid_target(bad).map_err(|f| f.code), Err(2), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resolve_follows_existing_links_and_keeps_missing_tails() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).expect("dir");
+        let missing = real.join("not-yet").join("deeper");
+        let resolved = resolve(&missing).expect("resolves");
+        assert!(resolved.ends_with("real/not-yet/deeper"), "{resolved:?}");
+        assert!(resolved.starts_with(std::fs::canonicalize(&real).expect("canonical")));
     }
 }
