@@ -20,7 +20,9 @@ Unix only: file modes and permissions are Unix modes.
   (`UnsafeStorage`) when its `.git` is a file (a gitfile or a linked worktree), when it has object alternates
   (`objects/info/alternates` or `http-alternates`), or when its configuration names a partial clone
   (`extensions.partialClone`), a promisor remote (`remote.*.promisor`) or a partial-clone filter
-  (`remote.*.partialclonefilter`). Git would otherwise fetch missing objects from elsewhere.
+  (`remote.*.partialclonefilter`). Git would otherwise fetch missing objects from elsewhere. A symbolic link at
+  `objects`, `objects/info`, `refs`, `info`, `packed-refs`, `HEAD` or `config` inside `.git` is refused for the same
+  reason.
 - **Never writes to the target.** Git runs only read-only subcommands (`rev-parse --show-toplevel`, `config --list`,
   `cat-file`, `ls-tree`) with `GIT_OPTIONAL_LOCKS=0`. An export must not overlap the repository, so it cannot write
   into it. Tests fingerprint `.git` and the work tree before and after.
@@ -56,13 +58,16 @@ The crate shells out to `git`. The child environment is cleared, and only `PATH`
 `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`,
 `GIT_NO_REPLACE_OBJECTS=1`, `GIT_NO_LAZY_FETCH=1` and `GIT_OPTIONAL_LOCKS=0`. It passes `-c core.hooksPath=/dev/null`,
 `--no-pager` and `--no-replace-objects`. No hook runs, since none of the subcommands runs hooks. Stderr is discarded,
-and failures are reported by exit status.
+and failures are reported by exit status. Git's stderr is kept and included in the error for a failed command. It is
+limited to 512 bytes, and control characters are shown as `?`. Names taken from the target (tree paths) that appear in
+an error are shown the same way.
 
 **Minimum Git version: not established.** The crate was tested only with Git 2.54.0. Older versions are untested.
 
 ## Parser choice and its limits
 
-Python is parsed with `rustpython-parser` 0.4.0 (pinned exactly), which is pure Rust, so no target code runs and no C
+Python is parsed with `rustpython-parser` 0.4.0 (pinned exactly; its AST crate `rustpython-ast` is pinned to the same
+version, with the `visitor` feature for finding walrus targets), which is pure Rust, so no target code runs and no C
 toolchain is needed. Its AST gives byte ranges, and its errors give offsets. It was chosen over `tree-sitter-python`
 because it is pure Rust. `ruff_python_parser` was not used: crates.io marks it as an internal component of Ruff, and
 its latest release there is 0.0.25. `rustpython-parser` 0.4.0 was the latest version on crates.io when this crate was
@@ -85,7 +90,8 @@ written, so its maintenance is a risk to watch.
   (its files are named relative to `src/`).
 - **Definitions.** A definition's range runs from its first decorator to the end of the statement. Methods are defined
   in class bodies. A nested function is qualified by its enclosing function (`mod.f.inner`). A definition inside a
-  block (`if`, `try`, `with`, `for`, `while`, `match`) is inventoried.
+  block (`if`, `try`, `with`, `for`, `while`, `match`) is inventoried. A symbol is at most 256 bytes; a name that makes
+  a longer one is a fault that says so.
 - **Same-name parts fold into one definition.** A property with its `setter`, `getter` and `deleter`, and an
   `@overload` set with its one plain implementation, are one symbol. Its span covers every part, so a change to any
   part is a change to the symbol. Parts in a block are not folded.
@@ -95,16 +101,24 @@ written, so its maintenance is a risk to watch.
 
 ## Binding rules
 
-Module and class bodies bind names in file order: definitions, imports and assignments (including annotated and
-augmented ones). Inside a block, a binding is conditional. Resolution of a name:
+Module and class bodies bind names in file order. The binding forms are: `def`, `class`, `import`, `from ... import`,
+assignment (including annotated with a value, and augmented), `for` and `with ... as` targets, `except ... as` names,
+walrus targets in module- and class-level expressions, `del`, `match` captures and `type` aliases. An annotation with no
+value does not bind. Names bound inside a function do not bind at module or class level. A `global` rebinding inside
+a function is not followed; that is out of scope. A binding inside a block (`if`, `else`, `try`, `except`, loops,
+`with`, `match`) is conditional, since the block may not run. Resolution of a name:
 
-- A name bound once resolves to that binding. A definition resolves to itself, and an import resolves to its target.
+- A name with exactly one binding, which is unconditional, resolves to that binding. A definition resolves to
+  itself, and an import resolves to its target.
 - A name bound several times, all unconditional definitions and imports, resolves to the last binding, as Python
   does at runtime. So a def later rebound by an import resolves to the import's target.
-- A name bound in branches (`if`, `else`, `try`, `except`, loops, `with`, `match`) is `Ambiguous` with reason
-  `BoundInBranches`. A name rebound by an assignment, such as `f = wrap(f)`, is `Ambiguous` with reason
+- A name with a conditional binding is `Ambiguous` with reason `BoundInBranches`, even when that binding is its only
+  one. A name rebound by an assignment, such as `f = wrap(f)`, `for f in ...` or `del f`, is `Ambiguous` with reason
   `RebindByAssignment`. A name bound in two files is `Ambiguous` with reason `SeveralFiles`. Each reports every
   binding, so nothing is chosen silently.
+- A member of a class or function is `Ambiguous` when that class or function is. So `m.D.m` is ambiguous when `D` is
+  bound in two branches, even though each `m` is unconditional inside its own `D`.
+- The `else` branch of `if TYPE_CHECKING:` runs at runtime, so its bindings count. The `if` body does not bind.
 - An assignment alone is `NotADefinition`, with its line.
 - A `TYPE_CHECKING` body does not bind at runtime. Its `else` does.
 - A name with no binding is looked up through a re-exported prefix, up to a fixed number of hops.
@@ -114,9 +128,12 @@ augmented ones). Inside a block, a binding is conditional. Resolution of a name:
 ## Change detection
 
 - A symbol's body is its token signature: the tokens the definition owns, with comments and blank lines dropped (they
-  produce no token), and with the tokens of nested definitions left out. Docstrings are kept, so editing one changes
-  its function. Re-indenting a block, and wrapping a line inside brackets, are not changes. A changed method changes
-  the method only, not its class. Adding a method marks the new method `Added` and not its class.
+  produce no token), and with the tokens of nested definitions left out. Each token is written with its nesting depth
+  relative to the definition's first token, so a definition keeps its signature when it moves within the file, and a
+  block keeps its shape. Docstrings are kept, so editing one changes its function. Re-indenting a block, and wrapping
+  a line inside brackets, are not changes. A changed method changes the method only, not its class or a sibling.
+  Adding a method marks the new method `Added` and not its class. Moving a definition, a method or a block is not a
+  change.
 - Module definitions span whole files. They are left out of symbol changes, since the file change already reports
   them.
 - A re-export counts as changed when its target's definition changes or the target name changes. So a package that

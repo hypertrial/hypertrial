@@ -266,3 +266,37 @@ fn a_file_with_only_the_owner_execute_bit_is_executable_in_both_exports() {
     );
     assert_eq!(from_commit.digest(), from_directory.digest());
 }
+
+#[test]
+fn refuses_a_git_internal_that_is_a_symbolic_link() {
+    // Each of these is read by Git from .git. A link at any of them could point at another repository's storage.
+    for name in [
+        "objects",
+        "objects/info",
+        "refs",
+        "info",
+        "packed-refs",
+        "HEAD",
+        "config",
+    ] {
+        let (repo, _) = one_commit();
+        let target = repo.root.join(".git").join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            if target.is_dir() {
+                fs::remove_dir_all(&target).expect("removed");
+            } else {
+                fs::remove_file(&target).expect("removed");
+            }
+        }
+        let elsewhere = repo.dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("dir");
+        std::os::unix::fs::symlink(&elsewhere, &target).expect("link");
+        assert!(
+            matches!(
+                refusal_of(&repo.root),
+                RepositoryError::UnsafeStorage { .. }
+            ),
+            "{name} as a link is refused"
+        );
+    }
+}

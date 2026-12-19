@@ -81,6 +81,8 @@ pub struct FileFault {
 pub struct Token {
     /// The line the token starts on, 1-based.
     pub line: u32,
+    /// How deeply the token is nested in blocks: the number of open indented blocks before it.
+    pub depth: u32,
     /// The token's kind and text, in a stable form.
     pub text: String,
 }

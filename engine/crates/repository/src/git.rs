@@ -1,7 +1,7 @@
 //! Git access through the `git` command: opening a work tree, pinning a commit, and exporting its tree to a
 //! snapshot. Only read-only subcommands run (`rev-parse --show-toplevel`, `cat-file`, `ls-tree`).
 
-use crate::error::{RepositoryError, io_at};
+use crate::error::{RepositoryError, io_at, surfaced};
 use crate::snapshot::{
     FileEntry, MAX_BLOB_BYTES, MAX_SNAPSHOT_BYTES, Manifest, Origin, Snapshot, prepare_output,
     write_file,
@@ -176,7 +176,7 @@ impl Repository {
                 .ok()
                 .and_then(|text| RelPath::new(text).ok())
                 .ok_or_else(|| RepositoryError::InvalidPath {
-                    path: path_text.clone(),
+                    path: surfaced(&path_text),
                 })?;
             if path
                 .as_str()
@@ -184,7 +184,7 @@ impl Repository {
                 .any(|part| part.eq_ignore_ascii_case(".git"))
             {
                 return Err(RepositoryError::GitMetadata {
-                    path: PathBuf::from(path.as_str()),
+                    path: PathBuf::from(surfaced(path.as_str())),
                 });
             }
             let oid = String::from_utf8_lossy(oid).into_owned();
@@ -249,7 +249,7 @@ impl Repository {
                 .and_then(|field| field.parse::<u64>().ok())
                 .ok_or_else(|| RepositoryError::Git {
                     command: "cat-file",
-                    detail: format!("no size for {}", file.path),
+                    detail: format!("no size for {}", surfaced(file.path.as_str())),
                 })?;
             if size > MAX_BLOB_BYTES {
                 return Err(RepositoryError::BlobTooLarge {
@@ -403,6 +403,25 @@ fn check_storage(root: &Path) -> Result<(), RepositoryError> {
         // A missing .git is left to `rev-parse`, which reports it as not a repository.
         Err(_) => return Ok(()),
     }
+    // Git reads these from .git. A link at any of them could point at another repository's storage.
+    for name in [
+        "objects",
+        "objects/info",
+        "refs",
+        "info",
+        "packed-refs",
+        "HEAD",
+        "config",
+    ] {
+        let linked = fs::symlink_metadata(dot_git.join(name))
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if linked {
+            return Err(RepositoryError::UnsafeStorage {
+                path: root.to_owned(),
+                reason: "a file or directory Git reads from .git is a symbolic link",
+            });
+        }
+    }
     for alternates in ["objects/info/alternates", "objects/info/http-alternates"] {
         if fs::symlink_metadata(dot_git.join(alternates)).is_ok() {
             return Err(RepositoryError::UnsafeStorage {
@@ -484,7 +503,7 @@ fn git_failure(command: &'static str, output: &Output) -> RepositoryError {
         detail: format!(
             "exited with {}: {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            surfaced(String::from_utf8_lossy(&output.stderr).trim())
         ),
     }
 }

@@ -15,6 +15,7 @@ use crate::language::{
 };
 use crate::lines::LineIndex;
 use hypertrial_contracts::{LineRange, RelPath, Symbol};
+use rustpython_ast::Visitor;
 use rustpython_parser::Tok;
 use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
 use rustpython_parser::lexer::lex;
@@ -80,13 +81,22 @@ impl Language for Python {
 
     fn significant_tokens(&self, text: &str) -> Vec<Token> {
         let lines = LineIndex::new(text);
-        lex(text, Mode::Module)
-            .map_while(Result::ok)
-            .map(|(token, range)| Token {
-                line: lines.line_of(range.start().to_usize()),
-                text: format!("{token:?}"),
-            })
-            .collect()
+        let mut depth = 0_u32;
+        let mut tokens = Vec::new();
+        for (token, range) in lex(text, Mode::Module).map_while(Result::ok) {
+            match token {
+                // Indentation is carried by the depth of each token, not by Indent and Dedent tokens. A block that
+                // moves keeps its shape, and a line that starts a block does not take the block's closing token.
+                Tok::Indent => depth += 1,
+                Tok::Dedent => depth = depth.saturating_sub(1),
+                other => tokens.push(Token {
+                    line: lines.line_of(range.start().to_usize()),
+                    depth,
+                    text: format!("{other:?}"),
+                }),
+            }
+        }
+        tokens
     }
 }
 
@@ -257,9 +267,19 @@ fn module_of(path: &RelPath) -> Result<(Symbol, bool), String> {
     Ok((module, is_package))
 }
 
-/// `prefix.name`, when both parts make a symbol.
-fn qualify(prefix: &Symbol, name: &str) -> Option<Symbol> {
-    Symbol::new(&format!("{prefix}.{name}")).ok()
+/// `prefix.name` as a symbol, or the reason it is not one. A symbol is at most 256 bytes, which is reported as its
+/// own reason, so a long name is not mistaken for a name that is not an identifier.
+fn qualify(prefix: &Symbol, name: &str) -> Result<Symbol, String> {
+    let text = format!("{prefix}.{name}");
+    if text.len() > 256 {
+        return Err(format!(
+            "the symbol {} is {} bytes, over the 256-byte limit, so it has no symbol",
+            prefix,
+            text.len()
+        ));
+    }
+    Symbol::new(&text)
+        .map_err(|_| format!("the name {name:?} is not an ASCII identifier, so it has no symbol"))
 }
 
 /// Whether an `if` test is `TYPE_CHECKING`, which is false at runtime.
@@ -411,6 +431,9 @@ impl Scanner<'_> {
         self.depth += 1;
         for statement in body {
             let line = self.line_at(statement.range());
+            if scope != Scope::Function {
+                self.header_bindings(statement, prefix, flow, line);
+            }
             match statement {
                 Stmt::FunctionDef(def) => self.function(
                     prefix,
@@ -457,8 +480,9 @@ impl Scanner<'_> {
                         runtime: false,
                     };
                     self.walk(&node.body, prefix, scope, inside);
+                    // The else branch of `if TYPE_CHECKING:` runs at runtime, as often as the `if` does.
                     let otherwise = Flow {
-                        conditional: true,
+                        conditional: flow.conditional,
                         runtime: flow.runtime,
                     };
                     self.walk(&node.orelse, prefix, scope, otherwise);
@@ -545,9 +569,12 @@ impl Scanner<'_> {
         flow: Flow,
     ) -> Option<Symbol> {
         let line = self.line_at(head.range);
-        let Some(symbol) = qualify(prefix, head.name.as_str()) else {
-            self.name_fault(head.name.as_str(), line);
-            return None;
+        let symbol = match qualify(prefix, head.name.as_str()) {
+            Ok(symbol) => symbol,
+            Err(reason) => {
+                self.name_fault(line, &reason);
+                return None;
+            }
         };
         let lines = self.span(head.decorators, head.range)?;
         let (chain, overload) = decorator_flags(head.decorators);
@@ -585,13 +612,9 @@ impl Scanner<'_> {
         }
     }
 
-    /// Reports a name that cannot be a symbol.
-    fn name_fault(&mut self, name: &str, line: u32) {
-        self.faults.push(fault(
-            self.path,
-            Some(line),
-            &format!("the name {name:?} is not an ASCII identifier, so it has no symbol"),
-        ));
+    /// Reports a name that cannot be a symbol, with the reason.
+    fn name_fault(&mut self, line: u32, reason: &str) {
+        self.faults.push(fault(self.path, Some(line), reason));
     }
 
     /// Records a binding of `name` to `target` from an import.
@@ -599,9 +622,12 @@ impl Scanner<'_> {
         if !flow.runtime {
             return;
         }
-        let Some(symbol) = qualify(prefix, name) else {
-            self.name_fault(name, line);
-            return;
+        let symbol = match qualify(prefix, name) {
+            Ok(symbol) => symbol,
+            Err(reason) => {
+                self.name_fault(line, &reason);
+                return;
+            }
         };
         let Ok(target) = Symbol::new(target) else {
             self.faults.push(fault(
@@ -661,25 +687,78 @@ impl Scanner<'_> {
         }
     }
 
-    /// Records the names an assignment binds, when it runs at runtime.
-    fn assign(&mut self, prefix: &Symbol, target: &Expr, line: u32, flow: Flow) {
-        if !flow.runtime {
+    /// Records `name` as bound by an assignment at `line`, when it runs at runtime.
+    fn bind_name(
+        &mut self,
+        prefix: &Symbol,
+        name: &str,
+        line: u32,
+        conditional: bool,
+        runtime: bool,
+    ) {
+        if !runtime {
             return;
         }
-        let mut names = Vec::new();
-        target_names(target, &mut names);
-        for name in names {
-            let Some(symbol) = qualify(prefix, &name) else {
-                self.name_fault(&name, line);
-                continue;
-            };
-            self.bindings.push(Binding {
+        match qualify(prefix, name) {
+            Ok(symbol) => self.bindings.push(Binding {
                 symbol,
                 role: BindingRole::Assignment,
                 path: self.path.clone(),
                 line,
-                conditional: flow.conditional,
-            });
+                conditional,
+            }),
+            Err(reason) => self.name_fault(line, &reason),
+        }
+    }
+
+    /// Records the names an assignment binds, when it runs at runtime.
+    fn assign(&mut self, prefix: &Symbol, target: &Expr, line: u32, flow: Flow) {
+        let mut names = Vec::new();
+        target_names(target, &mut names);
+        for name in names {
+            self.bind_name(prefix, &name, line, flow.conditional, flow.runtime);
+        }
+    }
+
+    /// Records the names a statement binds in its own header, which its nested bodies do not repeat: walrus targets in
+    /// its expressions, `for` and `with` targets, `except ... as` names, `match` captures, `del` targets and `type`
+    /// aliases. A name bound by a loop, a `with`, a handler or a `match` case is conditional, since the block may not
+    /// run. Names bound inside a function do not bind at module or class level, so this is not called there.
+    fn header_bindings(&mut self, statement: &Stmt, prefix: &Symbol, flow: Flow, line: u32) {
+        let mut walrus = WalrusFinder::default();
+        for expression in statement_expressions(statement) {
+            walrus.visit_expr(expression.clone());
+        }
+        for name in &walrus.names {
+            self.bind_name(prefix, name, line, flow.conditional, flow.runtime);
+        }
+        let mut conditional_names = Vec::new();
+        let mut plain_names = Vec::new();
+        match statement {
+            Stmt::For(node) => target_names(&node.target, &mut conditional_names),
+            Stmt::AsyncFor(node) => target_names(&node.target, &mut conditional_names),
+            Stmt::With(node) => with_targets(&node.items, &mut conditional_names),
+            Stmt::AsyncWith(node) => with_targets(&node.items, &mut conditional_names),
+            Stmt::Try(node) => handler_names(&node.handlers, &mut conditional_names),
+            Stmt::TryStar(node) => handler_names(&node.handlers, &mut conditional_names),
+            Stmt::Match(node) => {
+                for case in &node.cases {
+                    pattern_names(&case.pattern, &mut conditional_names);
+                }
+            }
+            Stmt::Delete(node) => {
+                for target in &node.targets {
+                    target_names(target, &mut plain_names);
+                }
+            }
+            Stmt::TypeAlias(node) => target_names(&node.name, &mut plain_names),
+            _ => {}
+        }
+        for name in conditional_names {
+            self.bind_name(prefix, &name, line, true, flow.runtime);
+        }
+        for name in plain_names {
+            self.bind_name(prefix, &name, line, flow.conditional, flow.runtime);
         }
     }
 
@@ -713,6 +792,121 @@ impl Scanner<'_> {
             bindings,
             faults: self.faults,
         }
+    }
+}
+
+/// The expressions a statement evaluates in its own header, not in a nested statement list.
+fn statement_expressions(statement: &Stmt) -> Vec<&Expr> {
+    let mut found: Vec<&Expr> = Vec::new();
+    match statement {
+        Stmt::Expr(node) => found.push(node.value.as_ref()),
+        Stmt::Assign(node) => found.push(node.value.as_ref()),
+        Stmt::AugAssign(node) => found.push(node.value.as_ref()),
+        Stmt::AnnAssign(node) => found.extend(node.value.as_deref()),
+        Stmt::Return(node) => found.extend(node.value.as_deref()),
+        Stmt::Raise(node) => {
+            found.extend(node.exc.as_deref());
+            found.extend(node.cause.as_deref());
+        }
+        Stmt::Assert(node) => {
+            found.push(node.test.as_ref());
+            found.extend(node.msg.as_deref());
+        }
+        Stmt::If(node) => found.push(node.test.as_ref()),
+        Stmt::While(node) => found.push(node.test.as_ref()),
+        Stmt::For(node) => found.push(node.iter.as_ref()),
+        Stmt::AsyncFor(node) => found.push(node.iter.as_ref()),
+        Stmt::With(node) => found.extend(node.items.iter().map(|item| &item.context_expr)),
+        Stmt::AsyncWith(node) => found.extend(node.items.iter().map(|item| &item.context_expr)),
+        Stmt::Match(node) => {
+            found.push(node.subject.as_ref());
+            found.extend(node.cases.iter().filter_map(|case| case.guard.as_deref()));
+        }
+        _ => {}
+    }
+    found
+}
+
+/// Finds the targets of walrus assignments in an expression. A lambda has its own scope, so it is not entered.
+#[derive(Default)]
+struct WalrusFinder {
+    names: Vec<String>,
+}
+
+impl Visitor for WalrusFinder {
+    fn visit_expr(&mut self, node: Expr) {
+        match node {
+            Expr::NamedExpr(named) => {
+                if let Expr::Name(name) = *named.target {
+                    self.names.push(name.id.as_str().to_owned());
+                }
+                self.visit_expr(*named.value);
+            }
+            Expr::Lambda(_) => {}
+            other => self.generic_visit_expr(other),
+        }
+    }
+}
+
+/// The names bound by `with ... as` targets.
+fn with_targets(items: &[ast::WithItem], out: &mut Vec<String>) {
+    for item in items {
+        if let Some(target) = &item.optional_vars {
+            target_names(target, out);
+        }
+    }
+}
+
+/// The names bound by `except ... as` clauses.
+fn handler_names(handlers: &[ast::ExceptHandler], out: &mut Vec<String>) {
+    for handler in handlers {
+        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+        if let Some(name) = &handler.name {
+            out.push(name.as_str().to_owned());
+        }
+    }
+}
+
+/// The names a `match` pattern captures.
+fn pattern_names(pattern: &ast::Pattern, out: &mut Vec<String>) {
+    match pattern {
+        ast::Pattern::MatchAs(node) => {
+            if let Some(inner) = &node.pattern {
+                pattern_names(inner, out);
+            }
+            if let Some(name) = &node.name {
+                out.push(name.as_str().to_owned());
+            }
+        }
+        ast::Pattern::MatchStar(node) => {
+            if let Some(name) = &node.name {
+                out.push(name.as_str().to_owned());
+            }
+        }
+        ast::Pattern::MatchMapping(node) => {
+            for inner in &node.patterns {
+                pattern_names(inner, out);
+            }
+            if let Some(rest) = &node.rest {
+                out.push(rest.as_str().to_owned());
+            }
+        }
+        ast::Pattern::MatchSequence(node) => {
+            for inner in &node.patterns {
+                pattern_names(inner, out);
+            }
+        }
+        ast::Pattern::MatchClass(node) => {
+            for inner in node.patterns.iter().chain(&node.kwd_patterns) {
+                pattern_names(inner, out);
+            }
+        }
+        ast::Pattern::MatchOr(node) => {
+            for inner in &node.patterns {
+                pattern_names(inner, out);
+            }
+        }
+        ast::Pattern::MatchValue(_) | ast::Pattern::MatchSingleton(_) => {}
     }
 }
 

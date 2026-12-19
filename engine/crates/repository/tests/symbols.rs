@@ -345,3 +345,98 @@ fn a_non_python_file_is_not_indexed() {
             .all(|d| d.path.as_str().ends_with(".py"))
     );
 }
+
+/// Resolves `name` in a module `demo.m` whose whole text is `text`.
+fn resolve_in_module(text: &str, name: &str) -> Resolution {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/m.py", text)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    index.resolve(&sym(name))
+}
+
+/// The reason a resolution is ambiguous, or a panic naming what it was instead.
+fn ambiguity(resolution: Resolution) -> AmbiguityReason {
+    match resolution {
+        Resolution::Unresolved(Unresolved::Ambiguous { reason, .. }) => reason,
+        other => panic!("expected ambiguity, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_module_level_binding_form_counts_against_a_definition() {
+    // Each form rebinds `t` after `def t`, so `t` must not resolve to the definition.
+    let forms = [
+        ("for", "for t in range(3):\n    pass\n"),
+        ("with", "with open('x') as t:\n    pass\n"),
+        (
+            "except",
+            "try:\n    pass\nexcept ValueError as t:\n    pass\n",
+        ),
+        ("walrus", "(t := 3)\n"),
+        ("del", "del t\n"),
+        ("annotated", "t: int = 3\n"),
+        ("augmented", "t += 1\n"),
+        ("match", "match v:\n    case t:\n        pass\n"),
+        ("type alias", "type t = int\n"),
+    ];
+    for (form, rebinding) in forms {
+        let text = format!("def t():\n    pass\n\n{rebinding}");
+        let reason = ambiguity(resolve_in_module(&text, "demo.m.t"));
+        assert!(
+            matches!(
+                reason,
+                AmbiguityReason::RebindByAssignment | AmbiguityReason::BoundInBranches
+            ),
+            "{form}: {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn an_annotation_without_a_value_does_not_bind() {
+    let text = "def t():\n    pass\n\nt: int\n";
+    assert!(matches!(
+        resolve_in_module(text, "demo.m.t"),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_member_of_a_name_bound_in_branches_is_ambiguous() {
+    let text = "if c:\n    class D:\n        def m(self):\n            return 1\n\
+                else:\n    class D:\n        def m(self):\n            return 2\n";
+    assert_eq!(
+        ambiguity(resolve_in_module(text, "demo.m.D.m")),
+        AmbiguityReason::BoundInBranches
+    );
+}
+
+#[test]
+fn a_name_bound_in_one_branch_only_is_ambiguous() {
+    let text = "if c:\n    def only():\n        return 1\n";
+    assert_eq!(
+        ambiguity(resolve_in_module(text, "demo.m.only")),
+        AmbiguityReason::BoundInBranches
+    );
+}
+
+#[test]
+fn a_symbol_longer_than_the_contracts_limit_says_so() {
+    let long = "a".repeat(150);
+    let member = "b".repeat(150);
+    let text = format!("class {long}:\n    def {member}(self):\n        return 1\n");
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/m.py", &text)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let faults = index.faults();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].message.contains("256-byte limit"), "{faults:?}");
+    assert!(
+        !faults[0].message.contains("ASCII identifier"),
+        "{faults:?}"
+    );
+    assert!(
+        index
+            .definitions()
+            .any(|d| d.symbol.as_str() == format!("demo.m.{long}")),
+        "the class itself is within the limit"
+    );
+}

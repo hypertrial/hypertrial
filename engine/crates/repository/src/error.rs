@@ -4,6 +4,38 @@ use hypertrial_contracts::Revision;
 use std::fmt;
 use std::path::PathBuf;
 
+/// The most bytes of Git's messages, or of a name from the target, that an error carries.
+const MAX_SURFACED_BYTES: usize = 512;
+
+/// Text from Git or from the target, made safe to show in an error: control characters become `?`, and the text is
+/// cut to `MAX_SURFACED_BYTES` with `...` appended when it is longer.
+pub(crate) fn surfaced(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let shown = if ch.is_control() { '?' } else { ch };
+        if out.len() + shown.len_utf8() > MAX_SURFACED_BYTES {
+            out.push_str("...");
+            break;
+        }
+        out.push(shown);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SURFACED_BYTES, surfaced};
+
+    #[test]
+    fn control_characters_are_replaced_and_long_text_is_cut() {
+        assert_eq!(surfaced("a\nb\u{1b}[31mc"), "a?b?[31mc");
+        let long = "x".repeat(MAX_SURFACED_BYTES * 2);
+        let shown = surfaced(&long);
+        assert!(shown.len() <= MAX_SURFACED_BYTES + 3, "{}", shown.len());
+        assert!(shown.ends_with("..."));
+    }
+}
+
 /// Why a path inside a snapshot was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

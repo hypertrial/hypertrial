@@ -1,6 +1,6 @@
 //! Read-only snapshots of a target's files, with a content digest for the whole tree and for each file.
 
-use crate::error::{PathRefusal, RepositoryError, io_at};
+use crate::error::{PathRefusal, RepositoryError, io_at, surfaced};
 use crate::lines::LineIndex;
 use hypertrial_contracts::{Digest, LineRange, RelPath, Revision};
 use std::collections::BTreeMap;
@@ -381,7 +381,7 @@ fn collect_files(
     for name in names {
         let child = dir.join(&name);
         let name_text = name.to_str().ok_or_else(|| RepositoryError::InvalidPath {
-            path: child.to_string_lossy().into_owned(),
+            path: surfaced(&child.to_string_lossy()),
         })?;
         if name_text.eq_ignore_ascii_case(".git") {
             return Err(RepositoryError::GitMetadata {
@@ -404,7 +404,7 @@ fn collect_files(
             collect_files(&child, &joined, found)?;
         } else if file_type.is_file() {
             let path = RelPath::new(&joined).map_err(|_| RepositoryError::InvalidPath {
-                path: joined.clone(),
+                path: surfaced(&joined),
             })?;
             found.push((path, child, metadata.len()));
         } else {

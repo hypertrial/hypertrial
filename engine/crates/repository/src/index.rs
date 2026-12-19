@@ -160,14 +160,19 @@ impl SymbolIndex {
             let tokens = language.significant_tokens(text);
             let lines = LineIndex::new(text);
             let owners = owners_by_line(&scan.definitions, lines.line_count());
-            let mut bodies: Vec<String> = vec![String::new(); scan.definitions.len()];
+            // Each token is written with its depth relative to the definition's first token, so the shape of a
+            // block is kept and its position in the file is not.
+            let mut bodies: Vec<(Option<u32>, String)> =
+                vec![(None, String::new()); scan.definitions.len()];
             for token in &tokens {
                 if let Some(Some(owner)) = owners.get(token.line as usize) {
-                    bodies[*owner].push_str(&token.text);
-                    bodies[*owner].push('\n');
+                    let (base, body) = &mut bodies[*owner];
+                    let base = *base.get_or_insert(token.depth);
+                    let relative = i64::from(token.depth) - i64::from(base);
+                    body.push_str(&format!("{relative}|{}\n", token.text));
                 }
             }
-            for (definition, body) in scan.definitions.iter().zip(bodies) {
+            for (definition, (_, body)) in scan.definitions.iter().zip(bodies) {
                 if definition.kind != SymbolKind::Module {
                     self.signatures.insert(
                         DefinitionKey {
@@ -248,6 +253,9 @@ impl SymbolIndex {
         let mut current = symbol.to_string();
         let mut tried = vec![current.clone()];
         for _ in 0..MAX_HOPS {
+            if let Some(unresolved) = self.ambiguous_container(&current) {
+                return Resolution::Unresolved(unresolved);
+            }
             match self.effective(&current) {
                 Effective::Found(definition) => return Resolution::Defined(definition),
                 Effective::Import(target) => current = target.to_string(),
@@ -284,22 +292,39 @@ impl SymbolIndex {
         if bindings.iter().any(|binding| binding.path != first.path) {
             return Effective::Ambiguous(AmbiguityReason::SeveralFiles, bindings.clone());
         }
-        if bindings.len() == 1 {
-            return self.single(first);
+        // A binding inside a branch or loop may not run, so it never settles the name alone.
+        if bindings.iter().any(|binding| binding.conditional) {
+            return Effective::Ambiguous(AmbiguityReason::BoundInBranches, bindings.clone());
         }
-        if bindings
-            .iter()
-            .any(|binding| binding.role == BindingRole::Assignment)
+        if bindings.len() > 1
+            && bindings
+                .iter()
+                .any(|binding| binding.role == BindingRole::Assignment)
         {
             return Effective::Ambiguous(AmbiguityReason::RebindByAssignment, bindings.clone());
         }
-        if bindings.iter().any(|binding| binding.conditional) {
-            return Effective::Ambiguous(AmbiguityReason::BoundInBranches, bindings.clone());
+        if bindings.len() == 1 {
+            return self.single(first);
         }
         match bindings.last() {
             Some(last) => self.single(last),
             None => Effective::Missing,
         }
+    }
+
+    /// The first proper prefix of `name` whose own binding is ambiguous. A member of an ambiguous class or function
+    /// is ambiguous too, since the container it belongs to may be a different definition.
+    fn ambiguous_container(&self, name: &str) -> Option<Unresolved> {
+        let parts: Vec<&str> = name.split('.').collect();
+        (1..parts.len()).find_map(|count| {
+            let prefix = parts[..count].join(".");
+            match self.effective(&prefix) {
+                Effective::Ambiguous(reason, bindings) => {
+                    Some(Unresolved::Ambiguous { reason, bindings })
+                }
+                _ => None,
+            }
+        })
     }
 
     /// What one binding makes the name.

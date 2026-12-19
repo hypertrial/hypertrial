@@ -497,3 +497,50 @@ fn re_indenting_and_wrapping_inside_brackets_are_not_changes() {
     let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
     assert!(result.symbols.is_empty(), "{:?}", result.symbols);
 }
+
+#[test]
+fn moving_a_function_above_a_block_is_not_a_change() {
+    let base = "if flag:\n    x = 1\n\ndef g():\n    return 3\n";
+    let changed = "def g():\n    return 3\n\nif flag:\n    x = 1\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert_eq!(
+        result.files,
+        vec![FileChange::Modified(rel("src/demo/a.py"))],
+        "the bytes differ"
+    );
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+}
+
+#[test]
+fn moving_a_method_within_its_class_is_not_a_change() {
+    let base =
+        "class A:\n    def m1(self):\n        return 1\n\n    def m2(self):\n        return 2\n";
+    let changed =
+        "class A:\n    def m2(self):\n        return 2\n\n    def m1(self):\n        return 1\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+}
+
+#[test]
+fn reordering_two_functions_is_not_a_change() {
+    let base = "def f():\n    return 1\n\ndef g():\n    return 2\n";
+    let changed = "def g():\n    return 2\n\ndef f():\n    return 1\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+}
+
+#[test]
+fn a_docstring_on_an_enclosing_method_does_not_change_its_nested_function() {
+    let base = "class W:\n    def method(self):\n        def nested():\n            return 1\n\n        return nested\n";
+    let changed = "class W:\n    def method(self):\n        \"\"\"Added.\"\"\"\n        def nested():\n            return 1\n\n        return nested\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert_eq!(
+        result.symbols,
+        vec![change(
+            "src/demo/a.py",
+            "demo.a.W.method",
+            SymbolChangeKind::BodyChanged
+        )],
+        "only the method changed"
+    );
+}

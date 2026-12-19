@@ -35,6 +35,7 @@ sha2 = "0.11"
 proptest = "1"
 # Python parser for the repository crate. Pure Rust; pinned because its AST and error types are used directly.
 rustpython-parser = "=0.4.0"
+rustpython-ast = { version = "=0.4.0", features = ["visitor"] }
 # Temporary fixture directories for tests.
 tempfile = "3"
 # Shared engine contracts: record types, revisions, paths and digests.
