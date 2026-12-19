@@ -513,7 +513,8 @@ impl<'a> Run<'a> {
                 out
             }
         };
-        self.put_records(&out.written)?;
+        // A stage's records are stored when the network is committed, and not here: a claim is written `observed` by its
+        // stage and corroborated at commit, so storing it here would leave a superseded object that no network names.
         state.absorb(out)?;
         Ok(())
     }

@@ -1,6 +1,8 @@
 //! Offline tests of the build loop, stages S0 to S6. The model and the checks are scripted fakes. The target is a small
 //! fixture built as a temporary Git repository: one package module with a bounded queue, a README, and one test file.
 
+mod common;
+
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
     CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -12,6 +14,7 @@ use hypertrial_orchestration::build::{
     Suspected, build,
 };
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
+use hypertrial_orchestration::ports::IdKind;
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
@@ -4366,4 +4369,49 @@ fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returne
     );
     assert_verifies(plain);
     assert_verifies(searching);
+}
+
+#[test]
+fn a_clean_build_has_no_notices_and_an_orphaned_log_or_object_is_one() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(report.notices.is_empty(), "{:?}", report.notices);
+
+    // A log that no index and no result names is a notice, and so is an object that no network names.
+    let orphan_log = fixture
+        .store
+        .put_log(b"nothing names this log\n")
+        .expect("log");
+    let id = fixture.store.allocate_id(IdKind::Claim).expect("an id");
+    let orphan_object = fixture
+        .store
+        .put_record(&common::claim(
+            id.as_str(),
+            "nothing names this object",
+            Basis::Stated,
+            1,
+        ))
+        .expect("object");
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    let notices: Vec<&str> = report
+        .notices
+        .iter()
+        .map(|notice| notice.path.as_str())
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|path| path.ends_with(&format!("{orphan_log}.log"))),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|path| path.ends_with(&format!("{orphan_object}.json"))),
+        "{notices:?}"
+    );
+    assert_eq!(report.notices.len(), 2, "{:?}", report.notices);
 }
