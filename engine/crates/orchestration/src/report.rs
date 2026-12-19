@@ -36,16 +36,17 @@ pub struct EngineReport {
     pub gaps: Vec<Value>,
     /// Where a build stopped, when it did not complete.
     pub error: Option<Stopped>,
-    /// The limits the command ran under.
-    pub limits: Limits,
+    /// The inherent limits, which every report states: what the model writes, and what a citation and a check prove.
+    pub limits: [&'static str; 3],
 }
 
-/// The limits a command ran under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Limits {
-    /// The cap on stub runs, when the search was on.
-    pub max_stub_runs: Option<u64>,
-}
+/// The inherent limits of every report, as `docs/v2-orchestration.md` section 2 states them.
+pub const LIMITS: [&str; 3] = [
+    "the body, the failing control, the witness, the obligations and the claims are written by the model, so a passing \
+     check proves only the scenario the model chose",
+    "a citation proves that the quote exists in the cited lines, not that it supports the guarantee",
+    "a file's role comes from its path and extension, and nothing else",
+];
 
 impl EngineReport {
     /// The report of a build.
@@ -62,9 +63,7 @@ impl EngineReport {
             search: Some(report.search.clone()),
             gaps: entries(&report.gaps)?,
             error: report.stopped.clone(),
-            limits: Limits {
-                max_stub_runs: report.search.cap,
-            },
+            limits: LIMITS,
         })
     }
 
@@ -82,9 +81,7 @@ impl EngineReport {
             search: None,
             gaps: entries(&report.gaps)?,
             error: None,
-            limits: Limits {
-                max_stub_runs: None,
-            },
+            limits: LIMITS,
         })
     }
 

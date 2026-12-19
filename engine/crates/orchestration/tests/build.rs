@@ -3062,7 +3062,11 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
     assert_eq!(value["format"], "hypertrial-engine-report/1");
     assert_eq!(value["spent_usd"], "0.037000");
     assert_eq!(value["error"], Value::Null);
-    assert_eq!(value["limits"]["max_stub_runs"], Value::Null);
+    assert_eq!(
+        value["limits"].as_array().map(Vec::len),
+        Some(3),
+        "the inherent limits"
+    );
     assert_eq!(value["identity"], Value::Null, "a build has no identity");
 }
 
