@@ -13,6 +13,7 @@ pub mod edges;
 pub mod fidelity;
 pub mod missing_claim;
 pub mod obligations;
+pub mod sources_disagree;
 
 use crate::ports::{Included, ModelRequest, Part};
 use hypertrial_contracts::{Record, RecordId, RelPath, Text};

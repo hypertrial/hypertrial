@@ -7,7 +7,7 @@ use hypertrial_contracts::{
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
-    BuildError, BuildInput, BuildReport, Search, SearchStatus, build,
+    BuildError, BuildInput, BuildReport, Search, SearchStatus, Suspected, build,
 };
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
@@ -2819,4 +2819,108 @@ fn a_stated_claim_that_derives_no_obligation_is_listed_as_suspected() {
         "the claim without an obligation is not corroborated"
     );
     assert_eq!(report.claims.corroborated, 1);
+}
+
+#[test]
+fn two_stated_claims_citing_different_documents_are_judged_as_sources_disagree() {
+    let fixture = Fixture::new(&[(
+        "CHANGELOG.md",
+        "# Changelog\n\nThe queue keeps the new item when it is full.\n",
+    )]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [{
+                        "path": "CHANGELOG.md",
+                        "start": 3,
+                        "end": 3,
+                        "quote": "The queue keeps the new item when it is full.",
+                    }],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    model.script(
+        "obligations",
+        ok("call-derive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-derive-2", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-2", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree",
+            2_000,
+            json!({
+                "disagree": true,
+                "statement": "should a full queue keep or reject the new item",
+                // The first passage is of the file of the first claim in the candidate, clm-0001, which cites CHANGELOG.md.
+                "first": {
+                    "path": "CHANGELOG.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "The queue keeps the new item when it is full.",
+                },
+                "second": {
+                    "path": "README.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+                },
+            }),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    let disagreements: Vec<&Suspected> = report
+        .suspected
+        .iter()
+        .filter(|item| item.sources.len() == 2)
+        .collect();
+    assert_eq!(disagreements.len(), 1, "{:?}", report.suspected);
+    assert_eq!(
+        disagreements[0].sources,
+        vec!["CHANGELOG.md".to_owned(), "README.md".to_owned()]
+    );
+    assert_eq!(disagreements[0].claims.len(), 2);
+    assert_eq!(
+        disagreements[0].question,
+        "should a full queue keep or reject the new item"
+    );
+    assert_eq!(report.calls.failed, 0);
+    assert_verifies(fixture);
 }
