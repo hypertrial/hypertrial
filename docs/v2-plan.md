@@ -95,6 +95,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 - Refute before prove, with witnesses (V2-010); cost-based proof selection for high-risk claims
 - Refinement edges from intent to deployment with their own evidence (V2-025) and trusted-base nodes with staleness on change (V2-026)
 - v1 reference: `proof_lean.py`, `proof_checker.py`
+- Investigation notes: [`v2-notes-lean.md`](v2-notes-lean.md)
 
 ## Phase 4: the web app → `2.0.0-alpha.4`
 
@@ -109,6 +110,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 - Go trace harness in `adapters`, pinned and reviewed, proven first on the org's Go targets (`table-store`, `scheduler`)
 - **Specification Gap cohort** on six existing Python and Go targets. Proposed: `waiting-queue`, `ledger`, `warehouse`, `scheduler`, `table-store`, `access`. You confirm the six. Seeded gaps and complete-specification controls are written by an agent with no access to the engine or this plan, then preregistered in `hypertrial-targets-eval`
 - Run G2, G3 and G4 at a matched budget. Report gap recall, false positives, review time and cost per confirmed gap
+- Investigation notes: [`v2-notes-go.md`](v2-notes-go.md)
 
 ## Phase 6: Iceberg-Go replay → `2.0.0-alpha.6`, then the 2.0.0 decision
 
