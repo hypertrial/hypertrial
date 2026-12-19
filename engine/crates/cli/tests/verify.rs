@@ -12,10 +12,20 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use tempfile::TempDir;
 
 const REVISION: &str = "246b8b2f94f7004707a42582b1560eba41178ea7";
 const TARGET: &str = "waiting-queue";
+
+/// The tests of this file run one at a time. A store's lock is an open file, and a child process that another test starts
+/// can hold that file from its fork until its exec. A store opened just after that reads as `Locked`. Serial tests never
+/// hold a store while another test starts a child.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn hypertrial(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hypertrial"))
@@ -77,6 +87,7 @@ fn object_path(state: &Path, record: &Record) -> PathBuf {
 
 #[test]
 fn version_is_unchanged() {
+    let _serial = serial();
     let output = hypertrial(&["--version", "--json"]);
     assert!(output.status.success());
     assert_eq!(
@@ -90,6 +101,7 @@ fn version_is_unchanged() {
 
 #[test]
 fn verify_on_a_good_store_exits_zero_and_reports_ok() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     good_store(&state);
@@ -111,6 +123,7 @@ fn verify_on_a_good_store_exits_zero_and_reports_ok() {
 
 #[test]
 fn verify_on_a_corrupted_store_exits_five_and_lists_the_faults() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     let record = good_store(&state);
@@ -131,6 +144,7 @@ fn verify_on_a_corrupted_store_exits_five_and_lists_the_faults() {
 
 #[test]
 fn verify_on_a_missing_store_exits_one_with_nothing_on_stdout() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("nothing");
     let state_text = state.to_str().expect("utf8 path");
@@ -143,6 +157,7 @@ fn verify_on_a_missing_store_exits_one_with_nothing_on_stdout() {
 
 #[test]
 fn verify_writes_nothing_and_reports_a_leftover_temp_file_as_a_notice() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     let record = good_store(&state);
@@ -183,6 +198,7 @@ fn assert_one_error_line(output: &Output) {
 
 #[test]
 fn bad_arguments_exit_two() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().to_str().expect("utf8 path").to_owned();
     let cases: Vec<Vec<&str>> = vec![
@@ -236,6 +252,7 @@ fn run_journal(state: &Path) -> PathBuf {
 
 #[test]
 fn verify_accepts_a_run_directory_and_notices_its_other_files() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     good_store(&state);
@@ -276,6 +293,7 @@ fn verify_accepts_a_run_directory_and_notices_its_other_files() {
 
 #[test]
 fn verify_notices_a_torn_journal_tail_and_still_exits_zero() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     good_store(&state);
@@ -312,6 +330,7 @@ fn verify_notices_a_torn_journal_tail_and_still_exits_zero() {
 
 #[test]
 fn verify_faults_a_malformed_journal_line_and_exits_five() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     good_store(&state);
@@ -343,6 +362,7 @@ fn verify_faults_a_malformed_journal_line_and_exits_five() {
 
 #[test]
 fn verify_faults_a_run_counter_below_its_run_directory() {
+    let _serial = serial();
     let dir = TempDir::new().expect("dir");
     let state = dir.path().join("state");
     good_store(&state);
