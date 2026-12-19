@@ -3528,3 +3528,69 @@ fn a_claim_that_cites_one_source_twice_is_built_and_resumes_to_the_same_network(
     assert_eq!(resumed.network, first.network);
     assert_verifies(fixture);
 }
+
+/// Removes the first transfer from a run's journal, as a run killed after a reply was indexed and before it was settled
+/// would leave the journal.
+fn drop_first_transfer(fixture: &Fixture, run: &RecordId) {
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("journal.jsonl");
+    let text = fs::read_to_string(&path).expect("journal");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"transfer\""))
+        .expect("a transfer");
+    lines.remove(position);
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the journal");
+}
+
+#[test]
+fn a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_on_resume() {
+    let refused = json!({"claims": [{
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": "enqueue rejects the new item and leaves the size unchanged",
+        "citations": [readme_citation(3, 3, "a quote that is not in the file")],
+        "assumptions": [],
+    }]});
+    let clean = Fixture::new(&[]);
+    let clean_model = FakeModel::new();
+    clean_model.set_worst_case(Cost::from_micro_dollars(50_000));
+    clean_model.script("claims-stated", ok("call-refused", 10_000, refused.clone()));
+    clean_model.script("claims-stated", ok("call-repaired", 10_000, stated_reply()));
+    happy_rest(&clean_model);
+    let uninterrupted = run(&clean, &clean_model, &Runner::default()).expect("build");
+    assert_eq!(uninterrupted.stopped, None);
+
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_worst_case(Cost::from_micro_dollars(50_000));
+    first.script("claims-stated", ok("call-refused", 10_000, refused));
+    first.script(
+        "claims-stated",
+        Err(ModelCallError::Failed {
+            call: RecordId::new("call-repaired").expect("call id"),
+            charged: Cost::from_micro_dollars(0),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+    assert!(stopped.stopped.is_some(), "the repaired call failed");
+    drop_first_transfer(&fixture, &stopped.run);
+
+    let second = FakeModel::new();
+    second.script("claims-stated", ok("call-again", 10_000, stated_reply()));
+    happy_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(
+        resumed.model_cost, uninterrupted.model_cost,
+        "the replayed reply is charged its recorded cost, not its worst case"
+    );
+    assert_verifies(fixture);
+}

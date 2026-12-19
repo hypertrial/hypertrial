@@ -50,6 +50,17 @@ impl Run<'_> {
                     reply.info.call
                 ))));
             }
+            // The reply is indexed before its transfer is written, so a run killed between the two has an intent with no
+            // transfer. It is settled here, once, at the cost its reply recorded, and not at the worst case.
+            if !self.settled(&call)? {
+                self.settle(
+                    &call,
+                    stage,
+                    reply.info.model.as_str(),
+                    TransferOutcome::Replied,
+                    reply.info.cost,
+                )?;
+            }
             self.replayed += 1;
             return Ok(reply);
         }
@@ -169,6 +180,13 @@ impl Run<'_> {
             stage,
             reason: reason.to_owned(),
         })
+    }
+
+    /// Whether the journal holds a transfer for the call.
+    fn settled(&self, call: &RecordId) -> Step<bool> {
+        Ok(self.dir.journal_entries()?.iter().any(
+            |entry| matches!(entry, JournalEntry::Transfer { call: ended, .. } if ended == call),
+        ))
     }
 
     /// Writes the transfer that ends a call.
