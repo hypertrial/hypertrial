@@ -3686,6 +3686,7 @@ fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_n
         Some(head)
     );
 
+    let before = tree_bytes(&fixture.state);
     let error = run_on(
         &fixture,
         &happy_model(),
@@ -3695,6 +3696,11 @@ fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_n
     )
     .expect_err("the older run is refused");
     assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused resume leaves the whole store as it was"
+    );
     assert_eq!(
         fixture.store.head(&fixture.revision()).expect("head"),
         Some(head),
@@ -4017,10 +4023,19 @@ fn a_fresh_build_over_a_head_is_refused_and_the_head_stays() {
     let head = fixture.store.head(&fixture.revision()).expect("head");
     assert_eq!(head, first.network);
 
-    // A new run numbers its identifiers after the first run's, so its network is not the first one.
+    // A fresh build is refused before it allocates a run, so the store is byte-identical: no run directory, counter or log.
+    let before = tree_bytes(&fixture.state);
     let error =
         run(&fixture, &happy_model(), &Runner::default()).expect_err("a second build is refused");
-    assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    assert!(
+        matches!(error, BuildError::HeadMoved { network: None, .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused build leaves the whole store as it was"
+    );
     assert_eq!(
         fixture.store.head(&fixture.revision()).expect("head"),
         head,

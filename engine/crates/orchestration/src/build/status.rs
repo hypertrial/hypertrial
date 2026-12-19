@@ -66,14 +66,15 @@ pub(crate) fn commit(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         records: refs,
     };
     let digest = Digest::of_bytes(&manifest.canonical_bytes()?);
-    // A head names one network. A run that makes another one refuses before it writes anything, and a run that makes the
-    // one at the head writes nothing.
+    // A head names one network. The build refuses before it allocates a run when the revision has a head (see `build`), so
+    // this guards only a head that appears while the build runs: the run's own logs remain, but no network is stored and
+    // no head moves. A run that makes the network at the head writes nothing more.
     if let Some(head) = head {
         if head != digest {
             return Err(Halt::Failed(BuildError::HeadMoved {
                 revision: run.revision.clone(),
                 head,
-                network: digest,
+                network: Some(digest),
             }));
         }
         if run.index.complete().is_none() {

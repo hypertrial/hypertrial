@@ -126,15 +126,17 @@ pub enum BuildError {
         /// What does not match, in words.
         reason: String,
     },
-    /// The revision's head names another network than this run makes. The head is not moved, and nothing of this run is
-    /// written, so a run older than the head cannot move it back.
+    /// The revision already has a head, and this build may not replace it: it is not a resume of the complete run that
+    /// made the head. Such a build is refused before a run is allocated, so nothing is written. The one exception is a
+    /// head that appears while the build runs, which is refused at commit; the build's own records then remain.
     HeadMoved {
         /// The revision.
         revision: Revision,
         /// The network at the head.
         head: Digest,
-        /// The network this run makes.
-        network: Digest,
+        /// The network this run makes. `None` when the build is refused before it runs, because a fresh build's network is
+        /// not known until it has run.
+        network: Option<Digest>,
     },
     /// The scratch directory cannot be prepared.
     Scratch {
@@ -166,10 +168,18 @@ impl fmt::Display for BuildError {
             Self::HeadMoved {
                 revision,
                 head,
-                network,
+                network: Some(network),
             } => write!(
                 f,
                 "revision {revision} has head {head}, and this run makes {network}, so the head is not moved"
+            ),
+            Self::HeadMoved {
+                revision,
+                head,
+                network: None,
+            } => write!(
+                f,
+                "revision {revision} has head {head}, and only a resume of the complete run that made it may build it, so the head is not moved"
             ),
             Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
             Self::Invariant(reason) => write!(f, "invariant: {reason}"),
@@ -243,12 +253,37 @@ fn search_setting(search: Search) -> String {
     }
 }
 
+/// Refuses a build of a revision that has a head, unless it resumes the complete run that made the head. The check reads
+/// the store and the run's index only, so a refusal writes nothing: no run is allocated, and no directory or counter changes.
+fn refuse_over_head(
+    input: &BuildInput<'_>,
+    revision: &Revision,
+    key: &str,
+) -> Result<(), BuildError> {
+    let Some(head) = input.store.head(revision).map_err(BuildError::Store)? else {
+        return Ok(());
+    };
+    if let Some(run) = input.resume {
+        let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
+        let index = Index::open(&dir).map_err(into_error)?;
+        if index.complete() == Some(head) && index.build() == Some((run, key)) {
+            return Ok(());
+        }
+    }
+    Err(BuildError::HeadMoved {
+        revision: revision.clone(),
+        head,
+        network: None,
+    })
+}
+
 /// Runs the build and returns its report. A budget stop returns a report with `stopped` set; everything written before
 /// the stop is in the store, and running the same build again resumes it.
 pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let package = package_name(input.package)?;
     let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
     let key = build_key(&inventory.revision, &package)?;
+    refuse_over_head(input, &inventory.revision, &key)?;
     let run_id = match input.resume {
         Some(run) => run.clone(),
         None => input
