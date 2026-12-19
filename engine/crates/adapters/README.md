@@ -224,17 +224,19 @@ A trace passes positional arguments only, so a keyword argument reaches a stub o
 host tests' fixture function `caller` makes such a call.
 
 **Supported subjects.** The subject is a dotted name in the target package. The harness replaces the owner's attribute
-named by the subject when that attribute's current value is a plain synchronous function whose `__module__` and
-`__qualname__` place it in that owner:
+named by the subject when that attribute's current value is a plain synchronous function that its names place in that owner. For a module-level function, its `__module__` must be
+the owner module and its `__qualname__` the bare name. For a method, its `__qualname__` must be `Class.method`; the
+harness does not compare a method's `__module__`. The two kinds are:
 
 - a module-level function, `pkg.module.function`; or
 - a public method defined as a plain function in its class body, `pkg.module.Class.method`.
 
 A value that carries `__wrapped__`, as `functools.wraps` sets, is refused as not applicable. A decorator that leaves no
-such marker has one of two results. If the function it returns keeps its own `__module__` or `__qualname__`, as a plain
-wrapper defined inside the decorator does, that function is not placed in the owner and the subject is not applicable. If
-the decorator also copies `__module__` and `__qualname__`, the harness cannot tell the result from an undecorated function,
-so the decorated callable is what is replaced; the host test `a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole` shows
+such marker has one of two results. If the function it returns fails the
+placement rule above, as a plain wrapper defined inside the decorator does because it keeps its own `__qualname__`, the
+subject is not applicable. If the decorator copies the names the rule compares (`__module__` and `__qualname__` for a
+module-level function, `__qualname__` for a method), the harness cannot tell the result from an undecorated function, so
+the decorated callable is what is replaced; the host test `a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole` shows
 this. A coroutine function, a generator and an async generator are also not applicable. Every other subject is **not
 applicable**: a class; a static method, class method or property; a method the class inherits from a base class; a name
 beginning with an underscore, including `__init__` and every other dunder; a function that another module defines and this
