@@ -4653,7 +4653,7 @@ fn a_run_stranded_after_its_head_moved_finishes_under_another_environment_when_i
 }
 
 #[test]
-fn a_run_that_records_no_environment_is_refused_at_its_manifest_and_writes_no_complete_entry() {
+fn a_run_that_records_no_environment_is_refused_at_the_start_of_resume_and_writes_nothing() {
     let fixture = Fixture::new(&[]);
     let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
     remove_first_line(&fixture, &first.run, "complete");
@@ -4670,6 +4670,7 @@ fn a_run_that_records_no_environment_is_refused_at_its_manifest_and_writes_no_co
     lines[position] = line.to_string();
     write_index(&path, &lines);
 
+    let before = tree_bytes(&fixture.state);
     let refused = run_on(
         &fixture,
         &happy_model(),
@@ -4678,17 +4679,18 @@ fn a_run_that_records_no_environment_is_refused_at_its_manifest_and_writes_no_co
         Some(&first.run),
     );
     assert!(
-        matches!(
-            &refused,
-            Err(BuildError::ResumeEnvironment { recorded: None, .. })
-        ),
+        matches!(&refused, Err(BuildError::LegacyRun { run }) if *run == first.run),
         "{refused:?}"
     );
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "the refused resume writes nothing: it is refused before any call, check or write"
+    );
+    let fresh = run(&fixture, &happy_model(), &Runner::default());
     assert!(
-        !fs::read_to_string(&path)
-            .expect("index")
-            .contains("\"kind\":\"complete\""),
-        "the refused resume wrote no complete entry"
+        matches!(fresh, Err(BuildError::HeadMoved { .. })),
+        "the head that the legacy run moved is still in force, so a fresh build is refused"
     );
 }
 

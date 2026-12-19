@@ -114,10 +114,17 @@ pub enum BuildError {
     ResumeEnvironment {
         /// The run that was started under the recorded environment.
         run: RecordId,
-        /// The harness digest and the image the run's `run` line records, or `None` when it records neither.
-        recorded: Option<(String, String)>,
+        /// The harness digest and the image the run's `run` line records.
+        recorded: (String, String),
         /// The harness digest and the image of this invocation's runner.
         current: (String, String),
+    },
+    /// A resume of a run whose `run` line records no environment, which is a run started before the environment was
+    /// recorded. Such runs are not supported: a build must be started again in a new state directory. Refused before any
+    /// call, check or write.
+    LegacyRun {
+        /// The run that records no environment.
+        run: RecordId,
     },
     /// The store refused a read or a write.
     Store(StoreError),
@@ -168,20 +175,17 @@ impl fmt::Display for BuildError {
             Self::Input(reason) => write!(f, "build input refused: {reason}"),
             Self::ResumeEnvironment {
                 run,
-                recorded,
+                recorded: (harness, image),
                 current,
-            } => match recorded {
-                Some((harness, image)) => write!(
-                    f,
-                    "run {run} was started under harness {harness} and image {image}, and this runner is {} and {}: resume it under the recorded environment to finish it",
-                    current.0, current.1
-                ),
-                None => write!(
-                    f,
-                    "run {run} records no environment, and this runner is {} and {}: resume it under the recorded environment to finish it",
-                    current.0, current.1
-                ),
-            },
+            } => write!(
+                f,
+                "run {run} was started under harness {harness} and image {image}, and this runner is {} and {}: resume it under the recorded environment to finish it",
+                current.0, current.1
+            ),
+            Self::LegacyRun { run } => write!(
+                f,
+                "run {run} records no environment, so it cannot be resumed: runs started before the environment was recorded are not supported, and a build must be started again in a new state directory"
+            ),
             Self::Repository(error) => write!(f, "repository: {error}"),
             Self::UnsupportedEntry { path, kind } => write!(
                 f,
@@ -279,7 +283,7 @@ pub(crate) struct Run<'a> {
 /// A resumed run whose recorded environment is not this invocation's runner's.
 pub(crate) struct Mismatch {
     run: RecordId,
-    recorded: Option<(String, String)>,
+    recorded: (String, String),
     current: (String, String),
 }
 
@@ -318,17 +322,12 @@ fn manifest_of(
     network: Digest,
 ) -> Result<RunManifest, BuildError> {
     // The checks ran under the environment the run's `run` line records, which a resume under another never reaches
-    // (`Run::environment_ready`). A run that finishes without a check keeps the environment of its checks. A run whose
-    // `run` line records none (started before the environment was recorded) cannot name one, so it is refused.
+    // (`Run::environment_ready`). A run that finishes without a check keeps the environment of its checks. Every run that
+    // reaches here has one: a run whose `run` line records none is refused at the start of `build`.
     let Some((harness, image)) = run.index.environment() else {
-        return Err(BuildError::ResumeEnvironment {
-            run: run.dir.id().clone(),
-            recorded: None,
-            current: {
-                let environment = run.checks.environment();
-                (environment.harness_sha256.to_string(), environment.image_id)
-            },
-        });
+        return Err(BuildError::Invariant(
+            "the run's run line records no environment".to_owned(),
+        ));
     };
     let harness_sha256 =
         Digest::from_hex(harness).map_err(|error| BuildError::Invariant(error.to_string()))?;
@@ -405,6 +404,15 @@ fn refuse_over_head(
 /// the stop is in the store, and running the same build again resumes it.
 pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let package = package_name(input.package)?;
+    // A run whose `run` line records no environment was started before the environment was recorded. Its checks cannot be
+    // shown to have run under an environment its manifest would name, so it is refused before any call, check or write.
+    if let Some(run) = input.resume {
+        let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
+        let index = Index::open(&dir).map_err(into_error)?;
+        if index.environment().is_none() {
+            return Err(BuildError::LegacyRun { run: run.clone() });
+        }
+    }
     let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
     let key = build_key(&inventory.revision, &package)?;
     refuse_over_head(input, &inventory.revision, &key)?;
@@ -450,6 +458,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     }
     // The checks' results are made under the harness and the image the run was started with, and its manifest records
     // them. A runner under another environment is refused at its first check or stub run (`Run::environment_ready`).
+    // A resume's `run` line always records an environment: a run without one is refused above.
     let mismatch = match index.environment() {
         Some((recorded_harness, recorded_image))
             if input.resume.is_some()
@@ -458,15 +467,10 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         {
             Some(Mismatch {
                 run: run_id.clone(),
-                recorded: Some((recorded_harness.to_owned(), recorded_image.to_owned())),
+                recorded: (recorded_harness.to_owned(), recorded_image.to_owned()),
                 current: (harness.clone(), environment.image_id.clone()),
             })
         }
-        None if input.resume.is_some() => Some(Mismatch {
-            run: run_id.clone(),
-            recorded: None,
-            current: (harness.clone(), environment.image_id.clone()),
-        }),
         _ => None,
     };
     let mut run = Run {
