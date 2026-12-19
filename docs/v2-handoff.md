@@ -59,9 +59,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
 In order. Each is its own pull request.
 
-1. **CLI `report`.** Wire the command to `orchestration::report::stored_report`. Give `check` the engine report (`EngineReport::from_check`) in place of its interim shape.
-2. **Spend estimate.** The number of model calls depends on how many claims the model returns, so there is no exact worst case before a build. The ceiling is `--max-dollars`: the gateway reserves each call's worst case before sending. Give the owner the per-call worst case at the chosen model's prices and a range for the call count, then ask once for the Phase 1 cap and the one supervised live call.
-3. **The supervised live call.** It confirms what has only been assumed from documentation. The model crate's README lists the items to confirm.
+1. **CLI `report`. Done in #269 (`1891d06`).** `report` prints the stored engine report for one revision, and `check` prints `EngineReport::from_check`.
+2. **Spend estimate. Done.** The estimate was prepared on 2026-12-19 and kept outside the repository. The owner answered the same day: Phase 1 cap $60, build model `claude-opus-5-5`, and one supervised live call with a $1 cap. The basis, and a correction to the estimate's worst-case figures, are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
+3. **The supervised live call. Run** on 2026-12-19, on engine `aa72550`, with the `ant` sign-in: one attempt, completed, $0.001404. Not every item the model crate's README lists is confirmed. Thinking behaviour is not, and Sonnet and Haiku 5.5 were not exercised. The results are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
 4. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
 5. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
 6. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
