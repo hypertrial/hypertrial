@@ -15,8 +15,8 @@ use hypertrial_orchestration::ports::{
 };
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
-    FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports, ReviseError,
-    ReviseReport, check, revise,
+    CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports,
+    ReviseError, ReviseReport, check, revise,
 };
 use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
@@ -1779,6 +1779,177 @@ fn an_unavailable_runner_during_revise_commits_nothing_and_a_rerun_applies_the_c
         without_counters(&after),
         "no record, log, network or head was written"
     );
+
+    let again = change_tree(&ws.scratch("change-again"), "comment");
+    let rerun = run_revise(&ws, &base_revision, &base, &again, &all_pass()).expect("rerun");
+    assert!(!rerun.already_applied, "a stopped revise was not applied");
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        Some(rerun.network)
+    );
+}
+
+/// The stored bytes, without the counter file. The store numbers each identifier as it allocates it, so `ids.json` changes
+/// when a check starts, and nothing else may change for a stopped check.
+fn without_counters(files: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<(PathBuf, Vec<u8>)> {
+    files
+        .iter()
+        .filter(|(path, _)| path.file_name().is_none_or(|name| name != "ids.json"))
+        .map(|(path, bytes)| (path.clone(), bytes.clone()))
+        .collect()
+}
+
+/// The ports of a check of the workspace's base revision, with the given runner.
+fn check_with(
+    ws: &Workspace,
+    revision: &Revision,
+    base: &Snapshot,
+    runner: &dyn CheckRunner,
+) -> Result<CheckReport, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    check(
+        &ws.store,
+        revision,
+        base,
+        &Ports {
+            runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+}
+
+#[test]
+fn an_unavailable_runner_at_the_first_check_of_a_check_commits_nothing() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&revision).expect("head");
+    let before = stored_bytes(&ws);
+
+    let down = Scripted::new(|_, _, _| Err(CheckRunError::unavailable("the harness is down")));
+    let error = check_with(&ws, &revision, &base, &down).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        head,
+        "no head moved"
+    );
+    assert_eq!(
+        without_counters(&before),
+        without_counters(&stored_bytes(&ws)),
+        "nothing was written but the counters"
+    );
+}
+
+/// A runner that runs the first check, and whose later checks find the runner down. The first check's log is new to the
+/// store: it is not the bootstrap's log, and it is not committed.
+fn down_after_the_first_check() -> Scripted {
+    let calls = AtomicUsize::new(0);
+    Scripted::new(move |_, check, inputs| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut outcome = ran(check, inputs, RunOutcome::Passed);
+            outcome.log =
+                format!("a run of {} that is not committed\n", check.common.id).into_bytes();
+            outcome.result.log_digest = Digest::of_bytes(&outcome.log);
+            Ok(outcome)
+        } else {
+            Err(CheckRunError::unavailable("the harness is down"))
+        }
+    })
+}
+
+/// After a stop at a later check, the store holds only what the finished checks logged: logs that no result names, which
+/// verify reports as notices and not faults. Nothing else changed but the counters.
+fn assert_only_logs_and_counters_added(
+    before: &BTreeMap<PathBuf, Vec<u8>>,
+    after: &BTreeMap<PathBuf, Vec<u8>>,
+) {
+    let added: Vec<&PathBuf> = after
+        .keys()
+        .filter(|path| !before.contains_key(*path))
+        .collect();
+    assert!(!added.is_empty(), "the finished check's log is stored");
+    assert!(
+        added
+            .iter()
+            .all(|path| path.components().any(|part| part.as_os_str() == "logs")),
+        "only logs were added: {added:?}"
+    );
+    let changed: Vec<&PathBuf> = before
+        .iter()
+        .filter(|(path, bytes)| after.get(*path) != Some(bytes))
+        .map(|(path, _)| path)
+        .collect();
+    assert!(
+        changed
+            .iter()
+            .all(|path| path.file_name().is_some_and(|name| name == "ids.json")),
+        "only the counters changed: {changed:?}"
+    );
+}
+
+#[test]
+fn an_unavailable_runner_at_a_later_check_leaves_only_unreferenced_logs_and_a_rerun_commits() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&revision).expect("head");
+    let before = stored_bytes(&ws);
+
+    let error =
+        check_with(&ws, &revision, &base, &down_after_the_first_check()).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        head,
+        "no head moved"
+    );
+    assert_only_logs_and_counters_added(&before, &stored_bytes(&ws));
+    let verified = ws.store.verify();
+    assert!(verified.faults.is_empty(), "{:?}", verified.faults);
+
+    let rerun = check_with(&ws, &revision, &base, &all_pass()).expect("the rerun commits");
+    assert_eq!(
+        ws.store.head(&revision).expect("head"),
+        Some(rerun.network),
+        "the rerun moves the head"
+    );
+}
+
+#[test]
+fn an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced_logs_and_a_rerun_applies_the_change()
+ {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe");
+    let new_revision = directory_revision(&changed);
+    let before = stored_bytes(&ws);
+
+    let error = run_revise(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &down_after_the_first_check(),
+    )
+    .expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        None,
+        "nothing was committed"
+    );
+    assert_only_logs_and_counters_added(&before, &stored_bytes(&ws));
 
     let again = change_tree(&ws.scratch("change-again"), "comment");
     let rerun = run_revise(&ws, &base_revision, &base, &again, &all_pass()).expect("rerun");

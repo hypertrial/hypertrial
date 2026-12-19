@@ -3878,3 +3878,156 @@ fn a_failing_check_is_inconclusive_for_every_implementation_and_raises_no_gap() 
     );
     assert_verifies(fixture);
 }
+
+/// A runner whose stub runs are unavailable from the `at`th one on, as a harness that went down during the search would be.
+struct StubOutage<'r> {
+    inner: &'r dyn CheckRunner,
+    at: usize,
+    runs: Cell<usize>,
+}
+
+impl CheckRunner for StubOutage<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+
+    fn run_stub(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        stub: &Stub,
+    ) -> Result<StubOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if number >= self.at {
+            return Err(CheckRunError::unavailable("the harness is down"));
+        }
+        self.inner.run_stub(snapshot, check, stub)
+    }
+}
+
+#[test]
+fn an_unavailable_runner_during_the_search_stops_it_and_a_resume_reaches_the_same_search() {
+    let search = Search::On { max_stub_runs: 10 };
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run_searching(
+        &uninterrupted,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        search,
+    )
+    .expect("build");
+    assert_eq!(expected.stopped, None);
+
+    let fixture = Fixture::new(&[]);
+    let inner = Stubs::new(Some(StubKind::Empty));
+    let outage = StubOutage {
+        inner: &inner,
+        at: 3,
+        runs: Cell::new(0),
+    };
+    let stopped = run_searching(
+        &fixture,
+        &search_model(),
+        &outage,
+        &CounterNonce::default(),
+        None,
+        search,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("the search stopped");
+    assert_eq!(stop.stage, "search");
+    assert!(stop.reason.contains("unavailable"), "{}", stop.reason);
+    assert_eq!(stopped.network, None);
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        None,
+        "no head moved"
+    );
+
+    let resumed = run_searching(
+        &fixture,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+        search,
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(resumed.search.outcomes, expected.search.outcomes);
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
+}
+
+/// Removes the first index line of `kind` from a run's index, and returns the 1-based line that was removed.
+fn remove_first_line(fixture: &Fixture, run: &RecordId, kind: &str) -> usize {
+    let path = index_path(fixture, run);
+    let text = fs::read_to_string(&path).expect("index");
+    let mut lines: Vec<&str> = text.lines().collect();
+    let position = lines
+        .iter()
+        .position(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+        .expect("a line of that kind");
+    lines.remove(position);
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite the index");
+    position + 1
+}
+
+#[test]
+fn a_forged_errored_line_without_its_begun_entry_is_refused_with_its_line() {
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(checks_reply());
+    let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::Error), (CAPACITY_STEPS, Plan::Error)]);
+    let first = run(&fixture, &model, &runner).expect("build");
+    assert_eq!(first.checks.errored, 2);
+    remove_first_line(&fixture, &first.run, "check_begun");
+    let check_line = fs::read_to_string(index_path(&fixture, &first.run))
+        .expect("index")
+        .lines()
+        .position(|line| line.contains("\"kind\":\"check\""))
+        .expect("a check line")
+        + 1;
+
+    let error = run_with(&fixture, &model, &runner, Some(&first.run))
+        .expect_err("the errored check's line has no begun entry, so it is refused");
+    assert!(
+        matches!(
+            &error,
+            BuildError::Index { line, reason }
+                if *line == check_line && reason.contains("not the refusal of an errored run")
+        ),
+        "got {error}"
+    );
+}
+
+#[test]
+fn a_fresh_build_over_a_head_is_refused_and_the_head_stays() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let head = fixture.store.head(&fixture.revision()).expect("head");
+    assert_eq!(head, first.network);
+
+    // A new run numbers its identifiers after the first run's, so its network is not the first one.
+    let error =
+        run(&fixture, &happy_model(), &Runner::default()).expect_err("a second build is refused");
+    assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        head,
+        "the head is not moved"
+    );
+    assert_verifies(fixture);
+}
