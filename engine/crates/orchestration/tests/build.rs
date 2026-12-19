@@ -3680,13 +3680,10 @@ fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_n
     assert!(older.stopped.is_some(), "the older run stopped");
 
     let newer = run(&fixture, &happy_model(), &Runner::default()).expect("the newer build");
-    let head = newer
-        .network
-        .clone()
-        .expect("the newer build has a network");
+    let head = newer.network.expect("the newer build has a network");
     assert_eq!(
         fixture.store.head(&fixture.revision()).expect("head"),
-        Some(head.clone())
+        Some(head)
     );
 
     let error = run_on(
