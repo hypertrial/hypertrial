@@ -61,16 +61,17 @@ In order. Each is its own pull request.
 
 1. **CLI `report`. Done in #269 (`1891d06`).** `report` prints the stored engine report for one revision, and `check` prints `EngineReport::from_check`.
 2. **Spend estimate. Done.** The estimate was prepared on 2026-12-19 and kept outside the repository. The owner answered the same day: Phase 1 cap $60, build model `claude-opus-5-5`, and one supervised live call with a $1 cap. The basis, and a correction to the estimate's worst-case figures, are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
-3. **The supervised live call. Run** on 2026-12-19, on engine `aa72550`, with the `ant` sign-in: one attempt, completed, $0.001404. Not every item the model crate's README lists is confirmed. Thinking behaviour is not, and Sonnet and Haiku 5.5 were not exercised. The results are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
-4. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
-5. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
-6. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
+3. **The supervised live call. Run** on 2026-12-19, on engine `aa72550`, with the `ant` sign-in: one attempt, completed, $0.001404. Checklist items 3 (thinking behaviour), 4 (Sonnet and Haiku 5.5 echo), 6 (the price table against the published list, and cache prices) and 7 (zero-charge statuses) are still open. The results are in [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call).
+4. **Wire the `ant` sign-in into the CLI live path. In progress.** At `aa72550`, `build --model-mode live` reads only the Keychain key. `Credential::Ant` is used only by the supervised probe.
+5. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
+6. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
+7. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
 
 Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accepted by the owner. Notes for later phases are in [`v2-notes-lean.md`](v2-notes-lean.md) and [`v2-notes-go.md`](v2-notes-go.md).
 
 ## Not checked
 
-- No build or check against a real model. The one live call is the supervised probe of 2026-12-19 (one attempt). Thinking behaviour is not confirmed, and Sonnet 5.5 and Haiku 5.5 were not exercised. Other model-side tests ran against the fake provider or a loopback stub.
+- No build or check against a real model. The one live call is the supervised probe of 2026-12-19 (one attempt). Checklist items 3, 4, 6 and 7 of the model README's "Before the first live call" list are still open, as the brief records. Other model-side tests ran against the fake provider or a loopback stub.
 - The Detection, Recheck cost and False findings bars are unmeasured. They need the runner and the model.
 - On the real runner: a `revise`, and an outage in the middle of a build. A `build` through the CLI's production check adapter was run there once, with a scripted model.
 - Real `SIGKILL` and torn writes. Crash tests kill in-process. Crashes at each step of a commit were last probed before reports were bound to heads, and the revise path's crash states were not probed.

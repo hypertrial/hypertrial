@@ -146,13 +146,13 @@ The design for orchestration and the CLI, with the store and ports built first a
 
 - Opus 5.5 prices from `engine/crates/model/data/prices.json`: $4 per million input tokens, $20 per million output tokens. That table was copied from v1, read on 2026-12-11, and not re-checked against Anthropic's published pricing.
 - Per call, the gateway reserves a worst case before it sends. The estimate assumes a request body of at most about 40 KB (every `.py` and `.md` file of the target together is 29.6 KB at revision 1) and a typical one of 10 KB. Opus 5.5: about $0.36 per call at 40 KB and $0.24 at 10 KB.
-- Calls per build: about 20 to 75, central 35 (from [the orchestration design](v2-orchestration.md), "Scale"). Opus 5.5 build: about $10 worst case at the central count, about $27 at the upper count; likely actual cost $1.5 to $6.
-- Phase 1 spend: one live call, one or two shakedown builds, and three builds of revision 1. Worst case about $135 on Opus 5.5; likely $10 to $30. The one-shot read and the tool-using agent in `hypertrial-targets-eval` are not counted.
+- Calls per build: about 20 to 75, central 35. The estimate counts these from the categories in [the orchestration design](v2-orchestration.md), "Scale", applied to the two code files of waiting-queue (`queue.py`, `__init__.py`). Its worst-case figures for an Opus 5.5 build were about $10 at the central count and about $27 at the upper count; likely actual cost $1.5 to $6. Both worst-case figures are superseded by the correction below.
+- Phase 1 spend: one live call, one or two shakedown builds, and three builds of revision 1. Worst case about $135 on Opus 5.5, superseded by about $152 (below); likely $10 to $30. The one-shot read and the tool-using agent in `hypertrial-targets-eval` are not counted.
 - The cap is below the estimate's worst case and above its likely total. A call whose worst case exceeds what remains of the cap is refused before it is sent.
 
-**Correction to the estimate, found while recording the live call.** The gateway reserves the largest of three corners: all input at the uncached price, all input as cache writes, and all input as cache reads (`worst_case` in `engine/crates/model/src/pricing.rs`). For Opus 5.5 the cache-write price is $5 per million, so the reserved input is priced at $5, not $4. The estimate's worst-case figures are therefore about 12% low on the input part: about $0.40 per call at 40 KB and $0.25 at 10 KB, and the Phase 1 worst case is about $150. Likely-actual figures are unchanged. The cap is still the ceiling, since reservations are what it counts.
+**Correction to the estimate, found while recording the live call.** The gateway reserves the largest of three corners: all input at the uncached price, all input as cache writes, and all input as cache reads (`worst_case` in `engine/crates/model/src/pricing.rs`). For Opus 5.5 the cache-write price is $5 per million, so the reserved input is priced at $5, not $4. The estimate's per-call worst cases are therefore about 12% low: the input part alone is about 20% low, since it is priced at $4, not $5. Recomputed at $5: $0.405 per call at 40 KB and $0.255 at 10 KB (the estimate: $0.36 and $0.24). At 40 KB, an Opus 5.5 build is about $14 worst case at 35 calls and about $30 at 75 calls, so the estimate's $10 and $27 are superseded. The Phase 1 worst case is 5 × 75 × $0.4048 + $0.207 ≈ $152, which supersedes $135. Likely-actual figures are unchanged. The cap is still the ceiling, since reservations are what it counts.
 
-**Credentials.** The owner signs in with `ant auth login`, a Console OAuth sign-in. The engine reads it through `Credential::Ant`, which runs `ant auth print-credentials --access-token` before each attempt (engine PR #271, commit `aa72550`). Keychain and environment-variable keys remain available.
+**Credentials.** The owner signs in with `ant auth login`, which creates a Console sign-in. The engine's `Credential::Ant` runs `ant auth print-credentials --access-token` before each attempt (engine PR #271, commit `aa72550`). Only the supervised probe uses it. At `aa72550` the CLI's live path (`live_models` in `engine/crates/cli/src/commands.rs`) reads only the Keychain key, as the CLI README's live-mode section states. So `build --model-mode live` cannot use the `ant` sign-in yet. Wiring it into the CLI is in progress, and it is listed in [the handoff](v2-handoff.md).
 
 **Live call, 2026-12-19 (21:57 UTC).** One attempt, on engine `aa72550`, with the `ant` sign-in and model `claude-opus-5-5`, probe cap $1.00.
 
@@ -165,13 +165,13 @@ The checklist in [the model crate's README](../engine/crates/model/README.md#bef
 
 1. Structured output (`output_config.format`, `json_schema`) over raw HTTP: confirmed for `claude-opus-5-5`.
 2. The `request-id` header name and pattern: confirmed.
-3. Thinking: the reply was accepted. The output was 15 tokens for a short prompt, so little or no thinking ran. The probe prints no block types, so block shapes, and whether thinking tokens count in `output_tokens`, are **not confirmed**. That 8,192 output tokens leave room for the answer: confirmed for this prompt only.
+3. Thinking: the reply was accepted. The output was 15 tokens for a short prompt, so little or no thinking ran. The probe prints no block types, so block shapes, and whether thinking tokens count in `output_tokens`, are **not confirmed**. Whether 8,192 output tokens leave room for the answer: confirmed for this prompt only.
 4. Model echo: confirmed for `claude-opus-5-5`, with no dated alias. `claude-sonnet-5-5` and `claude-haiku-5-5` were not exercised.
 5. Input tokens no more than body bytes plus 8,192: confirmed (276 is at most 8,589).
-6. Prices: input and output confirmed, as the results record it: the cost the engine computed from the reply's usage matches the table. No invoice comparison is recorded. Cache prices not exercised.
+6. Prices: **not fully confirmed.** The engine's computed cost matches its own price table, which checks arithmetic only. Matching `prices.json` against the published list is not confirmed, and cache prices are not exercised.
 7. Zero-charge statuses: not exercised, since no error status occurred.
 
-The README is unchanged. Its list still applies: item 3 is open, and the empty `accepted_model_ids` list remains correct because the Opus echo was exact.
+The README is unchanged. Its list still applies: items 3, 4 (the Sonnet and Haiku echo), 6 and 7 are open. The empty `accepted_model_ids` list is supported for Opus 5.5 only, where the echo was exact; Sonnet 5.5 and Haiku 5.5 are unconfirmed.
 
 ## Corrections to the Notion page
 
