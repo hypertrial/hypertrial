@@ -319,9 +319,10 @@ impl RunDir<'_> {
         self.path.join(INDEX_FILE)
     }
 
-    /// The index entries without a torn last line, in order, each a JSON object: what a lookup in the index may rely on.
-    /// `verify` reports the torn line as a notice, and the next append removes it, so a lookup skips it. A line in the
-    /// middle that is not a JSON object is corrupt, at the index. A missing index has no entries.
+    /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
+    /// skipped, because it is torn: `verify` reports it as a notice, and the next append removes it. Any other line that
+    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries. This is the
+    /// reader of the report's lookups only: [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
     pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
@@ -599,9 +600,10 @@ impl Store {
     }
 
     /// The manifest of the completed run that made `network`, or `None` when no completed run did. The runs are read in
-    /// numeric order, and the first `complete` entry that names `network` decides. A torn last line in any run's index is
-    /// skipped, as `verify` skips it. A `complete` entry that names `network` but no manifest digest is corrupt. Reads the
-    /// run directories and writes nothing.
+    /// numeric order, each run's index in full, and the first `complete` entry that names `network` decides. So a fault in
+    /// an earlier run's index is reached even when the run that decides comes later. A torn last line is skipped (see
+    /// the run index's entries (see `RunDir::complete_index_entries`)). A `complete` entry that names `network` but no manifest digest is corrupt, and
+    /// so is a manifest that names another network or another run. Reads the run directories and writes nothing.
     pub fn run_manifest_of(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
         let dir = self.root().join(RUNS);
         if !dir.is_dir() {
@@ -632,9 +634,18 @@ impl Store {
                 };
                 let bytes = self.get_log(&manifest)?;
                 let path = self.sharded_path("logs", &manifest, "log");
-                return RunManifest::from_bytes(&bytes)
-                    .map(Some)
-                    .map_err(|reason| corrupt(&path, reason));
+                let found =
+                    RunManifest::from_bytes(&bytes).map_err(|reason| corrupt(&path, reason))?;
+                if found.network != *network {
+                    return Err(corrupt(
+                        &path,
+                        "the run manifest names another network than the head's",
+                    ));
+                }
+                if found.run != id {
+                    return Err(corrupt(&path, "the run manifest names another run"));
+                }
+                return Ok(Some(found));
             }
         }
         Ok(None)

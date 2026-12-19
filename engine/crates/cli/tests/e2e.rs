@@ -1650,14 +1650,10 @@ fn a_torn_complete_entry_after_the_head_moved_exits_1_and_changes_nothing() {
     assert_eq!(tree(&sandbox.state), before, "report writes nothing");
 }
 
-#[test]
-fn a_run_manifest_that_names_another_revision_exits_5() {
-    let sandbox = Sandbox::new();
-    built(&sandbox);
-    // A manifest of the same run that names another revision, stored under its own digest, and the complete entry
-    // rewritten to name it.
-    let mut forged_hex = String::new();
-    edit_index(&sandbox, "run-0001", |line| {
+/// Forges the manifest that run-0001's complete entry names: `edit` changes it, the edited manifest is stored under its own
+/// digest, and the complete entry is rewritten to name that digest. The run's other entries are left as they are.
+fn forge_manifest(sandbox: &Sandbox, edit: impl Fn(&mut Value)) {
+    edit_index(sandbox, "run-0001", |line| {
         if !line.contains("\"kind\":\"complete\"") {
             return None;
         }
@@ -1673,7 +1669,7 @@ fn a_run_manifest_that_names_another_revision_exits_5() {
             .join(format!("{manifest}.log"));
         let mut value: Value =
             serde_json::from_slice(&fs::read(&stored).expect("the manifest")).expect("a manifest");
-        value["revision"] = json!("1".repeat(40));
+        edit(&mut value);
         let forged = serde_json::to_vec(&value).expect("canonical bytes");
         let digest = Digest::of_bytes(&forged).to_string();
         let file = sandbox
@@ -1684,20 +1680,58 @@ fn a_run_manifest_that_names_another_revision_exits_5() {
         fs::create_dir_all(file.parent().expect("a shard")).expect("the shard");
         fs::write(&file, &forged).expect("the forged manifest");
         entry["manifest"] = json!(digest);
-        forged_hex = digest;
         Some(entry.to_string())
     });
-    assert_eq!(forged_hex.len(), 64);
+}
+
+/// `report` on the built revision exits 5 with one error line that names `reason`, and prints nothing.
+fn assert_manifest_fault(sandbox: &Sandbox, reason: &str) {
+    let run = reported(sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains(reason), "{:?}", run.stderr);
+}
+
+#[test]
+fn a_run_manifest_that_names_another_revision_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["revision"] = json!("1".repeat(40)));
+    assert_manifest_fault(&sandbox, "names another revision than the head's");
+}
+
+#[test]
+fn a_run_manifest_that_names_another_network_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["network"] = json!("2".repeat(64)));
+    assert_manifest_fault(&sandbox, "names another network than the head's");
+}
+
+#[test]
+fn a_run_manifest_that_names_another_run_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["run"] = json!("run-0002"));
+    assert_manifest_fault(&sandbox, "names another run");
+}
+
+#[test]
+fn a_stage_line_that_names_no_stage_exits_5_and_names_the_index() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(
+        &sandbox,
+        "{\"kind\":\"stage\",\"log\":\"not checked first\"}",
+    );
 
     let run = reported(&sandbox, &sandbox.revision);
     assert_eq!(run.code, 5, "{:?}", run.stderr);
     assert!(run.stdout.is_none());
     assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
-    assert!(
-        run.stderr[0].contains("names another revision than the head's"),
-        "{:?}",
-        run.stderr
-    );
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("names no stage"), "{:?}", run.stderr);
 }
 
 #[test]

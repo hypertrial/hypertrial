@@ -73,7 +73,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
-| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest of another revision, or a complete index entry with no manifest digest; and a stage log or the run manifest that does not parse or does not hold what the report needs, or a run index with a line that is not a JSON object (a torn last line is skipped, as `verify` skips it). `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
+| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or a complete index entry with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and the run index, read in run order up to the head's complete entry: a line that is not a JSON object in any run it reads, and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it, so `verify` can pass a store that `report` refuses. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
 Exit 4 has three cases:
 
@@ -130,6 +130,8 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   `check` or a `revise` that moved the head, `report` prints the same canonical bytes as that command's `report`. A
   `revise` that moves no head (a no-op, or one already applied) stores no report, so `report` on its revision prints the
   report the head already names, which can differ from the one the `revise` printed.
+  A build that has not completed is exit 1 until a resume completes it. A torn complete entry is also exit 1, but `build --resume`
+  refuses a torn run index (exit 5), so that entry needs manual repair.
 - `verify`: `ok`, `faults`, `notices`. Each fault and notice is `{"path", "reason"}`.
 
 `faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
@@ -233,7 +235,7 @@ The end-to-end tests cover:
   command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
   resumed); a head whose stored report or network is missing, a head whose network is another revision's, a stage
   log that does not parse, a stage line that names no log, a stage named twice, an index line that is not an object, a
-  complete entry with no manifest digest, a run manifest of another revision, and a tampered report (each exit 5); a complete entry torn after the head moved (exit 1, nothing written); no
+  complete entry with no manifest digest, a run manifest of another revision, network or run, a stage line that names no stage, and a tampered report (each exit 5); a complete entry torn after the head moved (exit 1, nothing written); no
   store, a store held by a writer, and an invalid `--revision` (exit 1). A torn index in another run does not hide a
   healthy revision's report (exit 0). `report` writes nothing, and creates no scratch directory.
 
