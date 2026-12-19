@@ -2,7 +2,7 @@
 
 Written 2026-12-19 by the agent that orchestrated Phase 1 up to this point, for the agent that takes over. It records state that the other documents do not: what is merged, what is left of Phase 1, what was not checked, and which decisions wait for the owner. It is a snapshot. When it disagrees with the code or with a later document, they are right.
 
-Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), [the plan](v2-plan.md), [the Phase 1 brief](v2-prototype.md), [the orchestration design](v2-orchestration.md) with its Open decisions table, then the README of each crate under `engine/crates/`.
+Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), [the plan](v2-plan.md), [the Phase 1 brief](v2-prototype.md), [the orchestration design](v2-orchestration.md) with its Open decisions table, then the README of each crate under `engine/crates/` (`publication` has none).
 
 ## Who does what
 
@@ -11,7 +11,7 @@ Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../
 
 ## Rules the owner set
 
-These are in [the plan](v2-plan.md). The ones that are easiest to get wrong:
+These come from [the plan](v2-plan.md) and from the owner's instructions during the first session. The plan does not state every clause below. The ones that are easiest to get wrong:
 
 - **Merging.** The orchestrator merges its own pull requests that touch only `engine/`, `ui/` or `docs/`, once accepted: an independent code review with every must-fix closed, a verifier's acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Merge as soon as that holds. Do not stack accepted pull requests. Report each merge in one or two lines.
 - **Waits for the owner.** Anything touching v1 (`src/hypertrial`, `duke/`, their tests), CI configuration, `tests/test_lean_ci.py`, `AGENTS.md` or `PROJECT_AGENT.md`; anything in another repository; tags; anything that spends model credit.
@@ -41,7 +41,7 @@ The Rust workspace is under `engine/` (toolchain pinned in `engine/rust-toolchai
 
 ## Gates
 
-From `engine/`, with the pinned `cargo` on `PATH`:
+The repository's gate for `engine/` is `make check`: `cargo fmt --check`, clippy with warnings denied, `cargo check` and `cargo test`. Verifiers in the first session ran these from `engine/`, with the pinned `cargo` on `PATH`. The last one is not part of `make check`:
 
 ```bash
 cargo fmt --all --check
@@ -52,8 +52,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
 - The hosted check does not run `cargo`. The verifier's recorded run on the exact commit is the gate, and its result goes on the pull request.
 - The hosted check does run `git diff --check` and compiles every tracked `*.py` outside `duke`. Run `git diff --check origin/main HEAD` before pushing. A fixture that is deliberately invalid Python must not end in `.py`.
-- The adapters' host tests need a recent `python3` first on `PATH`. With the system Python 3.9 they fail.
-- Tests marked `#[ignore]` need the runner VM. Run them in the one live lane when a change touches `runner` or `adapters`.
+- The adapters' host tests run `harness.py` with the `python3` on `PATH`, and fail, not skip, when it is missing. In the first session they also failed when `python3` resolved to the system Python 3.9. The repository states no minimum version.
+- Tests marked `#[ignore]` in `runner` and `adapters` need the runner VM; those in `repository` need `HYPERTRIAL_WAITING_QUEUE`. Run the first kind in the one live lane when a change touches `runner` or `adapters`.
 
 ## What is left of Phase 1
 
@@ -61,7 +61,7 @@ In order. Each is its own pull request.
 
 1. **CLI `report`.** Wire the command to `orchestration::report::stored_report`. Give `check` the engine report (`EngineReport::from_check`) in place of its interim shape.
 2. **Spend estimate.** The number of model calls depends on how many claims the model returns, so there is no exact worst case before a build. The ceiling is `--max-dollars`: the gateway reserves each call's worst case before sending. Give the owner the per-call worst case at the chosen model's prices and a range for the call count, then ask once for the Phase 1 cap and the one supervised live call.
-3. **The supervised live call.** It confirms what has only been assumed from documentation: the structured-output field, the request-id header, the model identifiers and their echo, the prices, and which statuses are not billed. Record the answers in the model crate's README.
+3. **The supervised live call.** It confirms what has only been assumed from documentation. The model crate's README lists the items to confirm.
 4. **Evaluation driver.** The mapping from the engine's reports to the evaluator's inputs lives in `hypertrial-targets-eval`. That is another repository, so the owner merges it.
 5. **Before the comparison run.** Confirm that a degenerate implementation can survive the empty-requirement case, which is the Gaps bar's precondition. Freeze the engine commit, models, prices and cap in the Phase 1 brief.
 6. **Comparison run and results.** Record every pass bar against the named commit, pass or fail, and write the answers to the brief's three questions. The owner tags `2.0.0-alpha.1` and decides whether to continue.
@@ -76,13 +76,13 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 - Real `SIGKILL` and torn writes. Crash tests kill in-process. Crashes at each step of a commit were last probed before reports were bound to heads, and the revise path's crash states were not probed.
 - The code added in the last two fix rounds of #267 was verified but not read again by a code reviewer.
 - Against the release binary: `--change-dir` overlaps, an unknown `--resume` on existing state, fake-key echo, the absence of a Keychain call, and exits 4 and 5 from `build`, `check` and `revise`. The crate's library-level tests cover these.
-- `make verify` (the UI's Playwright run) and `scripts/verify-docker` have not been run since Phase 0. The v1 suites were not re-run on engine branches, which do not touch v1.
+- `make verify` (which runs Duke's suite, Playwright included) and `scripts/verify-docker` have not been run since Phase 0. The v1 suites were not re-run on engine branches, which do not touch v1.
 - The end-to-end test's defect step takes its failure from the scripted runner, not from the edit. It tests the plumbing, not detection.
 
 ## Known limits
 
 - **Trust boundary of the store.** A completed stage's log is restored on resume without re-derivation, and a consistent rewrite of a head and its report passes `verify`. The defence is file permissions on the state directory.
-- **Stub verdicts.** A hostile target that forges the reporter's output quietly can produce a false stub verdict. Not probed: a method wrapper that copies only `__qualname__`, and a target that keeps a reference to the real function.
+- **Stub verdicts.** A hostile target that forges the reporter's output quietly can produce a false stub verdict. Not probed: a method wrapper that copies only `__qualname__`.
 - **Symbolic links in a target** are a typed error.
 - **A first log write that fails** is reported as a failed call, although nothing was sent.
 - **Stores written before #267** are not migrated. No released version wrote one.
@@ -94,9 +94,9 @@ None blocks work. The full list with reasons is the Open decisions table in [the
 - `--max-dollars` caps the cumulative spend recorded for a target, not one invocation.
 - Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for an invalid store from every command.
 - A build over an existing head is refused.
-- Stub runs execute only the check's body, and the verdict is read from the count of stub calls.
+- Stub runs execute only the check's body. A stub verdict is read from its call count, the body's outcome and whether the real subject ran, and counts only with its check's normal result.
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
-- The end-to-end test reuses the build fixture, where the plan named a new `tiny_queue` target.
+- The end-to-end test reuses the build fixture rather than a new `tiny_queue` target (O61).
 - Whether the judge runs as a separate process in `adapters`.
 - Acceptance of the Phase 2 brief; tree-sitter for Go; the Lean axiom rule; hosted CI for the engine; the gap-cohort targets; the dollar cap for each phase; blind reviewers.
 - `hypertrial-targets-eval` pull request #9.
