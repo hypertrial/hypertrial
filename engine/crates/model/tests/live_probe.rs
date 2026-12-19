@@ -78,8 +78,11 @@ fn read_settings(
     }
     let model = lookup(MODEL).ok_or_else(|| format!("{MODEL} is not set; nothing was sent"))?;
     if prices.price(&model).is_err() {
+        // The value is not echoed: it is whatever the operator typed, and it may be a key. The valid ids are listed instead.
+        let ids: Vec<&str> = prices.model_ids().collect();
         return Err(format!(
-            "{MODEL} is {model}, which is not in the price table; nothing was sent"
+            "{MODEL} must be one of {}; nothing was sent",
+            ids.join(", ")
         ));
     }
     let dollars =
@@ -327,11 +330,17 @@ fn the_guard_refuses_each_missing_or_bad_setting_and_reads_only_probe_variables(
 
     let mut unpriced = good().to_vec();
     unpriced[1].1 = "claude-unknown-9".to_owned();
-    assert!(
-        run(&unpriced)
-            .expect_err("not in the table")
-            .contains(MODEL)
-    );
+    let reason = run(&unpriced).expect_err("not in the table");
+    assert!(reason.contains(MODEL), "{reason}");
+    assert!(reason.contains("claude-haiku-5-5"), "{reason}");
+    assert!(!reason.contains("claude-unknown-9"), "{reason}");
+
+    // A value that looks like a key must not reach the message: the model is refused and its value is not echoed.
+    let mut key_like = good().to_vec();
+    key_like[1].1 = "sk-ant-fake".to_owned();
+    let reason = run(&key_like).expect_err("a key-like model is not in the table");
+    assert!(!reason.contains("sk-ant-fake"), "{reason}");
+    assert!(!reason.contains("sk-ant"), "{reason}");
 
     let mut existing = good().to_vec();
     existing[3].1 = present.to_owned();

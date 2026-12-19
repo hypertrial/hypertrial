@@ -6,7 +6,8 @@ log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1)
 
 The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
 File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it. Its only network access is the
-provider's HTTPS call, which tests never make.
+provider's HTTPS call. The normal test run never makes that call. The tests that send a request use a loopback stub, and
+the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 
 **The API is unstable** until the schema freeze at the end of Phase 2 of `docs/v2-plan.md`.
 
@@ -104,7 +105,9 @@ provider's HTTPS call, which tests never make.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Response headers are not read at all, except `request-id`, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Two response headers are read: `request-id`, checked as an identifier as above, and `retry-after`, parsed as whole seconds.
+A `retry-after` that is not a whole number is ignored. No other header is read, so a key echoed in another header is not
+checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
@@ -113,9 +116,12 @@ provider's HTTPS call, which tests never make.
   the request, because the API rejects them, and checked against the reply here. Keywords are removed only where a schema
   is expected, so a property named `minimum` is kept.
 - **Endpoint.** `ClaudeProvider::new` sends only to `https://api.anthropic.com`. The constructor that sends to a loopback
-  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature, which only this crate's own
-  dev-dependency enables. A normal build does not contain it. It accepts `127.0.0.1`, `::1` and `localhost`, and nothing
-  else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
+  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature. The feature trees show the
+  following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
+  `hypertrial-model`. `cargo tree -p hypertrial-cli --edges normal,dev -e features` lists `default` and `fake`, and not
+  `loopback-test`. `cargo tree --workspace --edges normal,dev -e features` also lists `loopback-test` on `hypertrial-model`,
+  enabled by this crate's own dev-dependency. These trees show feature sets. They do not show what a particular build
+  compiles. The constructor accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
 - **No redirects, no proxies.** Redirects are not followed, so the key is never resent elsewhere. Proxy environment
   variables (`ALL_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are not read.
 - **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` is not
