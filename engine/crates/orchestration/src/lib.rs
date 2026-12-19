@@ -9,6 +9,7 @@
 
 #![warn(missing_docs)]
 
+pub mod bars;
 pub mod build;
 pub mod ports;
 pub mod prompt;

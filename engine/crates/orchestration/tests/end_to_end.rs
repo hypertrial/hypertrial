@@ -7,6 +7,7 @@ use hypertrial_contracts::{
     Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,
     Provenance, RecordId, Revision, RunOutcome, Text,
 };
+use hypertrial_orchestration::bars;
 use hypertrial_orchestration::build::{BuildInput, Search, build};
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::{
@@ -656,6 +657,16 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         .canonical_json()
         .expect("canonical");
     assert_golden("build", &bytes);
+    let gaps = bars::gaps(&EngineReport::from_build(&report).expect("report"));
+    assert_eq!(
+        (gaps.survivors, gaps.survivors_with_proposal),
+        (1, 1),
+        "the Gaps bar's survivor"
+    );
+    assert!(
+        !gaps.all_evaluated(),
+        "the held-back verdicts are not evaluated"
+    );
     assert_eq!(
         stored_report(&fixture.store, &fixture.revision()).expect("stored"),
         bytes,
@@ -717,6 +728,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         "every claim carries"
     );
     assert!(noop.identity.orphans.is_empty() && noop.findings.is_empty());
+    assert!(bars::identity(&noop).carries_all());
     assert_eq!(tree_bytes(&fixture.state), before, "nothing is written");
     let bytes = EngineReport::from_revise(&noop)
         .expect("report")
@@ -751,6 +763,8 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
     assert_eq!(unrelated.identity.carried, unrelated.identity.previous);
     assert!(unrelated.identity.orphans.is_empty());
     assert!(unrelated.findings.is_empty(), "{:?}", unrelated.findings);
+    assert!(bars::identity(&unrelated).carries_all());
+    assert_eq!(bars::findings(&unrelated).total(), 0);
     spend_total += unrelated.model_cost.micro_dollars();
     let bytes = EngineReport::from_revise(&unrelated)
         .expect("report")
@@ -798,6 +812,8 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         defected.downgraded,
         vec![RecordId::new("clm-0001").expect("claim")]
     );
+    assert_eq!(bars::findings(&defected).total(), 1);
+    assert_eq!(bars::recheck(&defected).check_runs, 2);
     let bytes = EngineReport::from_revise(&defected)
         .expect("report")
         .canonical_json()
@@ -843,6 +859,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         .map(|orphan| orphan.claim.as_str())
         .collect();
     assert_eq!(orphans, ["clm-0001", "clm-0003"], "{:?}", orphaned.identity);
+    assert_eq!(bars::identity(&orphaned).orphans.len(), 2);
     let bytes = EngineReport::from_revise(&orphaned)
         .expect("report")
         .canonical_json()
