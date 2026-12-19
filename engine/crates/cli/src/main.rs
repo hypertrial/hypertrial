@@ -1,13 +1,18 @@
 //! The `hypertrial` binary. Machine JSON goes to stdout and diagnostics to stderr.
 //!
-//! Commands: `--version --json`, and `verify --state <dir> --target <name>`. `verify` opens the target's store, checks
-//! every entry, and prints one JSON object. Exit codes: 0 when the store is valid, 1 when the store cannot be opened,
-//! 2 for a usage error, 5 when the store is invalid.
+//! Commands: `--version --json`, and `verify --state <dir> --target <name>`. `verify` opens the target's store read-only,
+//! checks every entry, and prints one JSON object. It never writes to the store.
+//!
+//! Exit codes: 0 when the store is valid, 1 when the store cannot be opened, 2 for a usage error, 5 when the store is
+//! invalid. On exit 1 and 2, stdout is empty and stderr is one line, `error: <message>`. On exit 0 and 5, stderr has
+//! one line per fault and per notice, `<level> <stage> <message>`: the level is `fault` or `notice`, the stage is
+//! `verify`, and the message is `<path>: <reason>`. Faults come first. Notices do not make a store invalid.
 
 use hypertrial_orchestration::Error;
 use hypertrial_orchestration::store::Store;
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -34,10 +39,10 @@ fn main() -> ExitCode {
         Some((command, rest)) if command.as_os_str() == OsStr::new("verify") => {
             match parse_verify(rest) {
                 Some(options) => verify(&options),
-                None => usage(),
+                None => fail(2, USAGE),
             }
         }
-        _ => usage(),
+        _ => fail(2, USAGE),
     }
 }
 
@@ -60,36 +65,40 @@ fn parse_verify(args: &[OsString]) -> Option<VerifyOptions> {
     })
 }
 
-/// Opens the store, verifies it, and prints the report. Diagnostics go to stderr.
+/// Opens the store read-only, verifies it, and prints the report. Diagnostics go to stderr.
 fn verify(options: &VerifyOptions) -> ExitCode {
-    let store = match Store::open(&options.state, &options.target) {
+    let store = match Store::open_read_only(&options.state, &options.target) {
         Ok(store) => store,
-        Err(error @ Error::InvalidTarget { .. }) => {
-            eprintln!("hypertrial: {error}");
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        Err(error) => {
-            eprintln!("hypertrial: {error}");
-            return ExitCode::from(1);
-        }
+        Err(error @ Error::InvalidTarget { .. }) => return fail(2, error),
+        Err(error) => return fail(1, error),
     };
     let report = store.verify();
-    for ignored in &report.ignored {
-        eprintln!("hypertrial: ignored temp file {ignored}");
-    }
     for fault in &report.faults {
-        eprintln!("hypertrial: fault at {:?}: {}", fault.path, fault.reason);
+        eprintln!("fault verify {}", detail(&fault.path, &fault.reason));
+    }
+    for notice in &report.notices {
+        eprintln!("notice verify {}", detail(&notice.path, &notice.reason));
     }
     let faults: Vec<Value> = report
         .faults
         .iter()
         .map(|fault| json!({"path": fault.path, "reason": fault.reason}))
         .collect();
+    let notices: Vec<Value> = report
+        .notices
+        .iter()
+        .map(|notice| json!({"path": notice.path, "reason": notice.reason}))
+        .collect();
     let ok = report.ok();
     println!(
         "{}",
-        json!({"format": "hypertrial-cli/1", "command": "verify", "ok": ok, "faults": faults})
+        json!({
+            "format": "hypertrial-cli/1",
+            "command": "verify",
+            "ok": ok,
+            "faults": faults,
+            "notices": notices,
+        })
     );
     if ok {
         ExitCode::SUCCESS
@@ -98,9 +107,19 @@ fn verify(options: &VerifyOptions) -> ExitCode {
     }
 }
 
-fn usage() -> ExitCode {
-    eprintln!("{USAGE}");
-    ExitCode::from(2)
+/// `path: reason`, or the reason alone when the problem is with the target as a whole.
+fn detail(path: &str, reason: &str) -> String {
+    if path.is_empty() {
+        reason.to_owned()
+    } else {
+        format!("{path}: {reason}")
+    }
+}
+
+/// Prints one `error:` line to stderr and returns the exit code. Nothing goes to stdout.
+fn fail(code: u8, message: impl Display) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::from(code)
 }
 
 #[cfg(test)]
