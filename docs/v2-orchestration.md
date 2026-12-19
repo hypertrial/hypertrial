@@ -208,10 +208,11 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   not pair (section 5), an index that is over its limit or has a bad line, a `journal.jsonl` or `index.jsonl` that is not
   a regular file, and a symbolic link in a run directory. Only a real directory with an issuable run identifier raises
   the run counter, so a file or a link named like a run is its own fault and no counter fault is blamed on `ids.json`.
-- **Notices** do not make the store invalid. They include temp files, an object or log that no network names (a crash
-  between writing objects and writing a manifest leaves these), a revision directory with no `HEAD`, a target with no
+- **Notices** do not make the store invalid. They include temp files, an object that no network names (a crash
+  between writing objects and writing a manifest leaves these), a log that no result in a network names, a revision directory with no `HEAD`, a target with no
   lock file in a read-only check, a torn last line in a run's journal or index, and any file or directory in a run
-  directory other than the journal and the index. The notice names the file relative to the target.
+  directory other than the journal and the index. The notice names the file relative to the target. A log is stored for every run, and only a result that a network
+  holds refers to its log, so a completed build with no fault can still give unreferenced-log notices.
 
 `verify` never writes. The CLI's `verify` command opens the store read-only and prints the report (section 7).
 
@@ -249,7 +250,7 @@ build's checks and the search's stub runs index nothing for the stopped check ex
 The check's begun entry stays, so the run id reported lets `--resume` run that check again under the identifiers it began with (O44). `revise` and `check` return
 `ReviseError::Unavailable` before they write a network or a head (O42).
 
-**Head guard (as built).** A build of a revision that has a head is refused before a run is allocated (`BuildError::HeadMoved`,
+**Head guard (as built).** A build of a revision that has a head is refused before a run is allocated and before any write to the store (the revision has already been exported to the scratch directory, which is outside the store) (`BuildError::HeadMoved`,
 nothing written) unless it is a resume that can finish at that head: a resume of the run marked complete at the head writes
 nothing, and a resume of a run that is not marked complete, with its Sources Disagree stage logged, finishes at the head when its
 replayed network is the head (O49). The check that the head is not moved at commit stays, for a head that appears while the build

@@ -257,8 +257,8 @@ fn search_setting(search: Search) -> String {
 /// marked complete at the head finishes as it did. A resume of a run that is not marked complete finishes only when its
 /// last stage (Sources Disagree) is logged: the replay then makes no call, and `commit` checks that its network is the
 /// head, so a crash after the head moved and before the complete entry is recovered. Any other build is refused here.
-/// The check reads the store and the run's index only, so a refusal writes nothing: no run is allocated, and no directory
-/// or counter changes.
+/// The check reads the store and the run's index only, so a refusal writes nothing to the store: no run is allocated, and
+/// no directory or counter changes. The revision was already exported to the scratch directory by the inventory.
 fn refuse_over_head(
     input: &BuildInput<'_>,
     revision: &Revision,
