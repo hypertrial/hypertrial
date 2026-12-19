@@ -25,6 +25,10 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "deny"
 
+# The engine crates declared below for later branches have no user yet.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 # raw_value lets the parser see each number as written, so -0 and -0.0 can be told apart.
@@ -41,3 +45,9 @@ tempfile = "3"
 # Shared engine contracts: record types, revisions, paths and digests.
 hypertrial-contracts = { path = "crates/contracts" }
 hypertrial-evidence = { path = "crates/evidence" }
+# Engine crates that the orchestration and cli code depends on. Adapters and model add their own lines in their pull
+# requests, when those crates exist on main.
+hypertrial-repository = { path = "crates/repository" }
+hypertrial-runner = { path = "crates/runner" }
+hypertrial-decision = { path = "crates/decision" }
+hypertrial-orchestration = { path = "crates/orchestration" }

@@ -1,0 +1,275 @@
+//! The ports the orchestration loops depend on. The crate owns these traits. Adapters and model implement them in their
+//! own crates, so orchestration never depends on those crates and never mints a verdict.
+//!
+//! Two ports reach the outside world: [`CheckRunner`] runs a check, and [`ModelCalls`] calls a model. Three supply
+//! values the engine must not invent itself: [`Clock`], [`NonceSource`] and [`IdSource`]. Every port has a fake in
+//! the `fake` module, behind the `fake` feature.
+
+use crate::Error;
+use hypertrial_contracts::{
+    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Text,
+};
+use hypertrial_repository::Snapshot;
+use std::fmt;
+
+/// A UTC instant as `YYYY-MM-DDTHH:MM:SSZ`. Contracts has no timestamp type, so the orchestration crate defines this.
+///
+/// No store field holds a timestamp yet. The run manifest that will record one is a later slice.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp(String);
+
+impl Timestamp {
+    /// Checks the shape and the field ranges: four-digit year, month 1 to 12, day 1 to 31, hour up to 23, minute and
+    /// second up to 59.
+    pub fn new(value: &str) -> Result<Self, InvalidValue> {
+        let bytes = value.as_bytes();
+        let shape = bytes.len() == 20
+            && [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+                .iter()
+                .all(|&i| bytes[i].is_ascii_digit())
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b'T'
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && bytes[19] == b'Z';
+        if !shape {
+            return Err(InvalidValue {
+                reason: "a timestamp is YYYY-MM-DDTHH:MM:SSZ",
+            });
+        }
+        let field = |range: std::ops::Range<usize>| -> u32 {
+            value[range].parse::<u32>().unwrap_or(u32::MAX)
+        };
+        let (month, day) = (field(5..7), field(8..10));
+        let (hour, minute, second) = (field(11..13), field(14..16), field(17..19));
+        let ranges = (1..=12).contains(&month)
+            && (1..=31).contains(&day)
+            && hour <= 23
+            && minute <= 59
+            && second <= 59;
+        if !ranges {
+            return Err(InvalidValue {
+                reason: "a timestamp has a month of 1 to 12, a day of 1 to 31 and a time of day",
+            });
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// The timestamp text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Timestamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The source of the current time.
+pub trait Clock {
+    /// The current instant.
+    fn now(&self) -> Timestamp;
+}
+
+/// The source of nonces that a check run may see. A nonce is never derived from the target.
+pub trait NonceSource {
+    /// A fresh nonce. Two calls never return the same value.
+    fn next_nonce(&self) -> String;
+}
+
+/// The kinds of record that take a counter-based identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IdKind {
+    /// A claim, `clm-NNNN`.
+    Claim,
+    /// An assumption, `asm-NNNN`.
+    Assumption,
+    /// A source, `src-NNNN`.
+    Source,
+    /// An obligation, `obl-NNNN`.
+    Obligation,
+    /// A check, `chk-NNNN`.
+    Check,
+}
+
+impl IdKind {
+    /// The prefix of identifiers of this kind.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Claim => "clm",
+            Self::Assumption => "asm",
+            Self::Source => "src",
+            Self::Obligation => "obl",
+            Self::Check => "chk",
+        }
+    }
+}
+
+/// Allocates identifiers that are never reused for the same target.
+pub trait IdSource {
+    /// The next identifier of `kind`. Fails when the counter cannot be persisted.
+    fn allocate(&self, kind: IdKind) -> Result<RecordId, Error>;
+}
+
+/// What a check runner must hold fixed for a result to be reused: the harness and the image that ran it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunEnvironment {
+    /// The SHA-256 of the pinned harness source.
+    pub harness_sha256: Digest,
+    /// The identifier of the container image the harness ran in.
+    pub image_id: String,
+}
+
+/// What a check run is given besides the snapshot and the check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckInputs {
+    /// The identifier the result record will take.
+    pub result_id: RecordId,
+    /// The revision the result is made at.
+    pub revision: Revision,
+    /// A nonce from a [`NonceSource`].
+    pub nonce: String,
+}
+
+/// What a check run produced: the result record and the log the run wrote.
+///
+/// The log's SHA-256 must equal `result.log_digest`. See [`CheckOutcome::log_matches_result`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOutcome {
+    /// The result record.
+    pub result: CheckResult,
+    /// The log bytes, stored as they are.
+    pub log: Vec<u8>,
+}
+
+impl CheckOutcome {
+    /// Whether the log is the one the result names: `Digest::of_bytes(log)` equals `result.log_digest`.
+    ///
+    /// Every check result must satisfy this. The log is stored verbatim, so an adapter hashes the bytes it stores.
+    pub fn log_matches_result(&self) -> bool {
+        Digest::of_bytes(&self.log) == self.result.log_digest
+    }
+}
+
+/// A check did not run. The brief's rule: a check that errors has not run, so it produces no result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRunError {
+    /// Why it did not run, in words.
+    pub reason: String,
+}
+
+impl fmt::Display for CheckRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "check did not run: {}", self.reason)
+    }
+}
+
+impl std::error::Error for CheckRunError {}
+
+/// Runs checks against a snapshot of the target.
+pub trait CheckRunner {
+    /// The harness and image this runner uses. Results are reused only when these match.
+    fn environment(&self) -> RunEnvironment;
+
+    /// Runs `check` against `snapshot`. An `Err` means the check did not run.
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError>;
+}
+
+/// One piece of a model request. The request text and the included files travel together, so the sent set is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// Instruction text written by the engine.
+    Instruction(String),
+    /// A file, or some of its lines, from the target. `bytes` are what is sent.
+    Included {
+        /// The file, relative to the target root.
+        path: RelPath,
+        /// The lines sent, or `None` for the whole file.
+        lines: Option<LineRange>,
+        /// The bytes sent.
+        bytes: Vec<u8>,
+    },
+    /// A record already in the network, sent as canonical JSON text.
+    Record {
+        /// The record's identifier.
+        id: RecordId,
+        /// The canonical JSON text.
+        json: String,
+    },
+}
+
+/// A request to a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRequest {
+    /// The stage that makes the call, such as `claims-stated`.
+    pub stage: Text,
+    /// The version of the prompt the stage uses.
+    pub prompt_version: Text,
+    /// What is sent, in order.
+    pub parts: Vec<Part>,
+    /// The JSON schema the reply must match.
+    pub schema: serde_json::Value,
+    /// The cap on output tokens.
+    pub max_output_tokens: u32,
+}
+
+/// A model's reply and what the call cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelReply {
+    /// The reply, as JSON. It is validated by the stage, not trusted.
+    pub value: serde_json::Value,
+    /// The identifier of this call, for provenance.
+    pub call: RecordId,
+    /// The model that answered.
+    pub model: Text,
+    /// What the call cost.
+    pub cost: Cost,
+}
+
+/// A model call that did not produce a usable reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelCallError {
+    /// The call was not made because it would exceed the budget. `spent` is what had been spent before it.
+    BudgetStop {
+        /// The spend so far.
+        spent: Cost,
+    },
+    /// The model refused the request. `charged` is what the refused attempt cost.
+    Refused {
+        /// The cost of the refused attempt.
+        charged: Cost,
+    },
+    /// The call failed after it was sent. `charged` is what the failed attempt cost.
+    Failed {
+        /// The cost of the failed attempt.
+        charged: Cost,
+    },
+}
+
+impl fmt::Display for ModelCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BudgetStop { .. } => f.write_str("stopped before the call: budget"),
+            Self::Refused { .. } => f.write_str("the model refused the request"),
+            Self::Failed { .. } => f.write_str("the model call failed"),
+        }
+    }
+}
+
+impl std::error::Error for ModelCallError {}
+
+/// Calls a model.
+pub trait ModelCalls {
+    /// Makes one call. An `Err` says what was charged, so spend is never lost.
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError>;
+}
