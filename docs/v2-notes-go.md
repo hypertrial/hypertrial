@@ -47,7 +47,7 @@ Also add `SymbolKind::Package` (many files, never `SeveralFiles`), `Type` and `I
 
 Recommend **tree-sitter-go** on the host.
 - It runs no target code, is error-tolerant (so definitions survive faults), and tracks new syntax.
-- It breaks the crate's "pure Rust, no C toolchain" choice, which is the stated reason `rustpython-parser` beat tree-sitter-python. That is an owner decision.
+- It breaks the crate's pure-Rust, no-C-toolchain choice, which is the stated reason `rustpython-parser` beat tree-sitter-python. That is an owner decision.
 - Pure-Rust Go parsers looked stale on generics when I last knew them (guess; unverified, no network).
 - `go list` / `go/parser` in the container is exact for build tags, but it makes the index depend on the runner VM, one run per snapshot, and a hostile `go.mod` reaching the toolchain. Use it only as a cross-check in tests.
 - Keep the Python-style pre-scan bounds (tokens, nesting, big-stack thread).
@@ -56,14 +56,14 @@ Recommend **tree-sitter-go** on the host.
 
 Recommend **(a)**: an engine-written deterministic generator.
 - **(b) Reflection over a registry** still needs generated code, cannot reach unexported names from outside the package, and cannot call uninstantiated generics.
-- **(c) Yaegi** adds a third-party interpreter to the trusted base, lags on generics, cgo and unsafe, and does not run the real compiled code.
+- **(c) Yaegi** (guess, unverified) adds a third-party interpreter to the trusted base, lags on generics, cgo and unsafe, and does not run the real compiled code.
 
 Shape of (a):
 - Emit one in-package `zz_hypertrial_test.go` (`package foo`, so unexported names and `internal/` work).
 - Inject it with `go test -overlay`, since `/snapshot` is read-only.
 - Map every existing `_test.go` in that package to `""` in the overlay, so the target's `TestMain`, test `init`s and name collisions vanish.
 - Keep the Python parent/child split: a pinned parent that never links target code reads the nonce on stdin, runs the test binary as a child, and judges facts.
-- The `Harness` trait in the sibling worktree (`engine/crates/adapters/src/harness.rs`) assumes one source file and one argv. Go needs generate, build, then run, so it needs either a pinned shell-free driver binary in the image or several staged files.
+- The adapters harness trait (`engine/crates/adapters/src/harness.rs`, in pull request #253, not yet on main) assumes one source file and one argv. Go needs generate, build, then run, so it needs either a pinned shell-free driver binary in the image or several staged files.
 
 Semantics:
 - **Constructors:** `pkg.NewQueue` as a step that binds the instance; `T.__init__` has no Go analogue. Struct literals only by zero value or scalar fields (guess).
@@ -72,7 +72,7 @@ Semantics:
 - **Timeouts:** each step runs in a goroutine with a deadline. A stuck goroutine cannot be killed, so the parent kills the child.
 - **Interfaces:** only through a concrete constructor.
 
-"No model-written code executes" becomes "every emitted token is engine-chosen or validated data":
+"No model-written code executes" becomes a rule that every emitted token is engine-chosen or validated data:
 - Identifiers must match `Symbol` and resolve in the index to a definition of the expected kind in the target package.
 - Strings are emitted as engine-escaped literals (`strconv.Quote` equivalent, never raw or backtick); ints as decimal.
 - No imports beyond a fixed list; no comments, so no `//go:` directives and no `import "C"`.
@@ -84,7 +84,7 @@ Semantics:
 - Build with `-cover -covermode=atomic -coverpkg=<module>/...`.
 - Have the driver call `runtime/coverage.WriteCountersDir` after each step, because an exit-time profile is lost on crash or kill.
 - The pinned parent converts to a text profile. The host maps `file:line` blocks to symbols using the repository index's line ranges, so the engine names symbols, not the target.
-- `reached` stays function-level, matching Python's `sys.settrace`.
+- `reached` stays function-level, matching the Python harness's function-level tracing (pull request #253).
 - Witness and failing control are two more generated drivers. They share one build cache only if all three runs share a container; today each run gets a fresh tmpfs, so that is three cold builds (see 5).
 
 ## 5. Runner image and limits
@@ -135,4 +135,4 @@ Size limit recommendation (guess): one subsystem of at most 5 packages and about
 - `engine/crates/repository/src/index.rs`
 - `engine/crates/contracts/src/trace.rs`
 - `engine/crates/contracts/src/primitives.rs`
-- `engine/crates/adapters/src/harness.rs` (with `engine/crates/runner/images/python/Dockerfile` as the image pattern)
+- The adapters harness trait (`engine/crates/adapters/src/harness.rs`, in pull request #253, not yet on main), with `engine/crates/runner/images/python/Dockerfile` as the image pattern

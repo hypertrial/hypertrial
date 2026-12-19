@@ -4,7 +4,7 @@ Investigation notes, 2026-12-19, read-only. Not a specification: the Phase 3 bri
 
 ## Consequences for earlier phases
 
-- **Schema freeze (Phase 2).** A check's `body`, `failing_control` and `witness` are typed as traces (`engine/crates/contracts/src/nodes.rs`, `engine/crates/contracts/src/parse.rs`), so a proof has nowhere to put its statement, solution, theorem and axiom policy. Make `body` a tagged union in the serialized contracts lane before the Phase 2 schema freeze. Otherwise adding Lean changes the record schema, and the plan's "no record schema change" test cannot pass.
+- **Schema freeze (Phase 2).** A check's `body`, `failing_control` and `witness` are typed as traces (`engine/crates/contracts/src/nodes.rs`, `engine/crates/contracts/src/parse.rs`), so a proof has nowhere to put its statement, solution, theorem and axiom policy. Make `body` a tagged union in the serialized contracts lane before the Phase 2 schema freeze. Otherwise adding Lean changes the record schema, and the plan's test that adding Lean changes no record schema cannot pass.
 - **Runner output.** The v2 runner returns only stdout and stderr, with no output files. Lean's `.olean` and `.ndjson` artifacts must therefore travel on stdout (recommended here) or all steps must share one container. The default output cap is 1 MiB per stream (`engine/crates/runner/src/request.rs`, maximum 1 GiB), so stdout carriage also needs a raised cap. Settle this before other crates depend on the runner's output shape.
 - **Runner limits.** Limits must be configurable up to v1's proof limits (2 CPUs, 3072 MiB, 128 pids, 384 MiB work tmpfs). The runner defaults are 1 CPU and 1024 MiB.
 
@@ -24,25 +24,25 @@ Nothing was written and no network was used. Paths are repository-relative. Gues
   - Imports are limited to `Init`, `Std` and `Lean` (`src/hypertrial/proof_lean.py:105`).
   - The approved file may hold only `def`, `inductive`, `structure` and theorems ending in exactly `:= by sorry`, from an allowlist of syntax kinds (`:28-32`, `:148-150`).
   - Submissions are limited to allowlisted command kinds (`:57`), so `#eval`, `macro`, `elab`, `syntax`, `initialize` and `axiom` commands are refused.
-  - Screened atoms are `unsafe`, `run_tac`, `by_elab`, `include_str`, `native_decide` and `bv_decide` (`:58`). Options are limited to `maxHeartbeats` and `maxRecDepth` (`:59`), and attributes to `simp`, `reducible` and `irreducible` (`:60`).
+  - Screened atoms are `unsafe`, `run_tac`, `by_elab`, `include_str`, `bv_check`, `native_decide`, `bv_decide` and `bv_decide?` (`:58`). Options are limited to `maxHeartbeats` and `maxRecDepth` (`:59`), and attributes to `simp`, `reducible` and `irreducible` (`:60`).
   - The environment audit refuses local axioms and unsafe roots (`:237-238`) and any axiom outside the policy (`:228`). The policy is hard-capped to `propext`, `Classical.choice` and `Quot.sound` (`:269`).
   - `sorryAx` is allowed only in approved holes other than the target (`:240`, `:276`).
 - **Pinning**: Lean 4.35.0 comes from the official archive by SHA-256, with no elan, on a digest-pinned Debian base, as uid 65534 (`src/hypertrial/image_templates.py:39-40`, `:64-82`). The image must carry a label equal to the Dockerfile hash (`proof_checker.py:90-102`). The checker identity covers the image ID, a policy hash over module digests, and the limits (`:113-142`), and is re-checked after the run (`:435`).
 - **Limits**: 2 CPUs, 3072 MiB, 128 pids, a 384 MiB work tmpfs (`:37`, `:228`).
-- **Trusted**: the Lean kernel replay, lean4export 3.1.0, Lake's comparator and axiom check, the container, the Python driver, and a model (the Discriminator) for "the statement says what the obligation says" (`docs/design.md:96`, `:110`).
+- **Trusted**: the Lean kernel replay, lean4export 3.1.0 (`src/hypertrial/proof_lean.py:173`), Lake's comparator and axiom check, the container, and the Python driver (`src/hypertrial/proof_checker.py`). A model, the Discriminator, confirms that a statement says what the obligation says (`docs/design.md:96`, `:110`).
 
 ## 2. What carries over and what must change
 - **A model-written proof is code that executes.** Elaboration runs tactics, `simp` and `decide` at compile time, and unscreened Lean could run arbitrary IO.
 - **Containment**: keep v1's two layers.
   - The pinned parser allowlist runs before any elaboration.
-  - Every `lean`, `lake` and `leanchecker` call runs only through `Runner::run`. That gives no network, a read-only root, no capabilities, uid 65534, an image by ID that is never pulled, and resource limits (`engine/crates/runner/README.md`, "The default `create` arguments" and "Threat model").
+  - Every `lean`, `lake` and `leanchecker` call runs only through `Runner::run`. That gives no network, a read-only root, no capabilities, uid 65534, an image by ID that is never pulled, and resource limits (`engine/crates/runner/README.md`, its sections on the default create arguments and on the threat model).
   - Nothing a step prints decides the verdict except the pinned audit's exit code and status.
 - **Carries over**: the three Lean helper sources nearly verbatim, the Dockerfile, the step order, the identity idea, and the test list in `tests/test_proof_checker.py:180-544`.
 - **Must change**:
   - The v2 runner returns only stdout and stderr, with no output files, while v1 passes `.olean` and `.ndjson` between containers by tar. Either carry artifacts on stdout (the output cap goes to 1 GiB; v1 caps `.olean` at 128 MiB) or run all steps in one container. I recommend stdout, because fresh containers stop elaboration from tampering with later steps.
   - Limits must be raised from the runner defaults (1024 MiB, 1 CPU) to v1's.
-  - `MAX_CONCURRENT_RUNS` is 1, so about eight serialized runs per proof sit in the one live lane.
-  - "Trusted-base axioms allowed" contradicts v1's local-axiom ban and three-axiom cap. Allow axioms only from an owner-accepted trusted-base module, each mapped to a V2-026 node.
+  - `MAX_CONCURRENT_RUNS` is 1 (`engine/crates/runner/src/gate.rs`), so the serialized steps of each proof (10 for a submission, 6 for an approved-only check, counted from `_judge` in `src/hypertrial/proof_checker.py:298-409`) sit in the one live lane.
+  - The plan's "trusted-base axioms allowed" contradicts v1's local-axiom ban and three-axiom cap. Allow axioms only from an owner-accepted trusted-base module, each mapped to a V2-026 node.
 
 ## 3. Checker interface
 `engine/crates/adapters/src/lib.rs` and `engine/crates/orchestration/src/lib.rs` are still scaffolds, so nothing exists to conflict with. Proposed:
@@ -61,7 +61,7 @@ pub struct Observed { outcome: RunOutcome, control_outcome: RunOutcome, witness_
 
 - Orchestration builds the `CheckResult` from `Observed`. Backends never write records and never see claims, so claim identity cannot depend on the backend.
 - **A proof result fills today's fields with no change** (`engine/crates/contracts/src/result.rs:18-38`): `method=proof`, `artifact=model`, `coverage.degree=universal`, `correspondence=tested` or `assumed`, `outcome`, `log_digest`. `control_outcome` is a mutated model or weakened statement that must fail to prove. `witness_reached` is a proved satisfiability lemma for the hypotheses.
-- **One contracts change is unavoidable, and it is on `Check`, not on the result.** `body`, `failing_control` and `witness` are typed `Trace` (`engine/crates/contracts/src/nodes.rs:221-233`, `parse.rs:486-493`). A proof has nowhere to put the statement, solution, theorem and axiom policy. Make `body` a tagged union in the serialized contracts lane before the Phase 2 freeze, or the plan's "no record schema change" test cannot pass.
+- **One contracts change is unavoidable, and it is on `Check`, not on the result.** `body`, `failing_control` and `witness` are typed `Trace` (`engine/crates/contracts/src/nodes.rs:221-233`, `parse.rs:486-493`). A proof has nowhere to put the statement, solution, theorem and axiom policy. Make `body` a tagged union in the serialized contracts lane before the Phase 2 freeze, or the plan's test that adding Lean changes no record schema cannot pass.
 - The checker identity also has no field. Guess: put it in a log preamble covered by `log_digest`.
 
 ## 4. Hygiene gate, in order, all deterministic
@@ -95,10 +95,10 @@ I recommend A. It gives one source in v1's already-enforced fragment, its digest
 - Guess: 4.35.0 may be stale by now. Re-pinning means re-verifying that `LeanExport`, `Lake.Check` and `leanchecker` still ship in the archive.
 
 ## 7. Smallest spike
-Build the Lean image. Hand-write a bounded-FIFO model with a hand-proved "size ≤ capacity". Push it through the v2 `Runner` with stdout as the artifact carrier, replay one trace fixture with `Validate.lean`, and submit one hostile solution (`#eval` or `initialize`). Record per-step wall time, peak memory, and image and export sizes.
+Build the Lean image. Hand-write a bounded-FIFO model with a hand-proved size-at-most-capacity property. Push it through the v2 `Runner` with stdout as the artifact carrier, replay one trace fixture with `Validate.lean`, and submit one hostile solution (`#eval` or `initialize`). Record per-step wall time, peak memory, and image and export sizes.
 
 **Three biggest unknowns**
-1. Whether per-run overhead (volumes, `docker cp`, cleanup) across about eight serialized runs is tolerable in the one live lane.
+1. Whether per-run overhead (volumes, `docker cp`, cleanup) across the 10 (submission) or 6 (approved-only) serialized steps is tolerable in the one live lane.
 2. What deterministic rule replaces v1's model judgement that the statement matches the obligation, and how often models prove within the allowlist.
 3. What a universal proof over the model is worth for the Python code, that is, the correspondence and the V2-025 refinement edge.
 

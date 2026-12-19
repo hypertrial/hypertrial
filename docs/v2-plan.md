@@ -27,12 +27,17 @@ Decisions the owner made on 2026-12-18, which the plan follows. "You" below is t
 | Budget | A dollar cap per phase, set by you before the phase starts |
 | Stale Notion pages | All brought in line before engine work |
 | Plan and versions | This plan is committed as `docs/v2-plan.md`. Each phase ends in a tag `2.0.0-alpha.N` |
+| Merging | Pull requests that touch only `engine/`, `ui/` or `docs/` are merged by the orchestrating agent once accepted: an independent code review with every must-fix closed, a verifier acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Anything touching v1, CI configuration, `tests/test_lean_ci.py`, another repository, a tag, or model credit waits for the owner |
+| Parallel work | Up to eight agents at once, each writer in its own worktree with its own directories. Review, verification and added tests start together on the same commit, with a final verifier pass on the tip |
+| Schema changes | One serialized lane: one small `contracts` pull request at a time, merged first |
+| Live tests | One live lane on the runner VM: one agent at a time |
+| Design decisions | Made by the build, recorded in the phase brief or design document, and listed for the owner to accept or change |
 
 ## How every change is made
 
 - **Spec first.** Each phase starts with a brief `docs/v2-phase-N.md` (scope by requirement ID, record changes, pass bars, exit criterion), reviewed and merged before code. Phase 1's brief is `docs/v2-prototype.md`
 - **Pipeline per change.** `implementer` writes, `test-engineer` adds tests, `code-reviewer` reviews, `verifier` runs the gates. Findings go back to the implementer. No agent reviews its own work, and two agents never write the same files at once
-- **One PR per coherent change**, through the required CI check, squash-merged by you or on your word
+- **One PR per coherent change**, through the required CI check, squash-merged under the Merging rule above
 - **Gates.** `make check` and `make ci` extended to cover `engine/` and the UI. Docker-dependent tests run through a v2 equivalent of `scripts/verify-docker`, and a change that needs the runner is incomplete without it
 - **Spend.** No comparison run starts without that phase's cap and its frozen revision, models and prices recorded in the brief
 
