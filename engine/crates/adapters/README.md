@@ -41,6 +41,39 @@ pub struct CheckRun {
     pub snapshot_digest: Digest, // the snapshot tree digest the log records
 }
 
+// Stubbed checks (see "Stubbed checks"). run_check is unchanged for its callers.
+pub fn run_check_stubbed(
+    runner: &dyn Runner,
+    harness: &dyn Harness,
+    image: &str,
+    snapshot: &Path,
+    work: &Path,
+    check: &Check,
+    inputs: &StubInputs<'_>,
+) -> Result<StubRun, AdapterError>;
+
+pub struct StubInputs<'a> {
+    pub revision: &'a Revision,
+    pub package: &'a str,
+    pub nonce: &'a str,          // 32 to 128 lowercase hex digits, as for run_check
+    pub stub: &'a Stub,
+}
+pub struct Stub { pub subject: Symbol, pub kind: StubKind }
+pub enum StubKind { Empty, Constant, Identity, AlwaysReject, AlwaysAbort }   // name(), from_name(), ALL
+pub struct StubRun {
+    pub stub: Stub,
+    pub verdict: StubVerdict,
+    pub log: Vec<u8>,            // format STUB_LOG_FORMAT; not a CheckResult
+    pub snapshot_digest: Digest,
+}
+pub enum StubVerdict {
+    Survives { control: RunOutcome, witness_reached: bool },
+    Killed { control: RunOutcome, witness_reached: bool },
+    NotApplicable { reason: String },
+    NotReached,
+}                                 // name(), counts_as_evidence()
+pub const STUB_LOG_FORMAT: &str;  // "hypertrial-adapter-stub-log/1"
+
 pub trait Harness: sealed::Sealed { /* name, file_name, source, pinned_sha256, argv */ }
 pub struct PythonHarness;
 pub const PYTHON_SHA256: &str;   // the pinned digest of the embedded harness
@@ -156,12 +189,107 @@ role `control`. Concretely:
 itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a subject. With no
 subjects it is false.
 
+## Stubbed checks
+
+`run_check_stubbed` runs a check's three traces with one fixed stub in place of one subject. It is the harness half of the
+search for useless implementations (V2-007). No model writes a stub, and no caller's code runs as one: the five bodies are
+part of the pinned harness, and the crate refuses any other kind before a container starts.
+
+**Mechanism.** A stubbed trace document is the normal document with one more field:
+`"replace": {"symbol": <subject>, "with": <kind>}`. A normal document has no such field, so its bytes do not change. Before
+the first step, the executor replaces the subject's name in the target's process with the stub, and no other name. The
+package is imported before the stub is installed, so its own import-time code runs the real subject. A submodule that a
+step imports later runs its import-time code with the stub in place. Every lookup of the name then sees the stub: a
+module-level function's callers, and a method's callers and the instances of its subclasses that inherit it. The stub
+lives in the executor's process, so it ends with the run. The next run imports the target again and sees the real code.
+
+A step that calls the subject calls the stub, and the stub does not run the real code. The stub's call counts as entering
+the subject, so the subject appears in that step's `reached` list.
+
+**The five kinds.** Each body is fixed in `harness.py`:
+
+| Kind | Behaviour |
+|------|-----------|
+| `empty` | Returns `None`, whatever it is given. |
+| `constant` | Returns the integer `0`, whatever it is given. |
+| `identity` | Returns its first argument, or `None` when it has none. For a method, the instance is the receiver, not an argument, so it is skipped. |
+| `always_reject` | Raises `RuntimeError` with the message `stub: always_reject`. |
+| `always_abort` | Raises `StubAbort` with the message `stub: always_abort`. `StubAbort` is a `BaseException` and not an `Exception`, so `raises: Exception` does not match it. The trace reports the raise by the class name `__main__.StubAbort`, and matches it only by naming `BaseException`. |
+
+A trace that expects a return value sees a raise as a mismatch, so `always_reject` and `always_abort` fail such a trace.
+
+**Supported subjects.** The subject is a dotted name that begins with the target package, such as
+`waiting_queue.queue.WaitingQueue.enqueue`. The harness replaces:
+
+- a function defined at the top level of its own module, named `package.module.function`, or `package.function` for one
+  defined in the package's `__init__`;
+- a public method defined as a plain function in its class body, named `package.module.Class.method`.
+
+Any other subject is **not applicable**. The stub is not applied, no step runs, and the run ends in
+`StubVerdict::NotApplicable` with the reason. That covers a class; a static method, class method or property; a method
+the class inherits from a base class; a name with a leading underscore, which includes `__init__` and every other dunder;
+a function that another module of the package defines and this one re-exports; an attribute that is not a function; and a
+name that does not exist in the package. A name that reaches a module, class or function outside the package is an error,
+as it is for a call, and so is a submodule that does not import.
+
+**Outcomes.** A stubbed run returns a `StubRun` or an `AdapterError`. The body runs first, then, unless the verdict is
+already settled, the control and the witness, all under the stub and with the normal control rule: a failing control must
+fail at a step that entered the subject.
+
+- `Survives`: the body passed under the stub. The run counts when the control failed under the stub and the witness passed
+  and entered the subject. A counting survivor means the check did not notice the stub, so the check is too weak for this
+  subject.
+- `Killed`: the body failed under the stub. It counts under the same conditions. A kill that does not count still shows the
+  body noticed the stub.
+- `NotApplicable { reason }`: the harness could not replace the subject. Only the body is run.
+- `NotReached`: the body never entered the subject, so the stub did not touch the body. Only the body is run. The run says
+  nothing about the subject.
+- An `AdapterError` means no `StubRun` was made. It covers a run the runner could not finish, a run that ended in `error`
+  (the body, the control or the witness), a control that failed outside the subject, and a snapshot that changed.
+
+`StubVerdict::counts_as_evidence` reads the stored facts, as `CheckResult::counts_as_evidence` does. It makes no decision
+about any search.
+
+**Keeping stubbed runs apart from normal ones.** A `StubRun` is not a `CheckResult`, and no function in this crate turns one
+into the other, so a stubbed outcome cannot be passed where a normal check outcome is expected. Its log has the format
+`hypertrial-adapter-stub-log/1`. It holds `revision`, `package`, `stub` (`kind` and `subject`), `harness` (name and pinned
+digest), `snapshot.tree_sha256`, `verdict` (`survives`, `killed`, `not_applicable` or `not_reached`), and `runs`, the runs
+made, in order, in the normal log's entry shape. It holds no nonce, no result identifier and no `log_digest` of a record.
+Each run's report carries the stub's echo.
+
+**Refusals.** Before any container starts, the crate refuses a check whose method is not `trace`, a nonce that breaks its
+rule, and a subject that is not a dotted name of at least two parts beginning with the package. `StubKind::from_name`
+refuses any name other than the five. The harness refuses, on its own, a `replace` that is not exactly `symbol` and `with`,
+a `with` that is not one of the five, and a `symbol` that is not a dotted name in the package. Such a run is an `error`
+report with no stub echo.
+
+**Echo.** A stubbed report must carry `stub: {kind, subject, status}`, where `status` is `applied`, `not_applicable` or
+`not_run`. The crate refuses a stubbed report that lacks the echo, names another kind or subject, has any other field, or
+has an unknown status. It also refuses a `not_applicable` or `not_run` status whose outcome is not `error`. A normal run
+whose report carries any `stub` field is refused. Both rules are tested offline in `tests/fake_stubs.rs`.
+
+**Limits of stubbed runs.**
+
+- The stub lives in the target's process, so everything under "Threat model" applies. A hostile target can forge any
+  report, and it can also undo or bypass a stub: it can keep a reference to the original function, or bind the name back.
+  Neither is reproduced by a test. A stubbed verdict from such a target is not evidence.
+- For a target that is not hostile, a `Survives` or `Killed` verdict is evidence about the check. For a hostile target,
+  the verdicts can make a stub look caught or missed, so a search built on them can hide a survivor or invent one.
+- A witness must pass under the stub too. A strong check's witness expects the real values, and no stub returns them. On
+  the fixture, the witness of a strong check did not pass under any of the five kinds, so its kills did not count. The docs do not yet
+  record a decision on whether the witness rule should hold under a stub; the owner needs to make one.
+- Constructors cannot be stubbed. A method call whose class no step constructed is not attempted, so the run is an
+  error, as it is for a normal run.
+- A stub that replaces a name reaches every caller that looks the name up. Other functions that call the subject get the
+  stub's result too, and a trace step that calls them sees it. The verdict reports what the trace saw.
+
 ## Report and nonce
 
 The harness prints one JSON report on standard output, with an optional trailing newline. The crate accepts a report
 only when its `nonce` is the nonce sent, its `harness_sha256` is the pinned digest and its `isolation` is
 `"non-dumpable"`. Anything else is an error. The verified `nonce` field is then dropped before the report is stored, so
-the log does not contain the nonce.
+the log does not contain the nonce. A stubbed run's report must also carry its stub's echo (see "Stubbed checks"), and a
+normal run's report must carry none.
 
 The target's standard output and standard error are forwarded to the harness's standard error. They are not part of the
 report.
@@ -293,6 +421,9 @@ discriminate); they do not catch a target that forges its results.
 - **Mutating frames and functions.** Identified, not reproduced: the target can alter the reporter's functions or frames
   in its own process.
 
+**Stubs.** A stubbed run's stub is installed in the same process as the target, so each mechanism above also lets a hostile
+target undo or bypass a stub. A stub adds no defence (see "Stubbed checks").
+
 **Why no in-process defence is sound.** Any check that runs in the target's process can be replaced by the target. Exit
 status, descriptor closure, and the location of the facts were each a defence against one mechanism only. Each mechanism
 above is one the target can run.
@@ -317,6 +448,19 @@ Live-only tests (all `#[ignore]`): the isolation probes above; `a_full_queue_rej
 `a_control_whose_mismatch_is_at_setup_is_an_error_not_a_failing_control`;
 `a_submodule_that_does_not_import_is_an_error_in_the_container`;
 `the_same_check_twice_stores_the_same_log_and_digest`; and the known gap above.
+
+The stubbed-check live tests, also `#[ignore]`: `a_strong_check_kills_every_stub_kind_on_the_fixture`;
+`a_weak_check_is_survived_by_the_stubs_that_return_what_it_expects`;
+`a_method_subject_is_stubbed_on_its_class_and_the_identity_stub_skips_the_instance`;
+`a_subject_the_check_never_calls_is_not_reached_under_any_kind`;
+`a_subject_the_harness_cannot_replace_is_not_applicable`;
+`a_stub_replaces_only_its_subject_and_does_not_outlive_its_run`;
+`a_raising_stub_is_matched_only_by_the_class_it_raises`; and
+`the_harness_refuses_an_unknown_kind_and_a_foreign_subject_on_its_own`. They use a fixture package, `stubpkg`, written into the
+snapshot. `a_normal_run_logs_what_it_logged_before_the_stub_mechanism_except_the_harness_digest` compares a normal run's log
+with `tests/fixtures/normal_run_log.json`, the log the harness wrote before the stub mechanism existed. It is compared
+modulo the harness digest, in the log and in the report, and the two digests of the captured stdout that the log keeps
+(`stdout_sha256` and `log_digest`), since the report line contains the digest.
 
 A `passed` outcome therefore means "the executor's facts say the trace matched on this code, observed by a reporter in the
 target's own process". It is not proof that the target is correct.

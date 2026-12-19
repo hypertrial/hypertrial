@@ -16,7 +16,8 @@
 mod support;
 
 use hypertrial_adapters::{
-    AdapterError, CheckRun, Harness, PythonHarness, Role, RunInputs, run_check,
+    AdapterError, CheckRun, Harness, PythonHarness, Role, RunInputs, Stub, StubInputs, StubKind,
+    StubRun, StubVerdict, run_check, run_check_stubbed,
 };
 use hypertrial_contracts::{
     Check, Correspondence, Method, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -569,5 +570,567 @@ fn a_submodule_that_does_not_import_is_an_error_in_the_container() {
             }
         ),
         "{error}"
+    );
+}
+
+/// The fixture target of the stub tests and of the normal-run golden: one package, `stubpkg`, written into the snapshot.
+/// It has a module-level function, a method, an inherited method and a static method, so each kind of subject is present.
+const STUBPKG_CORE: &str = "\
+def double(x):
+    return x * 2
+
+
+def untouched(x):
+    return x + 1
+
+
+class Counter:
+    def __init__(self, start):
+        self._value = start
+
+    def bump(self, n):
+        return self._value + n
+
+
+class Child(Counter):
+    pass
+
+
+class Holder:
+    @staticmethod
+    def helper():
+        return 1
+";
+
+fn write_stubpkg(snapshot: &Path) {
+    let package = snapshot.join("src").join("stubpkg");
+    fs::create_dir_all(&package).expect("stub package");
+    fs::write(package.join("__init__.py"), "").expect("init");
+    fs::write(package.join("core.py"), STUBPKG_CORE).expect("core module");
+}
+
+/// One step that calls `operation` with `args` and expects `returns`.
+fn returns_step(operation: &str, args: &[i64], returns: serde_json::Value) -> serde_json::Value {
+    json!({
+        "call": {"operation": operation, "args": args},
+        "expect": {"returns": returns},
+        "observations": [],
+    })
+}
+
+/// A check whose body, failing control and witness are the given lists of steps.
+fn check_with(
+    body: serde_json::Value,
+    control: serde_json::Value,
+    witness: serde_json::Value,
+) -> Check {
+    let text = json!({
+        "type": "check",
+        "id": "check-stub",
+        "revision": REVISION,
+        "provenance": "engine",
+        "method": "trace",
+        "body": {"steps": body},
+        "failing_control": {"steps": control},
+        "witness": {"steps": witness},
+    });
+    match Record::from_json(&text.to_string()).expect("the check parses") {
+        Record::Check(check) => check,
+        _ => panic!("not a check"),
+    }
+}
+
+/// The strong check of `stubpkg.core.double`: 3 doubles to 6, a failing control expects 7, and the witness reaches it.
+fn double_check() -> Check {
+    check_with(
+        json!([returns_step("stubpkg.core.double", &[3], json!(6))]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(7))]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(6))]),
+    )
+}
+
+/// The golden of a normal run's log, as `without_harness_digest` leaves it.
+const NORMAL_GOLDEN: &str = include_str!("fixtures/normal_run_log.json");
+
+/// The log with the harness digest replaced by `<harness>` in the log and in each run's report. The report line the
+/// harness prints contains that digest, so the two digests of the captured stdout that the log keeps, `stdout_sha256` and
+/// the runner's `log_digest`, change with it, and are replaced by `<stdout>` and `<log_digest>`. Every other field is
+/// compared as it is.
+fn without_harness_digest(mut log: serde_json::Value) -> serde_json::Value {
+    log["harness"]["sha256"] = json!("<harness>");
+    for run in log["runs"].as_array_mut().expect("the log has runs") {
+        if let Some(report) = run["report"].as_object_mut() {
+            report.insert("harness_sha256".to_owned(), json!("<harness>"));
+        }
+        run["runner"]["stdout_sha256"] = json!("<stdout>");
+        run["runner"]["log_digest"] = json!("<log_digest>");
+    }
+    log
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_normal_run_logs_what_it_logged_before_the_stub_mechanism_except_the_harness_digest() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-golden");
+    write_stubpkg(scratch.snapshot());
+    let run = run_on(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &double_check(),
+        &[Symbol::new("stubpkg.core.double").expect("symbol")],
+        &nonce(),
+        "stubpkg",
+    );
+    let log: serde_json::Value = serde_json::from_slice(&run.log).expect("the log is json");
+    let normalized = without_harness_digest(log);
+    eprintln!("NORMAL LOG {normalized}");
+    let golden: serde_json::Value =
+        serde_json::from_str(NORMAL_GOLDEN).expect("the golden is json");
+    assert_eq!(
+        normalized, golden,
+        "the normal run's log changed beyond the harness digest"
+    );
+}
+
+fn symbol(text: &str) -> Symbol {
+    Symbol::new(text).expect("symbol")
+}
+
+/// The steps of `check_with`, one call each: a construction of `Counter` and the `bump` the method tests use.
+fn counter_construction() -> serde_json::Value {
+    json!({
+        "call": {"operation": "stubpkg.core.Counter.__init__", "args": [5]},
+        "expect": {"returns": null},
+        "observations": [],
+    })
+}
+
+/// The weak check of `stubpkg.core.double`: it asks for `double(0)`, which the real code and some stubs both return.
+fn weak_double_check() -> Check {
+    check_with(
+        json!([returns_step("stubpkg.core.double", &[0], json!(0))]),
+        json!([returns_step("stubpkg.core.double", &[0], json!(1))]),
+        json!([returns_step("stubpkg.core.double", &[0], json!(0))]),
+    )
+}
+
+/// The check of `Counter.bump`: a construction, then `bump(3)` expects 8, the control expects 9, and the witness reaches 8.
+fn counter_check() -> Check {
+    check_with(
+        json!([
+            counter_construction(),
+            returns_step("stubpkg.core.Counter.bump", &[3], json!(8))
+        ]),
+        json!([
+            counter_construction(),
+            returns_step("stubpkg.core.Counter.bump", &[3], json!(9))
+        ]),
+        json!([
+            counter_construction(),
+            returns_step("stubpkg.core.Counter.bump", &[3], json!(8))
+        ]),
+    )
+}
+
+/// Runs `check` with `stub` in place, in a fresh work directory. Every case in the stub tests ends in a verdict, so an
+/// error here fails the test.
+fn stubbed(
+    runner: &DockerRunner,
+    image: &str,
+    snapshot: &Path,
+    check: &Check,
+    stub: &Stub,
+) -> StubRun {
+    let scratch = Scratch::new("live-stub-work");
+    let revision = Revision::new(REVISION).expect("revision");
+    let nonce = nonce();
+    let inputs = StubInputs {
+        revision: &revision,
+        package: "stubpkg",
+        nonce: &nonce,
+        stub,
+    };
+    let run = run_check_stubbed(
+        runner,
+        &PythonHarness,
+        image,
+        snapshot,
+        scratch.work(),
+        check,
+        &inputs,
+    )
+    .expect("the stubbed check ends in a verdict");
+    eprintln!(
+        "STUB {} {} {}",
+        stub.kind.name(),
+        stub.subject,
+        run.verdict.name()
+    );
+    run
+}
+
+fn stub_log(run: &StubRun) -> serde_json::Value {
+    serde_json::from_slice(&run.log).expect("the stub log is json")
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_strong_check_kills_every_stub_kind_on_the_fixture() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-kill");
+    write_stubpkg(scratch.snapshot());
+    for kind in StubKind::ALL {
+        let stub = Stub {
+            subject: symbol("stubpkg.core.double"),
+            kind,
+        };
+        let run = stubbed(&runner, &image, scratch.snapshot(), &double_check(), &stub);
+        // The witness expects the real value, 6, and no stub returns it, so the witness does not pass under any stub. The
+        // verdict is still `Killed`, and the run does not count as evidence.
+        assert_eq!(
+            run.verdict,
+            StubVerdict::Killed {
+                control: RunOutcome::Failed,
+                witness_reached: false
+            },
+            "{}",
+            kind.name()
+        );
+        assert!(!run.verdict.counts_as_evidence());
+        let log = stub_log(&run);
+        assert_eq!(log["verdict"], "killed");
+        assert_eq!(log["stub"]["kind"], kind.name());
+        assert_eq!(log["runs"][0]["report"]["stub"]["status"], "applied");
+    }
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_weak_check_is_survived_by_the_stubs_that_return_what_it_expects() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-weak");
+    write_stubpkg(scratch.snapshot());
+    let mut survivors = Vec::new();
+    for kind in StubKind::ALL {
+        let stub = Stub {
+            subject: symbol("stubpkg.core.double"),
+            kind,
+        };
+        let run = stubbed(
+            &runner,
+            &image,
+            scratch.snapshot(),
+            &weak_double_check(),
+            &stub,
+        );
+        match kind {
+            StubKind::Constant | StubKind::Identity => {
+                survivors.push(kind.name());
+                assert_eq!(
+                    run.verdict,
+                    StubVerdict::Survives {
+                        control: RunOutcome::Failed,
+                        witness_reached: true
+                    },
+                    "{}",
+                    kind.name()
+                );
+                assert!(run.verdict.counts_as_evidence(), "{}", kind.name());
+            }
+            _ => assert_eq!(
+                run.verdict,
+                StubVerdict::Killed {
+                    control: RunOutcome::Failed,
+                    witness_reached: false
+                },
+                "{}",
+                kind.name()
+            ),
+        }
+    }
+    assert_eq!(survivors, ["constant", "identity"]);
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_method_subject_is_stubbed_on_its_class_and_the_identity_stub_skips_the_instance() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-method");
+    write_stubpkg(scratch.snapshot());
+    for kind in StubKind::ALL {
+        let stub = Stub {
+            subject: symbol("stubpkg.core.Counter.bump"),
+            kind,
+        };
+        let run = stubbed(&runner, &image, scratch.snapshot(), &counter_check(), &stub);
+        assert_eq!(
+            run.verdict,
+            StubVerdict::Killed {
+                control: RunOutcome::Failed,
+                witness_reached: false
+            },
+            "{}",
+            kind.name()
+        );
+        let log = stub_log(&run);
+        let bump = &log["runs"][0]["report"]["steps"][1];
+        assert_eq!(
+            bump["reached"],
+            json!(["stubpkg.core.Counter.bump"]),
+            "{}: the stub entered the method",
+            kind.name()
+        );
+        if kind == StubKind::Identity {
+            // The receiver is not an argument: identity returns the first argument of `bump(3)`, which is 3.
+            assert_eq!(bump["call"]["value"], 3);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_subject_the_check_never_calls_is_not_reached_under_any_kind() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-unreached");
+    write_stubpkg(scratch.snapshot());
+    for kind in StubKind::ALL {
+        let stub = Stub {
+            subject: symbol("stubpkg.core.untouched"),
+            kind,
+        };
+        let run = stubbed(&runner, &image, scratch.snapshot(), &double_check(), &stub);
+        assert_eq!(run.verdict, StubVerdict::NotReached, "{}", kind.name());
+        let log = stub_log(&run);
+        assert_eq!(log["verdict"], "not_reached");
+        assert_eq!(
+            log["runs"].as_array().expect("runs").len(),
+            1,
+            "only the body runs"
+        );
+        assert_eq!(
+            log["runs"][0]["report"]["reached"],
+            json!(["stubpkg.core.double"]),
+            "the body ran the real double and never entered untouched"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_subject_the_harness_cannot_replace_is_not_applicable() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-na");
+    write_stubpkg(scratch.snapshot());
+    let cases = [
+        ("stubpkg.core.Counter", "is a class"),
+        ("stubpkg.core.Holder.helper", "is not a plain method"),
+        ("stubpkg.core.Child.bump", "is inherited by Child"),
+        ("stubpkg.core.Counter.__init__", "is not a public name"),
+        ("stubpkg.core.missing", "names nothing"),
+    ];
+    for (subject, expected) in cases {
+        let stub = Stub {
+            subject: symbol(subject),
+            kind: StubKind::Constant,
+        };
+        let run = stubbed(&runner, &image, scratch.snapshot(), &double_check(), &stub);
+        match &run.verdict {
+            StubVerdict::NotApplicable { reason } => {
+                assert!(reason.contains(expected), "{subject}: {reason}");
+            }
+            other => panic!("{subject} must be not applicable, got {other:?}"),
+        }
+        let log = stub_log(&run);
+        assert_eq!(log["verdict"], "not_applicable");
+        assert_eq!(log["runs"].as_array().expect("runs").len(), 1, "{subject}");
+        assert_eq!(log["runs"][0]["report"]["stub"]["status"], "not_applicable");
+    }
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_stub_replaces_only_its_subject_and_does_not_outlive_its_run() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-leak");
+    write_stubpkg(scratch.snapshot());
+    let digest_before = hypertrial_adapters::snapshot_digest(scratch.snapshot()).expect("digest");
+    // The body calls `untouched`, which is not the subject, and `double`, which is. The control and witness are the same
+    // as the strong check's, so the witness reaches `double` under the stub.
+    let check = check_with(
+        json!([
+            returns_step("stubpkg.core.untouched", &[2], json!(3)),
+            returns_step("stubpkg.core.double", &[3], json!(0)),
+        ]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(7))]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(0))]),
+    );
+    let stub = Stub {
+        subject: symbol("stubpkg.core.double"),
+        kind: StubKind::Constant,
+    };
+    let run = stubbed(&runner, &image, scratch.snapshot(), &check, &stub);
+    assert_eq!(
+        run.verdict,
+        StubVerdict::Survives {
+            control: RunOutcome::Failed,
+            witness_reached: true
+        }
+    );
+    let log = stub_log(&run);
+    let steps = &log["runs"][0]["report"]["steps"];
+    assert_eq!(steps[0]["status"], "matched", "untouched is the real code");
+    assert_eq!(steps[0]["reached"], json!(["stubpkg.core.untouched"]));
+    assert_eq!(steps[1]["reached"], json!(["stubpkg.core.double"]));
+
+    // The stub lives in the run's process only. A normal run of the same snapshot calls the real `double`.
+    let normal = run_on(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &double_check(),
+        &[symbol("stubpkg.core.double")],
+        &nonce(),
+        "stubpkg",
+    );
+    assert_eq!(normal.result.outcome, RunOutcome::Passed);
+    let normal_log: serde_json::Value = serde_json::from_slice(&normal.log).expect("json");
+    assert!(
+        normal_log["runs"][0]["report"].get("stub").is_none(),
+        "a normal report has no stub"
+    );
+    assert_eq!(
+        hypertrial_adapters::snapshot_digest(scratch.snapshot()).expect("digest"),
+        digest_before,
+        "the stub touched no file of the snapshot"
+    );
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn the_harness_refuses_an_unknown_kind_and_a_foreign_subject_on_its_own() {
+    // The crate refuses these before a container starts, so the document is written by hand and run directly.
+    let runner = runner();
+    let image = image(&runner);
+    let snapshot = Scratch::new("live-refuse-snapshot");
+    write_stubpkg(snapshot.snapshot());
+    let refused = [
+        json!({"symbol": "stubpkg.core.double", "with": "exec"}),
+        json!({"symbol": "other.core.double", "with": "constant"}),
+        json!({"symbol": "stubpkg.core.double", "with": "constant", "extra": 1}),
+    ];
+    for replace in refused {
+        let staged = Scratch::new("live-refuse-inputs");
+        fs::write(staged.work().join("harness.py"), PythonHarness.source()).expect("harness");
+        let trace = json!({
+            "format": "hypertrial-trace/1",
+            "package": "stubpkg",
+            "steps": [returns_step("stubpkg.core.double", &[3], json!(6))],
+            "replace": replace,
+        });
+        fs::write(staged.work().join("trace.json"), trace.to_string()).expect("trace");
+        let nonce = nonce();
+        let request = RunRequest::new(
+            &image,
+            PythonHarness.argv("/inputs/harness.py", "/inputs/trace.json"),
+            snapshot.snapshot(),
+        )
+        .expect("request")
+        .with_inputs(staged.work())
+        .expect("inputs")
+        .with_stdin(nonce.as_bytes().to_vec());
+        let result = runner.run(&request).expect("the run completes");
+        assert_eq!(result.outcome, Outcome::Exited { code: 0 });
+        let report: serde_json::Value =
+            serde_json::from_slice(result.stdout.strip_suffix(b"\n").unwrap_or(&result.stdout))
+                .expect("one report");
+        assert_eq!(report["outcome"], "error", "{replace}");
+        assert!(
+            report["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("the trace is refused")),
+            "{replace}: {report}"
+        );
+    }
+}
+
+/// One step that calls `operation` with `args` and expects it to raise `name`.
+fn raises_step(operation: &str, args: &[i64], name: &str) -> serde_json::Value {
+    json!({
+        "call": {"operation": operation, "args": args},
+        "expect": {"raises": name},
+        "observations": [],
+    })
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_raising_stub_is_matched_only_by_the_class_it_raises() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-stub-raises");
+    write_stubpkg(scratch.snapshot());
+    let double = symbol("stubpkg.core.double");
+    // always_reject raises RuntimeError, so a trace that expects RuntimeError passes under it, and the control's
+    // return value of 7 fails at the subject.
+    let runtime_error = check_with(
+        json!([raises_step("stubpkg.core.double", &[3], "RuntimeError")]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(7))]),
+        json!([raises_step("stubpkg.core.double", &[3], "RuntimeError")]),
+    );
+    let stub = Stub {
+        subject: double.clone(),
+        kind: StubKind::AlwaysReject,
+    };
+    let run = stubbed(&runner, &image, scratch.snapshot(), &runtime_error, &stub);
+    assert_eq!(
+        run.verdict,
+        StubVerdict::Survives {
+            control: RunOutcome::Failed,
+            witness_reached: true
+        }
+    );
+    // always_abort raises StubAbort, a BaseException that is not an Exception. `raises: Exception` does not match it.
+    let exception = check_with(
+        json!([raises_step("stubpkg.core.double", &[3], "Exception")]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(7))]),
+        json!([raises_step("stubpkg.core.double", &[3], "Exception")]),
+    );
+    let stub = Stub {
+        subject: double.clone(),
+        kind: StubKind::AlwaysAbort,
+    };
+    let run = stubbed(&runner, &image, scratch.snapshot(), &exception, &stub);
+    assert!(
+        matches!(run.verdict, StubVerdict::Killed { .. }),
+        "raises Exception must not match the abort: {:?}",
+        run.verdict
+    );
+    // Naming BaseException is the only way a trace matches it.
+    let base = check_with(
+        json!([raises_step("stubpkg.core.double", &[3], "BaseException")]),
+        json!([returns_step("stubpkg.core.double", &[3], json!(7))]),
+        json!([raises_step("stubpkg.core.double", &[3], "BaseException")]),
+    );
+    let run = stubbed(&runner, &image, scratch.snapshot(), &base, &stub);
+    assert_eq!(
+        run.verdict,
+        StubVerdict::Survives {
+            control: RunOutcome::Failed,
+            witness_reached: true
+        }
+    );
+    let log = stub_log(&run);
+    assert_eq!(
+        log["runs"][0]["report"]["steps"][0]["call"]["name"], "__main__.StubAbort",
+        "the abort is reported by its class"
     );
 }
