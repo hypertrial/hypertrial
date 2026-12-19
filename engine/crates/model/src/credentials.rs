@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -303,11 +303,14 @@ struct Ran {
     marker_seen: bool,
 }
 
-/// Runs `program` with `args`. The command must exit within `timeout`, and it stays in the engine's foreground process
-/// group, so a terminal Ctrl-C reaches it. A signal sent only to the engine's pid does not. Once it has exited, its two outputs share one `OUTPUT_GRACE` window to be read. What each reader has moved into
-/// its buffer by the end of the window is used, and a failed read counts only if it was reported inside the window.
+/// Runs `program` with `args`. The command must exit within `timeout`. It stays in the engine's foreground process
+/// group, so a terminal Ctrl-C reaches it. A signal sent only to the engine's pid does not.
+///
+/// Once it has exited, its two outputs share one `OUTPUT_GRACE` window to be read. What each reader has moved into its
+/// buffer by the end of the window is used. A failed read counts only if it was reported inside the window.
+///
 /// Standard error goes to null unless `stderr_marker` is given. Then stderr is captured, its first `OUTPUT_LIMIT + 1`
-/// bytes are kept and the rest is discarded, and the marker is looked for in all of it.
+/// bytes are kept and the rest is discarded, and the marker is looked for in all of the stderr read inside the window.
 fn run_limited(
     program: &Path,
     args: &[&str],
@@ -395,15 +398,18 @@ struct Stream {
 
 impl Stream {
     /// The bytes read so far, and whether the marker was seen, once the reader has ended or `until` has passed, whichever
-    /// is first. A failed read reported by then is `Wait`. Bytes read after this point are not in the result. The reader
-    /// keeps its buffer, which zeroes itself when its last copy is dropped, and the result is a copy of what was read.
+    /// is first. A failed read reported by then is `Wait`, and so is a reader that ended without reporting. Bytes read
+    /// after this point are not in the result. The reader keeps its buffer, which zeroes itself when its last copy is
+    /// dropped, and the result is a copy of what was read.
     fn finish(self, until: Instant) -> Result<(Zeroizing<Vec<u8>>, bool), RunError> {
-        if matches!(
-            self.end
-                .recv_timeout(until.saturating_duration_since(Instant::now())),
-            Ok(PipeEnd::Failed)
-        ) {
-            return Err(RunError::Wait);
+        let end = self
+            .end
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+        match end {
+            Ok(PipeEnd::Failed) | Err(RecvTimeoutError::Disconnected) => {
+                return Err(RunError::Wait);
+            }
+            Ok(PipeEnd::Closed) | Err(RecvTimeoutError::Timeout) => {}
         }
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         Ok((
@@ -537,8 +543,9 @@ impl AntProfile {
         })
     }
 
-    /// The longest one fetch can take: the limit for the command to exit, then the wait for it to be reaped. The provider
-    /// counts it against each attempt.
+    /// The longest one fetch can take: the limit for the command to exit, then the wait for it to be reaped. With the
+    /// default limits that is about 32 seconds, before spawn retries and poll intervals. The provider counts it against
+    /// each attempt.
     pub(crate) fn time_limit(&self) -> Duration {
         self.timeout.saturating_add(REAP_LIMIT)
     }

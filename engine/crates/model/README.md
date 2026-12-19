@@ -129,7 +129,8 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
   during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
   fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
-  300-second attempt limit plus the 32-second sign-in limit, which is the 30-second command limit and the 2-second reap wait. Every scrubbing rule in the reply and error sections applies
+  300-second attempt limit plus the sign-in limit of about 32 seconds: the 30-second command limit and the 2-second reap
+  wait, plus spawn retries and poll intervals. Every scrubbing rule in the reply and error sections applies
   to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
   the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
   refused.
@@ -146,11 +147,11 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
 - The API key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
   `/usr/bin/security` with the secret on its stdout, never in argv. Or it is read from an environment variable the caller
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
-  the limits below, and it also reads all of its standard error for `security:`, because a diagnostic on stderr is a failure
+  the limits below, and it also scans for `security:` the stderr read within the grace window (see below), because a diagnostic on stderr is a failure
   even with exit status zero.
 - Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
-  pid does not reach the command. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
+  pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
   64 KiB is refused. Stderr is kept up to 64 KiB + 1 byte, and the rest is read and discarded so the command never blocks.
   Stderr is never a refusal. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
   child is killed with SIGKILL and reaped, with a wait of at most 2 seconds. A child still alive 2 seconds after the
@@ -160,7 +161,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   the window is used, and a failed read counts only if it was reported inside the window. A command that exits 0 with
   its output written therefore succeeds, even if a grandchild holds the pipe open. **Grace starvation (known, not
   fixed):** if a reader has not moved all the bytes the pipe holds by the end of the window, the result is a truncated
-  prefix, and that prefix is used. For `ant`, a truncated token of at least 20 characters is sent, and the API answers
+  prefix, and that prefix is used. For `ant`, a truncated token of at least 20 characters is sent, and the API is expected to answer
   401. That is `Auth`, which is not retried, so it is not reported as a sign-in error. For the Keychain, a diagnostic
   read after the window is not seen. The spawn is retried while the program file is busy (ETXTBSY), for at most 5 spawns
   in total.
@@ -198,7 +199,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   a stand-in program. The `ant` command is tested the same way, with a stand-in at an absolute path, and no test runs the
   real `ant`. The direct-child timeout tests use a foreground `exec sleep`. The grandchild tests start a background `sleep` and
   use 5-second limits. A drop guard kills the recorded grandchild even when an assertion fails, because the crate does not
-  kill grandchildren. Those tests also record the direct child's pid and assert that it is gone after the call.
+  kill grandchildren. The two outlives tests also record the direct child's pid and assert that it is gone after the call.
 
 ## Wiring to orchestration
 
@@ -292,7 +293,7 @@ in the phase notes:
 ## Live probe
 
 `tests/live_probe.rs` holds the one supervised live call. It is an `#[ignore]` test, so `cargo test` does not run it. It
-sends one structured-output request through `Gateway`, with the production `ClaudeProvider::new`, so it reaches
+sends one structured-output request through `Gateway`, with the production `ClaudeProvider::with_credential`, so it reaches
 `https://api.anthropic.com`. `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` chooses the credential: `keychain` reads the key from the
 Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable, and `ant` runs
 `ant auth print-credentials --access-token` for the owner's sign-in. It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's
@@ -309,7 +310,7 @@ worst-case check, and on an `ant` that is not found on `PATH`, or a profile that
 before the call. A sign-in that fails in the first attempt is not caught by the guard. It happens after the intent is
 written. This covers `ant` exiting non-zero, and `ant` printing output that is not a usable token. The probe then prints
 the call error JSON, with the variant `Provider (InvalidRequest)` and a charge of 0, and the test panics. `ant` runs
-only when the first attempt needs its token.needs its token.
+only when the first attempt needs its token.
 
 The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
 that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
