@@ -3594,3 +3594,48 @@ fn a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_o
     );
     assert_verifies(fixture);
 }
+
+#[test]
+fn two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree() {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [readme_citation(1, 1, "# waiting-queue")],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "no call is made for the pair");
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|request| request.stage.as_str() != "sources-disagree"),
+        "two passages of one file are not a disagreement between sources"
+    );
+}

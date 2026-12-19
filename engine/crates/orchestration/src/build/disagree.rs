@@ -57,6 +57,10 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
             ))));
         };
         let paths = (one.path.clone(), two.path.clone());
+        // Two passages of one file are not a disagreement between sources, and a call would name one file twice.
+        if paths.0 == paths.1 {
+            continue;
+        }
         let prompt =
             sources_disagree::prompt(&inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
         let judged = run.gather(
