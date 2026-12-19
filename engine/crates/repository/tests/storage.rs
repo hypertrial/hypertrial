@@ -10,7 +10,7 @@ use hypertrial_repository::{
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Runs `git` with `input` on stdin in `root`, returning its trimmed output.
@@ -299,4 +299,81 @@ fn refuses_a_git_internal_that_is_a_symbolic_link() {
             "{name} as a link is refused"
         );
     }
+}
+
+/// Replaces `target` with a symbolic link to a folder outside the repository, removing what was there.
+fn replace_with_link(repo: &TestRepo, target: &Path) {
+    if fs::symlink_metadata(target).is_ok() {
+        if target.is_dir() {
+            fs::remove_dir_all(target).expect("removed");
+        } else {
+            fs::remove_file(target).expect("removed");
+        }
+    }
+    let elsewhere = repo.dir.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("dir");
+    std::os::unix::fs::symlink(&elsewhere, target).expect("link");
+}
+
+/// The first two-character fan-out directory under `.git/objects` that holds loose objects.
+fn first_fanout(root: &Path) -> PathBuf {
+    let mut names: Vec<PathBuf> = fs::read_dir(root.join(".git/objects"))
+        .expect("objects")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name.len() == 2))
+        .collect();
+    names.sort();
+    names.into_iter().next().expect("a fan-out directory")
+}
+
+#[test]
+fn refuses_a_link_at_any_depth_under_objects_and_refs() {
+    // A pack directory, a fan-out directory, a single loose object, and a ref.
+    let (repo, _) = one_commit();
+    replace_with_link(&repo, &repo.root.join(".git/objects/pack"));
+    assert!(
+        matches!(
+            refusal_of(&repo.root),
+            RepositoryError::UnsafeStorage { .. }
+        ),
+        "objects/pack as a link is refused"
+    );
+
+    let (repo, _) = one_commit();
+    let fanout = first_fanout(&repo.root);
+    replace_with_link(&repo, &fanout);
+    assert!(
+        matches!(
+            refusal_of(&repo.root),
+            RepositoryError::UnsafeStorage { .. }
+        ),
+        "a fan-out directory as a link is refused"
+    );
+
+    let (repo, _) = one_commit();
+    let object = fs::read_dir(first_fanout(&repo.root))
+        .expect("fan-out")
+        .map(|entry| entry.expect("entry").path())
+        .find(|path| path.is_file())
+        .expect("a loose object");
+    replace_with_link(&repo, &object);
+    assert!(
+        matches!(
+            refusal_of(&repo.root),
+            RepositoryError::UnsafeStorage { .. }
+        ),
+        "a loose object as a link is refused"
+    );
+
+    let (repo, _) = one_commit();
+    let tags = repo.root.join(".git/refs/tags");
+    fs::create_dir_all(&tags).expect("tags");
+    replace_with_link(&repo, &tags.join("linked"));
+    assert!(
+        matches!(
+            refusal_of(&repo.root),
+            RepositoryError::UnsafeStorage { .. }
+        ),
+        "a ref as a link is refused"
+    );
 }

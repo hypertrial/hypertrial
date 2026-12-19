@@ -404,15 +404,7 @@ fn check_storage(root: &Path) -> Result<(), RepositoryError> {
         Err(_) => return Ok(()),
     }
     // Git reads these from .git. A link at any of them could point at another repository's storage.
-    for name in [
-        "objects",
-        "objects/info",
-        "refs",
-        "info",
-        "packed-refs",
-        "HEAD",
-        "config",
-    ] {
+    for name in ["objects/info", "info", "packed-refs", "HEAD", "config"] {
         let linked = fs::symlink_metadata(dot_git.join(name))
             .is_ok_and(|metadata| metadata.file_type().is_symlink());
         if linked {
@@ -421,6 +413,9 @@ fn check_storage(root: &Path) -> Result<(), RepositoryError> {
                 reason: "a file or directory Git reads from .git is a symbolic link",
             });
         }
+    }
+    for tree in ["objects", "refs"] {
+        refuse_links_under(root, &dot_git.join(tree))?;
     }
     for alternates in ["objects/info/alternates", "objects/info/http-alternates"] {
         if fs::symlink_metadata(dot_git.join(alternates)).is_ok() {
@@ -460,6 +455,40 @@ fn check_storage(root: &Path) -> Result<(), RepositoryError> {
         }
     }
     Ok(())
+}
+
+/// Refuses a symbolic link at any depth under `dir`, a directory of `.git` that Git reads objects or refs from. A
+/// missing directory is left to Git, which reports it. Entries are classified without following links.
+fn refuse_links_under(root: &Path, dir: &Path) -> Result<(), RepositoryError> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(storage_link(root));
+        }
+        _ => return Ok(()),
+    }
+    let mut pending = vec![dir.to_owned()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).map_err(io_at(&current))? {
+            let entry = entry.map_err(io_at(&current))?;
+            let file_type = entry.file_type().map_err(io_at(&entry.path()))?;
+            if file_type.is_symlink() {
+                return Err(storage_link(root));
+            }
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal for a symbolic link that Git would read as storage.
+fn storage_link(root: &Path) -> RepositoryError {
+    RepositoryError::UnsafeStorage {
+        path: root.to_owned(),
+        reason: "a symbolic link is under .git/objects or .git/refs, which Git reads",
+    }
 }
 
 /// A `git` command with the environment scrubbed: no caller configuration, no hooks, no pager, no prompts, and no

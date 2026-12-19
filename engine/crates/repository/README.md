@@ -21,8 +21,8 @@ Unix only: file modes and permissions are Unix modes.
   (`objects/info/alternates` or `http-alternates`), or when its configuration names a partial clone
   (`extensions.partialClone`), a promisor remote (`remote.*.promisor`) or a partial-clone filter
   (`remote.*.partialclonefilter`). Git would otherwise fetch missing objects from elsewhere. A symbolic link at
-  `objects`, `objects/info`, `refs`, `info`, `packed-refs`, `HEAD` or `config` inside `.git` is refused for the same
-  reason.
+  `objects/info`, `info`, `packed-refs`, `HEAD` or `config` inside `.git`, or at any depth under `objects` or `refs`, is
+  refused for the same reason. The directories under `objects` and `refs` are walked on open and on export.
 - **Never writes to the target.** Git runs only read-only subcommands (`rev-parse --show-toplevel`, `config --list`,
   `cat-file`, `ls-tree`) with `GIT_OPTIONAL_LOCKS=0`. An export must not overlap the repository, so it cannot write
   into it. Tests fingerprint `.git` and the work tree before and after.
@@ -57,8 +57,9 @@ Unix only: file modes and permissions are Unix modes.
 The crate shells out to `git`. The child environment is cleared, and only `PATH` is kept. It then sets `LC_ALL=C`,
 `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_PAGER=cat`,
 `GIT_NO_REPLACE_OBJECTS=1`, `GIT_NO_LAZY_FETCH=1` and `GIT_OPTIONAL_LOCKS=0`. It passes `-c core.hooksPath=/dev/null`,
-`--no-pager` and `--no-replace-objects`. No hook runs, since none of the subcommands runs hooks. Stderr is discarded,
-and failures are reported by exit status. Git's stderr is kept and included in the error for a failed command. It is
+`--no-pager` and `--no-replace-objects`. No hook runs, since none of the subcommands runs hooks. Stderr of the
+`cat-file --batch` blob stream is discarded, and its failures are reported by exit status. Stderr of every other command
+is kept and included in the error for a failed command. It is
 limited to 512 bytes, and control characters are shown as `?`. Names taken from the target (tree paths) that appear in
 an error are shown the same way.
 

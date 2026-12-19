@@ -434,6 +434,12 @@ fn a_symbol_longer_than_the_contracts_limit_says_so() {
         "{faults:?}"
     );
     assert!(
+        faults[0]
+            .message
+            .contains(&format!("demo.m.{long}.{member}")),
+        "the fault names the symbol: {faults:?}"
+    );
+    assert!(
         index
             .definitions()
             .any(|d| d.symbol.as_str() == format!("demo.m.{long}")),

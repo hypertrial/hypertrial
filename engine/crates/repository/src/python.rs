@@ -10,6 +10,7 @@
 //! AST within a fixed stack. The parse then runs on a thread with a large stack, so a stack overflow, which would
 //! abort the process, cannot happen within those bounds.
 
+use crate::error::surfaced;
 use crate::language::{
     Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
 };
@@ -274,7 +275,7 @@ fn qualify(prefix: &Symbol, name: &str) -> Result<Symbol, String> {
     if text.len() > 256 {
         return Err(format!(
             "the symbol {} is {} bytes, over the 256-byte limit, so it has no symbol",
-            prefix,
+            surfaced(&text),
             text.len()
         ));
     }
