@@ -18,6 +18,8 @@ pub mod validate;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
+use hypertrial_contracts::RecordId;
+use ports::IdKind;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -80,6 +82,16 @@ pub enum Error {
         /// The underlying error.
         source: io::Error,
     },
+    /// A counter is below an identifier already issued in a network manifest or a run directory. Opening for writing
+    /// would hand that identifier out again, so the store refuses it. Nothing repairs the counter; see the README.
+    CounterBehind {
+        /// The kind whose counter is behind.
+        kind: IdKind,
+        /// The counter's value.
+        counter: u64,
+        /// The highest identifier of the kind the store has issued.
+        issued: RecordId,
+    },
 }
 
 impl fmt::Display for Error {
@@ -104,6 +116,15 @@ impl fmt::Display for Error {
             Self::Corrupt { path, reason } => write!(f, "{}: {reason}", path.display()),
             Self::Encode { reason } => write!(f, "cannot encode: {reason}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::CounterBehind {
+                kind,
+                counter,
+                issued,
+            } => write!(
+                f,
+                "the {} counter is {counter}, below the issued id {issued}: opening for writing could hand it out again",
+                kind.prefix()
+            ),
         }
     }
 }

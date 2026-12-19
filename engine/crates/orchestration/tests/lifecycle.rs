@@ -367,3 +367,129 @@ fn set_head_refuses_a_network_at_another_revision() {
         Err(Error::Corrupt { .. })
     ));
 }
+
+/// A claim with id `id`, at `at`. It is the only record of a one-claim network.
+fn claim_at(id: &str, at: &Revision) -> hypertrial_contracts::Record {
+    use hypertrial_contracts::{
+        Basis, Claim, ClaimStatus, Common, Provenance, Record, RecordId, Statement, Symbol, Text,
+    };
+    let subject = Symbol::new("waiting_queue.WaitingQueue.enqueue").expect("symbol");
+    let statement = Statement {
+        subject: subject.clone(),
+        condition: Text::new("the queue is full").expect("condition"),
+        guarantee: Text::new("enqueue keeps the order").expect("guarantee"),
+    };
+    let common = Common {
+        id: RecordId::new(id).expect("id"),
+        revision: at.clone(),
+        provenance: Provenance::Engine,
+    };
+    Record::Claim(
+        Claim::new(
+            common,
+            subject,
+            Basis::Stated,
+            ClaimStatus::Proposed,
+            statement,
+        )
+        .expect("claim"),
+    )
+}
+
+/// Writes a one-claim network at `at`, built from `previous`, and returns its digest. HEAD is not moved.
+fn write_claim_network(
+    store: &Store,
+    at: &Revision,
+    id: &str,
+    previous: Option<Previous>,
+) -> Digest {
+    let record = claim_at(id, at);
+    store.put_record(&record).expect("put");
+    let manifest = hypertrial_orchestration::store::NetworkManifest {
+        revision: at.clone(),
+        origin: hypertrial_orchestration::store::NetworkOrigin::Commit,
+        snapshot_digest: Digest::of_bytes(id.as_bytes()),
+        previous,
+        records: vec![hypertrial_orchestration::store::RecordRef {
+            id: record.id().clone(),
+            digest: record.digest().expect("digest"),
+        }],
+    };
+    store.write_network(&manifest).expect("write network")
+}
+
+#[test]
+fn heads_lists_each_revision_that_has_a_head_sorted_and_skips_a_revision_without_one() {
+    let (_dir, state, store) = fresh();
+    let (_, first) = commit(&store, &fixture_records());
+    let other = other_revision();
+    let other_digest = write_claim_network(&store, &other, "claim-other", None);
+    store.set_head(&other, &other_digest).expect("head");
+    fs::create_dir_all(
+        target_dir(&state)
+            .join("revisions")
+            .join("ffffffffffffffffffffffffffffffffffffffff"),
+    )
+    .expect("a revision with no HEAD");
+
+    let mut expected = vec![(revision(), first), (other, other_digest)];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(store.heads().expect("heads"), expected);
+}
+
+#[test]
+fn successors_names_each_network_that_builds_on_a_network() {
+    let (_dir, _state, store) = fresh();
+    let (_, first) = commit(&store, &fixture_records());
+    let previous = || Previous {
+        revision: revision(),
+        network: first,
+    };
+    let second = write_claim_network(&store, &revision(), "claim-two", Some(previous()));
+    let third = write_claim_network(&store, &revision(), "claim-three", Some(previous()));
+
+    let mut expected = vec![second, third];
+    expected.sort();
+    assert_eq!(store.successors(&first).expect("successors"), expected);
+    assert!(store.successors(&second).expect("successors").is_empty());
+    assert!(
+        store
+            .successors(&Digest::of_bytes(b"stored nowhere"))
+            .expect("successors")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_previous_network_that_is_no_longer_stored_is_a_fault_of_the_network_that_names_it() {
+    let (_dir, state, store) = fresh();
+    let (_, first) = commit(&store, &fixture_records());
+    let second = write_claim_network(
+        &store,
+        &revision(),
+        "claim-two",
+        Some(Previous {
+            revision: revision(),
+            network: first,
+        }),
+    );
+    store
+        .set_head(&revision(), &second)
+        .expect("head moves to the second");
+    assert!(store.verify().ok(), "{:?}", store.verify().faults);
+
+    fs::remove_file(
+        target_dir(&state)
+            .join("networks")
+            .join(format!("{first}.json")),
+    )
+    .expect("remove the previous network");
+    let report = store.verify();
+    assert!(
+        report.faults.iter().any(|fault| {
+            fault.path == format!("networks/{first}.json") && fault.reason == "missing"
+        }),
+        "faults: {:?}",
+        report.faults
+    );
+}

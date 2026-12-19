@@ -7,9 +7,10 @@
 //! revision. Only `previous` is checked against the store: its file must exist, hash to its name, and be at
 //! `previous.revision`. The earlier network's records are audited by its own verification, not here.
 
+use super::ids::listing;
 use super::manifest::{NetworkManifest, Previous};
 use super::objects::check_name;
-use super::{MAX_HEAD_BYTES, MAX_MANIFEST_BYTES, Store, corrupt};
+use super::{MAX_HEAD_BYTES, MAX_MANIFEST_BYTES, Store, corrupt, digest_from_name};
 use crate::Error;
 use hypertrial_contracts::{Digest, Network, Record, Revision};
 use std::path::{Path, PathBuf};
@@ -103,6 +104,66 @@ impl Store {
             ));
         }
         Ok((network, manifest))
+    }
+
+    /// The heads of the revisions that have one, sorted by revision. A revision directory with no HEAD is not listed.
+    /// Each HEAD is read as [`Store::head`] reads it, so a corrupt HEAD is an error.
+    pub fn heads(&self) -> Result<Vec<(Revision, Digest)>, Error> {
+        let dir = self.root().join(REVISIONS);
+        self.check_path(&dir)?;
+        let mut heads = Vec::new();
+        for entry in listing(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(revision) = Revision::new(&name) else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if let Some(digest) = self.head(&revision)? {
+                heads.push((revision, digest));
+            }
+        }
+        heads.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(heads)
+    }
+
+    /// The stored networks whose `previous` names `network`, sorted by digest. Empty when no stored network names it.
+    /// Every stored manifest is read, so a manifest that cannot be read is an error.
+    pub fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error> {
+        Ok(self
+            .stored_manifests()?
+            .into_iter()
+            .filter(|(_, manifest)| {
+                manifest
+                    .previous
+                    .as_ref()
+                    .is_some_and(|previous| previous.network == *network)
+            })
+            .map(|(digest, _)| digest)
+            .collect())
+    }
+
+    /// Every stored network manifest with its digest, sorted by digest. A file whose name is not a digest is skipped,
+    /// and verify reports it. Each manifest is checked for its name and format, and a failure is an error.
+    pub(super) fn stored_manifests(&self) -> Result<Vec<(Digest, NetworkManifest)>, Error> {
+        let dir = self.root().join(NETWORKS);
+        self.check_path(&dir)?;
+        let mut manifests = Vec::new();
+        for entry in listing(&dir)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(digest) = digest_from_name(&name, "json") else {
+                continue;
+            };
+            let path = dir.join(&name);
+            let bytes = self.read_capped(&path, MAX_MANIFEST_BYTES)?;
+            check_name(&path, &digest, &bytes)?;
+            let manifest =
+                NetworkManifest::from_bytes(&bytes).map_err(|reason| corrupt(&path, reason))?;
+            manifests.push((digest, manifest));
+        }
+        manifests.sort_by_key(|(digest, _)| *digest);
+        Ok(manifests)
     }
 
     /// Loads the network stored under `digest`. Returns the first error the audit found.

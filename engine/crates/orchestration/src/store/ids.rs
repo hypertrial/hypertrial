@@ -6,13 +6,14 @@
 //! join and have no counter.
 
 use super::manifest::{canonical, expect_keys, parse_canonical, str_field};
-use super::{IDS_FILE, MAX_IDS_BYTES, Store, corrupt};
+use super::{DS_STORE, IDS_FILE, MAX_IDS_BYTES, Store, corrupt, io_error};
 use crate::Error;
 use crate::ports::{IdKind, IdSource};
 use hypertrial_contracts::RecordId;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 /// The format string of the counter file.
 const IDS_FORMAT: &str = "hypertrial-ids/1";
@@ -80,6 +81,93 @@ impl Store {
             }
             Err(source) => Err(super::io_error(&path, source)),
         }
+    }
+}
+
+impl Store {
+    /// Refuses a counter below an identifier already issued, so that opening for writing cannot hand that identifier
+    /// out again. It also refuses a `runs` entry that is not a run directory, since its identifier is then unknown. The
+    /// issued identifiers are those of the network manifests and the run directories. A manifest that cannot be read
+    /// is an error, for the same reason. Objects and the contents of run directories are not read here.
+    pub(super) fn refuse_behind_issued(&self) -> Result<(), Error> {
+        let issued = self.issued_ids()?;
+        if issued.is_empty() {
+            return Ok(());
+        }
+        let counters = self.read_counters()?;
+        let mut highest: BTreeMap<&'static str, (u64, &RecordId)> = BTreeMap::new();
+        for id in &issued {
+            if let Some((prefix, number)) = counter_of(id.as_str()) {
+                let slot = highest.entry(prefix).or_insert((0, id));
+                if number > slot.0 {
+                    *slot = (number, id);
+                }
+            }
+        }
+        for kind in IdKind::ALL {
+            let Some((number, id)) = highest.get(kind.prefix()) else {
+                continue;
+            };
+            let counter = counters.get(kind.prefix()).copied().unwrap_or(0);
+            if counter < *number {
+                return Err(Error::CounterBehind {
+                    kind,
+                    counter,
+                    issued: (*id).clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The identifiers named by the network manifests and by the run directories. A `runs` entry that is not a
+    /// directory named for a run the allocator could have issued is a [`Error::Corrupt`] on that entry. `.DS_Store` is
+    /// skipped, as `verify` skips it.
+    fn issued_ids(&self) -> Result<Vec<RecordId>, Error> {
+        let mut ids = Vec::new();
+        for (_, manifest) in self.stored_manifests()? {
+            ids.extend(manifest.records.into_iter().map(|record| record.id));
+        }
+        let runs = self.root().join("runs");
+        self.check_path(&runs)?;
+        for entry in listing(&runs)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == DS_STORE {
+                continue;
+            }
+            let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            match (run_number(&name), RecordId::new(&name)) {
+                (Some(_), Ok(id)) if is_directory => ids.push(id),
+                _ => {
+                    return Err(corrupt(
+                        &runs.join(&name),
+                        "not a run directory: runs holds only directories named run-NNNN",
+                    ));
+                }
+            }
+        }
+        Ok(ids)
+    }
+}
+
+/// The number of a run directory name, when the allocator could have issued that name: `run-` and a number of at
+/// least one, written with four digits or more and no leading zero beyond the four-digit padding. `run-0000`,
+/// `run-00001` and `run-+1` are not issued names.
+pub(super) fn run_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("run-")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: u64 = digits.parse().ok()?;
+    (number >= 1 && format!("run-{number:04}") == name).then_some(number)
+}
+
+/// The entries of a directory. A missing directory has none.
+pub(super) fn listing(dir: &Path) -> Result<Vec<fs::DirEntry>, Error> {
+    match fs::read_dir(dir) {
+        Ok(listing) => Ok(listing.flatten().collect()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(io_error(dir, source)),
     }
 }
 
