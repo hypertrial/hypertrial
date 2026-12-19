@@ -40,9 +40,13 @@ impl Usage {
 /// One answered request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Response {
-    /// The answer's text: every text block of the reply, in order.
+    /// The answer's text: every text block of the reply, in order, exactly as the provider sent it once JSON string
+    /// escapes are decoded. For a structured request this is the answer JSON. It has already passed the key check and
+    /// the strict parse (duplicate keys refused at any depth, nesting bounded), so a caller can parse it again with its own
+    /// rules and digest it without re-reading the reply.
     pub text: String,
-    /// The answer parsed as JSON. Present when the request asked for structured output.
+    /// The answer parsed as JSON under the strict rules, read from `text`. Present when the request asked for structured
+    /// output.
     pub json: Option<Value>,
     /// Why the model stopped.
     pub stop_reason: StopReason,
