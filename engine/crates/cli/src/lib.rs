@@ -60,6 +60,6 @@ pub fn execute_with(args: &[OsString], env: &dyn Environment) -> Outcome {
         Ok(Command::Build(build)) => commands::build_command(env, &build),
         Ok(Command::Revise(revise)) => commands::revise_command(env, &revise),
         Ok(Command::Check(check)) => commands::check_command(env, &check),
-        Ok(Command::Report) => commands::report_command(),
+        Ok(Command::Report(report)) => commands::report_command(&report),
     }
 }

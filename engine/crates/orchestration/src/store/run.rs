@@ -1,14 +1,17 @@
 //! Runs: the run manifest, and the run directory `runs/<run>/` that holds a run's journal and index.
 //!
-//! The run manifest is written once per completed run, as canonical JSON in a log. The run's `complete` entry in its index
-//! names the log's digest, and the manifest is stored before that entry is appended, so a completed run always has one.
+//! The run manifest is written once per completed run, as canonical JSON in a log. The run's `complete` entry in its
+//! index names the log's digest, and the manifest is stored before that entry is appended, so a completed run always
+//! has one.
 //!
 //! A run directory holds two files, and the store checks only those. `journal.jsonl` is the run's model calls, read
 //! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
 //! check record per line. The store checks its lines for size and shape, reads the logs they name, and reads its
 //! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
-//! fault. Both files are only ever appended to, so a torn last line is repaired by the next append, which says so in a
-//! notice.
+//! fault. Both files are only ever appended to. A torn last line of the journal is removed by its next append, which
+//! says so in a notice. A torn last line of an index is not repaired by a build: `build --resume` refuses the run until
+//! the line is repaired by hand. `RunDir::append_index` does remove a torn index tail, but a build never reaches it,
+//! because `build --resume` refuses the torn index first.
 
 use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};
@@ -314,6 +317,33 @@ impl RunDir<'_> {
         Ok(notice)
     }
 
+    /// The file of the run's index, whether or not it exists.
+    pub(crate) fn index_path(&self) -> PathBuf {
+        self.path.join(INDEX_FILE)
+    }
+
+    /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
+    /// skipped, because it is torn: `verify` reports it as a notice, and `build --resume` refuses the run until the
+    /// line is repaired by hand. Any other line that is not a JSON object is corrupt at the index, the last line
+    /// included. A missing index has no entries. This is the reader of the report's lookups only:
+    /// [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
+    pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
+        let path = self.file(INDEX_FILE)?;
+        let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(Error::Missing { .. }) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let (lines, _) = parse_index(&bytes).map_err(|reason| corrupt(&path, reason))?;
+        lines
+            .iter()
+            .map(|line| match serde_json::from_str::<Value>(line) {
+                Ok(Value::Object(entry)) => Ok(entry),
+                _ => Err(corrupt(&path, "an index line is not a JSON object")),
+            })
+            .collect()
+    }
+
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
     /// return, a line over the limit, or an index over [`MAX_INDEX_BYTES`] is an error. Nothing is repaired.
     pub fn index_lines(&self) -> Result<Vec<String>, Error> {
@@ -418,7 +448,7 @@ impl Store {
                 if torn {
                     report.notice(
                         self.rel(&path),
-                        "a torn last line: the next append removes it",
+                        "a torn last line: build --resume refuses this run until the line is repaired by hand",
                     );
                 }
                 self.verify_references(run, dir, &lines, report, walk);
@@ -573,22 +603,28 @@ impl Store {
         self.put_log(&manifest.canonical_bytes()?)
     }
 
-    /// The manifest of the completed run that made `network`, or `None` when no completed run did. Reads the run
-    /// directories and writes nothing.
+    /// The manifest of the completed run that made `network`, or `None` when no completed run did. The runs are read in
+    /// numeric order, each run's index in full, and the first `complete` entry that names `network` decides. So a fault
+    /// in an earlier run's index is reached even when the run that decides comes later. A torn last line is skipped
+    /// (see `RunDir::complete_index_entries`). A `complete` entry that names `network` but no manifest digest is
+    /// corrupt, and so is a manifest that names another network or another run. Reads the run directories and writes
+    /// nothing.
     pub fn run_manifest_of(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
         let dir = self.root().join(RUNS);
         if !dir.is_dir() {
             return Ok(None);
         }
-        for entry in listing(&dir)? {
-            let Some(id) = run_id(&entry.file_name().to_string_lossy()) else {
-                continue;
-            };
+        let mut runs: Vec<(u64, RecordId)> = listing(&dir)?
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                Some((run_number(&name)?, run_id(&name)?))
+            })
+            .collect();
+        runs.sort_by_key(|(number, _)| *number);
+        for (_, id) in runs {
             let run = self.run_dir(&id)?;
-            for line in run.index_lines()? {
-                let Ok(Value::Object(complete)) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
+            for complete in run.complete_index_entries()? {
                 if complete.get("kind").and_then(Value::as_str) != Some("complete")
                     || complete.get("network").and_then(Value::as_str)
                         != Some(network.to_string().as_str())
@@ -596,13 +632,25 @@ impl Store {
                     continue;
                 }
                 let Some(manifest) = digest_entry(&complete, "manifest") else {
-                    continue;
+                    return Err(corrupt(
+                        &run.index_path(),
+                        "the complete entry names no manifest digest",
+                    ));
                 };
                 let bytes = self.get_log(&manifest)?;
                 let path = self.sharded_path("logs", &manifest, "log");
-                return RunManifest::from_bytes(&bytes)
-                    .map(Some)
-                    .map_err(|reason| corrupt(&path, reason));
+                let found =
+                    RunManifest::from_bytes(&bytes).map_err(|reason| corrupt(&path, reason))?;
+                if found.network != *network {
+                    return Err(corrupt(
+                        &path,
+                        "the run manifest names another network than the head's",
+                    ));
+                }
+                if found.run != id {
+                    return Err(corrupt(&path, "the run manifest names another run"));
+                }
+                return Ok(Some(found));
             }
         }
         Ok(None)

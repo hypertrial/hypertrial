@@ -254,7 +254,8 @@ impl Store {
         self.root().join(NETWORKS).join(format!("{digest}.json"))
     }
 
-    fn head_path(&self, revision: &Revision) -> PathBuf {
+    /// The file that holds the head of `revision`, whether or not it exists.
+    pub(crate) fn head_path(&self, revision: &Revision) -> PathBuf {
         self.root()
             .join(REVISIONS)
             .join(revision.as_str())

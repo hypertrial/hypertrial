@@ -1,6 +1,7 @@
-//! The engine report: one canonical JSON object for a build or a revise, with the fields section 7 of
+//! The engine report: one canonical JSON object for a build, a revise or a check, with the fields section 7 of
 //! `docs/v2-orchestration.md` lists. It is made from the report the loop returned, so a loop and its report agree by
-//! construction. A report made from a store is not built: revise findings and identity are not stored (open decision O35).
+//! construction. [`stored_report`] reads a revision's report back from the store: a check's or a revise's report is the
+//! stored file its head names, and a build's report is read from its run's manifest and stage logs (O35, O64).
 
 use crate::Error;
 use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
@@ -126,61 +127,56 @@ impl EngineReport {
 /// The engine report of `revision`, read from the store alone, as canonical JSON. Read-only: nothing is written.
 ///
 /// The head of the revision decides where the report comes from. A head that a check or a revise moved names the digest
-/// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the head's
-/// network and the revision. A head that a build moved has no stored report: the report is read from the build's run, its
-/// manifest and the logs of its stages, which hold every field of the engine report of the build. A build's run that has not
-/// completed has no report yet.
+/// of the report that loop returned. The report is returned only when its bytes hash to that digest and it names the
+/// head's network and the revision. A head that a build moved has no stored report: the report is read from the build's
+/// run, its manifest and the logs of its stages, which hold the fields of the engine report that a build sets. A
+/// build's run that has not completed has no report yet.
 ///
-/// Errors are typed: [`Error::NoReport`] when the revision has no head, when its report is not stored, or when its build has
-/// not completed; [`Error::Corrupt`] when the stored report does not hold up.
+/// Errors decide the exit code of `report`. [`Error::NoReport`] means the revision has no report yet: it has no head,
+/// or its head is a build's whose run has not completed. A store fault on the path `report` reads is [`Error::Corrupt`]
+/// at its file: a file that does not hold up, a head that names a network of another revision, a run manifest that
+/// names another revision, network or run, a stage log or run manifest that does not parse or does not hold what the
+/// report needs, a run index with a line that is not a JSON object, a stage named twice in a run index, or a stage line
+/// that names no stage or no log. A torn last line is skipped, as `verify` skips it. A file the report needs that is
+/// absent, such as the network or the report a head names, is [`Error::Missing`]. An I/O or encoding error is returned
+/// as it is ([`Error::Io`], [`Error::Encode`]), and the CLI exits 1 for it, as for every command.
 ///
-/// The engine report carries the run, revision, network, spend, findings, suspected items, identity (revise only), the
-/// search (build only), the two stage statuses, gaps, error and limits. Every one of these is read back. The build's
-/// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
-/// part of the engine report and are not stored, so they are not returned.
+/// The head's network is loaded in full before the report is read, whichever loop made the head, and it must be of this
+/// revision.
+///
+/// The engine report carries the run, revision, network, spend, findings, suspected items, identity, search, the two
+/// stage statuses, gaps, error and limits. A check's or a revise's report is read back whole, from its file. A build's
+/// report reads back its run, revision, network, spend, suspected items, search, the two stage statuses and gaps from
+/// its manifest and stage logs. For a build the other fields are constants: `findings` is empty, `identity` is `null`,
+/// `error` is `null` (only a stopped build has an error, and a stopped build has no stored report), and `limits` is
+/// [`LIMITS`]. The build's own report fields outside the engine report (claim and check counts, refused items, held
+/// claims, call counts) are not part of the engine report, so they are neither reconstructed nor returned.
 pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
     let network = store.head(revision)?.ok_or_else(|| Error::NoReport {
         revision: revision.clone(),
         reason: "the revision has no head".to_owned(),
     })?;
+    let (_, manifest) = store.load_network(revision)?;
     match store.head_report(revision)? {
-        Some(digest) => store
-            .read_report_for(&digest, &network, revision)
-            .map_err(|error| match error {
-                Error::Missing { .. } => Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "its head names a report that is not stored".to_owned(),
-                },
-                other => other,
-            }),
+        Some(digest) => store.read_report_for(&digest, &network, revision),
+        None if manifest.previous.is_some() => Err(Error::Corrupt {
+            path: store.head_path(revision),
+            reason: "its head names no report, but a check or a revise made its network".to_owned(),
+        }),
         None => {
-            let not_stored = |error: Error| match error {
-                Error::Missing { .. } => Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "a record that its network or its build made is not stored".to_owned(),
-                },
-                other => other,
-            };
-            if store
-                .network_manifest(&network)
-                .map_err(not_stored)?
-                .previous
-                .is_some()
-            {
-                return Err(Error::NoReport {
-                    revision: revision.clone(),
-                    reason: "its head names no report, but a check or a revise made its network"
-                        .to_owned(),
-                });
-            }
-            let Some(manifest) = store.run_manifest_of(&network).map_err(not_stored)? else {
+            let Some(run) = store.run_manifest_of(&network)? else {
                 return Err(Error::NoReport {
                     revision: revision.clone(),
                     reason: "the build that made its network has not completed".to_owned(),
                 });
             };
-            let report =
-                crate::build::stored::engine_report(store, &manifest).map_err(not_stored)?;
+            if run.revision != *revision {
+                return Err(Error::Corrupt {
+                    path: crate::build::stored::manifest_path(store, &run)?,
+                    reason: "the run manifest names another revision than the head's".to_owned(),
+                });
+            }
+            let report = crate::build::stored::engine_report(store, &run)?;
             report.canonical_json().map_err(|source| Error::Encode {
                 reason: source.to_string(),
             })

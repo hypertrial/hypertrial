@@ -165,7 +165,7 @@ pub fn check(
 /// revision. `out` must be an empty directory for the changed tree.
 ///
 /// - When the changed snapshot has the same digest as the base, nothing is written, no check runs and no model is called.
-///   The report then names the base revision and network, and carries every claim.
+///   The report then names the base revision and network, carries every claim, and sets `already_applied`.
 /// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
 ///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
 ///   stored network, the loop refuses with [`ReviseError::Internal`] (the stored network was changed after it was made).
