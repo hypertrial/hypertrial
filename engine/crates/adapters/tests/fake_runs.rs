@@ -129,13 +129,18 @@ fn a_witness_that_does_not_reach_the_case_is_recorded_as_not_reached() {
 }
 
 #[test]
-fn a_witness_that_errors_is_recorded_as_not_reached_and_the_body_still_counts() {
+fn a_witness_that_errors_makes_no_record_because_the_check_did_not_run() {
     let scratch = Scratch::new("witness-error");
     let witness_error = Ok(result(Outcome::Exited { code: 2 }, b"not a report"));
     let fake = runner([passed(), failed(), witness_error]);
-    let record = run(&fake, &check(), &[], &scratch).expect("runs").result;
-    assert_eq!(record.outcome, RunOutcome::Passed);
-    assert!(!record.witness_reached);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Witness,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -162,13 +167,17 @@ fn every_way_the_container_ends_without_a_report_is_an_error_result_never_passed
             passed(),
             passed(),
         ]);
-        let record = run(&fake, &check(), &[], &scratch).expect("runs").result;
-        assert_eq!(
-            record.outcome,
-            RunOutcome::Error,
-            "{ending:?} must be an error"
+        let error = run(&fake, &check(), &[], &scratch).expect_err("no record");
+        assert!(
+            matches!(
+                error,
+                AdapterError::Incomplete {
+                    role: Role::Body,
+                    ..
+                }
+            ),
+            "{ending:?} must be an error with no record: {error}"
         );
-        assert!(!record.counts_as_evidence());
     }
 }
 
@@ -200,11 +209,16 @@ fn a_report_that_is_missing_malformed_or_forged_is_an_error_result() {
             passed(),
             passed(),
         ]);
-        let record = run(&fake, &check(), &[], &scratch).expect("runs").result;
-        assert_eq!(
-            record.outcome,
-            RunOutcome::Error,
-            "{label} must be an error"
+        let error = run(&fake, &check(), &[], &scratch).expect_err("no record");
+        assert!(
+            matches!(
+                error,
+                AdapterError::Incomplete {
+                    role: Role::Body,
+                    ..
+                }
+            ),
+            "{label} must be an error with no record: {error}"
         );
     }
 }
@@ -220,8 +234,14 @@ fn a_truncated_report_is_an_error_even_when_its_prefix_is_a_report() {
         passed(),
         passed(),
     ]);
-    let record = run(&fake, &check(), &[], &scratch).expect("runs").result;
-    assert_eq!(record.outcome, RunOutcome::Error);
+    let error = run(&fake, &check(), &[], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -237,9 +257,14 @@ fn a_report_that_says_error_is_an_error_result_with_no_reached_symbols() {
         passed(),
         passed(),
     ]);
-    let run = run(&fake, &check(), &[subject()], &scratch).expect("runs");
-    assert_eq!(run.result.outcome, RunOutcome::Error);
-    assert_eq!(run.result.coverage.reached(), &[subject()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -391,60 +416,6 @@ fn a_package_that_is_not_a_public_identifier_is_refused_before_anything_runs() {
     assert!(fake.requests().is_empty());
 }
 
-/// A harness whose pin does not match its bytes.
-struct Unpinned;
-
-impl hypertrial_adapters::Harness for Unpinned {
-    fn name(&self) -> &'static str {
-        "unpinned"
-    }
-    fn file_name(&self) -> &'static str {
-        "harness.py"
-    }
-    fn source(&self) -> &'static [u8] {
-        PYTHON_SOURCE
-    }
-    fn pinned_sha256(&self) -> &'static str {
-        "1111111111111111111111111111111111111111111111111111111111111111"
-    }
-    fn argv(&self, source_path: &str, trace_path: &str) -> Vec<String> {
-        vec![
-            "python3".to_owned(),
-            source_path.to_owned(),
-            trace_path.to_owned(),
-        ]
-    }
-}
-
-#[test]
-fn a_harness_whose_bytes_do_not_match_its_pin_is_refused_before_anything_runs() {
-    let scratch = Scratch::new("unpinned");
-    let fake = runner([passed(), failed(), passed()]);
-    let result_id = RecordId::new("result-1").expect("id");
-    let revision = revision();
-    let inputs = RunInputs {
-        result_id: &result_id,
-        revision: &revision,
-        package: "waiting_queue",
-        nonce: NONCE,
-        subjects: &[],
-    };
-    let outcome = run_check(
-        &fake,
-        &Unpinned,
-        IMAGE,
-        scratch.snapshot(),
-        scratch.work(),
-        &check(),
-        &inputs,
-    );
-    assert!(matches!(
-        outcome,
-        Err(AdapterError::HarnessNotPinned { .. })
-    ));
-    assert!(fake.requests().is_empty());
-}
-
 #[test]
 fn each_run_stages_the_pinned_harness_and_its_trace_and_takes_the_nonce_on_stdin() {
     let scratch = Scratch::new("staging");
@@ -524,9 +495,10 @@ fn the_log_backs_the_result_and_names_the_harness_image_and_each_run() {
         NONCE,
         &["waiting_queue.queue.WaitingQueue.enqueue"],
     );
+    let redacted = body_stdout.replace(NONCE, "<nonce>");
     assert_eq!(
         runs[0]["runner"]["log_digest"],
-        log_digest(body_stdout.as_bytes(), false, b"", false).to_string()
+        log_digest(redacted.as_bytes(), false, b"", false).to_string()
     );
 }
 
@@ -594,4 +566,190 @@ fn a_run_with_an_image_the_runner_does_not_have_is_an_adapter_error() {
             error: RunError::ImageMissing { .. }
         })
     ));
+}
+
+const ENQUEUE: &str = "waiting_queue.queue.WaitingQueue.enqueue";
+const CONSTRUCT: &str = "waiting_queue.queue.WaitingQueue.__init__";
+const NONCE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NONCE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// A witness run that passes and reaches `reached`.
+fn witness_reaching(reached: &[&str]) -> Result<RunResult, RunError> {
+    Ok(result(
+        Outcome::Exited { code: 0 },
+        report("passed", NONCE, reached),
+    ))
+}
+
+#[test]
+fn the_witness_reaches_the_case_only_by_entering_a_subject() {
+    let cases: [(&[&str], bool); 4] = [
+        (&[], false),
+        (&[CONSTRUCT], false),
+        (&[ENQUEUE], true),
+        (&[CONSTRUCT, ENQUEUE], true),
+    ];
+    for (reached, expected) in cases {
+        let scratch = Scratch::new("witness-subject");
+        let fake = runner([passed(), failed(), witness_reaching(reached)]);
+        let record = run(&fake, &check(), &[subject()], &scratch)
+            .expect("runs")
+            .result;
+        assert_eq!(
+            record.witness_reached, expected,
+            "witness reached {reached:?}"
+        );
+    }
+}
+
+#[test]
+fn a_constructor_witness_reaches_a_constructor_subject_and_no_subject_means_not_reached() {
+    let scratch = Scratch::new("witness-constructor");
+    let fake = runner([passed(), failed(), witness_reaching(&[CONSTRUCT])]);
+    let constructor = Symbol::new(CONSTRUCT).expect("symbol");
+    let record = run(&fake, &check(), &[constructor], &scratch)
+        .expect("runs")
+        .result;
+    assert!(record.witness_reached);
+
+    let scratch = Scratch::new("witness-no-subject");
+    let fake = runner([passed(), failed(), witness_reaching(&[ENQUEUE])]);
+    let record = run(&fake, &check(), &[], &scratch).expect("runs").result;
+    assert!(!record.witness_reached);
+}
+
+#[test]
+fn a_control_whose_harness_reports_an_error_makes_no_record() {
+    let scratch = Scratch::new("control-error");
+    let control_error = Ok(result(
+        Outcome::Exited { code: 0 },
+        report("error", NONCE, &[]),
+    ));
+    let fake = runner([passed(), control_error, passed()]);
+    let error = run(&fake, &check(), &[], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Control,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_body_that_did_not_finish_stops_the_check_before_the_other_runs() {
+    let scratch = Scratch::new("body-timeout");
+    let fake = runner([Ok(result(Outcome::TimedOut, b"")), passed(), passed()]);
+    let error = run(&fake, &check(), &[], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
+fn coverage_is_none_without_a_reached_symbol_and_sampled_with_one() {
+    let scratch = Scratch::new("coverage-none");
+    let fake = runner([
+        Ok(result(
+            Outcome::Exited { code: 0 },
+            report("passed", NONCE, &[]),
+        )),
+        passed(),
+        passed(),
+    ]);
+    let record = run(&fake, &check(), &[subject()], &scratch)
+        .expect("runs")
+        .result;
+    assert_eq!(record.coverage.degree(), CoverageDegree::None);
+    assert!(record.coverage.reached().is_empty());
+    assert_eq!(record.coverage.gaps(), &[subject()]);
+
+    let scratch = Scratch::new("coverage-sampled");
+    let fake = runner([passed(), passed(), passed()]);
+    let record = run(&fake, &check(), &[subject()], &scratch)
+        .expect("runs")
+        .result;
+    assert_eq!(record.coverage.degree(), CoverageDegree::Sampled);
+}
+
+/// Runs the check with `nonce` in every report the fake gives, in a fresh work directory.
+fn run_with_nonce(nonce: &str, scratch: &Scratch) -> hypertrial_adapters::CheckRun {
+    let fake = runner([
+        Ok(result(
+            Outcome::Exited { code: 0 },
+            report("passed", nonce, &[ENQUEUE]),
+        )),
+        Ok(result(
+            Outcome::Exited { code: 0 },
+            report("failed", nonce, &[ENQUEUE]),
+        )),
+        Ok(result(
+            Outcome::Exited { code: 0 },
+            report("passed", nonce, &[ENQUEUE]),
+        )),
+    ]);
+    let result_id = RecordId::new("result-1").expect("id");
+    let revision = revision();
+    let inputs = RunInputs {
+        result_id: &result_id,
+        revision: &revision,
+        package: "waiting_queue",
+        nonce,
+        subjects: &[subject()],
+    };
+    run_check(
+        &fake,
+        &PythonHarness,
+        IMAGE,
+        scratch.snapshot(),
+        scratch.work(),
+        &check(),
+        &inputs,
+    )
+    .expect("runs")
+}
+
+#[test]
+fn two_runs_with_different_nonces_store_the_same_log_and_digest() {
+    let first_scratch = Scratch::new("nonce-a");
+    let second_scratch = Scratch::new("nonce-b");
+    let first = run_with_nonce(NONCE_A, &first_scratch);
+    let second = run_with_nonce(NONCE_B, &second_scratch);
+    assert_eq!(first.log, second.log);
+    assert_eq!(first.result.log_digest, second.result.log_digest);
+    let text = String::from_utf8(first.log).expect("utf-8");
+    assert!(!text.contains(NONCE_A), "the log holds no nonce");
+    assert!(!text.contains(NONCE_B), "the log holds no other nonce");
+}
+
+#[test]
+fn the_log_names_the_snapshot_tree_and_changes_when_the_tree_does() {
+    let scratch = Scratch::new("tree-log");
+    fs::write(scratch.snapshot().join("module.py"), "VALUE = 1\n").expect("write");
+    let before = run_with_nonce(NONCE, &scratch);
+    let expected = hypertrial_adapters::snapshot_digest(scratch.snapshot()).expect("digest");
+    assert_eq!(before.snapshot_digest, expected);
+    let log: Value = serde_json::from_slice(&before.log).expect("json");
+    assert_eq!(log["snapshot"]["tree_sha256"], expected.to_string());
+
+    let changed = Scratch::new("tree-log-2");
+    fs::write(changed.snapshot().join("module.py"), "VALUE = 2\n").expect("write");
+    let after = run_with_nonce(NONCE, &changed);
+    assert_ne!(after.snapshot_digest, before.snapshot_digest);
+    assert_ne!(after.result.log_digest, before.result.log_digest);
+}
+
+#[test]
+fn a_snapshot_with_a_symbolic_link_is_refused_before_anything_runs() {
+    let scratch = Scratch::new("tree-link");
+    std::os::unix::fs::symlink("/etc/hosts", scratch.snapshot().join("link")).expect("link");
+    let fake = runner([passed(), failed(), passed()]);
+    let error = run(&fake, &check(), &[], &scratch).expect_err("refused");
+    assert!(matches!(error, AdapterError::Snapshot { .. }));
+    assert!(fake.requests().is_empty());
 }

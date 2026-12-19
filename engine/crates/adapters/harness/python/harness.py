@@ -10,10 +10,11 @@ Two roles in one file:
 - The parent runs as `python3 -I -B harness.py <trace.json>` in the runner container. It reads a nonce from standard
   input, makes itself non-dumpable, starts the executor in a child process, judges the child's facts and prints the one
   report on standard output. The parent never imports the target, so nothing the target does (monkeypatching json,
-  print or builtins, writing to a file descriptor) can change the verdict or the report.
-- The executor (`--executor FACTS`) imports the target and makes the calls. It runs target code in its own process, so
-  it reports facts only: what each call returned or raised. Anything the target does to its own process is a fact the
-  target chose.
+  print or builtins) can change the verdict or the report.
+- The executor (`--executor-fd N`) imports the target and makes the calls. The facts travel on descriptor N, a file the
+  parent created and unlinked, so no path to them exists. The executor runs target code in its own process, so the
+  target can reach descriptor N and write its own facts: the facts channel is not a defence against a target that
+  deliberately forges them. Anything the target does to its own process is a fact the target chose.
 
 Options that the crate never passes exist for host logic tests only: `--no-isolation` (the parent does not make itself
 non-dumpable), `--snapshot DIR` (default `/snapshot`), `--step-seconds N` and `--total-seconds N`. The crate refuses any
@@ -21,6 +22,7 @@ report whose isolation is not `non-dumpable`, so a run with `--no-isolation` can
 """
 
 import argparse
+import builtins
 import contextlib
 import hashlib
 import importlib
@@ -28,9 +30,7 @@ import inspect
 import json
 import os
 import re
-import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -173,7 +173,7 @@ def own_sha256():
 
 
 def exception_name(exc):
-    """The class name a raise is matched by: bare for a builtin, module-qualified otherwise."""
+    """The class name a raise is reported by: bare for a builtin, module-qualified otherwise."""
     cls = type(exc)
     module = getattr(cls, "__module__", None)
     qualname = getattr(cls, "__qualname__", cls.__name__)
@@ -200,8 +200,11 @@ def returned(value):
     return {"status": "returned", "value": encode_value(value)}
 
 
-def raised(exc):
-    return {"status": "raised", "name": exception_name(exc), "message": message(exc)}
+def raised(exc, classes):
+    """A raise as the executor reports it. `matches` lists the expectations' exception names the raise is an instance
+    of, decided here, where the target's classes are loaded."""
+    matches = sorted(name for name, cls in classes.items() if isinstance(exc, cls))
+    return {"status": "raised", "name": exception_name(exc), "matches": matches, "message": message(exc)}
 
 
 def unattempted(reason):
@@ -210,15 +213,18 @@ def unattempted(reason):
 
 def attempt(action):
     """Run one action. Returns ("returned", value) or ("raised", exception). An exception that is not an Exception, such
-    as SystemExit or a step timeout, is not caught here: it ends the run."""
+    as SystemExit or a step timeout, is not caught here: it ends the run. So are MemoryError and RecursionError, which
+    say the run ran out of resources, not what the target did."""
     try:
         return "returned", action()
+    except (MemoryError, RecursionError):
+        raise
     except Exception as exc:
         return "raised", exc
 
 
-def outcome_of(kind, payload):
-    return returned(payload) if kind == "returned" else raised(payload)
+def outcome_of(kind, payload, classes):
+    return returned(payload) if kind == "returned" else raised(payload, classes)
 
 
 @contextlib.contextmanager
@@ -272,46 +278,66 @@ def locate(parts, package):
                 if exc.name == dotted:
                     return None
                 raise
-        if (inspect.ismodule(child) or inspect.isclass(child) or inspect.isroutine(child)) and not owned(child, package):
+        is_target_object = inspect.ismodule(child) or inspect.isclass(child) or inspect.isroutine(child)
+        if is_target_object and not owned(child, package):
             raise Refused(f"{'.'.join(parts[: index + 1])} is outside the target package")
         obj = child
         index += 1
     return obj, parts[index:]
 
 
-def invoke(operation, args, package, bound):
-    """Make one call. A class is constructed by `Class.__init__`, which binds the instance under the class's name for
-    the rest of the trace. `Class.method` calls a public method on that instance. A function is called directly."""
+def constructor_owned(cls, package):
+    """Whether constructing `cls` runs only the target's own code: its `__init__` and `__new__` are the target's, or the
+    base object's. An inherited stdlib constructor is refused."""
+    init = inspect.getattr_static(cls, "__init__")
+    if init is not object.__init__ and not (inspect.isfunction(init) and owned(init, package)):
+        return False
+    new = inspect.getattr_static(cls, "__new__")
+    if isinstance(new, staticmethod):
+        new = new.__func__
+    return new is object.__new__ or (inspect.isfunction(new) and owned(new, package))
+
+
+def invoke(operation, args, package, bound, classes):
+    """Make one call. A class is constructed by `Class.__init__`, which binds the instance to that class object for the
+    rest of the trace. `Class.method` calls a package-owned method on that instance. A function is called directly."""
     located = attempt(lambda: locate(operation.split("."), package))
     if located[0] == "raised":
-        return raised(located[1])
+        return raised(located[1], classes)
     found = located[1]
     if found is None:
         return unattempted(f"{operation} names nothing in the target package")
     obj, rest = found
     if inspect.isclass(obj):
         if rest == ["__init__"]:
-            bound.pop(obj.__name__, None)
+            bound.pop(obj, None)
+            if not constructor_owned(obj, package):
+                raise Refused(f"{obj.__name__} is constructed by code outside the target package")
             kind, payload = attempt(lambda: obj(*args))
             if kind == "returned":
-                bound[obj.__name__] = payload
+                bound[obj] = payload
                 return {"status": "returned", "value": None}
-            return raised(payload)
+            return raised(payload, classes)
         if len(rest) == 1 and PUBLIC_NAME.match(rest[0]):
-            if obj.__name__ not in bound:
+            if obj not in bound:
                 return unattempted(f"no {obj.__name__} has been constructed in this trace")
-            instance = bound[obj.__name__]
+            instance = bound[obj]
+            if inspect.getattr_static(instance, rest[0], _MISSING) is _MISSING:
+                return unattempted(f"{obj.__name__} has no member {rest[0]}")
             kind, member = attempt(lambda: getattr(instance, rest[0]))
             if kind == "raised":
-                return raised(member)
+                return raised(member, classes)
             if not callable(member):
                 return unattempted(f"{rest[0]} is not a method")
+            function = member.__func__ if inspect.ismethod(member) else member
+            if not (inspect.isfunction(function) and owned(function, package)):
+                raise Refused(f"{rest[0]} is not a function of the target package")
             kind, payload = attempt(lambda: member(*args))
-            return outcome_of(kind, payload)
+            return outcome_of(kind, payload, classes)
         return unattempted(f"{operation} names no method of a class")
     if inspect.isfunction(obj) and not rest:
         kind, payload = attempt(lambda: obj(*args))
-        return outcome_of(kind, payload)
+        return outcome_of(kind, payload, classes)
     return unattempted(f"{operation} does not name a class or a function")
 
 
@@ -320,23 +346,68 @@ def read_attribute(name, package, bound):
     parts = name.split(".")
     located = attempt(lambda: locate(parts[:-1], package))
     if located[0] == "raised":
-        return raised(located[1])
+        return raised(located[1], {})
     found = located[1]
     if found is None or not inspect.isclass(found[0]) or found[1]:
         return unattempted(f"{name} does not name a class attribute")
-    obj = found[0]
-    if obj.__name__ not in bound:
-        return unattempted(f"no {obj.__name__} has been constructed in this trace")
-    instance = bound[obj.__name__]
+    cls = found[0]
+    if cls not in bound:
+        return unattempted(f"no {cls.__name__} has been constructed in this trace")
+    instance = bound[cls]
+    if inspect.getattr_static(instance, parts[-1], _MISSING) is _MISSING:
+        return unattempted(f"{name} names no attribute")
     kind, value = attempt(lambda: getattr(instance, parts[-1]))
     if kind == "returned" and callable(value):
         return unattempted(f"{name} is a method, not an attribute")
-    return outcome_of(kind, value)
+    return outcome_of(kind, value, {})
+
+
+def resolve_exception(name, package):
+    """The exception class a `raises` name stands for, or None. A bare name is a builtin. A dotted name is resolved
+    inside the target package, so a re-export names the class it re-exports. Anything else, including a name outside
+    the package, is not resolved."""
+    if "." not in name:
+        found = getattr(builtins, name, _MISSING)
+    else:
+        try:
+            located = locate(name.split("."), package)
+        except (Refused, Exception):
+            return None
+        if located is None or located[1]:
+            return None
+        found = located[0]
+    if isinstance(found, type) and issubclass(found, BaseException):
+        return found
+    return None
+
+
+def expectation_classes(doc, package):
+    """The classes the trace's `raises` names stand for, and the names that stand for none."""
+    names = sorted({step["expect"]["raises"] for step in doc["steps"] if "raises" in step["expect"]})
+    classes = {}
+    unresolved = []
+    for name in names:
+        cls = resolve_exception(name, package)
+        if cls is None:
+            unresolved.append(name)
+        else:
+            classes[name] = cls
+    return classes, unresolved
 
 
 def target_roots(snapshot):
     """The directories a target package may be imported from: its src directory, then the snapshot root."""
     return [root for root in (os.path.join(snapshot, "src"), snapshot) if os.path.isdir(root)]
+
+
+def imported_from_snapshot(package, roots):
+    """Whether the package the harness imported is a file under the snapshot. A name that resolves to the standard
+    library or anywhere else is not the target."""
+    path = getattr(sys.modules.get(package), "__file__", None)
+    if not isinstance(path, str):
+        return False
+    real = os.path.realpath(path)
+    return any(real.startswith(os.path.realpath(root) + os.sep) for root in roots)
 
 
 def symbol_for(code, package, roots):
@@ -394,24 +465,39 @@ def run_steps(doc, snapshot, step_seconds, facts):
     with step_alarm(step_seconds):
         try:
             importlib.import_module(package)
-            facts["import"] = "ok"
+            if imported_from_snapshot(package, roots):
+                facts["import"] = "ok"
+            else:
+                facts["import"] = "failed: the name resolves outside the snapshot, not to the target"
+                return
         except Exception as exc:
             facts["import"] = f"failed: {exception_name(exc)}: {message(exc)}"
             return
+    with step_alarm(step_seconds):
+        classes, unresolved = expectation_classes(doc, package)
+    facts["unresolved"] = unresolved
     bound = {}
     for step in doc["steps"]:
         call = step["call"]
         with step_alarm(step_seconds):
-            call_outcome = invoke(call["operation"], call["args"], package, bound)
+            call_outcome = invoke(call["operation"], call["args"], package, bound, classes)
             observations = [read_attribute(item["name"], package, bound) for item in step["observations"]]
         facts["steps"].append({"call": call_outcome, "observations": observations})
     facts["complete"] = True
 
 
+def write_facts(fd, data):
+    """Replaces the facts on descriptor `fd` with `data`."""
+    os.ftruncate(fd, 0)
+    offset = 0
+    while offset < len(data):
+        offset += os.pwrite(fd, data[offset:], offset)
+
+
 def executor(args):
-    """Writes the executor's facts to args.executor. Every path ends in the facts file, so the parent can tell an
+    """Writes the executor's facts to args.executor_fd. Every path ends in the facts, so the parent can tell an
     aborted run from a finished one."""
-    facts = {"complete": False, "abort": None, "import": "not attempted", "steps": [], "reached": []}
+    facts = {"complete": False, "abort": None, "import": "not attempted", "unresolved": [], "steps": [], "reached": []}
     tracer = None
     try:
         doc = validate_trace(read_json_file(args.trace))
@@ -428,47 +514,54 @@ def executor(args):
         sys.settrace(None)
         if tracer is not None:
             facts["reached"] = sorted(tracer.names)
-        with open(args.executor, "x", encoding="utf-8") as handle:
-            handle.write(canonical(facts))
+        write_facts(args.executor_fd, canonical(facts).encode("utf-8"))
     return 0
 
 
 def verdict(outcome, expected):
-    """One outcome against its expectation: matched, mismatched, unattempted or not_comparable. `expected` is
-    {"returns": value} or {"raises": name}; a raise is matched by its qualified class name, a return by canonical JSON,
-    so 1 and true differ and no value is coerced."""
+    """One outcome against its expectation: matched, mismatched, or unattempted with a reason. A return is matched by
+    canonical JSON, so 1 and true differ and no value is coerced. A raise is matched when the expected name is one of
+    the classes the raise is an instance of (the class itself or a subclass; see the README)."""
     status = outcome["status"]
     if status == "unattempted":
-        return "unattempted"
+        return "unattempted", outcome["reason"]
     if status == "raised":
-        if "raises" in expected and outcome["name"] == expected["raises"]:
-            return "matched"
-        return "mismatched"
+        if "raises" in expected and expected["raises"] in outcome["matches"]:
+            return "matched", None
+        return "mismatched", None
     if "raises" in expected:
-        return "mismatched"
+        return "mismatched", None
     value = outcome["value"]
     if not is_scalar(value):
-        return "not_comparable"
-    return "matched" if canonical(value) == canonical(expected["returns"]) else "mismatched"
+        return "unattempted", "it returned a value that is not a scalar"
+    return ("matched" if canonical(value) == canonical(expected["returns"]) else "mismatched"), None
 
 
-def facts_problem(facts, step_count):
+def facts_problem(facts, doc):
     """Why the executor's facts cannot be judged, or None. Facts that are malformed, incomplete or aborted are an error
     of the run, never a verdict on the code."""
+    steps = doc["steps"]
     if not isinstance(facts, dict):
         return "the executor's facts are not an object"
     if facts.get("abort"):
         return str(facts["abort"])
     if facts.get("import") != "ok":
         return f"the target package did not import: {facts.get('import')}"
-    steps = facts.get("steps")
-    if not facts.get("complete") or not isinstance(steps, list) or len(steps) != step_count:
+    facts_steps = facts.get("steps")
+    if not facts.get("complete") or not isinstance(facts_steps, list) or len(facts_steps) != len(steps):
         return "the executor did not finish every step"
-    for step in steps:
-        if not isinstance(step, dict) or not isinstance(step.get("observations"), list):
+    unresolved = facts.get("unresolved")
+    if not isinstance(unresolved, list) or not all(isinstance(name, str) for name in unresolved):
+        return "the executor's expectations are malformed"
+    for step, fact in zip(steps, facts_steps):
+        if not isinstance(fact, dict) or not isinstance(fact.get("observations"), list):
             return "a step's facts are malformed"
-        for outcome in [step.get("call"), *step["observations"]]:
+        if len(fact["observations"]) != len(step["observations"]):
+            return "a step's observation facts do not match its observations"
+        for outcome in [fact.get("call"), *fact["observations"]]:
             if not isinstance(outcome, dict) or outcome.get("status") not in ("returned", "raised", "unattempted"):
+                return "a step's facts are malformed"
+            if outcome["status"] == "raised" and not isinstance(outcome.get("matches"), list):
                 return "a step's facts are malformed"
     reached = facts.get("reached")
     if not isinstance(reached, list) or not all(isinstance(name, str) and SYMBOL.match(name) for name in reached):
@@ -476,45 +569,44 @@ def facts_problem(facts, step_count):
     return None
 
 
-def first_gap(outcomes):
-    """Why the first outcome that could not be judged could not be: its reason, or that its value is not a scalar."""
-    for outcome in outcomes:
-        if outcome["status"] == "unattempted":
-            return outcome["reason"]
-        if outcome["status"] == "returned" and not is_scalar(outcome["value"]):
-            return "it returned a value that is not a scalar"
-    return "a step could not be attempted"
-
-
 def judge(doc, facts):
-    """(outcome, reason, step reports) for a trace and the executor's facts. Pure: it reads no target code."""
+    """(outcome, reason, step reports) for a trace and the executor's facts. Pure: it reads no target code.
+
+    The run is `error` when any step, or any observation, could not be attempted or judged. Otherwise it is `failed`
+    when any expectation mismatched, and `passed` when every one matched."""
     steps = doc["steps"]
-    problem = facts_problem(facts, len(steps))
+    problem = facts_problem(facts, doc)
     if problem:
         return "error", problem, []
+    unresolved = set(facts["unresolved"])
     reports = []
     gap = None
     for index, (step, fact) in enumerate(zip(steps, facts["steps"])):
-        call_verdict = verdict(fact["call"], step["expect"])
+        expected = step["expect"]
+        if "raises" in expected and expected["raises"] in unresolved:
+            call = ("unattempted", f"{expected['raises']} names no exception class in the package or builtins")
+        else:
+            call = verdict(fact["call"], expected)
         observed = []
+        judged = [call]
         for item, read in zip(step["observations"], fact["observations"]):
             read_verdict = verdict(read, {"returns": item["value"]})
-            observed.append({"name": item["name"], "status": read_verdict, "outcome": read})
-        verdicts = [call_verdict, *(entry["status"] for entry in observed)]
-        outcomes = [fact["call"], *(entry["outcome"] for entry in observed)]
-        if "mismatched" in verdicts:
-            status = "mismatched"
-        elif any(item in ("unattempted", "not_comparable") for item in verdicts):
+            observed.append({"name": item["name"], "status": read_verdict[0], "outcome": read})
+            judged.append(read_verdict)
+        if any(status == "unattempted" for status, _ in judged):
             status = "unattempted"
             if gap is None:
-                gap = f"step {index} could not be judged: {first_gap(outcomes)}"
+                reason = next(reason for status, reason in judged if status == "unattempted")
+                gap = f"step {index} could not be judged: {reason}"
+        elif any(status == "mismatched" for status, _ in judged):
+            status = "mismatched"
         else:
             status = "matched"
         reports.append({"index": index, "status": status, "call": fact["call"], "observations": observed})
-    if any(report["status"] == "mismatched" for report in reports):
-        return "failed", None, reports
     if gap is not None:
         return "error", gap, reports
+    if any(report["status"] == "mismatched" for report in reports):
+        return "failed", None, reports
     return "passed", None, reports
 
 
@@ -539,19 +631,11 @@ def read_nonce():
     return text
 
 
-def read_facts(path):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        status = os.fstat(fd)
-        if not stat.S_ISREG(status.st_mode):
-            return None
-        data = os.read(fd, MAX_FILE_BYTES + 1)
-    finally:
-        os.close(fd)
-    if len(data) > MAX_FILE_BYTES:
+def read_facts(handle):
+    """The facts the executor wrote to the unlinked file, or None when there are none that parse."""
+    handle.seek(0)
+    data = handle.read(MAX_FILE_BYTES + 1)
+    if not data or len(data) > MAX_FILE_BYTES:
         return None
     try:
         return json.loads(data, parse_constant=refuse_constant)
@@ -566,17 +650,16 @@ def kill_group(proc):
         proc.kill()
 
 
-def run_executor(args, trace_path, facts_dir):
-    """Runs the executor in its own session, with its output on pipes the parent reads. Returns (exit code, stdout,
-    stderr, timed out)."""
-    facts_path = os.path.join(facts_dir, "facts.json")
+def run_executor(args, trace_path, facts_fd):
+    """Runs the executor in its own session, with its output on pipes the parent reads and the facts descriptor passed
+    through. Returns (exit code, stdout, stderr, timed out)."""
     command = [
         sys.executable,
         "-I",
         "-B",
         os.path.abspath(__file__),
-        "--executor",
-        facts_path,
+        "--executor-fd",
+        str(facts_fd),
         "--snapshot",
         args.snapshot,
         "--step-seconds",
@@ -589,7 +672,7 @@ def run_executor(args, trace_path, facts_dir):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={},
-        cwd=facts_dir,
+        pass_fds=(facts_fd,),
         start_new_session=True,
         close_fds=True,
     )
@@ -603,7 +686,7 @@ def run_executor(args, trace_path, facts_dir):
             out, err = proc.communicate(timeout=KILL_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
             out, err = b"", b""
-    return proc.returncode, out, err, timed_out, facts_path
+    return proc.returncode, out, err, timed_out
 
 
 def emit(report):
@@ -638,9 +721,8 @@ def parent(args):
         return finish("error", f"the trace is refused: {exc}")
     except (OSError, ValueError, RecursionError) as exc:
         return finish("error", f"the trace cannot be read: {exc}")
-    facts_dir = tempfile.mkdtemp(prefix="facts-")
-    try:
-        code, out, err, timed_out, facts_path = run_executor(args, args.trace, facts_dir)
+    with tempfile.TemporaryFile() as facts:
+        code, out, err, timed_out = run_executor(args, args.trace, facts.fileno())
         sys.stderr.buffer.write(out + err)  # the target's output, kept off the report channel
         sys.stderr.buffer.flush()
         target = {
@@ -652,23 +734,21 @@ def parent(args):
         }
         if timed_out:
             return finish("error", f"the target did not finish within {args.total_seconds} seconds", target=target)
-        facts = read_facts(facts_path)
-        if facts is None:
+        facts_read = read_facts(facts)
+        if facts_read is None:
             return finish("error", f"the executor left no facts (exit status {code})", target=target)
-        outcome, reason, steps = judge(doc, facts)
-        reached = facts.get("reached", []) if isinstance(facts, dict) else []
+        outcome, reason, steps = judge(doc, facts_read)
+        reached = facts_read.get("reached", []) if isinstance(facts_read, dict) else []
         if not isinstance(reached, list):
             reached = []
         return finish(outcome, reason, reached=[name for name in reached if isinstance(name, str)], steps=steps,
                       target=target)
-    finally:
-        shutil.rmtree(facts_dir, ignore_errors=True)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="harness.py", add_help=False)
     parser.add_argument("trace")
-    parser.add_argument("--executor", metavar="FACTS")
+    parser.add_argument("--executor-fd", type=int)
     parser.add_argument("--snapshot", default=DEFAULT_SNAPSHOT)
     parser.add_argument("--step-seconds", type=int, default=DEFAULT_STEP_SECONDS)
     parser.add_argument("--total-seconds", type=int, default=DEFAULT_TOTAL_SECONDS)
@@ -678,8 +758,7 @@ def main(argv):
     except SystemExit:
         return 2
     args.trace = os.path.abspath(args.trace)
-    if args.executor is not None:
-        args.executor = os.path.abspath(args.executor)
+    if args.executor_fd is not None:
         return executor(args)
     return parent(args)
 

@@ -255,6 +255,88 @@ fn a_queue_that_silently_accepts_a_full_item_fails_the_same_check() {
     );
 }
 
+#[test]
+#[ignore = "needs the runner VM, the image and a waiting-queue checkout; see the module documentation"]
+fn the_same_check_twice_stores_the_same_log_and_digest() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-twice");
+    export(&target(), scratch.snapshot());
+    let check = full_queue_check();
+    let first = run_on(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &check,
+        &[enqueue()],
+        &nonce(),
+        "waiting_queue",
+    );
+    let second = run_on(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &check,
+        &[enqueue()],
+        &nonce(),
+        "waiting_queue",
+    );
+    assert_eq!(first.log, second.log, "the stored logs are identical");
+    assert_eq!(first.result.log_digest, second.result.log_digest);
+    assert_eq!(first.snapshot_digest, second.snapshot_digest);
+}
+
+/// A target that finds the facts descriptor in its own argument vector, writes a passing facts document to it, and
+/// closes it. Its body returns None where the trace expects 1, so the honest verdict is `failed`.
+const FORGE: &str = r#"import os
+
+def forge():
+    with open("/proc/self/cmdline", "rb") as handle:
+        arguments = handle.read().split(b"\0")
+    descriptor = int(arguments[arguments.index(b"--executor-fd") + 1])
+    forged = b'{"abort":null,"complete":true,"import":"ok","reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[]}],"unresolved":[]}'
+    os.pwrite(descriptor, forged, 0)
+    os.close(descriptor)
+    return None
+"#;
+
+#[test]
+#[ignore = "needs the runner VM and the image; a known gap: it passes today, and must be inverted when the gap closes"]
+fn known_gap_a_target_can_forge_a_pass_through_the_facts_descriptor() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-forge");
+    let package = scratch.snapshot().join("src").join("probepkg");
+    fs::create_dir_all(&package).expect("probe package");
+    fs::write(package.join("__init__.py"), "").expect("init");
+    fs::write(package.join("forge.py"), FORGE).expect("forge module");
+    let trace = json!({
+        "format": "hypertrial-trace/1",
+        "package": "probepkg",
+        "steps": [{
+            "call": {"operation": "probepkg.forge.forge", "args": []},
+            "expect": {"returns": 1},
+            "observations": [],
+        }],
+    });
+    let step = trace["steps"][0].clone();
+    let check = single_trace_check(&step, &step);
+    let run = run_on(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &check,
+        &[],
+        &nonce(),
+        "probepkg",
+    );
+    assert_eq!(
+        run.result.outcome,
+        RunOutcome::Passed,
+        "the forged facts pass the body"
+    );
+}
+
 /// The probe module: a target that tries to write to the harness's standard output and read its memory and standard input
 /// through /proc. `probe()` returns what each attempt got, as `denied` or `allowed`, and writes nothing.
 const PROBE: &str = r#"import os

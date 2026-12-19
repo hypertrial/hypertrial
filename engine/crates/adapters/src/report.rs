@@ -22,7 +22,7 @@ pub struct RunVerdict {
     pub reason: Option<String>,
     /// The symbols the run entered, sorted and without repeats. Empty unless the report was well formed.
     pub reached: Vec<Symbol>,
-    /// The report as parsed, or `null` when none could be read. It is recorded in the log whatever it says.
+    /// The report as parsed, without its `nonce` field, or `null` when none could be read. It is recorded in the log.
     pub report: Value,
 }
 
@@ -38,8 +38,17 @@ impl RunVerdict {
 }
 
 /// The verdict on one run. `nonce` is the nonce the run was given on standard input; `pinned_sha256` is the digest the
-/// harness must report.
+/// harness must report. The report it returns has no `nonce` field: the nonce is checked here and then dropped, so a log
+/// that holds the report does not depend on the nonce, and the same runs give the same log whatever nonce they used.
 pub fn judge(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
+    let mut verdict = judge_run(run, nonce, pinned_sha256);
+    if let Some(fields) = verdict.report.as_object_mut() {
+        fields.remove("nonce");
+    }
+    verdict
+}
+
+fn judge_run(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
     match run.outcome {
         Outcome::Exited { code: 0 } => judge_report(run, nonce, pinned_sha256),
         Outcome::Exited { code } => RunVerdict::error(
