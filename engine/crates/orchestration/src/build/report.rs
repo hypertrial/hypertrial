@@ -3,9 +3,9 @@
 //! same bytes.
 
 use super::journal::Ledger;
-use super::state::{DisagreeInput, Rejected, State};
+use super::state::{DisagreeInput, HeldClaim, Rejected, State};
 use super::{BuildError, Run};
-use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, Revision};
+use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -14,6 +14,8 @@ use std::collections::BTreeSet;
 pub struct BuildReport {
     /// The revision built.
     pub revision: Revision,
+    /// The run the build ran as. Its directory holds the journal and the index, and `--resume` names it.
+    pub run: RecordId,
     /// The digest of the network manifest, or `None` when the build stopped before the network was written.
     pub network: Option<Digest>,
     /// The claims in the state, by status and basis, and the claim items refused.
@@ -24,6 +26,8 @@ pub struct BuildReport {
     pub checks: CheckCounts,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
+    /// The claims the status rule holds back, each with its reasons. A claim that is not held is corroborated.
+    pub held: Vec<HeldClaim>,
     /// The failing bodies of stated claims, which are the inputs to Sources Disagree. Such a claim is never corroborated
     /// in the build that found the failure.
     pub sources_disagree_inputs: Vec<DisagreeInput>,
@@ -161,6 +165,7 @@ pub(crate) fn assemble(
     disagree.sort_by(|a, b| a.check.cmp(&b.check));
     Ok(BuildReport {
         revision: run.revision.clone(),
+        run: run.dir.id().clone(),
         network,
         claims,
         obligations: ObligationCounts {
@@ -178,6 +183,7 @@ pub(crate) fn assemble(
             refused_extra: count(state, "checks.refused_extra"),
         },
         rejected: state.rejected.clone(),
+        held: state.holds.clone(),
         sources_disagree_inputs: disagree,
         model_cost: ledger.spent,
         calls: CallCounts {

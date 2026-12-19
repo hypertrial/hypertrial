@@ -233,7 +233,7 @@ refused or fails stops the build (see [Stops and resume](#stops-and-resume)).
 | S3f fidelity | `fidelity/1`, one call per claim | one claim and its held obligations | A claim is covered only when the reply says so and at least one obligation is kept as `part_of_claim`. An uncovered claim gets one re-derivation (`obligations/1`), then is listed in `uncovered`. |
 | S4 checks | `checks/1`, one call per code file | the kept obligations of that file, and the file | Exactly one check per obligation: a second check is refused and listed. Parsed by `Record::from_value`, then held until S5. |
 | S5 execute | none | none | Each held check runs through `CheckRunner::run_check` at revision 1, then `CheckOutcome::validate_against`. Written as described below. |
-| S6 status | none | none | `decision::corroborate_all` gives the new claim objects. The network is validated, its records stored, its manifest written, and HEAD moved. |
+| S6 status | none | none | `decision::corroborate_built` gives the new claim objects, and holds the rest with reasons. The network is validated, its records stored, its manifest written, and HEAD moved. |
 
 **Subject rule (S1).** A subject is a class, function or method of the package, that resolves to exactly one definition.
 A module is refused. The model names subjects; the engine checks them against the symbol index.
@@ -250,8 +250,8 @@ chooses the basis, the identifier, the sentence or the status. A model reply tha
 field, is refused, and every such field is named in the refusal.
 
 **Status rule (S1, S6).** `observed` and `corroborated` are the statuses of V2-003, and `proposed` is for survivors of the
-search (S7), which is not built. So S1 writes each claim `observed`, and S6 calls `decision::corroborate_all`, which moves
-the claims it corroborates. A claim with a failing result, or with no kept obligation, or with an obligation no check
+search (S7), which is not built. So S1 writes each claim `observed`, and S6 calls `decision::corroborate_built`, with the claim
+subjects that resolve in the snapshot, which moves the claims it corroborates. A claim with a failing result, or with no kept obligation, or with an obligation no check
 tests, is not corroborated.
 
 **File roles (S0).** Role comes from the path and the extension, and nothing else. A `.md` or `.rst` file, anywhere in the
@@ -287,37 +287,43 @@ rule holds back a claim whose result did not pass.
 
 **Stops and resume.** A call that the model refuses, or that fails, or that the budget stops before it is sent, stops
 the stage. Nothing of that stage is journaled as complete, and no HEAD moves. The report names the stage and the reason.
-A resumed build runs the stage again under new call identifiers. Completed stages and completed calls are not asked
-again (see section 5).
+A build is resumed by naming its run (`BuildInput::resume`, and `--resume RUN` in the CLI). Completed stages and completed
+calls are not asked again (see section 5), and the stage that stopped is asked again under new call identifiers.
 
 **Inherent limits.** The body, the failing control, the witness, the obligations and the claims are all written by the
 model. So a passing check proves only the scenario the model chose, and a citation proves that the quote exists in the
 cited lines, not that it supports the guarantee. The report states these limits. A reviewer must read the claim, the
 check and the citation together.
 
-**Journal and replay (as built).** Each build keeps its files in `targets/<target>/runs/<build key>/`, where the build key
-is `sha256` of the canonical JSON of `{format: "hypertrial-build/1", revision, package}`. The directory holds:
+**Journal and replay (as built).** A build starts a run. It allocates `run-NNNN` from the store's `Run` counter before it
+opens the run directory with `Store::run_dir`, and the run's index names the run and the build key. The build key is
+`sha256` of the canonical JSON of `{format: "hypertrial-build/1", revision, package}`. A build resumed with a run whose index
+names another key is refused. The run directory `runs/<run>/` holds two files, and the build reaches them only through
+`RunDir`:
 
 - `journal.jsonl`, the store's typed journal. Each call writes an `Intent { call, stage, worst_case }` before it is made,
-  and a `Transfer { call, stage, model, outcome, charged }` after it. The `worst_case` is the reservation the caller gives
-  through `BuildInput::reserve`, from the model crate's reservation. Orchestration does not estimate cost.
-- `index.jsonl`, the build's own canonical JSON lines: its run identifier, each completed call's reply, and each completed
-  stage. A reply and a stage are stored as logs, and the index names their digests. Duplicate entries are an error.
+  and a `Transfer { call, stage, model, outcome, charged }` after it. `worst_case` is `ModelCalls::worst_case` for the
+  request, so the caller supplies no reservation. A call the port cannot price, or stops before the send, has an intent with
+  a zero worst case and a `not_sent` transfer with no charge.
+- `index.jsonl`, the build's own canonical JSON lines: the run and its build key, each completed call's reply, and each
+  completed stage. A reply and a stage are stored as logs, and the index names their digests. Duplicate entries are an
+  error.
 
-A call identifier is `call-<run>-<n>`. The run identifier is allocated from the store's `Run` counter when the build's
-directory is first created, and it is kept in the index. `n` counts the intents of the run from 1, so it continues across
-resumes. The port does not carry the identifier, so the model's reply must name it. A reply that names another call
-fails the build, and its charge is still journaled.
+A call identifier is `call-<run>-<n>`, where `n` is the number of intents the journal holds, plus one. The build sets it on
+`ModelRequest::call`, and the reply and any error that reports a charge echo it. A reply that names another call fails the
+build, and its charge is still journaled. A call whose intent has no transfer when the build resumes is an interrupted
+call: its worst case is charged, it is not replayed, and the stage is asked again under new identifiers. A reply already in
+the index is replayed at no charge.
 
-A budget stop writes a transfer with outcome `failed` and a zero charge, because the journal has no outcome for a call
-that was not sent. A refused or failed call writes its transfer with the charge it reports. A call whose intent has no
-transfer when the build resumes is an interrupted call: its worst case is charged, it is not replayed, and the stage is
-asked again under new identifiers. A reply already in the index is replayed at no charge.
+A budget stop writes a `not_sent` transfer with a zero charge. A refused or failed call writes its transfer with the charge
+it reports.
 
-**Report.** `BuildReport` gives the revision, the network digest or `None`, claim counts by status and basis, obligation
-counts, the uncovered claims and the unchecked obligations, check counts, the rejected items with their stage, the
-Sources Disagree inputs, `model_cost`, the call counts (`attempted`, `billed`, `failed`, `replayed`), and `stopped` with
-its stage and reason. The cost counts every call once, and an interrupted call at its worst case.
+**Report.** `BuildReport` gives the revision and the run, the network digest or `None`, claim counts by status and basis,
+obligation counts, the uncovered claims and the unchecked obligations, check counts, the rejected items with their stage, the
+Sources Disagree inputs, the held claims with each reason they are held (an obligation with no accepted chain, a failed
+check, or an unresolved subject), `model_cost`, the call counts (`attempted`, `billed`, `failed`, `replayed`), and `stopped`
+with its stage and reason. The cost counts every call once, and an interrupted call at its worst case. A call that was not
+sent is attempted, but it is neither billed nor failed.
 
 **Scale.** The calls for a target are one `claims-stated`, one `claims-inferred` and one `obligations` and one `checks`
 per code file, one `edges`, one `fidelity` per claim, and one repair per refused reply, plus one re-derivation per
@@ -441,10 +447,11 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
   the request holds the call. `Refused { call, charged }` and `Failed { call, charged }` carry what the attempt cost, so the
   spend of a refused or failed attempt is never lost.
 - A replay mode treats a cache miss as an error. No key is loaded.
-- **Resume.** Before each call, an intent with the caller's worst-case reservation is journaled, and after it a transfer.
-  An intent with no transfer is an interrupted call: on resume it is charged its worst case, it is not replayed, and its
-  stage is asked again under new call identifiers. A reply in the index is replayed at no charge, and a completed stage is
-  restored from the index without being run again. A refused or failed call stops its stage (section 2).
+- **Resume.** Before each call, an intent with the port's worst case is journaled, and after it a transfer. An intent with no
+  transfer is an interrupted call: on resume it is charged its worst case, it is not replayed, and its stage is asked again
+  under new call identifiers. A reply in the index is replayed at no charge, and a completed stage is restored from the index
+  without being run again. A refused or failed call stops its stage (section 2). A budget stop, or a call the port refuses
+  before the send, is `not_sent` with no charge.
 
 ## 6. Determinism
 
@@ -591,15 +598,13 @@ owner to accept or change.
 | O7 | Re-stamping and line drift in sources. | Keep lines, and recompute the digest. | None. |
 | O8 | Identity is tested weakly (limit 1). | Add a rename case to the PR 2 tests, outside the bar. | None. |
 | O9 | Worst-case reservation is body bytes plus 8,192 tokens. | Owned by the model crate (D5). Size the cap for it. | Dry-run sum. |
-| O10 | Claims are written `observed` at creation. `proposed` is reserved for search survivors (V2-003, V2-007). | Adopted (section 2, status rule). | A claim with no result stays `observed`, and the unit test for S1 status. |
-| O11 | Fidelity is asked once per claim, not once per file, so one reply cannot classify another claim's obligations. | Adopted (section 2, S3f). The estimate is updated. | Fidelity test with two claims. |
-| O12 | The stated stage lists the package's symbols, not the symbols of the files it sends, because a claim must name a subject the stage has not read. Modules are never listed. | Build's choice, for the owner to accept. | Symbol list test on the fixture. |
-| O13 | Line numbers are not sent. The model counts lines from 1, and a wrong count is refused and repaired. | Build's choice. A port change or a numbered part would change it. | Citation tests with wrong lines. |
-| O14 | A failing body on an inferred claim is refused and listed, not kept as a finding. | Adopted (section 2, S5). Still open. | `a_failing_body_on_an_inferred_claim_is_not_written_and_is_listed`. |
-| O15 | A budget stop is journaled as a `failed` transfer with a zero charge, since the journal has no outcome for a call that was not sent. | Build's choice (section 5). | Budget resume test. |
-| O16 | A call's identifier is minted by orchestration, and the reply must echo it. `ModelRequest` has no identifier field and the worst case is the caller's `reserve`. Both are port changes, not made here. | Open: `ModelRequest` needs `call: RecordId`, and `ModelCalls` needs a worst-case query or the reserve function. | Test that a reply naming another call fails the build. |
-| O17 | Refused and failed calls are asked again on resume under new identifiers. | Adopted (section 2, stops and resume). | Refused-call resume test. |
-| O18 | The store's `verify` reports `runs/` as an unexpected entry. | Open store change: list `runs/` as a known entry. | `verify` on a target after a build. |
+| O24 | Claims are written `observed` at creation. `proposed` is reserved for search survivors (V2-003, V2-007). | Adopted (section 2, status rule). | A claim with no result stays `observed`, and the unit test for S1 status. |
+| O25 | Fidelity is asked once per claim, not once per file, so one reply cannot classify another claim's obligations. | Adopted (section 2, S3f). The estimate is updated. | Fidelity test with two claims. |
+| O26 | The stated stage lists the package's symbols, not the symbols of the files it sends, because a claim must name a subject the stage has not read. Modules are never listed. | Build's choice, for the owner to accept. | Symbol list test on the fixture. |
+| O27 | Line numbers are not sent. The model counts lines from 1, and a wrong count is refused and repaired. | Build's choice. A port change or a numbered part would change it. | Citation tests with wrong lines. |
+| O28 | Refused and failed calls are asked again on resume under new identifiers. | Adopted (section 2, stops and resume). | Refused-call resume test. |
+| O29 | Resume names the run. The store lists no runs, so an earlier run cannot be found from its build key. | Build's choice: `BuildInput::resume` (`--resume RUN` in the CLI) names the run, and its index must name the same build key. A fresh build allocates a new run. | `a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_call`. Refusing another build's run is not tested. |
+| O30 | A call the port cannot price is journaled with a zero worst case and a `not_sent` transfer, and the stage stops. | Build's choice (section 2). | `a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage`. |
 | O10 | Traces cannot express every obligation. | List as `ObligationWithoutCheck`. | None. |
 | O11 | `Timestamp` is defined in this crate because contracts has no timestamp type. | Keep it here. Move it to contracts only through the serialized contracts lane. | None. |
 | O12 | The planned exit codes 3 and 4, and the use of 1 for "cannot run". | As in section 7. | None. |

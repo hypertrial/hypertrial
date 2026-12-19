@@ -12,10 +12,9 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
     Part, RunEnvironment,
 };
-use hypertrial_orchestration::store::{Journal, JournalEntry, Store};
+use hypertrial_orchestration::store::Store;
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -122,7 +121,7 @@ impl Fixture {
             store: &self.store,
             state: &self.state,
             target: TARGET,
-            reserve: &worst_case,
+            resume: None,
             models,
             checks,
             nonces,
@@ -461,47 +460,41 @@ fn happy_model() -> FakeModel {
     model
 }
 
-/// The reservation the fixtures give each call. The worst case of a call that never ends is charged this much.
-fn worst_case(_request: &ModelRequest) -> Cost {
-    Cost::from_micro_dollars(50_000)
-}
-
-/// Numbers the calls it makes, as the build expects a reply to carry the call's identifier: `call-run-0001-<n>`, with `n`
-/// counted from `next`. The model port does not carry the identifier, so the fake supplies it on the reply.
-struct Numbered<'m> {
+/// A model that names another call on every reply, as a faulty adapter would.
+struct Misnamed<'m> {
     inner: &'m FakeModel,
-    next: Cell<u64>,
 }
 
-impl ModelCalls for Numbered<'_> {
+impl ModelCalls for Misnamed<'_> {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        self.inner.worst_case(request)
+    }
+
     fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
-        let number = self.next.get();
-        self.next.set(number + 1);
         self.inner.call(request).map(|mut reply| {
-            reply.call = RecordId::new(&format!("call-run-0001-{number}")).expect("call id");
+            reply.call = RecordId::new("call-run-0001-99").expect("call id");
             reply
         })
     }
 }
 
-/// Runs the build with fresh nonces, numbering its calls from 1.
+/// Runs the build with fresh nonces, as a new run.
 fn run(fixture: &Fixture, model: &FakeModel, runner: &Runner) -> Result<BuildReport, BuildError> {
-    run_from(fixture, model, runner, 1)
+    run_with(fixture, model, runner, None)
 }
 
-/// Runs the build, numbering its calls from `first_call`. A resumed build continues the numbering of the run it resumes.
-fn run_from(
+/// Runs the build with fresh nonces. `resume` names an earlier run of this build, which is resumed when it is given.
+fn run_with(
     fixture: &Fixture,
     model: &FakeModel,
     runner: &Runner,
-    first_call: u64,
+    resume: Option<&RecordId>,
 ) -> Result<BuildReport, BuildError> {
-    let numbered = Numbered {
-        inner: model,
-        next: Cell::new(first_call),
-    };
     let nonces = CounterNonce::default();
-    build(&fixture.input(&numbered, runner, &nonces))
+    build(&BuildInput {
+        resume,
+        ..fixture.input(model, runner, &nonces)
+    })
 }
 
 /// Counts the records of each type in a network.
@@ -1087,7 +1080,8 @@ fn a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_cal
 
     let second = FakeModel::new();
     happy_rest(&second);
-    let resumed = run_from(&fixture, &second, &Runner::default(), 3).expect("resumed build");
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed build");
     assert_eq!(resumed.stopped, None);
     assert!(
         second
@@ -1137,6 +1131,7 @@ fn a_resumed_build_has_the_same_counts_and_cost_as_an_uninterrupted_one() {
     first.script(
         "fidelity",
         Err(ModelCallError::Failed {
+            call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(0),
         }),
     );
@@ -1159,13 +1154,8 @@ fn a_resumed_build_has_the_same_counts_and_cost_as_an_uninterrupted_one() {
         ),
     );
     second.script("checks", ok("call-checks", 5_000, checks_reply()));
-    let resumed = run_from(
-        &fixture,
-        &second,
-        &Runner::default(),
-        stopped.calls.attempted + 1,
-    )
-    .expect("resumed");
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
 
     assert_eq!(resumed.stopped, None);
     assert_eq!(
@@ -1234,6 +1224,7 @@ fn each_call_is_charged_once_including_refused_and_failed_attempts() {
     model.script(
         "claims-inferred",
         Err(ModelCallError::Failed {
+            call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(3_000),
         }),
     );
@@ -1452,6 +1443,7 @@ fn a_refused_call_stops_the_stage_and_a_resume_asks_again() {
     first.script(
         "claims-stated",
         Err(ModelCallError::Refused {
+            call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(1_000),
         }),
     );
@@ -1469,13 +1461,8 @@ fn a_refused_call_stops_the_stage_and_a_resume_asks_again() {
     let second = FakeModel::new();
     happy_rest(&second);
     second.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
-    let resumed = run_from(
-        &fixture,
-        &second,
-        &Runner::default(),
-        stopped.calls.attempted + 1,
-    )
-    .expect("resumed");
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
     assert_eq!(resumed.stopped, None);
     assert!(
         second
@@ -1508,6 +1495,7 @@ fn a_refused_fidelity_call_stops_the_build_at_fidelity() {
     model.script(
         "fidelity",
         Err(ModelCallError::Refused {
+            call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(3_000),
         }),
     );
@@ -1579,6 +1567,48 @@ fn unchecked_obligations_and_uncovered_claims_are_listed() {
         "the claim whose obligation is unchecked stays observed"
     );
     assert!(report.obligations.uncovered.is_empty());
+    assert_eq!(report.held.len(), 1, "{:?}", report.held);
+    assert!(
+        report.held[0]
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("no accepted chain")),
+        "{:?}",
+        report.held
+    );
+}
+
+/// A model that cannot price a call: its worst case is refused, so nothing is sent.
+struct Unpriced;
+
+impl ModelCalls for Unpriced {
+    fn worst_case(&self, _request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(0),
+        })
+    }
+
+    fn call(&self, _request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        panic!("a call that cannot be priced is never sent")
+    }
+}
+
+#[test]
+fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let report =
+        build(&fixture.input(&Unpriced, &Runner::default(), &nonces)).expect("a stop is a report");
+    let stop = report.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "claims-stated");
+    assert_eq!(report.model_cost.to_string(), "0.000000");
+    assert_eq!(report.calls.attempted, 1, "the call is journaled");
+    assert_eq!(report.calls.billed, 0);
+    assert_eq!(
+        report.calls.failed, 0,
+        "a call that was not sent did not fail"
+    );
+    assert_verifies(fixture);
 }
 
 #[test]
@@ -1592,31 +1622,38 @@ fn a_duplicate_call_identifier_in_the_journal_is_an_error() {
             spent: Cost::from_micro_dollars(10_000),
         }),
     );
-    let stopped = run(&fixture, &first, &Runner::default()).expect("stop");
-    let runs = fixture.state.join("targets").join(TARGET).join("runs");
-    let directory = fs::read_dir(&runs)
-        .expect("runs")
-        .next()
-        .expect("one run")
-        .expect("entry")
-        .path();
-    let journal = Journal::at(directory.join("journal.jsonl"));
-    journal
-        .append(&JournalEntry::Intent {
-            call: RecordId::new("call-run-0001-1").expect("id"),
-            stage: Text::new("claims-stated").expect("stage"),
-            worst_case: Cost::from_micro_dollars(0),
-        })
-        .expect("append");
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    // The first intent is written again, byte for byte, so the journal names one call twice.
+    let path = run_journal(&fixture, &stopped.run);
+    let text = fs::read_to_string(&path).expect("journal");
+    let first_line = text.lines().next().expect("an intent");
+    fs::write(&path, format!("{text}{first_line}\n")).expect("append");
     let second = FakeModel::new();
-    let error = run_from(
-        &fixture,
-        &second,
-        &Runner::default(),
-        stopped.calls.attempted + 1,
-    )
-    .expect_err("the journal names one call twice");
-    assert!(matches!(error, BuildError::Journal(_)), "{error}");
+    let error = run_with(&fixture, &second, &Runner::default(), Some(&stopped.run))
+        .expect_err("the journal names one call twice");
+    assert!(matches!(error, BuildError::Store(_)), "{error}");
+    assert!(error.to_string().contains("a second intent"), "{error}");
+}
+
+/// The journal of a run of the fixture's build.
+fn run_journal(fixture: &Fixture, run: &RecordId) -> PathBuf {
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("runs")
+        .join(run.as_str())
+        .join("journal.jsonl")
+}
+
+/// Verifies the fixture's store with its writer closed, and asserts that the store has no faults.
+fn assert_verifies(fixture: Fixture) {
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let report = Store::open_read_only(&state, TARGET)
+        .expect("the store opens read only")
+        .verify();
+    assert!(report.ok(), "{report:?}");
 }
 
 #[test]
@@ -1774,13 +1811,54 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
 
 #[test]
 fn a_reply_that_names_another_call_fails_the_build() {
-    // The fake supplies its own identifiers here, so the reply names `call-stated`, not the one orchestration minted.
+    // The reply names `call-run-0001-99`, not the call orchestration minted, which is `call-run-0001-1`.
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    let misnamed = Misnamed { inner: &model };
     let nonces = CounterNonce::default();
-    let error = build(&fixture.input(&model, &Runner::default(), &nonces))
+    let error = build(&fixture.input(&misnamed, &Runner::default(), &nonces))
         .expect_err("the reply names another call");
     assert!(matches!(error, BuildError::Invariant(_)), "{error}");
     assert!(error.to_string().contains("call-run-0001-1"), "{error}");
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_complete_build() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_budget_stopped_build() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(10_000),
+        }),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("a budget stop is a report");
+    assert!(report.stopped.is_some());
+    assert_verifies(fixture);
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_build_stopped_by_a_refused_call() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        Err(ModelCallError::Refused {
+            call: RecordId::new("call-stated").expect("call id"),
+            charged: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
+    assert!(report.stopped.is_some());
+    assert_verifies(fixture);
 }

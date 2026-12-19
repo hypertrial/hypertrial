@@ -62,6 +62,17 @@ pub struct State {
     pub uncovered: Vec<String>,
     /// The check runs that feed Sources Disagree.
     pub disagree: Vec<DisagreeInput>,
+    /// Claims the status rule holds back, with the reasons, in claim order.
+    pub holds: Vec<HeldClaim>,
+}
+
+/// A claim the status rule does not corroborate, with each reason it is held, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldClaim {
+    /// The claim.
+    pub claim: RecordId,
+    /// Why it is held: each obligation without an accepted chain, each failed check, or an unresolved subject.
+    pub reasons: Vec<String>,
 }
 
 impl State {

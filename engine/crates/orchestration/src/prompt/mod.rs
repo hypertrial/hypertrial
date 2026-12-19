@@ -14,7 +14,7 @@ pub mod fidelity;
 pub mod obligations;
 
 use crate::ports::{Included, ModelRequest, Part};
-use hypertrial_contracts::{Record, RelPath, Text};
+use hypertrial_contracts::{Record, RecordId, RelPath, Text};
 use hypertrial_repository::{RepositoryError, Snapshot, SymbolIndex, SymbolKind};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -38,15 +38,20 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    /// The request the port receives: the instruction first, then the parts.
-    pub fn request(&self) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
-        self.request_with(&[])
+    /// The request the port receives: the instruction first, then the parts. `call` is the identifier the call is made
+    /// under, which the port echoes.
+    pub fn request(
+        &self,
+        call: RecordId,
+    ) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
+        self.request_with(&[], call)
     }
 
     /// The request with one repair instruction appended. It names each refusal, so the model can correct its reply.
     pub fn repair_request(
         &self,
         refusals: &[String],
+        call: RecordId,
     ) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
         let mut text = String::from(
             "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n",
@@ -56,17 +61,19 @@ impl Prompt {
             text.push_str(reason);
             text.push('\n');
         }
-        self.request_with(&[Part::Instruction(text)])
+        self.request_with(&[Part::Instruction(text)], call)
     }
 
     fn request_with(
         &self,
         extra: &[Part],
+        call: RecordId,
     ) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
         let mut parts = vec![Part::Instruction(self.instruction.clone())];
         parts.extend(self.parts.iter().cloned());
         parts.extend(extra.iter().cloned());
         Ok(ModelRequest {
+            call,
             stage: Text::new(self.stage)?,
             prompt_version: Text::new(self.prompt_version)?,
             parts,

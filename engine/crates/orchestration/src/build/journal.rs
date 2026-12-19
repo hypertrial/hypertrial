@@ -1,29 +1,22 @@
-//! The build's journals. A build keeps two files in its run directory, `targets/<target>/runs/<build key>/`:
+//! The build's journals. A build keeps its calls in the store's run directory, `runs/<run>/`, and reaches it only
+//! through [`RunDir`]:
 //!
 //! - `journal.jsonl`: the store's typed journal. Each model call writes an `Intent` before it is made, and a `Transfer`
 //!   after it. The costs, and the number of each call, are read from here. An intent with no transfer is an interrupted
 //!   call: it is charged its worst case, and it is not replayed.
-//! - `index.jsonl`: this build's index, canonical JSON, one entry per line. It names the run, each completed call's reply
-//!   (stored as a log), each refused or failed attempt, and each completed stage (stored as a log). A resumed build reads
-//!   it, so a completed call or stage is not asked again.
+//! - `index.jsonl`: this build's index, canonical JSON, one entry per line. It names the run and its build key, each
+//!   completed call's reply (stored as a log), each refused or failed attempt, and each completed stage (stored as a
+//!   log). A resumed build reads it, so a completed call or stage is not asked again.
 //!
-//! Lines split on `\n` only. A torn last line is refused, because a crash in the middle of an append must not be read as
-//! a completed entry.
+//! The store owns the file names and the line rules: a torn last line is refused on read, and an entry that breaks the
+//! pairing is refused on write.
 
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
-use crate::store::{Journal, JournalEntry, TransferOutcome};
+use crate::store::{JournalEntry, RunDir, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-
-/// The file name of the typed journal inside a run directory.
-pub const JOURNAL_FILE: &str = "journal.jsonl";
-/// The file name of the build's index inside a run directory.
-pub const INDEX_FILE: &str = "index.jsonl";
 
 /// Who answered a model call, what it cost, and the prompt version it ran under. Provenance is made from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,29 +47,26 @@ pub struct Ledger {
     pub attempted: u64,
     /// The calls charged a cost: a transfer with a positive charge, or an interrupted call with a positive worst case.
     pub billed: u64,
-    /// The calls whose transfer is not a reply.
+    /// The calls whose transfer is refused or failed. A call that was not sent (`not_sent`) is not failed.
     pub failed: u64,
     /// The total spend: each call's charge, or its worst case when it was interrupted.
     pub spent: Cost,
-    /// The number of the next call. Calls of a build are numbered from 1 in the order they begin.
+    /// The number of the next call. Calls of a run are numbered from 1 in the order they begin.
     pub next: u64,
 }
 
 impl Ledger {
-    /// Reads the typed journal. An intent is matched with its transfer by call identifier. A transfer with no intent, or
-    /// two intents with one identifier, is refused.
-    pub fn read(journal: &Journal) -> Step<Self> {
+    /// Reads the run's journal entries. An intent is matched with its transfer by call identifier. The store refuses a
+    /// transfer with no intent, and a second intent or transfer for one call, on write; they are refused here too.
+    pub fn read(entries: &[JournalEntry]) -> Step<Self> {
         let mut intents: BTreeMap<RecordId, Cost> = BTreeMap::new();
         let mut transfers: BTreeMap<RecordId, (TransferOutcome, Cost)> = BTreeMap::new();
-        for entry in journal
-            .entries()
-            .map_err(|error| corrupt(&error.to_string()))?
-        {
+        for entry in entries {
             match entry {
                 JournalEntry::Intent {
                     call, worst_case, ..
                 } => {
-                    if intents.insert(call.clone(), worst_case).is_some() {
+                    if intents.insert(call.clone(), *worst_case).is_some() {
                         return Err(corrupt(&format!("call {call} has two intents")));
                     }
                 }
@@ -86,7 +76,10 @@ impl Ledger {
                     charged,
                     ..
                 } => {
-                    if transfers.insert(call.clone(), (outcome, charged)).is_some() {
+                    if transfers
+                        .insert(call.clone(), (*outcome, *charged))
+                        .is_some()
+                    {
                         return Err(corrupt(&format!("call {call} has two transfers")));
                     }
                 }
@@ -98,7 +91,7 @@ impl Ledger {
         for (call, worst) in &intents {
             let amount = match transfers.get(call) {
                 Some((outcome, charged)) => {
-                    if *outcome != TransferOutcome::Replied {
+                    if matches!(outcome, TransferOutcome::Refused | TransferOutcome::Failed) {
                         failed += 1;
                     }
                     *charged
@@ -126,39 +119,25 @@ impl Ledger {
     }
 }
 
-/// The build's index. Its entries are read when it is opened, and each new entry is appended and synced.
+/// The build's index. It is read when the build opens, and each new entry is appended and synced through the run.
 #[derive(Debug)]
 pub struct Index {
-    path: PathBuf,
-    run: Option<RecordId>,
+    build: Option<(RecordId, String)>,
     replies: BTreeMap<String, (RecordId, Digest)>,
     stages: BTreeMap<String, Digest>,
 }
 
 impl Index {
-    /// Reads the index at `path`. A missing file is an empty index.
-    pub fn open(path: &Path) -> Step<Self> {
+    /// Reads the index of `run`. A run with no index yet has an empty one.
+    pub fn open(run: &RunDir<'_>) -> Step<Self> {
         let mut index = Self {
-            path: path.to_owned(),
-            run: None,
+            build: None,
             replies: BTreeMap::new(),
             stages: BTreeMap::new(),
         };
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(index),
-            Err(error) => return Err(corrupt(&format!("reading the index: {error}"))),
-        };
-        if bytes.is_empty() {
-            return Ok(index);
-        }
-        if !bytes.ends_with(b"\n") {
-            return Err(corrupt("the index's last line is torn"));
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| corrupt("the index is not UTF-8"))?;
-        for line in text.split_terminator('\n') {
+        for line in run.index_lines()? {
             let entry: Value =
-                serde_json::from_str(line).map_err(|_| corrupt("an index line is not JSON"))?;
+                serde_json::from_str(&line).map_err(|_| corrupt("an index line is not JSON"))?;
             index.load(&entry)?;
         }
         Ok(index)
@@ -169,7 +148,8 @@ impl Index {
             "run" => {
                 let run =
                     RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
-                if self.run.replace(run).is_some() {
+                let key = field(entry, "build")?.to_owned();
+                if self.build.replace((run, key)).is_some() {
                     return Err(corrupt("the index names two runs"));
                 }
             }
@@ -196,25 +176,19 @@ impl Index {
         Ok(())
     }
 
-    /// Appends one entry and syncs it.
-    pub fn append(&mut self, entry: &Value) -> Step<()> {
-        let mut line = serde_json_canonicalizer::to_vec(entry)
+    /// Appends one entry to the run's index, which syncs it, and then loads it.
+    pub fn append(&mut self, run: &RunDir<'_>, entry: &Value) -> Step<()> {
+        let bytes = serde_json_canonicalizer::to_vec(entry)
             .map_err(|error| BuildError::Invariant(error.to_string()))?;
-        line.push(b'\n');
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| corrupt(&format!("opening the index: {error}")))?;
-        file.write_all(&line)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| corrupt(&format!("writing the index: {error}")))?;
+        let line =
+            String::from_utf8(bytes).map_err(|error| BuildError::Invariant(error.to_string()))?;
+        run.append_index(&line)?;
         self.load(entry)
     }
 
-    /// The run this build belongs to, once it has one.
-    pub fn run(&self) -> Option<&RecordId> {
-        self.run.as_ref()
+    /// The run this build was started as, and the build key it belongs to, once the index names them.
+    pub fn build(&self) -> Option<(&RecordId, &str)> {
+        self.build.as_ref().map(|(run, key)| (run, key.as_str()))
     }
 
     /// The reply recorded for the request `key`: its call identifier and the log that holds its provenance and value.

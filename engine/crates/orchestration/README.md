@@ -5,8 +5,10 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What exists
 
-- **Build** (`src/build/`). Stages S0 to S6 of the build loop, offline against the ports, with a stage journal that
-  resumes a stopped build. Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+- **Build** (`src/build/`). Stages S0 to S6 of the build loop, offline against the ports. A build runs as a run
+  (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
+  completed stage. A stopped build resumes from its run, named by `BuildInput::resume`. Its tests are in
+  `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
@@ -19,7 +21,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 ## What does not exist yet
 
-- The build loop (stages S0 to S9), the check and revision loop, the budget, resume, and the report.
+- Build stages S7 to S9 (search, missing claims, Sources Disagree), and the check and revision loop.
 - The search results (`search/`) and the rejected-output log (`rejected/`). The run directory (`runs/<run>/`) exists
   for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
 - The `build`, `revise`, `check` and `report` commands.
@@ -125,7 +127,8 @@ journal refuses one that does.
 ## Limits
 
 - The store does not check claims against the code. That is the repository crate.
-- The journal is written only through a run directory, and nothing in this slice drives a model call through it yet.
+- The journal is written only through a run directory. The build drives calls through `ModelCalls`, but only with a fake
+  port: no adapter exists yet, so no real model call is made.
 - `Store::open` reads every network manifest to check the counters, which costs one read per network. It does not read
   objects, so a counter behind an object that no manifest names is found only by `verify`.
 - Durability of directory creation is by syncing the parent. No test can observe a missing sync without injecting a
