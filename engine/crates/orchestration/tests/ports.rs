@@ -281,6 +281,7 @@ fn fake_checks_count_runs_and_a_check_without_a_script_does_not_run() {
         result_id: RecordId::new("res-1").expect("id"),
         revision: revision(),
         nonce: "nonce-000000".to_owned(),
+        subjects: Vec::new(),
     };
     let ran = checks
         .run_check(&snapshot, &check_for("chk-0001"), &inputs)
@@ -297,6 +298,7 @@ fn inputs_for(result_id: &str) -> CheckInputs {
         result_id: RecordId::new(result_id).expect("id"),
         revision: revision(),
         nonce: "nonce-000000".to_owned(),
+        subjects: Vec::new(),
     }
 }
 

@@ -3,7 +3,8 @@
 
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
-    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Text,
+    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
+    Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
@@ -19,7 +20,7 @@ use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
@@ -3372,5 +3373,62 @@ fn a_stub_the_body_never_reaches_leaves_its_claims_inconclusive_and_raises_nothi
         "{:?}",
         report.search.outcomes
     );
+    assert_verifies(fixture);
+}
+
+/// A runner that passes each check's inputs on to the runner it wraps, and keeps the subjects of each run in order.
+struct Recording<'r> {
+    inner: &'r dyn CheckRunner,
+    subjects: RefCell<Vec<(String, Vec<Symbol>)>>,
+}
+
+impl CheckRunner for Recording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.subjects
+            .borrow_mut()
+            .push((check.common.id.as_str().to_owned(), inputs.subjects.clone()));
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn each_check_is_run_with_the_subject_of_the_claim_it_discharges() {
+    let fixture = Fixture::new(&[]);
+    let recording = Recording {
+        inner: &Runner::default(),
+        subjects: RefCell::new(Vec::new()),
+    };
+    run_searching(
+        &fixture,
+        &happy_model(),
+        &recording,
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    let seen = recording.subjects.borrow();
+    let subject = |check: &str| {
+        seen.iter()
+            .find(|(id, _)| id == check)
+            .map(|(_, subjects)| {
+                subjects
+                    .iter()
+                    .map(|s| s.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .expect("the check ran")
+    };
+    assert_eq!(subject("chk-0001"), vec![ENQUEUE_SUBJECT.to_owned()]);
+    assert_eq!(subject("chk-0002"), vec![CLASS_SUBJECT.to_owned()]);
     assert_verifies(fixture);
 }

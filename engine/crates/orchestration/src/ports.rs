@@ -153,6 +153,9 @@ pub struct CheckInputs {
     pub revision: Revision,
     /// A nonce from a [`NonceSource`].
     pub nonce: String,
+    /// The symbols the check is about, sorted: the subjects of the claims whose obligations the check discharges. A runner
+    /// counts a run only when it reaches one of them, so a result that reached none of them is not evidence of the claim.
+    pub subjects: Vec<Symbol>,
 }
 
 /// What a check run produced: the result record and the log the run wrote.

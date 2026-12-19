@@ -17,7 +17,7 @@ use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
     Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Record, RecordId,
-    ResultRef, RunOutcome, Source,
+    ResultRef, RunOutcome, Source, Symbol,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -87,7 +87,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             restore(run, state, delta)?;
             continue;
         }
-        let inputs = begin(run, inventory, &key)?;
+        let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
         let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
             Err(error) => refused(&check_id, "checks.errored", error.reason),
@@ -99,12 +99,18 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
 
 /// The inputs of a check's run. A check that began and did not complete keeps the identifiers it began with. Otherwise
 /// they are new, and they are recorded in the index before the run starts.
-fn begin(run: &mut Run<'_>, inventory: &Inventory, key: &str) -> Step<CheckInputs> {
+fn begin(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    key: &str,
+    subjects: Vec<Symbol>,
+) -> Step<CheckInputs> {
     if let Some((result_id, nonce)) = run.index.begun(key) {
         return Ok(CheckInputs {
             result_id,
             revision: inventory.revision.clone(),
             nonce,
+            subjects,
         });
     }
     let result_id = run
@@ -120,6 +126,7 @@ fn begin(run: &mut Run<'_>, inventory: &Inventory, key: &str) -> Step<CheckInput
         result_id,
         revision: inventory.revision.clone(),
         nonce,
+        subjects,
     })
 }
 
@@ -176,6 +183,7 @@ fn reuse(
         result_id,
         revision: inventory.revision.clone(),
         nonce,
+        subjects: vec![target.claim.subject().clone()],
     };
     let outcome = CheckOutcome {
         result,

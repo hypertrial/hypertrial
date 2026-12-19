@@ -1660,3 +1660,36 @@ fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
     .expect_err("the head write fails");
     verify_read_only(ws);
 }
+
+#[test]
+fn each_check_of_a_revise_is_run_with_the_subject_it_is_about() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    type Seen = Vec<(String, Vec<String>)>;
+    let seen: std::sync::Arc<std::sync::Mutex<Seen>> = Default::default();
+    let recorder = std::sync::Arc::clone(&seen);
+    let runner = Scripted::new(move |_, check, inputs| {
+        recorder.lock().expect("lock").push((
+            check.common.id.as_str().to_owned(),
+            inputs
+                .subjects
+                .iter()
+                .map(|s| s.as_str().to_owned())
+                .collect(),
+        ));
+        Ok(ran(check, inputs, RunOutcome::Passed))
+    });
+    run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let seen = seen.lock().expect("lock");
+    let enqueue = seen
+        .iter()
+        .find(|(id, _)| id == CHECK_ENQUEUE)
+        .expect("the enqueue check ran");
+    assert_eq!(enqueue.1.len(), 1, "one subject: {:?}", enqueue.1);
+    assert!(enqueue.1[0].ends_with("enqueue"), "{:?}", enqueue.1);
+    assert!(
+        seen.iter().all(|(_, subjects)| !subjects.is_empty()),
+        "{seen:?}"
+    );
+}

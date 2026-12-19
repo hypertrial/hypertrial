@@ -9,7 +9,7 @@ use super::report::CheckError;
 use crate::ports::{CheckInputs, CheckOutcome, IdKind};
 use hypertrial_contracts::{
     Check, CheckRef, CheckResult, Common, Evidences, Provenance, Record, RecordId, ResultRef,
-    Revision, RunOutcome,
+    Revision, RunOutcome, Symbol,
 };
 use hypertrial_repository::Snapshot;
 use std::collections::BTreeMap;
@@ -37,7 +37,7 @@ pub(super) fn run_all(
     ledger: &dyn Ledger,
     snapshot: &Snapshot,
     revision: &Revision,
-    checks: &[Check],
+    checks: &[(Check, Vec<Symbol>)],
     ports: &Ports<'_>,
 ) -> Result<Round, ReviseError> {
     let mut round = Round {
@@ -46,7 +46,7 @@ pub(super) fn run_all(
         check_runs: 0,
         errors: Vec::new(),
     };
-    for check in checks {
+    for (check, subjects) in checks {
         let check_id = check.common.id.clone();
         let result_id = ledger.allocate(IdKind::Result)?;
         let edge_id = evidences_id(&result_id, &check_id)?;
@@ -54,6 +54,7 @@ pub(super) fn run_all(
             result_id: result_id.clone(),
             revision: revision.clone(),
             nonce: ports.nonces.next_nonce(),
+            subjects: subjects.clone(),
         };
         round.check_runs += 1;
         let outcome = match ports.runner.run_check(snapshot, check, &inputs) {

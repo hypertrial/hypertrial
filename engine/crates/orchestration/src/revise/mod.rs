@@ -549,16 +549,55 @@ fn runs_of(records: &[Record]) -> BTreeMap<RecordId, CheckResult> {
         .collect()
 }
 
-/// The checks of `records`, sorted by identifier.
-fn checks_of(records: &[Record]) -> Vec<Check> {
-    let mut checks: Vec<Check> = records
+/// The checks of `records`, sorted by identifier, each with the symbols it is about: the subjects of the claims whose
+/// obligations it discharges, sorted and without repeats.
+fn checks_of(records: &[Record]) -> Vec<(Check, Vec<Symbol>)> {
+    let subject: BTreeMap<&RecordId, &Symbol> = records
         .iter()
         .filter_map(|record| match record {
-            Record::Check(check) => Some(check.clone()),
+            Record::Claim(claim) => Some((&claim.common.id, claim.subject())),
             _ => None,
         })
         .collect();
-    checks.sort_by(|a, b| a.common.id.cmp(&b.common.id));
+    let mut about: BTreeMap<&RecordId, BTreeSet<Symbol>> = BTreeMap::new();
+    let mut discharged: BTreeMap<&RecordId, Vec<&RecordId>> = BTreeMap::new();
+    for record in records {
+        match record {
+            Record::Derives(edge) => {
+                if let Some(symbol) = subject.get(edge.from.id()) {
+                    about
+                        .entry(edge.to.id())
+                        .or_default()
+                        .insert((*symbol).clone());
+                }
+            }
+            Record::Discharges(edge) => {
+                discharged
+                    .entry(edge.from.id())
+                    .or_default()
+                    .push(edge.to.id());
+            }
+            _ => {}
+        }
+    }
+    let mut checks: Vec<(Check, Vec<Symbol>)> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Check(check) => {
+                let subjects: BTreeSet<Symbol> = discharged
+                    .get(&check.common.id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|obligation| about.get(obligation))
+                    .flatten()
+                    .cloned()
+                    .collect();
+                Some((check.clone(), subjects.into_iter().collect()))
+            }
+            _ => None,
+        })
+        .collect();
+    checks.sort_by(|a, b| a.0.common.id.cmp(&b.0.common.id));
     checks
 }
 
