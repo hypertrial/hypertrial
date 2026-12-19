@@ -1,0 +1,314 @@
+//! Stages S1a and S1b: stated claims from the documents and tests, and inferred claims from each code file. Each claim
+//! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
+//! with it.
+
+use super::call::{Checked, Keyed};
+use super::inventory::Inventory;
+use super::journal::CallInfo;
+use super::state::{StageOut, State};
+use super::{Run, Step};
+use crate::ports::IdKind;
+use crate::prompt::{claims_inferred, claims_stated};
+use crate::validate::citations::{self, Cite};
+use crate::validate::{array, exact_keys, string, subjects, text};
+use hypertrial_contracts::{
+    Assumption, AssumptionRef, AssumptionStatement, Basis, Cites, Claim, ClaimRef, ClaimStatus,
+    Common, Digest, LineRange, Provenance, Record, RecordId, RelPath, RestsOn, Revision, Source,
+    SourceRef, SourceRole, Statement, Symbol, Text,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// A claim the model proposed, validated and not yet written.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    basis: Basis,
+    subject: Symbol,
+    condition: Text,
+    guarantee: Text,
+    cites: Vec<Cite>,
+    assumptions: Vec<(Text, Text)>,
+    info: CallInfo,
+}
+
+impl Keyed for Candidate {
+    fn key(&self) -> String {
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            self.basis.as_str(),
+            self.subject,
+            self.condition,
+            self.guarantee
+        )
+    }
+}
+
+/// Stage S1a: the stated claims, from the documents and tests of the target. One call.
+pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+    let mut out = StageOut::default();
+    let files = inventory.document_and_test_files();
+    if files.is_empty() {
+        return Ok(out);
+    }
+    let prompt = claims_stated::prompt(
+        &inventory.snapshot,
+        &inventory.index,
+        &inventory.package,
+        &files,
+    )?;
+    let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
+        validate_reply(inventory, Basis::Stated, value, info)
+    })?;
+    write(run, inventory, state, Basis::Stated, items, &mut out)?;
+    Ok(out)
+}
+
+/// Stage S1b: the inferred claims, one call per code file of the package. A file with no code is not sent.
+pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+    let mut out = StageOut::default();
+    let mut items = Vec::new();
+    for file in inventory.code_files() {
+        let prompt = claims_inferred::prompt(
+            &inventory.snapshot,
+            &inventory.index,
+            &inventory.package,
+            &file,
+        )?;
+        items.extend(
+            run.gather(claims_inferred::STAGE, &prompt, &mut out, &|value, info| {
+                validate_reply(inventory, Basis::Inferred, value, info)
+            })?,
+        );
+    }
+    write(run, inventory, state, Basis::Inferred, items, &mut out)?;
+    Ok(out)
+}
+
+/// The shape of a reply: a list of claims.
+fn validate_reply(
+    inventory: &Inventory,
+    basis: Basis,
+    value: &Value,
+    info: &CallInfo,
+) -> Checked<Candidate> {
+    let object = value.as_object().ok_or("the reply is not a JSON object")?;
+    exact_keys(object, &["claims"], "the reply")?;
+    let claims = array(object, "claims")?;
+    Ok(claims
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                format!("claims[{index}]"),
+                check_item(inventory, basis, item, info),
+            )
+        })
+        .collect())
+}
+
+/// One claim: its fields, its subject, its citations checked against the snapshot and the basis, and its assumptions.
+fn check_item(
+    inventory: &Inventory,
+    basis: Basis,
+    value: &Value,
+    info: &CallInfo,
+) -> Result<Candidate, String> {
+    let object = value.as_object().ok_or("the claim is not an object")?;
+    exact_keys(
+        object,
+        &[
+            "subject",
+            "condition",
+            "guarantee",
+            "citations",
+            "assumptions",
+        ],
+        "the claim",
+    )?;
+    let subject = subjects::subject(&inventory.index, string(object, "subject")?)?;
+    let condition = text(string(object, "condition")?)?;
+    let guarantee = text(string(object, "guarantee")?)?;
+    let citations = array(object, "citations")?;
+    if citations.is_empty() {
+        return Err("the claim has no citation".to_owned());
+    }
+    let cites = citations
+        .iter()
+        .map(|cite| citations::check(&inventory.snapshot, &inventory.roles, cite))
+        .collect::<Result<Vec<Cite>, String>>()?;
+    citations::check_basis(basis, &cites)?;
+    let assumptions = array(object, "assumptions")?
+        .iter()
+        .map(check_assumption)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Candidate {
+        basis,
+        subject,
+        condition,
+        guarantee,
+        cites,
+        assumptions,
+        info: info.clone(),
+    })
+}
+
+fn check_assumption(value: &Value) -> Result<(Text, Text), String> {
+    let object = value.as_object().ok_or("an assumption is not an object")?;
+    exact_keys(object, &["condition", "invalidated_when"], "an assumption")?;
+    Ok((
+        text(string(object, "condition")?)?,
+        text(string(object, "invalidated_when")?)?,
+    ))
+}
+
+/// Builds the records of the accepted candidates. Identifiers are allocated after validation. New sources come first, in
+/// path and line order; then the claims, in the order of their candidate keys; then their assumptions. A source that an
+/// earlier stage wrote is reused, not written again.
+fn write(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    basis: Basis,
+    mut candidates: Vec<Candidate>,
+    out: &mut StageOut,
+) -> Step<()> {
+    candidates.sort_by_key(|candidate| candidate.key());
+    candidates.dedup_by(|a, b| a.key() == b.key());
+    let revision = inventory.revision.clone();
+    let mut sources = known_sources(state);
+    let mut missing: BTreeMap<SourceKey, (RelPath, LineRange, SourceRole, Digest)> =
+        BTreeMap::new();
+    for candidate in &candidates {
+        for cite in &candidate.cites {
+            let key = source_key(&cite.path, cite.lines);
+            if !sources.contains_key(&key) {
+                missing.entry(key).or_insert((
+                    cite.path.clone(),
+                    cite.lines,
+                    cite.role,
+                    cite.content_digest,
+                ));
+            }
+        }
+    }
+    for (key, (path, lines, role, digest)) in missing {
+        let id = run.store.allocate_id(IdKind::Source)?;
+        let source = Source {
+            common: common(id.clone(), &revision, Provenance::Engine),
+            path,
+            lines,
+            role,
+            content_digest: digest,
+        };
+        out.written.push(Record::Source(source));
+        sources.insert(key, id);
+    }
+    let mut counted = 0_u64;
+    for candidate in &candidates {
+        let provenance = model(&candidate.info);
+        let claim_id = run.store.allocate_id(IdKind::Claim)?;
+        let statement = Statement {
+            subject: candidate.subject.clone(),
+            condition: candidate.condition.clone(),
+            guarantee: candidate.guarantee.clone(),
+        };
+        let claim = Claim::new(
+            common(claim_id.clone(), &revision, provenance.clone()),
+            candidate.subject.clone(),
+            candidate.basis,
+            ClaimStatus::Observed,
+            statement,
+        )?;
+        out.written.push(Record::Claim(claim));
+        for cite in &candidate.cites {
+            let source_id = sources
+                .get(&source_key(&cite.path, cite.lines))
+                .cloned()
+                .ok_or_else(|| {
+                    super::BuildError::Invariant("a citation has no source".to_owned())
+                })?;
+            let edge = Cites {
+                common: common(
+                    RecordId::new(&format!("cites-{claim_id}-{source_id}"))?,
+                    &revision,
+                    provenance.clone(),
+                ),
+                from: ClaimRef::new(claim_id.clone()),
+                to: SourceRef::new(source_id),
+            };
+            out.written.push(Record::Cites(edge));
+        }
+        for (condition, invalidated_when) in &candidate.assumptions {
+            let assumption_id = run.store.allocate_id(IdKind::Assumption)?;
+            let assumption = Assumption::new(
+                common(assumption_id.clone(), &revision, provenance.clone()),
+                AssumptionStatement {
+                    subject: candidate.subject.clone(),
+                    condition: condition.clone(),
+                },
+                invalidated_when.clone(),
+            );
+            out.written.push(Record::Assumption(assumption));
+            let edge = RestsOn {
+                common: common(
+                    RecordId::new(&format!("rests_on-{claim_id}-{assumption_id}"))?,
+                    &revision,
+                    provenance.clone(),
+                ),
+                from: ClaimRef::new(claim_id.clone()),
+                to: AssumptionRef::new(assumption_id),
+            };
+            out.written.push(Record::RestsOn(edge));
+        }
+        counted += 1;
+    }
+    let name = match basis {
+        Basis::Inferred => "claims.inferred",
+        _ => "claims.stated",
+    };
+    if counted > 0 {
+        out.counts.insert(name.to_owned(), counted);
+    }
+    Ok(())
+}
+
+/// A source is one file and one line range.
+type SourceKey = (String, u32, u32);
+
+fn source_key(path: &RelPath, lines: LineRange) -> SourceKey {
+    (path.as_str().to_owned(), lines.start(), lines.end())
+}
+
+/// The sources the state already holds, by file and line range.
+fn known_sources(state: &State) -> BTreeMap<SourceKey, RecordId> {
+    state
+        .records
+        .values()
+        .filter_map(|record| match record {
+            Record::Source(source) => Some((
+                source_key(&source.path, source.lines),
+                source.common.id.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The common fields of a record the engine writes or a model call writes.
+pub(crate) fn common(id: RecordId, revision: &Revision, provenance: Provenance) -> Common {
+    Common {
+        id,
+        revision: revision.clone(),
+        provenance,
+    }
+}
+
+/// The provenance of a record a model call wrote.
+pub(crate) fn model(info: &CallInfo) -> Provenance {
+    Provenance::Model {
+        model: info.model.clone(),
+        prompt_version: info.prompt_version.clone(),
+        call: info.call.clone(),
+        cost: info.cost,
+    }
+}

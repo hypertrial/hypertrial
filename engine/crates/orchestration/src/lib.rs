@@ -9,9 +9,12 @@
 
 #![warn(missing_docs)]
 
+pub mod build;
 pub mod ports;
+pub mod prompt;
 pub mod revise;
 pub mod store;
+pub mod validate;
 
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
