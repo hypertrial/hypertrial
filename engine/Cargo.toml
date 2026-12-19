@@ -51,3 +51,7 @@ hypertrial-repository = { path = "crates/repository" }
 hypertrial-runner = { path = "crates/runner" }
 hypertrial-decision = { path = "crates/decision" }
 hypertrial-orchestration = { path = "crates/orchestration" }
+# Blocking HTTPS client for the model provider. rustls only, no gzip, no async runtime.
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+# Shell-style path patterns for the transfer allow rule. No dependencies of its own.
+glob = "0.3"
