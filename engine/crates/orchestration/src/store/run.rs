@@ -10,7 +10,8 @@
 //! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
 //! fault. Both files are only ever appended to. A torn last line of the journal is removed by its next append, which
 //! says so in a notice. A torn last line of an index is not repaired by a build: `build --resume` refuses the run until
-//! the line is repaired by hand.
+//! the line is repaired by hand. `RunDir::append_index` does remove a torn index tail, but a build never reaches it,
+//! because `build --resume` refuses the torn index first.
 
 use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};

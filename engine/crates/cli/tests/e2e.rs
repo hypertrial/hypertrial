@@ -1771,11 +1771,10 @@ fn a_stage_named_twice_in_the_run_index_exits_5() {
     assert!(run.stderr[0].contains("complete twice"), "{:?}", run.stderr);
 }
 
-#[test]
-fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
-    let sandbox = Sandbox::new();
-    let second = second_revision(&sandbox);
-    // run-0001 is a stopped build of the second revision; run-0002 builds the base, which is the head that is reported.
+/// Makes run-0001 a stopped build of a second revision, which has no head, and run-0002 a completed build of the base,
+/// which is the head. Returns the completed build.
+fn stopped_second_then_base(sandbox: &Sandbox) -> Run {
+    let second = second_revision(sandbox);
     let stopped = call(
         &sandbox.args(
             "build",
@@ -1795,6 +1794,13 @@ fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
     assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
     let finished = call(&sandbox.build_args(&[]), &Fakes::complete_run());
     assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    finished
+}
+
+#[test]
+fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
+    let sandbox = Sandbox::new();
+    stopped_second_then_base(&sandbox);
     // append_index writes to run-0001, which the lookup reads before run-0002's complete entry decides.
     append_index(&sandbox, "not json at all");
     let run = reported(&sandbox, &sandbox.revision);
@@ -1813,31 +1819,11 @@ fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
 #[test]
 fn a_torn_index_in_an_earlier_run_does_not_hide_the_report() {
     let sandbox = Sandbox::new();
-    let second = second_revision(&sandbox);
+    let finished = stopped_second_then_base(&sandbox);
     // run-0001 is a stopped build of the second revision: it has no head, and its index is left with a torn last line.
-    let stopped = call(
-        &sandbox.args(
-            "build",
-            &[
-                "--revision",
-                &second,
-                "--model",
-                MODEL,
-                "--max-dollars",
-                "1",
-                "--model-mode",
-                "replay",
-            ],
-        ),
-        &Fakes::first_run(),
-    );
-    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
     let index = index_of(&sandbox, "run-0001");
     let text = fs::read_to_string(&index).expect("the index");
     fs::write(&index, text.trim_end_matches('\n')).expect("the torn index");
-    // run-0002 builds the base revision, and sorts after the torn run.
-    let finished = call(&sandbox.build_args(&[]), &Fakes::complete_run());
-    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
     assert_eq!(sandbox.verify().code, 0, "a torn tail is a notice");
 
     let run = reported(&sandbox, &sandbox.revision);
@@ -1964,6 +1950,15 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
             sandbox.revision.clone(),
             "--revision".to_owned(),
             sandbox.revision.clone(),
+        ],
+        vec![
+            "report".to_owned(),
+            "--state".to_owned(),
+            path(&sandbox.state).to_owned(),
+            "--target".to_owned(),
+            TARGET.to_owned(),
+            "--revision".to_owned(),
+            String::new(),
         ],
         vec!["bogus".to_owned()],
     ];
