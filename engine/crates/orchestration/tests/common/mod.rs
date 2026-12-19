@@ -7,6 +7,7 @@ use hypertrial_contracts::{
 };
 use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
 use serde_json::Value;
+use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -142,6 +143,27 @@ pub fn other_revision() -> Revision {
 /// The network of `records`, validated.
 pub fn network_of(records: &[Record]) -> Network {
     Network::new(records.to_vec()).expect("valid network")
+}
+
+/// The identifier of call `n` of run 1, as orchestration mints it: `call-<run>-<n>`.
+pub fn call_id(n: u32) -> RecordId {
+    RecordId::new(&format!("call-run-0001-{n}")).expect("call id")
+}
+
+/// The identifier of run 1.
+pub fn run_one() -> RecordId {
+    RecordId::new("run-0001").expect("run id")
+}
+
+/// The directory of a run under the target.
+pub fn run_dir_of(state: &std::path::Path, run: &str) -> PathBuf {
+    target_dir(state).join("runs").join(run)
+}
+
+/// Writes `bytes` to a file below the target, creating its parent directories. Used to plant torn or malformed lines.
+pub fn plant(path: &std::path::Path, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("parent dir");
+    fs::write(path, bytes).expect("plant");
 }
 
 /// The canonical bytes of a record's object file, by digest.

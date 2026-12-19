@@ -6,13 +6,14 @@
 //! join and have no counter.
 
 use super::manifest::{canonical, expect_keys, parse_canonical, str_field};
-use super::{IDS_FILE, MAX_IDS_BYTES, Store, corrupt};
+use super::{IDS_FILE, MAX_IDS_BYTES, Store, corrupt, io_error};
 use crate::Error;
 use crate::ports::{IdKind, IdSource};
 use hypertrial_contracts::RecordId;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 
 /// The format string of the counter file.
 const IDS_FORMAT: &str = "hypertrial-ids/1";
@@ -80,6 +81,67 @@ impl Store {
             }
             Err(source) => Err(super::io_error(&path, source)),
         }
+    }
+}
+
+impl Store {
+    /// Refuses a counter below an identifier already issued, so that opening for writing cannot hand that identifier
+    /// out again. The issued identifiers are those of the network manifests and the run directory names. A manifest
+    /// that cannot be read is an error, because its identifiers are then unknown. Objects are not read here.
+    pub(super) fn refuse_behind_issued(&self) -> Result<(), Error> {
+        let issued = self.issued_ids()?;
+        if issued.is_empty() {
+            return Ok(());
+        }
+        let counters = self.read_counters()?;
+        let mut highest: BTreeMap<&'static str, (u64, &RecordId)> = BTreeMap::new();
+        for id in &issued {
+            if let Some((prefix, number)) = counter_of(id.as_str()) {
+                let slot = highest.entry(prefix).or_insert((0, id));
+                if number > slot.0 {
+                    *slot = (number, id);
+                }
+            }
+        }
+        let path = self.root().join(IDS_FILE);
+        for (prefix, (number, id)) in highest {
+            let counter = counters.get(prefix).copied().unwrap_or(0);
+            if counter < number {
+                return Err(corrupt(
+                    &path,
+                    format!(
+                        "the {prefix} counter is {counter}, below the issued id {id}: opening for writing could hand it out again"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The identifiers named by the network manifests and by the run directory names.
+    fn issued_ids(&self) -> Result<Vec<RecordId>, Error> {
+        let mut ids = Vec::new();
+        for (_, manifest) in self.stored_manifests()? {
+            ids.extend(manifest.records.into_iter().map(|record| record.id));
+        }
+        let runs = self.root().join("runs");
+        self.check_path(&runs)?;
+        for entry in listing(&runs)? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let (Some(("run", _)), Ok(id)) = (counter_of(&name), RecordId::new(&name)) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+}
+
+/// The entries of a directory. A missing directory has none.
+pub(super) fn listing(dir: &Path) -> Result<Vec<fs::DirEntry>, Error> {
+    match fs::read_dir(dir) {
+        Ok(listing) => Ok(listing.flatten().collect()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(io_error(dir, source)),
     }
 }
 

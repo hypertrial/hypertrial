@@ -7,18 +7,22 @@
 //! logs/<aa>/<sha256>.log       one log, verbatim bytes; the name is the SHA-256 of those bytes
 //! networks/<sha256>.json       one network manifest, RFC 8785 bytes; the name is the SHA-256 of those bytes
 //! revisions/<revision>/HEAD    the network digest that heads the revision: 64 hex, no newline
+//! runs/<run>/journal.jsonl     one run's model calls: JSON lines of intents and transfers
+//! runs/<run>/index.jsonl       one run's index: opaque JSON-lines text, written by the build loop
 //! ids.json                     the id counters, canonical JSON, one counter per IdKind
 //! .lock                        held by an open store: exclusive for a writer, shared for a read-only verify
 //! ```
 //!
-//! `<aa>` is the first two hex digits of the digest. Writes are atomic: a temp sibling in the same directory is written,
-//! synced, renamed over the name, and the directory is synced. Objects are written once and never overwritten. A
-//! network is committed when its manifest is written and HEAD names it, in that order.
+//! `<aa>` is the first two hex digits of the digest. `<run>` is a run identifier, `run-NNNN`. Writes are atomic: a temp
+//! sibling in the same directory is written, synced, renamed over the name, and the directory is synced. Objects are
+//! written once and never overwritten. A network is committed when its manifest is written and HEAD names it, in that
+//! order. A run directory holds only the two files above, which are appended to and never rewritten; see [`RunDir`].
 //!
 //! Access. [`Store::open`] takes the exclusive lock, sweeps the temp files that interrupted writes left behind, and
-//! refuses a store whose id counters are missing. [`Store::open_read_only`] takes the shared lock, writes nothing and
-//! sweeps nothing. Its [`Store::verify`] reports the temp files as notices. A store with no lock file is checked
-//! without a lock and reports that as a notice; the lock file is not created.
+//! refuses a store whose id counters are missing, or whose counter for any kind is below an identifier already issued
+//! in a network manifest or a run directory. [`Store::open_read_only`] takes the shared lock, writes nothing and sweeps
+//! nothing. Its [`Store::verify`] reports those problems as faults. A store with no lock file is checked without a
+//! lock and reports that as a notice; the lock file is not created.
 //!
 //! Symbolic links are refused at and below the target directory. The state directory itself may be a link, because
 //! the operating system may place it behind one (macOS `/var`).
@@ -36,10 +40,10 @@ mod objects;
 mod report;
 mod run;
 
-pub use journal::{Journal, JournalEntry, TransferOutcome};
+pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};
-pub use run::{RUN_FORMAT, RunManifest, RunMode};
+pub use run::{RUN_FORMAT, RunDir, RunManifest, RunMode};
 
 use crate::Error;
 use hypertrial_contracts::{Digest, Record, RecordId};
@@ -65,9 +69,13 @@ pub const MAX_HEAD_BYTES: u64 = 256;
 pub const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
 /// The most bytes of one journal line, without its newline.
 pub const MAX_JOURNAL_LINE_BYTES: u64 = 1024 * 1024;
+/// The most bytes of one run's index file.
+pub const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+/// The most bytes of one line of a run's index, without its newline.
+pub const MAX_INDEX_LINE_BYTES: u64 = 1024 * 1024;
 
 /// The directories a target holds, besides `ids.json` and `.lock`.
-const DIRECTORIES: [&str; 4] = ["objects", "logs", "networks", "revisions"];
+const DIRECTORIES: [&str; 5] = ["objects", "logs", "networks", "revisions", "runs"];
 const LOCK_FILE: &str = ".lock";
 const IDS_FILE: &str = "ids.json";
 const DS_STORE: &str = ".DS_Store";
@@ -130,11 +138,16 @@ impl Store {
     }
 
     /// Opens an existing target for writing: takes the exclusive lock, refuses a store whose id counters are missing
-    /// while it holds records, and sweeps the temp files left by interrupted writes. The swept files are notices of
-    /// the store's next [`Store::verify`].
+    /// while it holds records, refuses a counter below an identifier already issued, and sweeps the temp files left by
+    /// interrupted writes. The swept files are notices of the store's next [`Store::verify`].
+    ///
+    /// The issued identifiers are read from the network manifests and the run directory names, which costs one read of
+    /// each manifest. Objects are not read here; [`Store::verify`] checks them.
     ///
     /// Fails with [`Error::NoStore`] when the target directory is absent, with [`Error::Locked`] when another store
-    /// holds the lock, and with [`Error::Symlink`] when the target directory or its lock file is a link.
+    /// holds the lock, and with [`Error::Symlink`] when the target directory or its lock file is a link. A counter
+    /// below an issued identifier, or a manifest that cannot be read, is [`Error::Corrupt`] on `ids.json` or on the
+    /// manifest: opening would otherwise let an identifier be handed out again.
     pub fn open(state_dir: &Path, target: &str) -> Result<Self, Error> {
         let root = target_root(state_dir, target)?;
         let lock_path = root.join(LOCK_FILE);
@@ -147,6 +160,7 @@ impl Store {
             notices: Vec::new(),
         };
         store.refuse_missing_counters()?;
+        store.refuse_behind_issued()?;
         store.notices = store.sweep_temps()?;
         Ok(store)
     }
@@ -202,6 +216,7 @@ impl Store {
         self.verify_logs(&mut report, &mut walk);
         self.verify_networks(&mut report, &mut walk);
         self.verify_revisions(&mut report);
+        self.verify_runs(&mut report, &mut walk);
         self.verify_counters(&mut report, &walk, ids_present);
         self.verify_reachability(&mut report, &walk);
         report.sort();
@@ -706,6 +721,72 @@ pub(super) fn check_size(bytes: &[u8], limit: u64) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Splits the bytes of a line file into its complete lines, which end at the last `\n`, and says whether bytes follow
+/// that newline. Those bytes are a torn last line.
+pub(super) fn complete_lines(bytes: &[u8]) -> (&[u8], bool) {
+    let end = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    (&bytes[..end], end < bytes.len())
+}
+
+/// Prepares the line file at `path` for an append of `line_len` bytes under `limit`. An append that would take the
+/// file over the limit is refused before anything is written. A torn last line is removed first, and the removal is
+/// returned as a notice. An intact file is checked by its last byte alone, so the common append reads one byte.
+pub(super) fn prepare_append(
+    root: &Path,
+    path: &Path,
+    line_len: u64,
+    limit: u64,
+) -> Result<Option<Notice>, Error> {
+    let len = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => 0,
+        Err(source) => return Err(io_error(path, source)),
+    };
+    if len + line_len > limit {
+        return Err(Error::Encode {
+            reason: format!(
+                "the file would be {} bytes, over the {limit}-byte limit",
+                len + line_len
+            ),
+        });
+    }
+    if len == 0 || ends_with_newline(path)? {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|source| io_error(path, source))?;
+    let (complete, _) = complete_lines(&bytes);
+    let keep = complete.len();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|source| io_error(path, source))?;
+    file.set_len(keep as u64)
+        .map_err(|source| io_error(path, source))?;
+    file.sync_all().map_err(|source| io_error(path, source))?;
+    Ok(Some(Notice {
+        path: relative(root, path),
+        reason: format!(
+            "removed {} torn bytes from the end of the file",
+            bytes.len() - keep
+        ),
+    }))
+}
+
+/// Whether a non-empty file ends with `\n`, read from its last byte.
+fn ends_with_newline(path: &Path) -> Result<bool, Error> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|source| io_error(path, source))?;
+    file.seek(SeekFrom::End(-1))
+        .map_err(|source| io_error(path, source))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)
+        .map_err(|source| io_error(path, source))?;
+    Ok(last[0] == b'\n')
 }
 
 /// Refuses a symbolic link at `path`. A missing path is fine.

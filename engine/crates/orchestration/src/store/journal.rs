@@ -1,23 +1,26 @@
-//! An append-only JSON-lines journal of model calls. Each entry is one canonical JSON object and a `\n`, synced before
-//! `append` returns.
+//! An append-only JSON-lines journal of model calls, in a run directory. Each entry is one canonical JSON object and a
+//! `\n`, synced before `append` returns. The journal is reached through [`super::RunDir`], which holds the store's lock
+//! for every write.
 //!
-//! Torn tails. A crash in the middle of an append leaves a last line with no `\n`. Reading never repairs it: [`Journal::entries`]
-//! refuses it as corrupt. Appending does: [`Journal::append`] truncates the torn bytes first and returns a notice saying
-//! so. Lines are split on `\n` only. A `\r` anywhere in a line is refused.
+//! Torn tails. A crash in the middle of an append leaves a last line with no `\n`. Reading never repairs it:
+//! [`Journal::entries`] refuses it as corrupt, and [`Journal::read`] reports it as `torn`, which `verify` shows as a
+//! notice. Appending does repair it: [`Journal::append`] truncates the torn bytes first and returns a notice saying so.
+//! Lines are split on `\n` only. A `\r` anywhere in a line is refused.
 //!
 //! Limits. The file is at most [`MAX_JOURNAL_BYTES`] and each line at most [`MAX_JOURNAL_LINE_BYTES`] without its
-//! newline. Larger files are refused before they are read.
+//! newline. Larger files are refused before they are read, and an append that would pass the file limit is refused
+//! before anything is written.
 
 use super::manifest::{
     canonical, cost_of, expect_keys as expect, id_of, parse_canonical, str_field, text_of,
 };
-use super::{MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, Notice};
+use super::{MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, Notice, complete_lines, prepare_append};
 use crate::Error;
 use hypertrial_contracts::{Cost, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How a model call ended, as the journal records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +29,10 @@ pub enum TransferOutcome {
     Replied,
     /// The model refused the request.
     Refused,
-    /// The call failed.
+    /// The call failed after it was sent.
     Failed,
+    /// Nothing was sent: a budget stop, or a refusal before any send. Its charge is zero.
+    NotSent,
 }
 
 impl TransferOutcome {
@@ -36,6 +41,7 @@ impl TransferOutcome {
             Self::Replied => "replied",
             Self::Refused => "refused",
             Self::Failed => "failed",
+            Self::NotSent => "not_sent",
         }
     }
 
@@ -44,6 +50,7 @@ impl TransferOutcome {
             "replied" => Some(Self::Replied),
             "refused" => Some(Self::Refused),
             "failed" => Some(Self::Failed),
+            "not_sent" => Some(Self::NotSent),
             _ => None,
         }
     }
@@ -72,7 +79,8 @@ pub enum JournalEntry {
         model: Text,
         /// How the call ended.
         outcome: TransferOutcome,
-        /// What the call cost, which is zero when nothing was charged.
+        /// What the call cost, which is zero when nothing was charged. A [`TransferOutcome::NotSent`] transfer is
+        /// always zero.
         charged: Cost,
     },
 }
@@ -113,20 +121,34 @@ impl JournalEntry {
         })
     }
 
+    /// Refuses a combination the journal never holds: a call that was not sent cannot have been charged.
+    pub(super) fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Transfer {
+                outcome: TransferOutcome::NotSent,
+                charged,
+                ..
+            } if *charged != Cost::from_micro_dollars(0) => {
+                Err("a transfer that was not sent is charged, but nothing was sent".to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Parses an entry. Every field of its kind is required and no other field is accepted.
     fn from_object(object: &Map<String, Value>) -> Result<Self, String> {
         let cost_field = |key: &str| match object.get(key) {
             Some(Value::String(text)) => cost_of(text),
             _ => Err(format!("{key} is not a cost text")),
         };
-        match str_field(object, "kind")? {
+        let entry = match str_field(object, "kind")? {
             "intent" => {
                 expect(object, &["kind", "call", "stage", "worst_case"])?;
-                Ok(Self::Intent {
+                Self::Intent {
                     call: id_of(str_field(object, "call")?)?,
                     stage: text_of(str_field(object, "stage")?)?,
                     worst_case: cost_field("worst_case")?,
-                })
+                }
             }
             "transfer" => {
                 expect(
@@ -134,56 +156,78 @@ impl JournalEntry {
                     &["kind", "call", "stage", "model", "outcome", "charged"],
                 )?;
                 let outcome = TransferOutcome::from_wire(str_field(object, "outcome")?)
-                    .ok_or_else(|| "outcome is not replied, refused or failed".to_owned())?;
-                Ok(Self::Transfer {
+                    .ok_or_else(|| {
+                        "outcome is not replied, refused, failed or not_sent".to_owned()
+                    })?;
+                Self::Transfer {
                     call: id_of(str_field(object, "call")?)?,
                     stage: text_of(str_field(object, "stage")?)?,
                     model: text_of(str_field(object, "model")?)?,
                     outcome,
                     charged: cost_field("charged")?,
-                })
+                }
             }
-            other => Err(format!("kind {other:?} is neither intent nor transfer")),
-        }
+            other => return Err(format!("kind {other:?} is neither intent nor transfer")),
+        };
+        entry.check()?;
+        Ok(entry)
     }
 }
 
-/// A journal file.
+/// The bytes of one journal line for `entry`: its canonical JSON and a `\n`. Refuses an entry that is not valid, and a
+/// line over [`MAX_JOURNAL_LINE_BYTES`]. Nothing is written by this function.
+pub(super) fn encode(entry: &JournalEntry) -> Result<Vec<u8>, Error> {
+    entry.check().map_err(|reason| Error::Encode { reason })?;
+    let mut line = canonical(&entry.to_value()?).map_err(|reason| Error::Encode { reason })?;
+    if line.len() as u64 > MAX_JOURNAL_LINE_BYTES {
+        return Err(Error::Encode {
+            reason: format!(
+                "a journal line of {} bytes is over the {MAX_JOURNAL_LINE_BYTES}-byte limit",
+                line.len()
+            ),
+        });
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// What reading a journal found: its entries, and whether the file ends in a torn line that was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Journal {
+pub(super) struct Contents {
+    pub(super) entries: Vec<JournalEntry>,
+    pub(super) torn: bool,
+}
+
+/// A journal file. Its paths in errors are absolute, and its notices are relative to the target directory `root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Journal {
+    root: PathBuf,
     path: PathBuf,
 }
 
 impl Journal {
-    /// A journal at `path`. The file is created by the first append.
-    pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+    /// A journal at `path`, below the target directory `root`. The file is created by the first append.
+    pub(super) fn new(root: &Path, path: PathBuf) -> Self {
+        Self {
+            root: root.to_owned(),
+            path,
+        }
     }
 
-    /// Appends one entry and syncs it. Any torn last line is removed first, and the removal is returned as a notice.
+    /// Appends one encoded line, from [`encode`], and syncs it. Any torn last line is removed first, and the removal is
+    /// returned as a notice.
     ///
-    /// Fails when the entry's line is over [`MAX_JOURNAL_LINE_BYTES`], or when the file is over
-    /// [`MAX_JOURNAL_BYTES`].
-    pub fn append(&self, entry: &JournalEntry) -> Result<Option<Notice>, Error> {
+    /// Fails when the append would take the file over [`MAX_JOURNAL_BYTES`], before anything is written.
+    pub(super) fn append(&self, line: &[u8]) -> Result<Option<Notice>, Error> {
         self.refuse_symlink()?;
-        let mut line = canonical(&entry.to_value()?).map_err(|reason| Error::Encode { reason })?;
-        if line.len() as u64 > MAX_JOURNAL_LINE_BYTES {
-            return Err(Error::Encode {
-                reason: format!(
-                    "a journal line of {} bytes is over the {MAX_JOURNAL_LINE_BYTES}-byte limit",
-                    line.len()
-                ),
-            });
-        }
-        let notice = self.remove_torn_tail()?;
-        line.push(b'\n');
+        let notice = prepare_append(&self.root, &self.path, line.len() as u64, MAX_JOURNAL_BYTES)?;
         let created = !self.path.exists();
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|source| self.io(source))?;
-        file.write_all(&line).map_err(|source| self.io(source))?;
+        file.write_all(line).map_err(|source| self.io(source))?;
         file.sync_all().map_err(|source| self.io(source))?;
         if let (true, Some(directory)) = (created, self.path.parent()) {
             fs::File::open(directory)
@@ -198,20 +242,31 @@ impl Journal {
 
     /// Reads every entry. A missing file has no entries. A torn last line, a line that is not canonical JSON of a
     /// known entry, or a `\r` is a [`Error::Corrupt`]. Reading never repairs the file.
-    pub fn entries(&self) -> Result<Vec<JournalEntry>, Error> {
-        let Some(bytes) = self.read_capped()? else {
-            return Ok(Vec::new());
-        };
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        if !bytes.ends_with(b"\n") {
+    pub(super) fn entries(&self) -> Result<Vec<JournalEntry>, Error> {
+        let contents = self.read()?;
+        if contents.torn {
             return Err(self.corrupt("the last line is torn"));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| self.corrupt("not UTF-8"))?;
-        text.split_terminator('\n')
+        Ok(contents.entries)
+    }
+
+    /// Reads the complete lines and reports whether a torn last line was left out. Each complete line must be a valid
+    /// entry, so a malformed line is a [`Error::Corrupt`] even when a torn line follows it. Reading never repairs the
+    /// file.
+    pub(super) fn read(&self) -> Result<Contents, Error> {
+        let Some(bytes) = self.read_capped()? else {
+            return Ok(Contents {
+                entries: Vec::new(),
+                torn: false,
+            });
+        };
+        let (complete, torn) = complete_lines(&bytes);
+        let text = std::str::from_utf8(complete).map_err(|_| self.corrupt("not UTF-8"))?;
+        let entries = text
+            .split_terminator('\n')
             .map(|line| self.parse_line(line))
-            .collect()
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(Contents { entries, torn })
     }
 
     fn parse_line(&self, line: &str) -> Result<JournalEntry, Error> {
@@ -228,35 +283,6 @@ impl Journal {
             return Err(self.corrupt("a line does not match its entry"));
         }
         Ok(entry)
-    }
-
-    /// Truncates bytes after the last `\n` when the file ends without one. Returns the notice, or `None` when nothing
-    /// was torn.
-    fn remove_torn_tail(&self) -> Result<Option<Notice>, Error> {
-        let Some(bytes) = self.read_capped()? else {
-            return Ok(None);
-        };
-        if bytes.is_empty() || bytes.ends_with(b"\n") {
-            return Ok(None);
-        }
-        let keep = bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |index| index + 1);
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&self.path)
-            .map_err(|source| self.io(source))?;
-        file.set_len(keep as u64)
-            .map_err(|source| self.io(source))?;
-        file.sync_all().map_err(|source| self.io(source))?;
-        Ok(Some(Notice {
-            path: self.path.display().to_string(),
-            reason: format!(
-                "removed {} torn bytes from the end of the journal",
-                bytes.len() - keep
-            ),
-        }))
     }
 
     /// Reads the file, refusing a symbolic link and a file over [`MAX_JOURNAL_BYTES`] before it is read. A missing

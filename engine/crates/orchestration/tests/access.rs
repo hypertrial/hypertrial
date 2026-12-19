@@ -170,3 +170,82 @@ fn ds_store_files_are_ignored_without_a_notice_or_fault() {
         report.notices
     );
 }
+
+fn refusal_reason<T>(result: Result<T, Error>) -> String {
+    match result {
+        Err(Error::Corrupt { reason, .. }) => reason,
+        Err(other) => panic!("expected a corruption error, got {other}"),
+        Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+#[test]
+fn a_writer_refuses_a_counter_below_an_id_issued_in_a_manifest() {
+    let (_dir, state, store) = fresh();
+    commit(&store, &fixture_with_counter_claim());
+    drop(store);
+
+    let reason = refusal_reason(Store::open(&state, TARGET));
+    assert!(
+        reason.contains("clm counter is 0") && reason.contains("clm-0007"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_writer_accepts_counters_at_or_above_every_issued_id() {
+    let (_dir, state, store) = fresh();
+    for _ in 0..7 {
+        store.allocate_id(IdKind::Claim).expect("id");
+    }
+    commit(&store, &fixture_with_counter_claim());
+    drop(store);
+
+    let store = Store::open(&state, TARGET).expect("open");
+    assert!(store.verify().ok(), "{:?}", store.verify().faults);
+}
+
+#[test]
+fn a_writer_refuses_a_counter_below_a_run_directory_name() {
+    let (_dir, state, store) = fresh();
+    drop(store);
+    plant(&run_dir_of(&state, "run-0003").join("index.jsonl"), b"{}");
+
+    let reason = refusal_reason(Store::open(&state, TARGET));
+    assert!(reason.contains("run counter is 0"), "{reason}");
+}
+
+#[test]
+fn a_read_only_open_is_not_refused_and_verify_reports_the_counter() {
+    let (_dir, state, store) = fresh();
+    commit(&store, &fixture_with_counter_claim());
+    drop(store);
+
+    let reader = Store::open_read_only(&state, TARGET).expect("read only");
+    let report = reader.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("clm counter is 0")),
+        "faults: {:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn a_writer_refuses_a_manifest_whose_ids_it_cannot_read() {
+    let (_dir, state, store) = fresh();
+    let (_, digest) = commit(&store, &fixture_records());
+    drop(store);
+    fs::write(
+        target_dir(&state)
+            .join("networks")
+            .join(format!("{digest}.json")),
+        b"not a manifest",
+    )
+    .expect("tamper");
+
+    let reason = refusal_reason(Store::open(&state, TARGET));
+    assert!(reason.contains("hash"), "{reason}");
+}
