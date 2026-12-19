@@ -1,0 +1,753 @@
+//! The `ModelCalls` port, in two forms. [`LiveModels`] calls the model through the model crate's gateway. [`ReplayModels`]
+//! calls nothing: it refuses every call before it is sent, so a build finishes only from the replies its run already holds.
+//!
+//! The mapping from the gateway's errors to the port's errors is [`map_call_error`]. It is the one place that decides how
+//! much a failed call is charged. See `README.md` for the table.
+
+use hypertrial_contracts::{Cost, RecordId, Text};
+use hypertrial_model::{
+    AllowRule, CallError, Completion, Gateway, Included as ModelIncluded, Message,
+    Part as ModelPart, ProviderError, Request, Role,
+};
+use hypertrial_orchestration::ports::{
+    Clock, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, Part,
+};
+
+/// The globs of the files the build may send: documents, and Python files, wherever they are. The stage that picks the
+/// files has already applied the role rules, so these only stop a path the engine did not choose.
+const ALLOWED_GLOBS: [&str; 3] = ["**/*.md", "**/*.rst", "**/*.py"];
+
+/// The allow rule for a target's transfer log: the source globs, and the records of this engine's kinds.
+pub fn allow_rule() -> AllowRule {
+    AllowRule::with_globs(&ALLOWED_GLOBS)
+        .expect("the built-in globs are valid")
+        .with_predicate(|inclusion| match inclusion {
+            ModelIncluded::Record(id) => is_store_record(id),
+            ModelIncluded::Path(_) => false,
+        })
+}
+
+/// Whether `id` has the form of a record this engine writes: a kind's prefix, a dash, and the counter. The allow rule has
+/// no store to look a record up in, so this checks the form only.
+fn is_store_record(id: &RecordId) -> bool {
+    IdKind::ALL.iter().any(|kind| {
+        id.as_str()
+            .strip_prefix(kind.prefix())
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|counter| !counter.is_empty())
+    })
+}
+
+/// The gateway's request for `request`, sent as `model`. The worst case and the call are both computed from this one
+/// value, so the amount priced is the amount sent. A part that is not UTF-8 text is refused before anything is sent.
+pub fn to_request(
+    request: &ModelRequest,
+    model: &Text,
+    recorded_at: &str,
+) -> Result<Request, ModelCallError> {
+    let mut parts = Vec::with_capacity(request.parts.len());
+    for part in &request.parts {
+        parts.push(match part {
+            Part::Instruction(text) => ModelPart::Text(text.clone()),
+            Part::Included(included) => {
+                let bytes =
+                    std::str::from_utf8(included.bytes()).map_err(|_| refused(&request.call))?;
+                ModelPart::Source {
+                    source: ModelIncluded::Path(included.path().as_str().to_owned()),
+                    bytes: bytes.to_owned(),
+                }
+            }
+            Part::Record { id, json } => ModelPart::Source {
+                source: ModelIncluded::Record(id.clone()),
+                bytes: json.clone(),
+            },
+        });
+    }
+    Ok(Request {
+        call_id: request.call.clone(),
+        model: model.clone(),
+        prompt_version: request.prompt_version.clone(),
+        system: String::new(),
+        messages: vec![Message {
+            role: Role::User,
+            parts,
+        }],
+        schema: Some(request.schema.clone()),
+        max_output_tokens: request.max_output_tokens,
+        recorded_at: recorded_at.to_owned(),
+    })
+}
+
+/// A refusal before the send: nothing was sent, and nothing was charged.
+fn refused(call: &RecordId) -> ModelCallError {
+    ModelCallError::Refused {
+        call: call.clone(),
+        charged: Cost::from_micro_dollars(0),
+    }
+}
+
+/// Maps a gateway error to the port's error, for the call `call`. `spent` is read only for a budget stop.
+///
+/// The charge is the total the gateway reports for the call. The one case the variants do not settle is `Log`, which can
+/// come from the intent write (nothing sent, cost zero) or from the outcome write after a reply (sent, and charged). It
+/// is mapped to `Failed` with the reported cost, never to `not_sent`, so the journal does not record a charge-free call
+/// that may have been sent. The gateway refuses every later call once a log write has failed, so nothing else is sent by
+/// this process.
+pub fn map_call_error(
+    error: CallError,
+    call: &RecordId,
+    spent: impl FnOnce() -> Cost,
+) -> ModelCallError {
+    match error {
+        CallError::OverBudget(_) => ModelCallError::BudgetStop { spent: spent() },
+        CallError::InvalidRequest(_)
+        | CallError::NotAllowed(_)
+        | CallError::DuplicateCallId(_)
+        | CallError::UnknownModel(_)
+        | CallError::Pricing(_) => refused(call),
+        CallError::Provider {
+            attempts: 0, cost, ..
+        } => ModelCallError::Refused {
+            call: call.clone(),
+            charged: cost,
+        },
+        CallError::Provider {
+            error: ProviderError::Refused { .. },
+            cost,
+            ..
+        } => ModelCallError::Refused {
+            call: call.clone(),
+            charged: cost,
+        },
+        CallError::Provider { cost, .. } | CallError::Log { cost, .. } => ModelCallError::Failed {
+            call: call.clone(),
+            charged: cost,
+        },
+        CallError::BoundExceeded { actual, .. } => ModelCallError::Failed {
+            call: call.clone(),
+            charged: actual,
+        },
+    }
+}
+
+/// The port's reply for a completed call. The reply must answer `call`, carry its structured answer and name a model the
+/// text can hold. Anything else is a failed call, charged what the gateway charged.
+pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, ModelCallError> {
+    let charged = completion.cost;
+    let failed = || ModelCallError::Failed {
+        call: call.clone(),
+        charged,
+    };
+    if &completion.call_id != call {
+        return Err(failed());
+    }
+    let value = completion.response.json.ok_or_else(failed)?;
+    let model = Text::new(&completion.response.model).map_err(|_| failed())?;
+    Ok(ModelReply {
+        value,
+        call: call.clone(),
+        model,
+        cost: charged,
+    })
+}
+
+/// The live port: the gateway, with the model it sends to and the clock that stamps its transfer log.
+pub struct LiveModels {
+    gateway: Gateway,
+    model: Text,
+    clock: Box<dyn Clock>,
+}
+
+impl LiveModels {
+    /// A port over `gateway`, which sends every call to `model`.
+    pub fn new(gateway: Gateway, model: Text, clock: Box<dyn Clock>) -> Self {
+        Self {
+            gateway,
+            model,
+            clock,
+        }
+    }
+
+    fn request(&self, request: &ModelRequest) -> Result<Request, ModelCallError> {
+        to_request(request, &self.model, self.clock.now().as_str())
+    }
+}
+
+impl ModelCalls for LiveModels {
+    /// The gateway's worst case for the request. It is a budget stop when that amount is more than the budget has left.
+    /// Nothing is sent, logged or reserved.
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        let built = self.request(request)?;
+        let cost = self
+            .gateway
+            .worst_case(&built)
+            .map_err(|error| map_call_error(error, &request.call, || self.spent()))?;
+        if cost.micro_dollars() > self.gateway.budget().remaining().micro_dollars() {
+            return Err(ModelCallError::BudgetStop {
+                spent: self.spent(),
+            });
+        }
+        Ok(cost)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        let built = self.request(request)?;
+        match self.gateway.call(&built) {
+            Ok(completion) => reply_of(completion, &request.call),
+            Err(error) => Err(map_call_error(error, &request.call, || self.spent())),
+        }
+    }
+}
+
+impl LiveModels {
+    fn spent(&self) -> Cost {
+        self.gateway.budget().spent()
+    }
+}
+
+/// The replay port. It makes no call, reads no key and opens no network connection. Each request is refused before it is
+/// sent, so a build that needs a model call stops, and a build whose replies are all in its run index finishes.
+pub struct ReplayModels;
+
+impl ModelCalls for ReplayModels {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        Err(refused(&request.call))
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        Err(refused(&request.call))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveModels, ReplayModels, allow_rule, map_call_error, reply_of, to_request};
+    use hypertrial_contracts::{Cost, RecordId, RelPath, Text};
+    use hypertrial_model::fake::{FakeProvider, Step};
+    use hypertrial_model::{
+        CallError, Gateway, Included as ModelIncluded, JsonLinesSink, MemorySink, PriceError,
+        PriceTable, ProviderError, Request, SinkError, SyncWrite, TransferSink, Usage,
+    };
+    use hypertrial_orchestration::ports::{
+        Clock, Included, ModelCallError, ModelCalls, ModelRequest, Part, Timestamp,
+    };
+    use serde_json::json;
+    use std::io;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A clock that always reads the same instant.
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now(&self) -> Timestamp {
+            Timestamp::new("2026-12-19T00:00:00Z").expect("timestamp")
+        }
+    }
+
+    /// A transfer log that refuses every write, as a full disk does.
+    struct FullDisk;
+
+    impl io::Write for FullDisk {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("no space left on device"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SyncWrite for FullDisk {
+        fn sync_to_disk(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const MODEL: &str = "claude-haiku-5-5";
+
+    fn call(id: &str) -> RecordId {
+        RecordId::new(id).expect("call id")
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+        }
+    }
+
+    /// A request with a schema, one instruction and one included file, as the stages send.
+    fn request(id: &str) -> ModelRequest {
+        ModelRequest {
+            call: call(id),
+            stage: Text::new("claims-stated").expect("stage"),
+            prompt_version: Text::new("claims-stated/1").expect("prompt"),
+            parts: vec![
+                Part::Instruction("Name the claims.".to_owned()),
+                Part::Included(Included::new(
+                    RelPath::new("README.md").expect("path"),
+                    None,
+                    b"A bounded queue.".to_vec(),
+                )),
+            ],
+            schema: json!({
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"],
+                "additionalProperties": false,
+            }),
+            max_output_tokens: 256,
+        }
+    }
+
+    fn gateway(provider: FakeProvider, cap_micro: u64, sink: Arc<dyn TransferSink>) -> Gateway {
+        Gateway::new(
+            Box::new(provider),
+            Arc::new(PriceTable::builtin().expect("the built-in table")),
+            Cost::from_micro_dollars(cap_micro),
+            allow_rule(),
+            sink,
+            &[],
+        )
+        .expect("gateway")
+    }
+
+    fn live(gateway: Gateway, model: &str) -> LiveModels {
+        LiveModels::new(gateway, Text::new(model).expect("model"), Box::new(Fixed))
+    }
+
+    /// The port's error, with the charge or stop it carries, so a table can compare them.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Mapped {
+        BudgetStop(u64),
+        Refused(u64),
+        Failed(u64),
+    }
+
+    fn shape(error: ModelCallError, expected_call: &RecordId) -> Mapped {
+        match error {
+            ModelCallError::BudgetStop { spent } => Mapped::BudgetStop(spent.micro_dollars()),
+            ModelCallError::Refused { call, charged } => {
+                assert_eq!(&call, expected_call, "a refusal names its call");
+                Mapped::Refused(charged.micro_dollars())
+            }
+            ModelCallError::Failed { call, charged } => {
+                assert_eq!(&call, expected_call, "a failure names its call");
+                Mapped::Failed(charged.micro_dollars())
+            }
+            other => panic!("the port has no other error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_gateway_error_maps_to_the_port_error_with_the_charge_it_carries() {
+        let id = call("call-run-0001-1");
+        let spent = || Cost::from_micro_dollars(999);
+        let invalid = Request {
+            call_id: id.clone(),
+            model: Text::new(MODEL).expect("model"),
+            prompt_version: Text::new("v1").expect("prompt"),
+            system: String::new(),
+            messages: Vec::new(),
+            schema: None,
+            max_output_tokens: 1,
+            recorded_at: "2026-12-19T00:00:00Z".to_owned(),
+        }
+        .validate()
+        .expect_err("a request with no messages is invalid");
+        let attempts = |error: ProviderError, attempts: u32, waits: Vec<Duration>, micro: u64| {
+            CallError::Provider {
+                error,
+                attempts,
+                waits,
+                cost: Cost::from_micro_dollars(micro),
+            }
+        };
+        let cases: Vec<(&str, CallError, Mapped)> = vec![
+            (
+                "an invalid request",
+                CallError::InvalidRequest(invalid),
+                Mapped::Refused(0),
+            ),
+            (
+                "a source the allow rule refuses",
+                CallError::NotAllowed(ModelIncluded::Path("secret.env".to_owned())),
+                Mapped::Refused(0),
+            ),
+            (
+                "a reused call id",
+                CallError::DuplicateCallId(id.clone()),
+                Mapped::Refused(0),
+            ),
+            (
+                "a model with no price",
+                CallError::UnknownModel("no-such-model".to_owned()),
+                Mapped::Refused(0),
+            ),
+            (
+                "a price that cannot be computed",
+                CallError::Pricing(PriceError::Overflow),
+                Mapped::Refused(0),
+            ),
+            (
+                "a request that did not encode",
+                attempts(ProviderError::Timeout, 0, Vec::new(), 0),
+                Mapped::Refused(0),
+            ),
+            (
+                "a refused reply, charged for its attempt",
+                attempts(
+                    ProviderError::Refused {
+                        usage: None,
+                        model: None,
+                    },
+                    1,
+                    Vec::new(),
+                    17,
+                ),
+                Mapped::Refused(17),
+            ),
+            (
+                "a provider failure after retries",
+                attempts(
+                    ProviderError::Overloaded {
+                        message: "busy".to_owned(),
+                    },
+                    4,
+                    vec![Duration::from_secs(1), Duration::from_secs(2)],
+                    90,
+                ),
+                Mapped::Failed(90),
+            ),
+            (
+                "a timeout after one attempt",
+                attempts(ProviderError::Timeout, 1, Vec::new(), 42),
+                Mapped::Failed(42),
+            ),
+            (
+                "a log write that failed before any send, which charged nothing",
+                CallError::Log {
+                    error: SinkError::new("disk full"),
+                    cost: Cost::from_micro_dollars(0),
+                },
+                Mapped::Failed(0),
+            ),
+            (
+                "a log write that failed after a billed reply",
+                CallError::Log {
+                    error: SinkError::new("disk full"),
+                    cost: Cost::from_micro_dollars(13),
+                },
+                Mapped::Failed(13),
+            ),
+            (
+                "a reply above its reservation, charged its actual cost",
+                CallError::BoundExceeded {
+                    reserved: Cost::from_micro_dollars(10),
+                    actual: Cost::from_micro_dollars(12),
+                    completion: None,
+                },
+                Mapped::Failed(12),
+            ),
+        ];
+        for (name, error, expected) in cases {
+            let mapped = map_call_error(error, &id, spent);
+            assert_eq!(shape(mapped, &id), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_budget_stop_carries_what_had_been_spent() {
+        let error = map_call_error(
+            CallError::OverBudget(over_budget()),
+            &call("call-run-0001-1"),
+            || Cost::from_micro_dollars(555),
+        );
+        assert_eq!(
+            error,
+            ModelCallError::BudgetStop {
+                spent: Cost::from_micro_dollars(555)
+            }
+        );
+    }
+
+    /// A real over-budget error: a cap of one micro-dollar cannot cover any call.
+    fn over_budget() -> hypertrial_model::BudgetError {
+        let gateway = gateway(FakeProvider::new("fake"), 1, Arc::new(MemorySink::new()));
+        match gateway.call(
+            &to_request(
+                &request("call-run-0001-1"),
+                &Text::new(MODEL).expect("model"),
+                "2026-12-19T00:00:00Z",
+            )
+            .expect("request"),
+        ) {
+            Err(CallError::OverBudget(error)) => error,
+            other => panic!("expected an over-budget refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_over_budget_call_is_a_budget_stop_and_nothing_is_charged() {
+        let models = live(
+            gateway(FakeProvider::new("fake"), 1, Arc::new(MemorySink::new())),
+            MODEL,
+        );
+        let request = request("call-run-0001-1");
+        assert_eq!(
+            models.worst_case(&request),
+            Err(ModelCallError::BudgetStop {
+                spent: Cost::from_micro_dollars(0)
+            })
+        );
+        assert_eq!(
+            models.call(&request),
+            Err(ModelCallError::BudgetStop {
+                spent: Cost::from_micro_dollars(0)
+            })
+        );
+    }
+
+    #[test]
+    fn a_worst_case_within_the_budget_is_returned_and_bounds_the_call() {
+        let models = live(
+            gateway(
+                FakeProvider::new("fake"),
+                10_000_000,
+                Arc::new(MemorySink::new()),
+            ),
+            MODEL,
+        );
+        let request = request("call-run-0001-1");
+        let worst = models.worst_case(&request).expect("the worst case");
+        assert!(worst.micro_dollars() > 0);
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Answer {
+            text: "{\"ok\": true}".to_owned(),
+            usage: usage(),
+        });
+        let models = live(
+            gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
+            MODEL,
+        );
+        let reply = models.call(&request).expect("the reply");
+        assert!(reply.cost.micro_dollars() <= worst.micro_dollars());
+    }
+
+    #[test]
+    fn an_answer_is_a_reply_that_echoes_its_call_and_states_its_cost() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Answer {
+            text: "{\"ok\": true}".to_owned(),
+            usage: usage(),
+        });
+        let models = live(
+            gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
+            MODEL,
+        );
+        let reply = models.call(&request("call-run-0001-1")).expect("the reply");
+        assert_eq!(reply.value, json!({"ok": true}));
+        assert_eq!(reply.call, call("call-run-0001-1"));
+        assert_eq!(reply.model.as_str(), MODEL);
+        assert!(reply.cost.micro_dollars() > 0);
+    }
+
+    #[test]
+    fn a_refused_call_is_refused_with_the_worst_case_it_was_charged() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::Refused {
+            usage: None,
+            model: None,
+        }));
+        let models = live(
+            gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
+            MODEL,
+        );
+        let error = models
+            .call(&request("call-run-0001-1"))
+            .expect_err("refused");
+        match error {
+            ModelCallError::Refused { call, charged } => {
+                assert_eq!(call, self::call("call-run-0001-1"));
+                assert!(
+                    charged.micro_dollars() > 0,
+                    "a refused attempt that was sent is charged"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_malformed_answer_is_a_failed_call_charged_its_usage() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Answer {
+            text: "not json at all".to_owned(),
+            usage: usage(),
+        });
+        let gateway = gateway(provider, 10_000_000, Arc::new(MemorySink::new()));
+        let models = live(gateway, MODEL);
+        let error = models
+            .call(&request("call-run-0001-1"))
+            .expect_err("malformed");
+        assert!(matches!(error, ModelCallError::Failed { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn an_unknown_model_is_refused_before_anything_is_sent() {
+        let models = live(
+            gateway(
+                FakeProvider::new("fake"),
+                10_000_000,
+                Arc::new(MemorySink::new()),
+            ),
+            "no-such-model",
+        );
+        assert_eq!(
+            models.call(&request("call-run-0001-1")),
+            Err(ModelCallError::Refused {
+                call: call("call-run-0001-1"),
+                charged: Cost::from_micro_dollars(0),
+            })
+        );
+    }
+
+    #[test]
+    fn a_transfer_log_that_cannot_be_written_stops_the_call_before_any_send() {
+        let sink: Arc<dyn TransferSink> = Arc::new(JsonLinesSink::new(FullDisk));
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Answer {
+            text: "{\"ok\": true}".to_owned(),
+            usage: usage(),
+        });
+        let models = live(gateway(provider, 10_000_000, sink), MODEL);
+        let error = models
+            .call(&request("call-run-0001-1"))
+            .expect_err("the log refuses");
+        assert_eq!(
+            error,
+            ModelCallError::Failed {
+                call: call("call-run-0001-1"),
+                charged: Cost::from_micro_dollars(0),
+            },
+            "the intent write failed, so nothing was sent and nothing was charged"
+        );
+    }
+
+    #[test]
+    fn replay_refuses_every_call_and_names_it() {
+        let request = request("call-run-0001-1");
+        let expected = ModelCallError::Refused {
+            call: call("call-run-0001-1"),
+            charged: Cost::from_micro_dollars(0),
+        };
+        assert_eq!(ReplayModels.worst_case(&request), Err(expected.clone()));
+        assert_eq!(ReplayModels.call(&request), Err(expected));
+    }
+
+    #[test]
+    fn a_reply_that_names_another_call_is_a_failed_call() {
+        let answered = hypertrial_model::Completion {
+            call_id: call("call-other"),
+            provider: "fake".to_owned(),
+            model: Text::new(MODEL).expect("model"),
+            prompt_version: Text::new("v1").expect("prompt"),
+            response: hypertrial_model::Response {
+                text: "{}".to_owned(),
+                json: Some(json!({})),
+                stop_reason: hypertrial_model::StopReason::EndTurn,
+                usage: usage(),
+                provider_request_id: None,
+                message_id: "msg".to_owned(),
+                model: MODEL.to_owned(),
+                response_digest: hypertrial_contracts::Digest::of_bytes(b"{}"),
+            },
+            cost: Cost::from_micro_dollars(5),
+            attempts: 1,
+            waits: Vec::new(),
+        };
+        assert_eq!(
+            reply_of(answered, &call("call-run-0001-1")),
+            Err(ModelCallError::Failed {
+                call: call("call-run-0001-1"),
+                charged: Cost::from_micro_dollars(5),
+            })
+        );
+    }
+
+    #[test]
+    fn a_part_that_is_not_text_is_refused_without_a_call() {
+        let mut bad = request("call-run-0001-1");
+        bad.parts = vec![Part::Included(Included::new(
+            RelPath::new("README.md").expect("path"),
+            None,
+            vec![0xff, 0xfe],
+        ))];
+        assert_eq!(
+            to_request(
+                &bad,
+                &Text::new(MODEL).expect("model"),
+                "2026-12-19T00:00:00Z"
+            ),
+            Err(ModelCallError::Refused {
+                call: call("call-run-0001-1"),
+                charged: Cost::from_micro_dollars(0),
+            })
+        );
+    }
+
+    #[test]
+    fn records_and_sources_of_the_build_are_allowed_and_nothing_else() {
+        let allowed = [
+            ModelIncluded::Path("README.md".to_owned()),
+            ModelIncluded::Path("waiting_queue/__init__.py".to_owned()),
+            ModelIncluded::Path("docs/spec.rst".to_owned()),
+            ModelIncluded::Record(call("clm-0001")),
+            ModelIncluded::Record(call("obl-0012")),
+        ];
+        for inclusion in allowed {
+            assert!(
+                allow_rule().check(std::slice::from_ref(&inclusion)).is_ok(),
+                "{inclusion:?}"
+            );
+        }
+        let refused = [
+            ModelIncluded::Path("secret.env".to_owned()),
+            ModelIncluded::Path(".env".to_owned()),
+            ModelIncluded::Record(call("call-run-0001-1")),
+            ModelIncluded::Record(call("succeeds-clm-0001-clm-0002")),
+        ];
+        for inclusion in refused {
+            assert!(
+                allow_rule()
+                    .check(std::slice::from_ref(&inclusion))
+                    .is_err(),
+                "{inclusion:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_built_request_names_its_model_schema_and_sources() {
+        let built = to_request(
+            &request("call-run-0001-1"),
+            &Text::new(MODEL).expect("model"),
+            "2026-12-19T00:00:00Z",
+        )
+        .expect("request");
+        assert_eq!(built.call_id, call("call-run-0001-1"));
+        assert_eq!(built.model.as_str(), MODEL);
+        assert_eq!(built.messages.len(), 1);
+        assert_eq!(built.messages[0].parts.len(), 2);
+        assert!(built.schema.is_some());
+        assert_eq!(built.recorded_at, "2026-12-19T00:00:00Z");
+        let source = match built.messages[0].parts[1].clone() {
+            hypertrial_model::Part::Source { source, .. } => source,
+            _ => panic!("the second part is a source"),
+        };
+        assert_eq!(source, ModelIncluded::Path("README.md".to_owned()));
+    }
+}

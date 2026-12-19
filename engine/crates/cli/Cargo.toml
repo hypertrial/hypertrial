@@ -9,12 +9,30 @@ publish.workspace = true
 name = "hypertrial"
 path = "src/main.rs"
 
+[lib]
+name = "hypertrial_cli"
+path = "src/lib.rs"
+
+[features]
+# A test-only seam. When HYPERTRIAL_TEST_SCRIPT names a script, the commands use scripted model replies and a fake check
+# runner instead of the model gateway and Docker. It is off in a normal build, and this crate's own tests enable it.
+test-fakes = ["hypertrial-orchestration/fake"]
+
 [dependencies]
+hypertrial-adapters.workspace = true
+hypertrial-contracts.workspace = true
+hypertrial-model.workspace = true
 hypertrial-orchestration.workspace = true
+hypertrial-repository.workspace = true
+hypertrial-runner.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-hypertrial-contracts.workspace = true
+# Enables the seam for this crate's own tests. Other crates cannot reach it.
+hypertrial-cli = { path = ".", features = ["test-fakes"] }
+# The in-process gateway, through its fake provider. It makes no network call and reads no key.
+hypertrial-model = { workspace = true, features = ["fake"] }
 tempfile.workspace = true
 
 [lints]
