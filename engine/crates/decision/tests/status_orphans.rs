@@ -3,10 +3,10 @@
 
 mod support;
 
-use hypertrial_contracts::{CheckResult, ClaimStatus, Network, Record};
+use hypertrial_contracts::{CheckResult, Claim, ClaimStatus, Network, Record};
 use hypertrial_decision::{
     Attempt, CarryClass, Corroboration, DecisionError, Hold, ObligationBlock, OrphanReason,
-    Rejection, RevisionFacts, carry_over, corroborate_all,
+    Rejection, RevisionFacts, carry_over, corroborate_all, corroborate_built,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -311,10 +311,12 @@ fn a_corroborated_claim_whose_check_fails_lapses_to_observed() {
             obligation,
             block: ObligationBlock::Unsupported(attempts),
         },
+        Hold::CheckFailed { check },
     ] = holds.as_slice()
     else {
-        panic!("one unsupported obligation: {holds:?}");
+        panic!("one unsupported obligation and its failed check: {holds:?}");
     };
+    assert_eq!(check, &id(CHECK));
     assert_eq!(obligation, &id("obligation-size-unchanged"));
     assert_eq!(
         attempts.as_slice(),
@@ -440,30 +442,13 @@ fn the_facts_must_name_the_revisions_of_the_networks() {
     ));
 }
 
-/// The orphan reasons of a claim as carry-over reports them, if it is an orphan.
-fn carry_reasons(
-    previous: &Network,
-    current: &Network,
-    facts: &RevisionFacts,
-    claim: &str,
-) -> Option<Vec<OrphanReason>> {
-    match carry_class(previous, current, facts, claim) {
-        CarryClass::Orphaned(reasons) => Some(reasons),
-        _ => None,
-    }
-}
-
-/// The orphan reasons of a claim as the status rule reports them, if it is an orphan.
-fn status_reasons(
-    previous: &Network,
-    current: &Network,
-    facts: &RevisionFacts,
-    claim: &str,
-) -> Option<Vec<OrphanReason>> {
-    match outcome_of(previous, current, facts, claim) {
-        Corroboration::Orphaned { reasons, .. } => Some(reasons),
-        _ => None,
-    }
+/// The judged network with BOUNDED removed, and its edges: a claim absent from the new network.
+fn without_bounded(mut values: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    remove(&mut values, BOUNDED);
+    remove(&mut values, "edge-full-depends-bounded");
+    remove(&mut values, "edge-bounded-cites-code");
+    remove(&mut values, "succeeds-claim-size-bounded");
+    values
 }
 
 /// One observed run: outcome, control outcome and witness.
@@ -472,12 +457,13 @@ type Observation = (&'static str, &'static str, bool);
 type Scenario = (Vec<&'static str>, Vec<(&'static str, Observation)>);
 
 #[test]
-fn carry_over_and_the_status_rule_agree_on_every_orphan_reason() {
+fn carry_over_and_the_status_rule_agree_on_every_claim_present_in_the_new_network() {
+    let previous = network_of(&previous_with_second_check());
     let passed = ("passed", "failed", true);
     let failed = ("failed", "failed", true);
     let errored = ("error", "failed", true);
     let inconclusive = ("passed", "passed", true);
-    // Each scenario: the resolving symbols, and each check's run. A check with no run has not run.
+    // Each scenario: the resolving symbols, and each check's observed run. A check with no run has not run.
     let scenarios: Vec<Scenario> = vec![
         (all(), vec![(CHECK, passed), (CHECK_B, passed)]),
         (
@@ -492,8 +478,12 @@ fn carry_over_and_the_status_rule_agree_on_every_orphan_reason() {
         (vec![], vec![(CHECK, errored), (CHECK_B, passed)]),
         (all(), vec![(CHECK, errored), (CHECK_B, errored)]),
     ];
-    // Two new revisions: one where the first check still exists, and one where it was dropped.
-    let networks = [judged_with_second_check(), dropped_first_check_values()];
+    // New networks: the first check still exists, the first check was dropped, and BOUNDED is absent from the new network.
+    let networks = [
+        judged_with_second_check(),
+        dropped_first_check_values(),
+        without_bounded(judged_with_second_check()),
+    ];
     let mut kinds = BTreeSet::new();
     for values in networks {
         for (resolving, observed) in &scenarios {
@@ -509,15 +499,48 @@ fn carry_over_and_the_status_rule_agree_on_every_orphan_reason() {
             }
             let current = network_of(&values);
             let facts = facts(resolving, &pairs);
-            let previous = network_of(&previous_with_second_check());
+            let outcomes = corroborate_all(
+                &previous,
+                &current,
+                &current,
+                &same_symbols(NEW_REV, NEW_REV),
+                &facts,
+            )
+            .expect("judged");
+            let carried = carry_over(&previous, &current, &same_symbols(REV, NEW_REV), &facts)
+                .expect("carried");
             for claim in [FULL, BOUNDED] {
-                let carry = carry_reasons(&previous, &current, &facts, claim);
-                let status = status_reasons(&previous, &current, &facts, claim);
-                assert_eq!(
-                    status, carry,
-                    "claim {claim} in scenario {resolving:?} {observed:?}"
-                );
-                for reason in carry.unwrap_or_default() {
+                let status = outcomes
+                    .iter()
+                    .find(|(name, _)| name == &id(claim))
+                    .map(|(_, outcome)| outcome);
+                let class = carried.claim(&id(claim)).expect("listed").class.clone();
+                let context = format!("claim {claim} in scenario {resolving:?} {observed:?}");
+                if !matches!(current.get(&id(claim)), Some(Record::Claim(_))) {
+                    // Absent from the new network: carry-over lists it, and the status rule gives it no outcome.
+                    assert!(status.is_none(), "{context}: {status:?}");
+                    assert!(
+                        !matches!(class, CarryClass::Carried | CarryClass::BehaviorChanged),
+                        "{context}: {class:?}"
+                    );
+                    continue;
+                }
+                let status_reasons = match status {
+                    Some(Corroboration::Orphaned { reasons, .. }) => Some(reasons.clone()),
+                    _ => None,
+                };
+                let carry_reasons = match &class {
+                    CarryClass::Orphaned(reasons) => Some(reasons.clone()),
+                    _ => None,
+                };
+                assert_eq!(status_reasons, carry_reasons, "{context}");
+                if class == CarryClass::BehaviorChanged {
+                    assert!(
+                        !matches!(status, Some(Corroboration::Moved(_))),
+                        "{context}: {status:?}"
+                    );
+                }
+                for reason in carry_reasons.unwrap_or_default() {
                     kinds.insert(match reason {
                         OrphanReason::SubjectUnresolved => "subject",
                         OrphanReason::NotRun(_) => "not run",
@@ -611,4 +634,268 @@ fn a_network_without_a_revision_is_refused() {
         ),
         Err(DecisionError::NoRevision)
     ));
+}
+
+/// The judged network with the second check's result passing and the first check's result failing. Both checks are
+/// evidence of the full claim's obligation, so the claim has an accepted chain through the second check.
+fn two_checks_one_failing() -> Vec<serde_json::Value> {
+    let mut values = judged_with_second_check();
+    let mut result_b = value_of(&values, RESULT);
+    result_b["id"] = json!(RESULT_B);
+    values.push(result_b);
+    let mut edge = value_of(&values, EVIDENCES);
+    edge["id"] = json!("edge-result-b-evidences-check-b");
+    edge["from"] = json!(RESULT_B);
+    edge["to"] = json!(CHECK_B);
+    values.push(edge);
+    edit(&mut values, RESULT, |result| {
+        result["outcome"] = json!("failed")
+    });
+    values
+}
+
+#[test]
+fn an_absent_claim_gets_no_outcome_and_carry_over_lists_it() {
+    let previous_values = fixture_values();
+    let previous = network_of(&previous_values);
+    let current = network_of(&without_bounded(judged_values()));
+    let facts = facts(&all(), &[(CHECK, passing())]);
+    let outcomes = corroborate_all(
+        &previous,
+        &current,
+        &current,
+        &same_symbols(NEW_REV, NEW_REV),
+        &facts,
+    )
+    .expect("judged");
+    assert!(
+        outcomes.iter().all(|(claim, _)| claim != &id(BOUNDED)),
+        "absent claim judged: {outcomes:?}"
+    );
+    let carried =
+        carry_over(&previous, &current, &same_symbols(REV, NEW_REV), &facts).expect("carried");
+    assert_eq!(
+        carried.claim(&id(BOUNDED)).expect("listed").class,
+        CarryClass::Removed
+    );
+}
+
+#[test]
+fn a_failing_check_holds_a_claim_even_when_another_check_passes() {
+    let previous = network_of(&previous_with_second_check());
+    let current = network_of(&two_checks_one_failing());
+    let facts = facts(&all(), &[(CHECK, failing()), (CHECK_B, passing())]);
+    assert_eq!(
+        carry_class(&previous, &current, &facts, FULL),
+        CarryClass::BehaviorChanged
+    );
+    assert_eq!(
+        outcome_of(&previous, &current, &facts, FULL),
+        Corroboration::Stays(vec![Hold::CheckFailed { check: id(CHECK) }])
+    );
+}
+
+#[test]
+fn a_corroborated_claim_with_a_failing_check_lapses_even_when_another_check_passes() {
+    let previous = network_of(&previous_with_second_check());
+    let mut values = two_checks_one_failing();
+    edit(&mut values, FULL, |claim| {
+        claim["status"] = json!("corroborated")
+    });
+    let current = network_of(&values);
+    let facts = facts(&all(), &[(CHECK, failing()), (CHECK_B, passing())]);
+    let Corroboration::Lapsed { holds, claim } = outcome_of(&previous, &current, &facts, FULL)
+    else {
+        panic!("the claim lapses");
+    };
+    assert_eq!(holds, vec![Hold::CheckFailed { check: id(CHECK) }]);
+    assert_eq!(claim.status(), ClaimStatus::Observed);
+}
+
+#[test]
+fn a_failing_run_of_a_check_missing_from_the_new_network_holds_the_claim() {
+    let previous = network_of(&previous_with_second_check());
+    let current = network_of(&dropped_first_check_values());
+    // CHECK is dropped from the new network, but its run in the facts failed, so the claim is held through the run.
+    let facts = facts(&all(), &[(CHECK, failing()), (CHECK_B, passing())]);
+    assert_eq!(
+        outcome_of(&previous, &current, &facts, FULL),
+        Corroboration::Stays(vec![Hold::CheckFailed { check: id(CHECK) }])
+    );
+}
+
+#[test]
+fn a_failure_that_does_not_count_does_not_hold_the_claim() {
+    let previous = network_of(&previous_with_second_check());
+    let mut values = two_checks_one_failing();
+    edit(&mut values, RESULT, |result| {
+        result["control_outcome"] = json!("passed")
+    });
+    let current = network_of(&values);
+    let facts = facts(
+        &all(),
+        &[
+            (CHECK, run_at("failed", "passed", true, NEW_REV)),
+            (CHECK_B, passing()),
+        ],
+    );
+    assert!(matches!(
+        outcome_of(&previous, &current, &facts, FULL),
+        Corroboration::Moved(_)
+    ));
+}
+
+#[test]
+fn a_fresh_build_holds_a_claim_whose_subject_does_not_resolve() {
+    let values = network_of(&judged_values());
+    let outcomes = corroborate_built(
+        &values,
+        &values,
+        &same_symbols(NEW_REV, NEW_REV),
+        &symbols(&[DEQUEUE, WAITING_QUEUE]),
+    )
+    .expect("built");
+    let outcome = outcomes
+        .into_iter()
+        .find(|(claim, _)| claim == &id(FULL))
+        .expect("judged")
+        .1;
+    assert_eq!(outcome, Corroboration::Stays(vec![Hold::SubjectUnresolved]));
+}
+
+#[test]
+fn a_fresh_build_judges_a_check_with_no_result_as_no_result_and_never_as_an_orphan() {
+    let values = network_of(&next_revision(&fixture_values()));
+    let outcomes = corroborate_built(
+        &values,
+        &values,
+        &same_symbols(NEW_REV, NEW_REV),
+        &all_resolve(),
+    )
+    .expect("built");
+    let outcome = outcomes
+        .into_iter()
+        .find(|(claim, _)| claim == &id(FULL))
+        .expect("judged")
+        .1;
+    let Corroboration::Stays(holds) = outcome else {
+        panic!("the claim stays: {outcome:?}");
+    };
+    assert!(matches!(
+        holds.as_slice(),
+        [Hold::Obligation { block: ObligationBlock::Unsupported(attempts), .. }]
+            if attempts[0].rejection == Rejection::NoResult
+    ));
+}
+
+#[test]
+fn a_fresh_build_refuses_a_recorded_network_at_another_revision() {
+    let recorded = network_of(&fixture_values());
+    let current = network_of(&judged_values());
+    assert!(matches!(
+        corroborate_built(
+            &recorded,
+            &current,
+            &same_symbols(REV, NEW_REV),
+            &all_resolve()
+        ),
+        Err(DecisionError::NotOneRevision { .. })
+    ));
+}
+
+#[test]
+fn a_change_refuses_the_same_revision_for_both_networks() {
+    let values = network_of(&judged_values());
+    let facts = facts(&all(), &[(CHECK, passing())]);
+    assert!(matches!(
+        corroborate_all(
+            &values,
+            &values,
+            &values,
+            &same_symbols(NEW_REV, NEW_REV),
+            &facts
+        ),
+        Err(DecisionError::SameRevision(_))
+    ));
+}
+
+/// Whether `network` with `claim` in place of the claim of the same identifier validates.
+fn fits(network: &Network, claim: &Claim) -> bool {
+    let records = network
+        .records()
+        .map(|record| {
+            if record.id() == &claim.common.id {
+                Record::Claim(claim.clone())
+            } else {
+                record.clone()
+            }
+        })
+        .collect();
+    Network::new(records).is_ok()
+}
+
+#[test]
+fn returned_claims_are_at_the_judged_revision_and_fit_the_new_network() {
+    let previous_values = fixture_values();
+    let previous = network_of(&previous_values);
+    let current = network_of(&judged_values());
+    // Orphaned: its subject does not resolve.
+    let orphaned_facts = facts(&[DEQUEUE, WAITING_QUEUE], &[(CHECK, passing())]);
+    let Corroboration::Orphaned { claim, .. } =
+        outcome_of(&previous, &current, &orphaned_facts, FULL)
+    else {
+        panic!("orphaned");
+    };
+    assert_eq!(claim.common.revision, revision(NEW_REV));
+    assert!(fits(&current, &claim));
+    // Moved: a carried claim whose chain passes.
+    let moved_facts = facts(&all(), &[(CHECK, passing())]);
+    let Corroboration::Moved(claim) = outcome_of(&previous, &current, &moved_facts, FULL) else {
+        panic!("moved");
+    };
+    assert_eq!(claim.common.revision, revision(NEW_REV));
+    assert!(fits(&current, &claim));
+    // Lapsed from the previous revision: the recorded network is the previous one, so its claim is at the old revision.
+    let mut recorded_values = previous_values.clone();
+    edit(&mut recorded_values, FULL, |claim| {
+        claim["status"] = json!("corroborated")
+    });
+    let recorded = network_of(&recorded_values);
+    let next = network_of(&next_revision(&previous_values));
+    let lapse_facts = facts(&all(), &[(CHECK, passing())]);
+    let outcomes = corroborate_all(
+        &previous,
+        &recorded,
+        &next,
+        &same_symbols(REV, NEW_REV),
+        &lapse_facts,
+    )
+    .expect("judged");
+    let Corroboration::Lapsed { claim, .. } = outcomes
+        .into_iter()
+        .find(|(c, _)| c == &id(FULL))
+        .expect("judged")
+        .1
+    else {
+        panic!("lapsed");
+    };
+    assert_eq!(claim.common.revision, revision(NEW_REV));
+    assert!(fits(&next, &claim));
+}
+
+#[test]
+fn carry_over_refuses_a_run_that_disagrees_with_a_recorded_result() {
+    let previous = network_of(&fixture_values());
+    let current = network_of(&judged_values());
+    let facts = facts(
+        &all(),
+        &[(CHECK, run_at("passed", "failed", false, NEW_REV))],
+    );
+    assert_eq!(
+        carry_over(&previous, &current, &same_symbols(REV, NEW_REV), &facts),
+        Err(DecisionError::RunDisagrees {
+            check: id(CHECK),
+            result: id(RESULT)
+        })
+    );
 }

@@ -25,7 +25,9 @@ pub use carry::{
 pub use error::DecisionError;
 pub use finding::{Candidate, Finding, carry_findings, source_candidates, survivor_findings};
 pub use search::{ImplementationRuns, SearchOutcome, SearchVerdict, judge_search};
-pub use status::{Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_all};
+pub use status::{
+    Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_all, corroborate_built,
+};
 pub use succeeds::{
     SuccessCheck, SuccessDiscrepancy, SuccessField, check_succeeds, succeeds_edges,
 };

@@ -19,6 +19,14 @@ pub enum DecisionError {
     NoRevision,
     /// The new revision is the previous network's revision.
     SameRevision(Revision),
+    /// A fresh build judges one revision, so its recorded and current networks must both be at the same revision. The
+    /// networks are shown with `None` when they have no revision.
+    NotOneRevision {
+        /// The revision of the recorded network.
+        recorded: Option<Revision>,
+        /// The revision of the current network.
+        current: Option<Revision>,
+    },
     /// A run names a record that is not a check of the network it is judged against.
     UnknownCheck(RecordId),
     /// A run was made at a revision other than the one it is judged at.
@@ -65,6 +73,16 @@ impl fmt::Display for DecisionError {
                 write!(f, "the new revision {revision} is the previous revision")
             }
             Self::UnknownCheck(id) => write!(f, "{id} is not a check of the network"),
+            Self::NotOneRevision { recorded, current } => write!(
+                f,
+                "a fresh build judges one revision, but the recorded network is at {} and the current network at {}",
+                recorded
+                    .as_ref()
+                    .map_or("no revision".to_owned(), ToString::to_string),
+                current
+                    .as_ref()
+                    .map_or("no revision".to_owned(), ToString::to_string),
+            ),
             Self::RunRevision { check, found } => {
                 write!(f, "the run of {check} is at revision {found}")
             }

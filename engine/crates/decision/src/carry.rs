@@ -206,8 +206,10 @@ impl RevisionFacts {
 /// `current` without an orphan reason is `Removed`. A run that does not count is `Inconclusive`: it cannot raise a
 /// change and it does not orphan the claim.
 ///
-/// `symbols` must name the two revisions. Its change values are not read by this rule: the rule depends on resolution and
-/// on runs, and a changed subject is judged by its runs.
+/// `symbols` must go from the revision of `previous` to the revision of `current`, and is refused otherwise. Its change
+/// values are not read by this rule: the rule depends on resolution and on runs, and a changed subject is judged by its runs.
+///
+/// Fails when a run disagrees with a result that `current` records for its check at the new revision (`RunDisagrees`).
 pub fn carry_over(
     previous: &Network,
     current: &Network,
@@ -458,6 +460,7 @@ pub(crate) fn judge_identity(
     check_revisions(previous, current, facts)?;
     let chains = Chains::new(previous);
     check_runs(&chains, facts)?;
+    check_run_results(&Chains::new(current), facts, facts.to())?;
     let mut identity = BTreeMap::new();
     for (&claim_id, &claim) in &chains.claims {
         let reasons = orphan_reasons(
@@ -470,6 +473,34 @@ pub(crate) fn judge_identity(
         identity.insert(claim_id.clone(), reasons);
     }
     Ok(identity)
+}
+
+/// Fails when a run in `facts` disagrees with a result `network` holds for the same check at `revision`: the two must give the
+/// same outcome, control outcome and witness. Results at other revisions are not compared, and a run with no such result is
+/// not compared.
+pub(crate) fn check_run_results(
+    chains: &Chains<'_>,
+    facts: &RevisionFacts,
+    revision: &Revision,
+) -> Result<(), DecisionError> {
+    fn observed(result: &CheckResult) -> (RunOutcome, RunOutcome, bool) {
+        (
+            result.outcome,
+            result.control_outcome,
+            result.witness_reached,
+        )
+    }
+    for (check, run) in facts.runs() {
+        for result in chains.results(check) {
+            if &result.common.revision == revision && observed(result) != observed(run) {
+                return Err(DecisionError::RunDisagrees {
+                    check: check.clone(),
+                    result: result.common.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fails unless `previous` is at the facts' `from` and `current` is at their `to`.
