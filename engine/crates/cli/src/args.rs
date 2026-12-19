@@ -19,8 +19,8 @@ pub enum Command {
     Revise(Revise),
     /// `check`.
     Check(Check),
-    /// `report`, which is reserved and not built.
-    Report,
+    /// `report`.
+    Report(Report),
 }
 
 /// Where a build's model calls go.
@@ -39,6 +39,17 @@ pub struct Verify {
     pub state: PathBuf,
     /// The target's name.
     pub target: String,
+}
+
+/// The arguments of `report`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The state directory.
+    pub state: PathBuf,
+    /// The target's name.
+    pub target: String,
+    /// The revision whose stored report is read, as given.
+    pub revision: String,
 }
 
 /// The arguments of `build`.
@@ -124,6 +135,8 @@ const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <nam
 const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--resume <run>] [--no-search | --max-stub-runs <n>]";
 const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
+const USAGE_REPORT: &str =
+    "usage: hypertrial report --state <dir> --target <name> --revision <rev>";
 
 /// Parses the arguments after the program name. The error is the usage message to print.
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -169,7 +182,19 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 revision: flags.text("--revision")?,
             }))
         }
-        Some("report") => Ok(Command::Report),
+        Some("report") => {
+            let flags = Flags::take(
+                rest,
+                &["--state", "--target", "--revision"],
+                &[],
+                USAGE_REPORT,
+            )?;
+            Ok(Command::Report(Report {
+                state: flags.path("--state")?,
+                target: flags.text("--target")?,
+                revision: flags.text("--revision")?,
+            }))
+        }
         _ => Err(commands_help()),
     }
 }
@@ -394,8 +419,8 @@ pub fn parse_dollars(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Build, Change, Check, Command, DEFAULT_MAX_STUB_RUNS, ModelMode, Revise, Verify, parse,
-        parse_dollars,
+        Build, Change, Check, Command, DEFAULT_MAX_STUB_RUNS, ModelMode, Report, Revise, Verify,
+        parse, parse_dollars,
     };
     use hypertrial_contracts::{Cost, RecordId};
     use std::ffi::OsString;
@@ -664,8 +689,55 @@ mod tests {
     }
 
     #[test]
-    fn report_is_reserved_and_an_unknown_command_is_refused() {
-        assert_eq!(parse(&args(&["report"])), Ok(Command::Report));
+    fn report_takes_its_state_target_and_revision_and_refuses_each_missing_or_repeated_flag() {
+        let words = [
+            "report",
+            "--state",
+            "/s",
+            "--target",
+            "t",
+            "--revision",
+            "abc",
+        ];
+        assert_eq!(
+            parse(&args(&words)),
+            Ok(Command::Report(Report {
+                state: PathBuf::from("/s"),
+                target: "t".to_owned(),
+                revision: "abc".to_owned(),
+            }))
+        );
+        for flag in ["--state", "--target", "--revision"] {
+            let mut without = words.to_vec();
+            let at = without.iter().position(|word| *word == flag).expect("flag");
+            without.drain(at..at + 2);
+            assert!(parse(&args(&without)).is_err(), "without {flag}");
+        }
+        let mut repeated = words.to_vec();
+        repeated.extend(["--revision", "def"]);
+        assert!(parse(&args(&repeated)).is_err(), "a flag given twice");
+        let mut unknown = words.to_vec();
+        unknown.push("--grow");
+        assert!(parse(&args(&unknown)).is_err(), "an unknown flag");
+        let mut positional = words.to_vec();
+        positional.push("extra");
+        assert!(parse(&args(&positional)).is_err(), "a positional argument");
+        assert!(
+            parse(&args(&[
+                "report",
+                "--state",
+                "/s",
+                "--target",
+                "t",
+                "--revision"
+            ]))
+            .is_err(),
+            "a flag with no value"
+        );
+    }
+
+    #[test]
+    fn an_unknown_command_is_refused() {
         assert!(parse(&args(&["bogus"])).is_err());
         assert!(parse(&args(&[])).is_err());
     }

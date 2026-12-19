@@ -33,13 +33,12 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
   refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
-- **`verify`** through the `hypertrial` binary (`engine/crates/cli`), which opens the store read-only.
+- **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
 
 ## What does not exist yet
 
 - Matching an orphan to a new claim after a change.
 - The controls and records bars as numbers. The engine report carries no check counts, so `bars` does not count them.
-- The `report` command, which the CLI reserves.
 - Any use of `hypertrial-runner` in the crate itself. It is a test-only dependency, used to show that the runner's digest
   is not a result's log digest.
 

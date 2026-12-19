@@ -3,8 +3,8 @@
 Status: the store, ports and `verify` are built, and the review fixes D1 to D7 are applied in the follow-up slice. The
 build loop (stages S0 to S9, section 2) and the check and revision loops (section 3) are built and tested offline. The run
 manifest (O19), the engine report read from the store (O35), the pass-bar quantities (`orchestration::bars`, section 4) and
-the end-to-end test (O45) are built too. The CLI builds `version`, `build`, `revise`, `check` and `verify`; `report` is
-reserved and not built. This document is
+the end-to-end test (O45) are built too. The CLI builds `version`, `build`, `revise`, `check`, `verify` and `report`; `report` reads a
+revision's stored engine report (O69). This document is
 the specification the later slices are written against. It was produced by a planning pass and then corrected against the
 crates on `main`, as noted in [Corrections](#corrections-to-the-planning-pass). Where a point is an assumption, it is
 marked and listed in [Open decisions](#open-decisions).
@@ -600,9 +600,9 @@ hypertrial verify --state S --target N
 ```
 
 `orchestration::report::stored_report(&store, &revision)` returns a revision's engine report as canonical JSON, read from the
-store alone and read-only, for the `report` command (O35, O60). It is not a CLI command yet.
+store alone and read-only, for the `report` command (O35, O60, O69).
 
-Built now: `--version --json`, `version`, `build`, `revise`, `check` and `verify`. `report` is reserved and not built. `--no-search` skips S7 and S8 and nothing else: Sources
+Built now: `--version --json`, `version`, `build`, `revise`, `check`, `verify` and `report`. `--no-search` skips S7 and S8 and nothing else: Sources
 Disagree (S9) runs. The run's first line records the search setting, so a resume with another setting is refused (O48, O52). `verify` reports the run directories' faults and
 notices (section 1) in the same arrays and on stderr, so a torn journal tail exits 0 with a notice, and a malformed journal
 line exits 5.
@@ -612,7 +612,10 @@ line exits 5.
   `{"format":"hypertrial-cli/1","command":"verify","ok":bool,"faults":[{"path","reason"}],"notices":[{"path","reason"}]}`.
   `ok` is true when `faults` is empty. Notices do not change `ok`. The engine report (`orchestration::report::EngineReport`, format `hypertrial-engine-report/1`) carries `run`, `revision`,
   `network`, `spent_usd`, `findings`, `suspected`, `missing_claims`, `sources_disagree`, `identity`, `search`, `gaps`, `error` and `limits`, in canonical JSON. `limits` is the
-  list of inherent limits (section 2). build and revise print it as report.limits; check prints no engine report.
+  list of inherent limits (section 2). build, revise, check and report print the engine report as `report`, so it carries
+  `report.limits`. `check` prints `report` and, beside it, `check_runs`, `check_errors`, `corroborated`, `downgraded`,
+  `missing_sources` and `faults` (O70). `report` prints `{"format":"hypertrial-cli/1","command":"report","report":<the stored
+  engine report>}` on exit 0 (O69).
 - **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 0, `revise` and `check` print fault lines and `verify` prints notice lines. Exit 5 from `verify`: fault and notice lines;
   other commands: one error line. The lines are `<level> <stage> <message>`. The level is `fault` or `notice`, the stage is the command's name (`verify`, `revise` or `check`), and the message is `<path>: <reason>`,
   or the reason alone when the problem concerns the target as a whole. Faults come first. The same findings appear in the
@@ -620,8 +623,9 @@ line exits 5.
 - **Exit codes (decided, O67).** 0: success, and `verify` on a valid store. 1: cannot run: no store for the target, a store
   held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a
   head it may not replace, including a build over an existing head, or a resume under another harness or image
-  (`ResumeEnvironment`, which is not a usage error), or a resume of a run that records no environment (`LegacyRun`). 2: usage, a refused target name, a `--change-dir` that
-  overlaps the state, `--grow`, `report`, or a `--resume` of another revision, package or search setting. 3: a model-side
+  (`ResumeEnvironment`, which is not a usage error), a resume of a run that records no environment (`LegacyRun`), or a `report`
+  of a revision with no stored report (`NoReport`, O69). 2: usage, a refused target name, a `--change-dir` that
+  overlaps the state, `--grow`, or a `--resume` of another revision, package or search setting. 3: a model-side
   resumable stop: a budget stop, or a refused or failed call. 4: the check runner is unavailable, a resumable stop. 5: the store
   is invalid, for every command. The first design listed 1 as a general error; this decision replaces that list. The CLI's exit
   table (`engine/crates/cli/README.md`) gives the same codes and what each stream carries.
@@ -645,7 +649,7 @@ line exits 5.
   `build/stored.rs` (the build's report read back from the store), `bars.rs` (the pass-bar quantities), the engine reports
   of `check` and `revise` in `store/blobs.rs`, and `tests/end_to_end.rs`.
 - Built since: the store-side engine report (O35), the run manifest (O19), the end-to-end test (O45) and `bars` (section 4).
-- Built: the CLI commands `version`, `build`, `revise`, `check` and `verify` (`engine/crates/cli`). Not built: `report`, and the driver mapping in the evaluation repository.
+- Built: the CLI commands `version`, `build`, `revise`, `check`, `verify` and `report` (`engine/crates/cli`). Not built: the driver mapping in the evaluation repository.
 
 Build order:
 
@@ -799,3 +803,5 @@ recognises, best effort (O63). | `index_lines_round_trip_in_order`, `a_torn_inde
 | O66 | Environment of a resumed run. **For the owner.** | Built. The `run` line records the harness digest and the image; the manifest copies them. A resume under another environment is refused at the first check or stub run, before that run begins, with `BuildError::ResumeEnvironment`, so one run's results are made under one environment. A resume that only replays and finishes runs no check and is not refused; its manifest keeps the recorded environment. A refused resume stays resumable under the recorded environment; its pending model stages before the refused check are charged and journaled first. A run whose `run` line records no environment is refused at the start of the resume, before any call, check or write, with `BuildError::LegacyRun` (not supported; a fresh build of a revision that already has a head is refused (`HeadMoved`)). | `the_run_records_its_environment_and_a_resume_under_another_is_refused`; `a_run_that_records_no_environment_is_refused_at_the_start_of_resume_and_writes_nothing`. |
 | O67 | Exit codes. | Decided (section 7): 0 success, 1 cannot run (including a build over an existing head), 2 usage, 3 a model-side resumable stop, 4 an unavailable runner (resumable), 5 an invalid store for every command. The CLI uses these codes. | None. |
 | O68 | A build's network with no completed run. **For the owner.** | Not reported as such. A build moves HEAD before its run's `complete` entry, so a crash between them leaves a HEAD whose run has no complete entry. A resume that has an environment completes it. A run that records no environment is refused at the start of its resume (`BuildError::LegacyRun`), so nothing finishes it and a fresh build over the head is refused as `HeadMoved`; such runs are not supported. `verify` reports nothing for that HEAD or its run. Anything the run wrote that nothing names (a check's records written before its index line, for example) is an `unreferenced object` or `unreferenced log` notice, and the notice does not name the cause. HEAD does not name its run, so `verify` cannot tell this crash from a run deleted after a commit. Linking HEAD to its run would let `verify` tell them apart; the owner decides whether that is worth a HEAD format change. | `a_crash_before_the_complete_entry_resumes_to_a_complete_run_with_its_manifest`; `a_run_that_records_no_environment_is_refused_at_the_start_of_resume_and_writes_nothing`. |
+| O69 | `report` with no stored report for the revision exits 1 (cannot run), not 2. **For the owner.** | Decided. A revision with no head, a head that names no stored report, or a build that has not completed is a state of the store that a resume or a check can change, not a bad argument, so it is exit 1, as the store's other absent states are (no store, a store held by a writer). The error is typed (`Error::NoReport`) and its message names the revision and the reason. A `--revision` that is not 40 or 64 lowercase hexadecimal digits is also exit 1, as `check` and `build` give it, because `report` applies the rule `pin` applies (`Revision::new`); the parser checks only that each flag is given once, with a value. Its errors go through the existing `store_failure` unchanged: `NoReport`, no store, locked, read-only, I/O and encode errors exit 1, and corrupt, missing, symbolic-link, conflict and counter errors exit 5. `report` opens the store read-only and creates no scratch directory. | `report_on_a_revision_with_no_report_exits_1_and_names_the_reason_until_the_build_is_resumed`; `a_head_that_names_a_report_which_is_not_stored_exits_1`; `a_tampered_stored_report_exits_5_and_prints_nothing`; `report_on_no_store_or_on_a_store_held_by_a_writer_exits_1_and_writes_nothing`; `report_writes_nothing_and_creates_no_scratch_directory`. |
+| O70 | `check` prints the engine report, and its fields move into it. **For the owner.** | Decided. `check`'s stdout carries `report`, the engine report (`hypertrial-engine-report/1`) that the check stores, and keeps beside it `check_runs`, `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. Its `revision`, `network`, `spent_usd` and `gaps` moved into `report`. This changes the shape of `check` under `hypertrial-cli/1`, a breaking change. The format name is kept: the envelope (`format` and `command`) is the same for every command, the objects of `build`, `revise` and `verify` are unchanged, and no consumer of the format exists yet (the evaluation driver is not written), so there is no reader to version against. A new name would also suggest the other commands changed. The owner may prefer `hypertrial-cli/2` before a consumer is written. | `a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass` (checks that `check` holds `report.revision`, and that no top-level `revision` remains); `report_prints_the_engine_report_that_a_build_a_check_and_a_revise_each_printed` (the check's `report`, byte for byte). |

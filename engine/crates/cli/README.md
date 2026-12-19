@@ -13,8 +13,8 @@ only calls it.
 | `verify` | Checks the store's objects, logs, networks, revisions and runs. Read only. |
 | `build` | Runs stages S0 to S9 for one revision and package, in a new run or in the run named by `--resume`. `--no-search` skips S7 and S8. |
 | `revise` | Applies a change to a base revision that has a network, and runs every check at the changed revision. |
-| `check` | Runs every check of the network at one revision, against that revision's own snapshot. |
-| `report` | Reserved. Exits 2 with "report is not built yet". |
+| `check` | Runs every check of the network at one revision, against that revision's own snapshot, and prints the engine report. |
+| `report` | Prints the engine report stored for one revision. Read only: no runner, repository, key or model. |
 
 ### Flags
 
@@ -26,11 +26,16 @@ only calls it.
 
 `check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>`
 
+`report --state <dir> --target <name> --revision <rev>`
+
 - Flags beyond the spec's section 7 list: `--target` on `build`, and `--repo`, `--package` and `--image` on `check` and
   `revise`. The store needs a target name, and the check runner needs the package and the image.
 - Each flag takes exactly one value, and may appear once. An unknown flag is a usage error.
 - `--target` is one name of letters, digits, `_`, `.` or `-`, starting with a letter or digit, at most 63 bytes. Any
   other name is a usage error, so a target cannot name a path.
+- `report` takes exactly the three flags, each once. `--revision` is checked against the rule `build` and `check` apply: 40
+  or 64 lowercase hexadecimal digits. A revision that does not match is exit 1, as it is for `build` and `check`, since
+  `report` has no repository to pin it with.
 - `--max-dollars` is the budget for `build`, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
   above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag: it makes no model call.
 - `--model-mode` is `replay` (the default) or `live`.
@@ -54,6 +59,7 @@ only calls it.
 Every command reads its arguments and the repository first (target name, revision, base, change). Only then does it ask
 the runner whether it is available. Only after that does it touch the model's key, the transfer log, the store or the
 scratch directory. A command refused before the runner gate writes nothing; a later refusal can leave journaled calls.
+`report` has no repository and no runner gate. It checks the target and the revision, then opens the store read-only.
 
 A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
 head. The refusal comes before a run is allocated, so nothing is written.
@@ -63,8 +69,10 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, or a resume of a run that records no environment (`LegacyRun`). | Nothing. | One `error: <message>` line. |
-| 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, `report`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no stored report (`NoReport`):
+no head, a build that has not completed, a head with no report that a check or a revise should have made, or a head whose
+stored report is missing. | Nothing. | One `error: <message>` line. |
+| 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, or a `--resume` of another revision or package. | Nothing. | One `error: <message>` line. |
 | 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
 | 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. Any command that opens such a store exits 5. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
@@ -109,11 +117,17 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   `faults`. `already_applied` is true when the changed revision already had a head from this base: nothing runs, the
   report is rebuilt from the stored network, and `check_runs` is 0. `downgraded` lists the claims the status rule
   lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
-- `check`: `revision`, `network`, `spent_usd` (always `0.000000`), `check_runs`, `check_errors`, `corroborated`,
-  `downgraded`, `gaps`, `missing_sources` and `faults`. A check has no engine report, because orchestration builds one
-  only for `build` and `revise`. The fields are the CLI's own until the check report has one. Its `gaps` are the
-  network's evidence gaps, each tagged by `kind`, such as `unreached_symbol` (a symbol of the code that no counting
-  result reaches) or `obligation_without_check`. A build's `gaps` are different: they are the search survivors.
+- `check`: `report`, the engine report of the revision (`hypertrial-engine-report/1`), and beside it `check_runs`,
+  `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. The report holds the revision, `network`,
+  `spent_usd` (always `0.000000`) and `gaps`. Its `run`, `findings`, `suspected`, `identity`, `search`, `missing_claims`,
+  `sources_disagree` and `error` are `null` or empty, because a check produces none of them. Its `gaps` are the network's
+  evidence gaps, each tagged by `kind`, such as `unreached_symbol` (a symbol of the code that no counting result reaches)
+  or `obligation_without_check`. A build's `gaps` are different: they are the search survivors.
+- `report`: `report`, the engine report stored for the revision, as the canonical bytes the store returned. It is the
+  report of the command that moved the revision's head: a build (read back from its run), a check or a revise. After a
+  `check` or a `revise` that moved the head, `report` prints the same canonical bytes as that command's `report`. A
+  `revise` that moves no head (a no-op, or one already applied) stores no report, so `report` on its revision prints the
+  report the head already names, which can differ from the one the `revise` printed.
 - `verify`: `ok`, `faults`, `notices`. Each fault and notice is `{"path", "reason"}`.
 
 `faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
@@ -158,7 +172,8 @@ run, which the search records as an error.
 
 With no network, no Docker and no key, these run:
 
-- `version`, `verify`, every usage error (exit 2), and `report` (exit 2).
+- `version`, every usage error (exit 2), and `verify` and `report` on a store that is already there. `report` needs no
+  runner, key or network.
 - Any `build`, `revise` or `check` with the runner unavailable at the gate: exit 4, before any write. This is tested with the fake gate only.
 
 These need Docker, so without it they exit 4 at the gate:
@@ -212,9 +227,13 @@ The end-to-end tests cover:
 - An unavailable runner at the gate, which exits 4 and writes nothing; invalid targets and unknown runs, which write
   nothing; a `--change-dir` that overlaps the state, which is refused and clears nothing.
 - A live build over an earlier transfer log, which is refused, and a tampered store, which exits 5 from `verify`.
+- `report` after a build, a check and a revise: each stored report is byte-identical (canonical JSON) to the `report` that
+  command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
+  resumed); a stored report that is missing (exit 1) or tampered (exit 5); no store, a store held by a writer, and an
+  invalid `--revision` (exit 1). `report` writes nothing, and creates no scratch directory.
 
 The unit tests cover the stub mapping (every verdict, and every adapter error, with only an unavailable runner flagged),
-every stub kind's name, every store error's exit code, and the argument parser's `--max-stub-runs` and its conflicts. The
+every stub kind's name, every store error's exit code, the argument parser's `--max-stub-runs` and its conflicts, and the flags of `report`. The
 runner errors in the table are all eight variants of `RunError` at this version. The binary tests cover `version`, the
 usage errors, and the live refusals for a missing or zero budget or a missing model.
 
@@ -224,16 +243,14 @@ at the table level only.
 ## Departures from the spec
 
 - `--max-stub-runs` defaults to 1000. The spec gives no default for the cap.
-- `check` prints no engine report, and its fields are the CLI's own. `build` and `revise` print the engine report.
+- `check` prints the engine report as `report`, with its own fields beside it (O70). `build`, `revise` and `report` print
+  it too.
 - The engine report also carries `missing_claims` and `sources_disagree`, which section 4 names and section 7's list
   omits.
 
 ## What is not built
 
-- `report` (exit 2): the command is not wired. The store keeps each check's and revise's report, and the orchestration
-  crate reads one back with `report::stored_report`.
 - `--grow` (exit 2): orphan matching for added symbols.
-- The engine report for `check`.
 
 ## Needs one supervised live call
 
