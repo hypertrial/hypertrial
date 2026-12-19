@@ -258,7 +258,11 @@ fn decide(outcome: &CheckOutcome, basis: Basis) -> Decision {
 }
 
 /// Why a run's outcome does not match what it was given, or `None` when it matches.
-fn mismatch(outcome: &CheckOutcome, check: &Check, inputs: &CheckInputs) -> Option<String> {
+pub(super) fn mismatch(
+    outcome: &CheckOutcome,
+    check: &Check,
+    inputs: &CheckInputs,
+) -> Option<String> {
     if let Err(OutcomeMismatch { reason }) = outcome.validate_against(inputs) {
         return Some(reason);
     }
@@ -430,7 +434,7 @@ fn log_error() -> Halt {
 }
 
 /// The claim an obligation derives from, from the `derives` edges the state holds.
-fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
+pub(super) fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
     let claim_id = state.records.values().find_map(|record| match record {
         Record::Derives(edge) if edge.to.id() == obligation => Some(edge.from.id().clone()),
         _ => None,

@@ -6,12 +6,14 @@ use hypertrial_contracts::{
     Provenance, Record, RecordId, Revision, RunOutcome, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
-use hypertrial_orchestration::build::{BuildError, BuildInput, BuildReport, build};
+use hypertrial_orchestration::build::{
+    BuildError, BuildInput, BuildReport, Search, SearchStatus, build,
+};
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    NonceSource, Part, RunEnvironment,
+    NonceSource, Part, RunEnvironment, Stub, StubKind,
 };
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::Snapshot;
@@ -130,6 +132,7 @@ impl Fixture {
             models,
             checks,
             nonces,
+            search: Search::Off,
         }
     }
 
@@ -519,6 +522,7 @@ fn run_on(
         models,
         checks,
         nonces,
+        search: Search::Off,
     })
 }
 
@@ -2085,16 +2089,21 @@ fn index_path(fixture: &Fixture, run: &RecordId) -> PathBuf {
         .join("index.jsonl")
 }
 
-/// Forges the completed check entry of a killed run: its index line is rewritten to name a fresh log, which is the stored
-/// log after `edit`. Returns the line that was rewritten, counting from 1.
-fn forge_check_line(fixture: &Fixture, run: &RecordId, edit: impl FnOnce(&mut Value)) -> usize {
+/// Forges the completed entry of kind `kind` in a run's index: its line is rewritten to name a fresh log, which is the
+/// stored log after `edit`. Returns the line that was rewritten, counting from 1.
+fn forge_line(
+    fixture: &Fixture,
+    run: &RecordId,
+    kind: &str,
+    edit: impl FnOnce(&mut Value),
+) -> usize {
     let path = index_path(fixture, run);
     let text = fs::read_to_string(&path).expect("index");
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let position = lines
         .iter()
-        .position(|line| line.contains("\"kind\":\"check\""))
-        .expect("the killed run completed one check");
+        .position(|line| line.contains(&format!("\"kind\":\"{kind}\"")))
+        .expect("the killed run completed an entry of that kind");
     let mut entry: Value = serde_json::from_str(&lines[position]).expect("an index line");
     let digest = Digest::from_hex(entry["log"].as_str().expect("a log")).expect("digest");
     let mut stored: Value =
@@ -2124,7 +2133,7 @@ fn resume_after_forging(edit: impl FnOnce(&mut Value)) -> (usize, Result<BuildRe
     }));
     assert!(crashed.is_err(), "the build was killed");
     let run = only_run(&fixture);
-    let line = forge_check_line(&fixture, &run, edit);
+    let line = forge_line(&fixture, &run, "check", edit);
     let resumer = Killer {
         inner: &Runner::default(),
         runs: Cell::new(0),
@@ -2166,4 +2175,390 @@ fn a_forged_index_line_naming_a_log_of_another_check_is_refused_with_its_line() 
         }
         other => panic!("expected an index refusal, got {other:?}"),
     }
+}
+
+/// A stub runner for the search. The stub of kind `survivor` passes every check, and every other kind fails it. With
+/// `silent`, no stub runs. The checks run as [`Runner`] runs them.
+struct Stubs {
+    inner: Runner,
+    survivor: Option<StubKind>,
+    silent: bool,
+    kill_at: Option<usize>,
+    runs: Cell<usize>,
+}
+
+impl Stubs {
+    fn new(survivor: Option<StubKind>) -> Self {
+        Self {
+            inner: Runner::default(),
+            survivor,
+            silent: false,
+            kill_at: None,
+            runs: Cell::new(0),
+        }
+    }
+}
+
+impl CheckRunner for Stubs {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+
+    fn run_stub(
+        &self,
+        _snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        stub: &Stub,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if self.kill_at == Some(number) {
+            panic!("the build was killed during stub run {number}");
+        }
+        if self.silent {
+            return Err(CheckRunError {
+                reason: "the harness did not start".to_owned(),
+            });
+        }
+        let outcome = if self.survivor == Some(stub.kind) {
+            RunOutcome::Passed
+        } else {
+            RunOutcome::Failed
+        };
+        let log = format!("stub log of {}\n", check.common.id).into_bytes();
+        let result = CheckResult {
+            common: Common {
+                id: inputs.result_id.clone(),
+                revision: inputs.revision.clone(),
+                provenance: Provenance::Engine,
+            },
+            outcome,
+            control_outcome: RunOutcome::Failed,
+            witness_reached: true,
+            artifact: Artifact::Source,
+            method: Method::Trace,
+            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new())
+                .expect("coverage"),
+            correspondence: Correspondence::Tested,
+            log_digest: Digest::of_bytes(&log),
+        };
+        Ok(CheckOutcome { result, log })
+    }
+}
+
+/// Runs the build with the search on or off, over the given ports.
+fn run_searching(
+    fixture: &Fixture,
+    models: &dyn ModelCalls,
+    checks: &dyn CheckRunner,
+    nonces: &dyn NonceSource,
+    resume: Option<&RecordId>,
+    search: Search,
+) -> Result<BuildReport, BuildError> {
+    build(&BuildInput {
+        repo: &fixture.repo,
+        revision: &fixture.revision,
+        package: PACKAGE,
+        scratch: &fixture.scratch,
+        store: &fixture.store,
+        state: &fixture.state,
+        target: TARGET,
+        resume,
+        models,
+        checks,
+        nonces,
+        search,
+    })
+}
+
+/// The verdict the search gave one implementation, by name.
+fn verdict_of<'a>(report: &'a BuildReport, implementation: &str) -> &'a str {
+    report
+        .search
+        .outcomes
+        .iter()
+        .find(|entry| entry.implementation == implementation)
+        .map(|entry| entry.verdict.as_str())
+        .unwrap_or_else(|| panic!("no verdict for {implementation}"))
+}
+
+const ENQUEUE_SUBJECT: &str = "waiting_queue.WaitingQueue.enqueue";
+const CLASS_SUBJECT: &str = "waiting_queue.WaitingQueue";
+
+#[test]
+fn the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivor() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    assert_eq!(
+        report.model_cost.to_string(),
+        "0.037000",
+        "the search costs no model spend"
+    );
+    assert_eq!(
+        report.search.status,
+        Some(SearchStatus::Ran { runs: 10 }),
+        "five kinds, two subjects, one check each"
+    );
+    assert_eq!(stubs.runs.get(), 10);
+    assert_eq!(
+        report.search.outcomes.len(),
+        10,
+        "one verdict per implementation"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("empty@{ENQUEUE_SUBJECT}")),
+        "survives"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("constant@{ENQUEUE_SUBJECT}")),
+        "fails"
+    );
+    assert_eq!(
+        verdict_of(&report, &format!("empty@{CLASS_SUBJECT}")),
+        "survives"
+    );
+    assert_eq!(
+        report.search.survivors.len(),
+        1,
+        "{:?}",
+        report.search.survivors
+    );
+    assert_eq!(
+        report.search.survivors[0].implementation,
+        format!("empty@{ENQUEUE_SUBJECT}"),
+        "the inferred claim's survivor is not raised: V2-004"
+    );
+    let object = report.search.object.expect("the search object");
+    let bytes = fixture
+        .store
+        .get_search(&object)
+        .expect("the object reads back");
+    let value: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(value["format"], "hypertrial-search/1");
+    assert_eq!(value["stubs"].as_array().map(Vec::len), Some(10));
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 9 },
+    )
+    .expect("build");
+    assert_eq!(
+        report.search.status,
+        Some(SearchStatus::Skipped {
+            planned: 10,
+            cap: 9
+        })
+    );
+    assert_eq!(stubs.runs.get(), 0, "no stub runs");
+    assert!(report.search.outcomes.is_empty());
+    assert_eq!(report.search.object, None);
+    assert_eq!(report.model_cost.to_string(), "0.037000");
+}
+
+#[test]
+fn a_search_turned_off_runs_no_stub() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.search.status, Some(SearchStatus::Off));
+    assert_eq!(stubs.runs.get(), 0);
+    assert!(report.search.survivors.is_empty());
+}
+
+#[test]
+fn a_stub_that_does_not_run_leaves_its_claims_inconclusive_and_raises_nothing() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs {
+        silent: true,
+        ..Stubs::new(None)
+    };
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    assert_eq!(stubs.runs.get(), 10, "every stub run is asked for");
+    assert!(
+        report
+            .search
+            .outcomes
+            .iter()
+            .all(|entry| entry.verdict == "inconclusive"),
+        "{:?}",
+        report.search.outcomes
+    );
+    assert!(report.search.survivors.is_empty());
+    assert!(
+        report.rejected.is_empty(),
+        "a stub that does not run is not a refusal"
+    );
+}
+
+#[test]
+fn a_search_killed_mid_way_resumes_the_rest_to_the_same_search_object() {
+    let uninterrupted = Fixture::new(&[]);
+    let clean = Stubs::new(Some(StubKind::Empty));
+    let expected = run_searching(
+        &uninterrupted,
+        &happy_model(),
+        &clean,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Stubs {
+        kill_at: Some(3),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &happy_model(),
+            &killer,
+            &nonces,
+            None,
+            Search::On { max_stub_runs: 10 },
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumer = Stubs::new(Some(StubKind::Empty));
+    let resumed = run_searching(
+        &fixture,
+        &happy_model(),
+        &resumer,
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("resumed");
+    assert_eq!(
+        resumer.runs.get(),
+        8,
+        "the two completed stub runs are restored, and the begun one runs again"
+    );
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(resumed.search.outcomes, expected.search.outcomes);
+    assert_eq!(resumed.network, expected.network);
+}
+
+#[test]
+fn a_forged_stub_line_is_refused_with_its_line() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Stubs {
+        kill_at: Some(2),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &happy_model(),
+            &killer,
+            &nonces,
+            None,
+            Search::On { max_stub_runs: 10 },
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let line = forge_line(&fixture, &run, "stub", |stored| {
+        stored["result"]["id"] = json!("res-9999");
+    });
+    let resumer = Stubs::new(Some(StubKind::Empty));
+    match run_searching(
+        &fixture,
+        &happy_model(),
+        &resumer,
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    ) {
+        Err(BuildError::Index { line: named, .. }) => assert_eq!(named, line),
+        other => panic!("expected an index refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_changed_search_object_is_a_fault_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+    let object = report.search.object.expect("the search object");
+    let hex = object.to_string();
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("search")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"));
+    assert!(path.is_file(), "the search object is stored under search/");
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    fs::write(&path, b"{\"format\":\"forged\"}").expect("tamper");
+    let verdict = open_read_only_after_release(&state).verify();
+    assert!(!verdict.ok(), "a changed search object is a fault");
+    assert!(
+        verdict
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains("search/")),
+        "{:?}",
+        verdict.faults
+    );
 }

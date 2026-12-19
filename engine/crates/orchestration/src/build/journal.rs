@@ -129,6 +129,12 @@ pub struct Index {
     checks: BTreeMap<String, Digest>,
     /// The 1-based index line of each completed check, for a refusal that names the line.
     check_lines: BTreeMap<String, usize>,
+    /// The identifiers each stub run began with: its result identifier and nonce.
+    stub_begun: BTreeMap<String, (RecordId, String)>,
+    /// The log of each completed stub run.
+    stubs: BTreeMap<String, Digest>,
+    /// The 1-based index line of each completed stub run.
+    stub_lines: BTreeMap<String, usize>,
     /// How many index lines have been loaded.
     lines: usize,
     complete: Option<Digest>,
@@ -144,6 +150,9 @@ impl Index {
             begun: BTreeMap::new(),
             checks: BTreeMap::new(),
             check_lines: BTreeMap::new(),
+            stub_begun: BTreeMap::new(),
+            stubs: BTreeMap::new(),
+            stub_lines: BTreeMap::new(),
             lines: 0,
             complete: None,
         };
@@ -197,6 +206,28 @@ impl Index {
                 if self.begun.insert(check.clone(), (result, nonce)).is_some() {
                     return Err(corrupt(&format!("check {check} began twice")));
                 }
+            }
+            "stub_begun" => {
+                let key = field(entry, "key")?.to_owned();
+                let result = RecordId::new(field(entry, "result")?)
+                    .map_err(|_| corrupt("a result identifier"))?;
+                let nonce = field(entry, "nonce")?.to_owned();
+                if self
+                    .stub_begun
+                    .insert(key.clone(), (result, nonce))
+                    .is_some()
+                {
+                    return Err(corrupt(&format!("stub run {key} began twice")));
+                }
+            }
+            "stub" => {
+                let key = field(entry, "key")?.to_owned();
+                let log =
+                    Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
+                if self.stubs.insert(key.clone(), log).is_some() {
+                    return Err(corrupt(&format!("stub run {key} is complete twice")));
+                }
+                self.stub_lines.insert(key, self.lines);
             }
             "check" => {
                 let check = field(entry, "check")?.to_owned();
@@ -267,6 +298,21 @@ impl Index {
         self.check_lines.get(check).copied()
     }
 
+    /// The identifiers the stub run `key` began with: its result identifier and nonce.
+    pub fn stub_begun(&self, key: &str) -> Option<(RecordId, String)> {
+        self.stub_begun.get(key).cloned()
+    }
+
+    /// The log of the completed stub run `key`.
+    pub fn stub(&self, key: &str) -> Option<Digest> {
+        self.stubs.get(key).copied()
+    }
+
+    /// The index line that completed the stub run `key`, counting from 1.
+    pub fn stub_line(&self, key: &str) -> Option<usize> {
+        self.stub_lines.get(key).copied()
+    }
+
     /// The network digest of a run that completed, which is recorded when its build finished.
     pub fn complete(&self) -> Option<Digest> {
         self.complete
@@ -317,6 +363,17 @@ pub fn transfer(
         outcome,
         charged,
     })
+}
+
+/// A list a stage log holds under `name`, which is empty when the log has none.
+fn list_from<T: serde::de::DeserializeOwned>(entry: &Value, name: &str) -> Step<Vec<T>> {
+    serde_json::from_value(entry.get(name).cloned().unwrap_or_else(|| json!([])))
+        .map_err(|_| corrupt(&format!("a stage's {name} is not valid")))
+}
+
+/// A value as JSON, for a stage log.
+fn json_value<T: serde::Serialize>(value: &T) -> Step<Value> {
+    serde_json::to_value(value).map_err(|_| corrupt("a stage's output cannot be encoded"))
 }
 
 fn field<'a>(entry: &'a Value, name: &str) -> Step<&'a str> {
@@ -371,6 +428,15 @@ pub fn stage_to_json(stage: &str, out: &StageOut) -> Step<Value> {
         serde_json::to_value(&out.counts).map_err(|_| corrupt("a count cannot be encoded"))?,
     );
     entry.insert("uncovered".to_owned(), json!(out.uncovered));
+    entry.insert("search".to_owned(), json_value(&out.search)?);
+    entry.insert("survivors".to_owned(), json_value(&out.survivors)?);
+    entry.insert(
+        "search_object".to_owned(),
+        out.search_object
+            .map_or(Value::Null, |digest| json!(digest.to_string())),
+    );
+    entry.insert("gaps".to_owned(), json_value(&out.gaps)?);
+    entry.insert("suspected".to_owned(), json_value(&out.suspected)?);
     Ok(Value::Object(entry))
 }
 
@@ -386,11 +452,23 @@ pub fn stage_from_json(bytes: &[u8]) -> Step<StageOut> {
     let uncovered: Vec<String> =
         serde_json::from_value(entry.get("uncovered").cloned().unwrap_or(Value::Null))
             .map_err(|_| corrupt("a stage's uncovered claims are not valid"))?;
+    let search_object = match entry.get("search_object") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            Some(Digest::from_hex(text).map_err(|_| corrupt("a search digest is not valid"))?)
+        }
+        Some(_) => return Err(corrupt("a search digest is not text")),
+    };
     Ok(StageOut {
         written: records_from(entry.get("written"))?,
         held: records_from(entry.get("held"))?,
         rejected,
         counts,
         uncovered,
+        search: list_from(&entry, "search")?,
+        survivors: list_from(&entry, "survivors")?,
+        search_object,
+        gaps: list_from(&entry, "gaps")?,
+        suspected: list_from(&entry, "suspected")?,
     })
 }

@@ -7,7 +7,8 @@
 
 use crate::Error;
 use hypertrial_contracts::{
-    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Text,
+    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Symbol,
+    Text,
 };
 use hypertrial_repository::{Snapshot, SourceText};
 use std::fmt;
@@ -230,6 +231,62 @@ impl fmt::Display for CheckRunError {
 
 impl std::error::Error for CheckRunError {}
 
+/// One of the five fixed degenerate implementations of the search for useless implementations (V2-007). The engine
+/// writes each as a stub that the pinned harness applies. No model proposes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum StubKind {
+    /// The subject does nothing.
+    Empty,
+    /// The subject returns a constant.
+    Constant,
+    /// The subject returns its input unchanged.
+    Identity,
+    /// The subject rejects every input.
+    AlwaysReject,
+    /// The subject aborts on every input.
+    AlwaysAbort,
+}
+
+impl StubKind {
+    /// Every kind, in the order the search runs them.
+    pub const ALL: [StubKind; 5] = [
+        StubKind::Empty,
+        StubKind::Constant,
+        StubKind::Identity,
+        StubKind::AlwaysReject,
+        StubKind::AlwaysAbort,
+    ];
+
+    /// The kind's name, as an implementation's name starts with it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Constant => "constant",
+            Self::Identity => "identity",
+            Self::AlwaysReject => "always_reject",
+            Self::AlwaysAbort => "always_abort",
+        }
+    }
+}
+
+/// A stub implementation: one kind applied to one symbol of the package. Its name is `<kind>@<subject>`, and its results
+/// cover only the checks of that subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stub {
+    /// The symbol the stub replaces.
+    pub subject: Symbol,
+    /// The kind of the stub.
+    pub kind: StubKind,
+}
+
+impl Stub {
+    /// The implementation's name, `<kind>@<subject>`.
+    pub fn name(&self) -> String {
+        format!("{}@{}", self.kind.name(), self.subject)
+    }
+}
+
 /// Runs checks against a snapshot of the target.
 pub trait CheckRunner {
     /// The harness and image this runner uses. Recorded in the run manifest.
@@ -242,6 +299,24 @@ pub trait CheckRunner {
         check: &Check,
         inputs: &CheckInputs,
     ) -> Result<CheckOutcome, CheckRunError>;
+
+    /// Runs `check` against `snapshot` with `stub` in place of its subject. The inputs are those of [`Self::run_check`].
+    /// An `Err` means the stub did not run. A runner that applies no stubs refuses every one, so a runner opts in.
+    fn run_stub(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        stub: &Stub,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let _ = (snapshot, check, inputs);
+        Err(CheckRunError {
+            reason: format!(
+                "this runner applies no stubs, so {} did not run",
+                stub.name()
+            ),
+        })
+    }
 }
 
 /// One piece of a model request. The request text and the included files travel together, so the sent set is known.

@@ -14,11 +14,16 @@ mod inventory;
 mod journal;
 mod obligations;
 mod report;
+mod search;
 mod state;
 mod status;
 
-pub use report::{BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, Stopped};
-pub use state::{DisagreeInput, HeldClaim, Rejected};
+pub use report::{
+    BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,
+};
+pub use state::{
+    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, Survivor, Suspected,
+};
 
 use crate::Error as StoreError;
 use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
@@ -36,6 +41,20 @@ use serde_json::json;
 use state::{StageOut, State};
 use std::fmt;
 use std::path::Path;
+
+/// Whether the search for useless implementations (V2-007) runs, and how many stub runs it may make. The search costs no
+/// model spend, so the cap bounds the harness runs only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    /// The search does not run. This is the `--no-search` input of the CLI.
+    Off,
+    /// The search runs when the stub runs it plans do not exceed `max_stub_runs`. Otherwise it is skipped, and the report
+    /// says so with the planned count.
+    On {
+        /// The most stub runs the search may make.
+        max_stub_runs: u64,
+    },
+}
 
 /// Everything a build is given. The build reads nothing else: no clock, no environment, no network.
 pub struct BuildInput<'a> {
@@ -63,6 +82,8 @@ pub struct BuildInput<'a> {
     pub checks: &'a dyn CheckRunner,
     /// The nonce source. Each check run takes one.
     pub nonces: &'a dyn NonceSource,
+    /// Whether the search for useless implementations runs, and its cap on stub runs.
+    pub search: Search,
 }
 
 /// The build did not finish, and nothing it did not write is in the store. A budget stop is not an error: it is reported
@@ -189,6 +210,8 @@ pub(crate) struct Run<'a> {
     pub(crate) index: Index,
     /// Calls answered from the index in this invocation.
     pub(crate) replayed: u64,
+    /// Whether the search runs, and its cap.
+    pub(crate) search: Search,
 }
 
 /// Runs the build and returns its report. A budget stop returns a report with `stopped` set; everything written before
@@ -229,6 +252,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         dir,
         index,
         replayed: 0,
+        search: input.search,
     };
     let mut state = State::default();
     for (path, reason) in &inventory.skipped {
@@ -265,7 +289,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     }
 }
 
-/// The stages in order. S5 and S6 make no model call and are never journaled, so a stop cannot fall in them.
+/// The stages in order. S5, S6 and S7 make no model call. S5 and S6 are never journaled, so a stop cannot fall in them, and
+/// S7 is journaled when it completes, as its stub runs are indexed one by one.
 fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step<Option<Digest>> {
     run.stage(prompt::claims_stated::STAGE, state, |run, state| {
         claims::stated(run, inventory, state)
@@ -286,7 +311,22 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         checks::propose(run, inventory, state)
     })?;
     execute::run(run, inventory, state)?;
-    status::finish(run, inventory, state).map(Some)
+    status::judge(inventory, state)?;
+    let planned = search::planned_runs(state);
+    state.search_status = Some(match run.search {
+        Search::Off => SearchStatus::Off,
+        Search::On { max_stub_runs } if planned > max_stub_runs => SearchStatus::Skipped {
+            planned,
+            cap: max_stub_runs,
+        },
+        Search::On { .. } => SearchStatus::Ran { runs: planned },
+    });
+    if matches!(state.search_status, Some(SearchStatus::Ran { .. })) {
+        run.stage(search::STAGE, state, |run, state| {
+            search::run(run, inventory, state)
+        })?;
+    }
+    status::commit(run, inventory, state).map(Some)
 }
 
 impl<'a> Run<'a> {

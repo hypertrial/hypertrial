@@ -2,7 +2,7 @@
 //! counts and lists the report needs. A stage returns a [`StageOut`]; the build journals it and then absorbs it.
 
 use super::BuildError;
-use hypertrial_contracts::{Claim, Record, RecordId};
+use hypertrial_contracts::{Claim, Digest, Record, RecordId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,6 +15,97 @@ pub struct Rejected {
     pub item: String,
     /// Why it was refused.
     pub reason: String,
+}
+
+/// Reads one record identifier from its text, so that the stage logs round-trip.
+fn de_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RecordId, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    RecordId::new(&text).map_err(serde::de::Error::custom)
+}
+
+/// Reads a list of record identifiers from its text.
+fn de_ids<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<RecordId>, D::Error> {
+    let texts = Vec::<String>::deserialize(deserializer)?;
+    texts
+        .iter()
+        .map(|text| RecordId::new(text).map_err(serde::de::Error::custom))
+        .collect()
+}
+
+/// One implementation's verdict against one claim, as the search judged it. The verdict is one of `fails`, `survives`,
+/// `inconclusive` and `no_obligation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchEntry {
+    /// The implementation, named `<kind>@<subject>`.
+    pub implementation: String,
+    /// The claim.
+    #[serde(deserialize_with = "de_id")]
+    pub claim: RecordId,
+    /// The verdict, in words.
+    pub verdict: String,
+    /// The obligation checks that failed, sorted.
+    #[serde(deserialize_with = "de_ids")]
+    pub failing: Vec<RecordId>,
+    /// The obligations no check tests, sorted.
+    #[serde(deserialize_with = "de_ids")]
+    pub unchecked: Vec<RecordId>,
+}
+
+/// A survivor the V2-004 gate raises: the claim, and the implementation that passes every check of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Survivor {
+    /// The claim the implementation survives.
+    #[serde(deserialize_with = "de_id")]
+    pub claim: RecordId,
+    /// The implementation.
+    pub implementation: String,
+}
+
+/// A survivor and the proposed missing claims the model gave for it. A survivor with no accepted proposal has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    /// The claim the implementation survives.
+    #[serde(deserialize_with = "de_id")]
+    pub claim: RecordId,
+    /// The implementation.
+    pub implementation: String,
+    /// The proposed claims written for the survivor, sorted.
+    #[serde(deserialize_with = "de_ids")]
+    pub proposed: Vec<RecordId>,
+}
+
+/// A question the build could not answer by a check, listed for a reader. It is never a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suspected {
+    /// The question, in words.
+    pub question: String,
+    /// The claims it concerns.
+    #[serde(deserialize_with = "de_ids")]
+    pub claims: Vec<RecordId>,
+    /// The files it concerns, by path.
+    pub sources: Vec<String>,
+    /// Why it is listed.
+    pub reasons: Vec<String>,
+}
+
+/// Whether the search ran, and why not when it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SearchStatus {
+    /// The search was turned off by the input.
+    Off,
+    /// The search was not run, because its planned stub runs exceed the cap.
+    Skipped {
+        /// The stub runs the search would make.
+        planned: u64,
+        /// The cap on stub runs.
+        cap: u64,
+    },
+    /// The search ran its planned stub runs.
+    Ran {
+        /// The stub runs made.
+        runs: u64,
+    },
 }
 
 /// The output of one stage. Written records are stored and joined to the network. Held records wait for a later stage.
@@ -30,6 +121,16 @@ pub struct StageOut {
     pub counts: BTreeMap<String, u64>,
     /// Claims the stage listed as not covered by their obligations.
     pub uncovered: Vec<String>,
+    /// The search's verdicts, one per implementation and claim of its subject.
+    pub search: Vec<SearchEntry>,
+    /// The survivors the V2-004 gate raises.
+    pub survivors: Vec<Survivor>,
+    /// The digest of the search result object the stage wrote.
+    pub search_object: Option<Digest>,
+    /// The survivors and their proposed claims.
+    pub gaps: Vec<Gap>,
+    /// Questions listed for a reader.
+    pub suspected: Vec<Suspected>,
 }
 
 /// A failing check whose claim is stated: the report lists it as an input to Sources Disagree, and the check is kept.
@@ -64,6 +165,18 @@ pub struct State {
     pub disagree: Vec<DisagreeInput>,
     /// Claims the status rule holds back, with the reasons, in claim order.
     pub holds: Vec<HeldClaim>,
+    /// Whether the search ran, and why not when it did not.
+    pub search_status: Option<SearchStatus>,
+    /// The search's verdicts.
+    pub search: Vec<SearchEntry>,
+    /// The survivors the V2-004 gate raises.
+    pub survivors: Vec<Survivor>,
+    /// The digest of the search result object, when the search ran.
+    pub search_object: Option<Digest>,
+    /// The survivors and their proposed claims.
+    pub gaps: Vec<Gap>,
+    /// Questions listed for a reader.
+    pub suspected: Vec<Suspected>,
 }
 
 /// A claim the status rule does not corroborate, with each reason it is held, in words.
@@ -93,6 +206,13 @@ impl State {
             self.count(&name, count);
         }
         self.uncovered.extend(out.uncovered);
+        self.search.extend(out.search);
+        self.survivors.extend(out.survivors);
+        if out.search_object.is_some() {
+            self.search_object = out.search_object;
+        }
+        self.gaps.extend(out.gaps);
+        self.suspected.extend(out.suspected);
         Ok(())
     }
 

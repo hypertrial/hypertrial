@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     basis: Basis,
-    subject: Symbol,
+    pub(crate) subject: Symbol,
     condition: Text,
     guarantee: Text,
     cites: Vec<Cite>,
@@ -59,7 +59,15 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
     let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
         validate_reply(inventory, Basis::Stated, value, info)
     })?;
-    write(run, inventory, state, Basis::Stated, items, &mut out)?;
+    write(
+        run,
+        inventory,
+        state,
+        Basis::Stated,
+        ClaimStatus::Observed,
+        items,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -80,12 +88,20 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             })?,
         );
     }
-    write(run, inventory, state, Basis::Inferred, items, &mut out)?;
+    write(
+        run,
+        inventory,
+        state,
+        Basis::Inferred,
+        ClaimStatus::Observed,
+        items,
+        &mut out,
+    )?;
     Ok(out)
 }
 
 /// The shape of a reply: a list of claims.
-fn validate_reply(
+pub(crate) fn validate_reply(
     inventory: &Inventory,
     basis: Basis,
     value: &Value,
@@ -161,17 +177,18 @@ fn check_assumption(value: &Value) -> Result<(Text, Text), String> {
     ))
 }
 
-/// Builds the records of the accepted candidates. Identifiers are allocated after validation. New sources come first, in
-/// path and line order; then the claims, in the order of their candidate keys; then their assumptions. A source that an
-/// earlier stage wrote is reused, not written again.
-fn write(
+/// Builds the records of the accepted candidates, each with `status`. Identifiers are allocated after validation. New
+/// sources come first, in path and line order; then the claims, in the order of their candidate keys; then their
+/// assumptions. A source that an earlier stage wrote is reused, not written again. Returns the claims written, in order.
+pub(crate) fn write(
     run: &mut Run<'_>,
     inventory: &Inventory,
     state: &State,
     basis: Basis,
+    status: ClaimStatus,
     mut candidates: Vec<Candidate>,
     out: &mut StageOut,
-) -> Step<()> {
+) -> Step<Vec<RecordId>> {
     candidates.sort_by_key(|candidate| candidate.key());
     candidates.dedup_by(|a, b| a.key() == b.key());
     let revision = inventory.revision.clone();
@@ -204,9 +221,11 @@ fn write(
         sources.insert(key, id);
     }
     let mut counted = 0_u64;
+    let mut written_claims = Vec::new();
     for candidate in &candidates {
         let provenance = model(&candidate.info);
         let claim_id = run.store.allocate_id(IdKind::Claim)?;
+        written_claims.push(claim_id.clone());
         let statement = Statement {
             subject: candidate.subject.clone(),
             condition: candidate.condition.clone(),
@@ -216,7 +235,7 @@ fn write(
             common(claim_id.clone(), &revision, provenance.clone()),
             candidate.subject.clone(),
             candidate.basis,
-            ClaimStatus::Observed,
+            status,
             statement,
         )?;
         out.written.push(Record::Claim(claim));
@@ -262,14 +281,15 @@ fn write(
         }
         counted += 1;
     }
-    let name = match basis {
-        Basis::Inferred => "claims.inferred",
+    let name = match (status, basis) {
+        (ClaimStatus::Proposed, _) => "claims.proposed",
+        (_, Basis::Inferred) => "claims.inferred",
         _ => "claims.stated",
     };
     if counted > 0 {
         out.counts.insert(name.to_owned(), counted);
     }
-    Ok(())
+    Ok(written_claims)
 }
 
 /// A source is one file and one line range.

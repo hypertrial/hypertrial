@@ -3,7 +3,10 @@
 //! same bytes.
 
 use super::journal::Ledger;
-use super::state::{DisagreeInput, HeldClaim, Rejected, State};
+use super::search::FORMULA;
+use super::state::{
+    DisagreeInput, HeldClaim, Rejected, SearchEntry, SearchStatus, State, Survivor,
+};
 use super::{BuildError, Run};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
@@ -24,6 +27,8 @@ pub struct BuildReport {
     pub obligations: ObligationCounts,
     /// What became of the checks.
     pub checks: CheckCounts,
+    /// The search for useless implementations: whether it ran, its verdicts and its survivors.
+    pub search: SearchReport,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
     /// What this report does not show. The same three limits are stated in every report, because a passing check and a
@@ -48,6 +53,22 @@ const LIMITS: [&str; 3] = [
     "A file's role comes from its path and extension. A file under a tests directory is a test, whatever it contains.",
     "The body, the failing control and the witness are written by the model. A passing check proves the scenario the model chose.",
 ];
+
+/// The search for useless implementations (V2-007). Its cost is stated as a formula, since it is harness runs and no model
+/// spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchReport {
+    /// Whether the search ran, was skipped for its cap, or was off. `None` when the build stopped before the search.
+    pub status: Option<SearchStatus>,
+    /// How the search's cost is counted.
+    pub formula: String,
+    /// The verdicts, one per implementation and claim of the implementation's own subject.
+    pub outcomes: Vec<SearchEntry>,
+    /// The survivors that the V2-004 gate raises: an implementation that passes every check of a stated claim.
+    pub survivors: Vec<Survivor>,
+    /// The digest of the search result object, which holds every stub run. `None` when the search did not run.
+    pub object: Option<Digest>,
+}
 
 /// The claims of the network, by status and basis, and the claim items refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -183,6 +204,13 @@ pub(crate) fn assemble(
             dropped: count(state, "obligations.dropped"),
             uncovered,
             unchecked,
+        },
+        search: SearchReport {
+            status: state.search_status,
+            formula: FORMULA.to_owned(),
+            outcomes: state.search.clone(),
+            survivors: state.survivors.clone(),
+            object: state.search_object,
         },
         checks: CheckCounts {
             accepted: count(state, "checks.accepted"),
