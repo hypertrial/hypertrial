@@ -440,6 +440,7 @@ dependencies = [
  "hypertrial-evidence",
  "hypertrial-orchestration",
  "hypertrial-repository",
+ "hypertrial-runner",
  "proptest",
  "serde",
  "serde_json",
