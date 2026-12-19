@@ -1,0 +1,66 @@
+//! The `hypertrial` command line: the v2 build, check and revision loops, and `verify`, behind one binary.
+//!
+//! Machine output goes to stdout as one JSON object, and diagnostics go to stderr. The commands and their exit codes are
+//! in `commands.rs`, the ports they call in `env.rs`, the stdout and stderr formats in `output.rs`, the ports the loops call
+//! in `model.rs`, `checks.rs` and `ports.rs`, and the command line in `args.rs`. `README.md` says what each command does and
+//! what is not built.
+//!
+//! [`run`] is the binary's entry point, with the production ports. [`execute_with`] takes an [`Environment`], so a test can
+//! run a command with its own fake model and check runner.
+
+pub mod args;
+mod checks;
+mod commands;
+mod env;
+mod model;
+mod output;
+mod ports;
+
+pub use checks::UnavailableFlag;
+pub use commands::{Failure, Finish, Outcome};
+pub use env::{Environment, ModelSetup, Production};
+
+use args::Command;
+use serde_json::json;
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+/// Runs the command line `args` (without the program name) with the production ports, and returns the exit code.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let args: Vec<OsString> = args.into_iter().collect();
+    match execute_with(&args, &Production) {
+        Ok(finish) => {
+            if let Some(stdout) = &finish.stdout {
+                println!("{stdout}");
+            }
+            for line in &finish.stderr {
+                eprintln!("{line}");
+            }
+            ExitCode::from(finish.code)
+        }
+        Err(Failure { code, message }) => {
+            eprintln!("error: {message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// Runs the command line `args` (without the program name) with the ports of `env`, and returns what it printed.
+pub fn execute_with(args: &[OsString], env: &dyn Environment) -> Outcome {
+    match args::parse(args) {
+        Err(usage) => Err(Failure {
+            code: 2,
+            message: usage,
+        }),
+        Ok(Command::Version) => Ok(Finish {
+            code: 0,
+            stdout: Some(json!({"name": "hypertrial", "version": env!("CARGO_PKG_VERSION")})),
+            stderr: Vec::new(),
+        }),
+        Ok(Command::Verify(verify)) => commands::verify(&verify),
+        Ok(Command::Build(build)) => commands::build_command(env, &build),
+        Ok(Command::Revise(revise)) => commands::revise_command(env, &revise),
+        Ok(Command::Check(check)) => commands::check_command(env, &check),
+        Ok(Command::Report) => commands::report_command(),
+    }
+}

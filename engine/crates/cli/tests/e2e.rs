@@ -1,0 +1,1217 @@
+//! The commands end to end, through the library's `execute_with`, with fake ports: a scripted model, and a check runner that
+//! runs the fixture's guard instead of a container. The fixture is a target committed to a temporary Git repository.
+//! Nothing here reaches a model provider, the Keychain, Docker or the network.
+//!
+//! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
+//! runner or the model, because they are refused while the arguments are checked.
+
+use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, UnavailableFlag, execute_with};
+use hypertrial_contracts::{
+    Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
+    Method, Provenance, RecordId, RunOutcome, Text,
+};
+use hypertrial_orchestration::fake::FakeModel;
+use hypertrial_orchestration::ports::{
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
+    RunEnvironment,
+};
+use hypertrial_repository::Snapshot;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use tempfile::TempDir;
+
+/// The tests of this file run one at a time. A store's lock is an open file, and a child process (such as the `git` a
+/// sandbox runs) that another test starts can hold that file from its fork until its exec. A store opened just after that
+/// reads as `Locked`. Serial tests never hold a store while another test starts a child.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const TARGET: &str = "waiting-queue";
+const PACKAGE: &str = "waiting_queue";
+const IMAGE: &str =
+    "hypertrial-test-image@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const MODEL: &str = "claude-haiku-5-5";
+const COMMIT_DATE: &str = "2026-12-19T00:00:00Z";
+const GUARD: &str = "if len(self._items) >= self.capacity:";
+const DEFECT: &str = "if len(self._items) > self.capacity:";
+const GUARDED_FILE: &str = "waiting_queue/__init__.py";
+
+/// The fixture target, as the build loop's fixture has it.
+const FIXTURE: [(&str, &[u8]); 3] = [
+    ("README.md", include_bytes!("fixtures/target/README.md")),
+    (
+        "waiting_queue/__init__.py",
+        include_bytes!("fixtures/target/waiting_queue/__init__.py"),
+    ),
+    (
+        "tests/test_queue.py",
+        include_bytes!("fixtures/target/tests/test_queue.py"),
+    ),
+];
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fake ports.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// One scripted model step, in the order its stage makes calls.
+#[derive(Clone)]
+enum Scripted {
+    /// A reply that costs `cost_micro`.
+    Reply {
+        stage: &'static str,
+        reply: Value,
+        cost_micro: u64,
+    },
+    /// A call the budget stops before it is sent.
+    BudgetStop { stage: &'static str },
+}
+
+/// The fake environment of a test.
+#[derive(Clone, Default)]
+struct Fakes {
+    /// The reason the runner is unavailable at the gate, when it is.
+    gate: Option<String>,
+    /// The model steps.
+    script: Vec<Scripted>,
+    /// Whether every check fails to run.
+    fail_checks: bool,
+    /// Whether every check reports a result that does not count: its failing control passes.
+    non_counting: bool,
+}
+
+impl Fakes {
+    /// The first half of the happy path: the stated claim, then a budget stop before the inferred claim.
+    fn first_run() -> Self {
+        Self {
+            script: vec![
+                Scripted::Reply {
+                    stage: "claims-stated",
+                    reply: stated_reply(),
+                    cost_micro: 10_000,
+                },
+                Scripted::BudgetStop {
+                    stage: "claims-inferred",
+                },
+            ],
+            ..Self::default()
+        }
+    }
+
+    /// The rest of the happy path, for the resumed run. The stated stage is not here: a resumed run restores it.
+    fn resumed_run() -> Self {
+        Self {
+            script: vec![
+                Scripted::Reply {
+                    stage: "claims-inferred",
+                    reply: inferred_reply(),
+                    cost_micro: 8_000,
+                },
+                Scripted::Reply {
+                    stage: "edges",
+                    reply: edges_reply(),
+                    cost_micro: 2_000,
+                },
+                Scripted::Reply {
+                    stage: "obligations",
+                    reply: obligations_reply(),
+                    cost_micro: 6_000,
+                },
+                Scripted::Reply {
+                    stage: "fidelity",
+                    reply: fidelity_reply(&["part_of_claim", "stronger"]),
+                    cost_micro: 3_000,
+                },
+                Scripted::Reply {
+                    stage: "fidelity",
+                    reply: fidelity_reply(&["part_of_claim"]),
+                    cost_micro: 3_000,
+                },
+                Scripted::Reply {
+                    stage: "checks",
+                    reply: checks_reply(),
+                    cost_micro: 5_000,
+                },
+            ],
+            ..Self::default()
+        }
+    }
+
+    fn with_gate(reason: &str) -> Self {
+        Self {
+            gate: Some(reason.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn model(&self) -> FakeModel {
+        let model = FakeModel::new();
+        for step in &self.script {
+            match step {
+                Scripted::Reply {
+                    stage,
+                    reply,
+                    cost_micro,
+                } => model.script(
+                    stage,
+                    Ok(ModelReply {
+                        value: reply.clone(),
+                        call: RecordId::new("call-scripted").expect("id"),
+                        model: Text::new("scripted-model").expect("text"),
+                        cost: Cost::from_micro_dollars(*cost_micro),
+                    }),
+                ),
+                Scripted::BudgetStop { stage } => model.script(
+                    stage,
+                    Err(ModelCallError::BudgetStop {
+                        spent: Cost::from_micro_dollars(0),
+                    }),
+                ),
+            }
+        }
+        model
+    }
+}
+
+impl Environment for Fakes {
+    fn runner_gate(&self) -> Result<(), String> {
+        match &self.gate {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn models(&self, _setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String> {
+        Ok(Box::new(self.model()))
+    }
+
+    fn checks(
+        &self,
+        _image: &str,
+        _package: &str,
+        _scratch: &Path,
+        _unavailable: &UnavailableFlag,
+    ) -> Box<dyn CheckRunner> {
+        Box::new(FixtureChecks {
+            fail: self.fail_checks,
+            non_counting: self.non_counting,
+        })
+    }
+}
+
+/// The fake check runner. A check passes while the guard holds in the snapshot. Its failing control fails, so its result
+/// counts, unless `non_counting` makes the control pass.
+struct FixtureChecks {
+    fail: bool,
+    non_counting: bool,
+}
+
+impl CheckRunner for FixtureChecks {
+    fn environment(&self) -> RunEnvironment {
+        RunEnvironment {
+            harness_sha256: Digest::of_bytes(b"fixture harness"),
+            image_id: "fixture-image".to_owned(),
+        }
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        if self.fail {
+            return Err(CheckRunError {
+                reason: "the fixture runner cannot run this check".to_owned(),
+            });
+        }
+        let source = fs::read(snapshot.root().join(GUARDED_FILE)).unwrap_or_default();
+        let guard_holds = source
+            .windows(GUARD.len())
+            .any(|window| window == GUARD.as_bytes());
+        let outcome = if guard_holds {
+            RunOutcome::Passed
+        } else {
+            RunOutcome::Failed
+        };
+        let control_outcome = if self.non_counting {
+            RunOutcome::Passed
+        } else {
+            RunOutcome::Failed
+        };
+        let log = format!("log of {}\n", check.common.id).into_bytes();
+        let result = CheckResult {
+            common: Common {
+                id: inputs.result_id.clone(),
+                revision: inputs.revision.clone(),
+                provenance: Provenance::Engine,
+            },
+            outcome,
+            control_outcome,
+            witness_reached: true,
+            artifact: Artifact::Source,
+            method: Method::Trace,
+            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).map_err(
+                |error| CheckRunError {
+                    reason: error.to_string(),
+                },
+            )?,
+            correspondence: Correspondence::Tested,
+            log_digest: Digest::of_bytes(&log),
+        };
+        Ok(CheckOutcome { result, log })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The model replies of the fixture.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The reply that states the claim: enqueue, on the README's one sentence.
+fn stated_reply() -> Value {
+    json!({"claims": [{
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": "enqueue rejects the new item and leaves the size unchanged",
+        "citations": [{
+            "path": "README.md",
+            "start": 3,
+            "end": 3,
+            "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+        }],
+        "assumptions": [{
+            "condition": "items are added one at a time",
+            "invalidated_when": "enqueue is called from several threads at once",
+        }],
+    }]})
+}
+
+/// The reply that infers the claim: the class keeps its size within capacity, on the guard in the code.
+fn inferred_reply() -> Value {
+    json!({"claims": [{
+        "subject": "waiting_queue.WaitingQueue",
+        "condition": "an item is enqueued",
+        "guarantee": "the size is at most the capacity",
+        "citations": [{
+            "path": GUARDED_FILE,
+            "start": 18,
+            "end": 19,
+            "quote": GUARD,
+        }],
+        "assumptions": [],
+    }]})
+}
+
+fn edges_reply() -> Value {
+    json!({"edges": [{"from": 1, "to": 2}]})
+}
+
+fn obligations_reply() -> Value {
+    json!({"obligations": [
+        {"claim": 1, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "enqueue raises QueueFull"},
+        {"claim": 1, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "the size is unchanged"},
+        {"claim": 2, "subject": "waiting_queue.WaitingQueue", "condition": "an item is enqueued", "guarantee": "the size is at most the capacity"},
+    ]})
+}
+
+fn fidelity_reply(verdicts: &[&str]) -> Value {
+    let judgements: Vec<Value> = verdicts
+        .iter()
+        .enumerate()
+        .map(|(index, verdict)| json!({"obligation": index + 1, "verdict": verdict}))
+        .collect();
+    json!({"judgements": judgements, "claim_covered": true, "missing": ""})
+}
+
+fn checks_reply() -> Value {
+    let step = |operation: &str, args: Value, expect: Value, observations: Value| json!({"call": {"operation": operation, "args": args}, "expect": expect, "observations": observations});
+    let size = |value: i64| json!([{"name": "WaitingQueue.size", "value": value}]);
+    let enqueue_body = json!({"steps": [
+        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
+        step("WaitingQueue.enqueue", json!(["b"]), json!({"raises": "waiting_queue.QueueFull"}), size(1)),
+    ]});
+    let enqueue_control = json!({"steps": [
+        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["b"]), json!({"returns": null}), json!([])),
+    ]});
+    let enqueue_witness = json!({"steps": [
+        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
+    ]});
+    let capacity_body = json!({"steps": [
+        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
+    ]});
+    let capacity_control = json!({"steps": [
+        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "waiting_queue.QueueFull"}), json!([])),
+    ]});
+    let capacity_witness = json!({"steps": [
+        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), json!([])),
+    ]});
+    json!({"checks": [
+        {"obligation": 1, "body": enqueue_body, "failing_control": enqueue_control, "witness": enqueue_witness},
+        {"obligation": 2, "body": capacity_body, "failing_control": capacity_control, "witness": capacity_witness},
+    ]})
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The fixture repository, the state and the helpers.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A temporary repository with the fixture committed, and a state directory that does not exist yet.
+struct Sandbox {
+    _serial: MutexGuard<'static, ()>,
+    _dir: TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    state: PathBuf,
+    revision: String,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().to_path_buf();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("repo");
+        write_tree(&repo, &fixture_files());
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ],
+        );
+        let revision = git(&repo, &["rev-parse", "HEAD"]);
+        Self {
+            _serial: serial,
+            state: root.join("state"),
+            root,
+            repo,
+            revision,
+            _dir: dir,
+        }
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.state.join("scratch").join(TARGET)
+    }
+
+    fn target_dir(&self) -> PathBuf {
+        self.state.join("targets").join(TARGET)
+    }
+
+    /// The arguments of `command`, with the flags that name the store, the repository and the package.
+    fn args(&self, command: &str, extra: &[&str]) -> Vec<String> {
+        let mut words: Vec<String> = [
+            command,
+            "--repo",
+            path(&self.repo),
+            "--package",
+            PACKAGE,
+            "--image",
+            IMAGE,
+            "--state",
+            path(&self.state),
+            "--target",
+            TARGET,
+        ]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+        words.extend(extra.iter().map(|word| (*word).to_owned()));
+        words
+    }
+
+    fn build_args(&self, extra: &[&str]) -> Vec<String> {
+        self.build_args_in_mode("replay", extra)
+    }
+
+    fn build_args_in_mode(&self, mode: &str, extra: &[&str]) -> Vec<String> {
+        let mut words = self.args(
+            "build",
+            &[
+                "--revision",
+                &self.revision,
+                "--model",
+                MODEL,
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                mode,
+            ],
+        );
+        words.extend(extra.iter().map(|word| (*word).to_owned()));
+        words
+    }
+
+    fn verify(&self) -> Run {
+        call(
+            &[
+                "verify".to_owned(),
+                "--state".to_owned(),
+                path(&self.state).to_owned(),
+                "--target".to_owned(),
+                TARGET.to_owned(),
+            ],
+            &Fakes::default(),
+        )
+    }
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_AUTHOR_DATE", COMMIT_DATE)
+        .env("GIT_COMMITTER_DATE", COMMIT_DATE)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_owned()
+}
+
+fn write_tree(root: &Path, files: &[(&str, Vec<u8>)]) {
+    for (name, bytes) in files {
+        let target = root.join(name);
+        fs::create_dir_all(target.parent().expect("parent")).expect("directory");
+        fs::write(&target, bytes).expect("write");
+    }
+}
+
+fn fixture_files() -> Vec<(&'static str, Vec<u8>)> {
+    FIXTURE
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.to_vec()))
+        .collect()
+}
+
+/// The fixture with the guard changed, so every enqueue check's body fails: a defect the revision finds.
+fn defective_files() -> Vec<(&'static str, Vec<u8>)> {
+    fixture_files()
+        .into_iter()
+        .map(|(name, bytes)| {
+            if name == GUARDED_FILE {
+                let text = String::from_utf8(bytes).expect("utf-8");
+                assert!(text.contains(GUARD), "the fixture holds the guard");
+                (name, text.replace(GUARD, DEFECT).into_bytes())
+            } else {
+                (name, bytes)
+            }
+        })
+        .collect()
+}
+
+/// Every file and directory under `root`, with its bytes, so a test can show that a command changed nothing.
+fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    if !root.exists() {
+        return found;
+    }
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("listing") {
+            let entry = entry.expect("entry");
+            let path = entry.path();
+            let kind = entry.file_type().expect("type");
+            if kind.is_dir() {
+                found.insert(path.clone(), None);
+                pending.push(path);
+            } else {
+                found.insert(path.clone(), Some(fs::read(&path).expect("bytes")));
+            }
+        }
+    }
+    found
+}
+
+/// What a command printed, as the binary prints it: stdout is the object, and stderr holds the lines or the error.
+struct Run {
+    code: u8,
+    stdout: Option<Value>,
+    stderr: Vec<String>,
+}
+
+fn call(args: &[String], env: &dyn Environment) -> Run {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    match execute_with(&args, env) {
+        Ok(Finish {
+            code,
+            stdout,
+            stderr,
+        }) => Run {
+            code,
+            stdout,
+            stderr,
+        },
+        Err(Failure { code, message }) => Run {
+            code,
+            stdout: None,
+            stderr: vec![format!("error: {message}")],
+        },
+    }
+}
+
+fn is_digest(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|text| text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn stdout_of(run: &Run) -> &Value {
+    run.stdout.as_ref().expect("a JSON object on stdout")
+}
+
+/// Builds the fixture to a network: the first run stops at the budget, and the resumed run finishes.
+/// Returns the network digest.
+fn built(sandbox: &Sandbox) -> String {
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    stdout_of(&finished)["network"]
+        .as_str()
+        .expect("network")
+        .to_owned()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The tests.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
+    let sandbox = Sandbox::new();
+
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let report = stdout_of(&stopped);
+    assert_eq!(report["format"], "hypertrial-cli/1");
+    assert_eq!(report["command"], "build");
+    assert_eq!(report["run"], "run-0001");
+    assert!(report["network"].is_null());
+    assert_eq!(report["stopped"]["stage"], "claims-inferred");
+    assert!(
+        report["stopped"]["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("budget")
+    );
+    assert_eq!(report["spent_usd"], "0.010000");
+    assert_eq!(stopped.stderr.len(), 1, "{:?}", stopped.stderr);
+    assert!(
+        stopped.stderr[0].starts_with("stopped claims-inferred: the budget stopped a call"),
+        "{:?}",
+        stopped.stderr
+    );
+    assert!(
+        stopped.stderr[0].ends_with("; resume with --resume run-0001"),
+        "{:?}",
+        stopped.stderr
+    );
+    let verified = sandbox.verify();
+    assert_eq!(verified.code, 0, "{:?}", verified.stderr);
+
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    let report = stdout_of(&finished);
+    assert!(report["stopped"].is_null());
+    assert!(is_digest(&report["network"]), "{report}");
+    // The stated stage was completed and is restored from the index, so no call is made for it.
+    assert_eq!(report["calls"]["replayed"], 0);
+    assert_eq!(report["spent_usd"], "0.037000");
+    assert!(finished.stderr.is_empty());
+    assert_eq!(sandbox.verify().code, 0);
+
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    let report = stdout_of(&checked);
+    assert_eq!(report["command"], "check");
+    assert_eq!(report["revision"], sandbox.revision.as_str());
+    assert_eq!(report["check_runs"], 2);
+    assert!(checked.stderr.is_empty());
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
+    let sandbox = Sandbox::new();
+    let network = built(&sandbox);
+    let unchanged = sandbox.root.join("unchanged");
+    write_tree(&unchanged, &fixture_files());
+    let before = tree(&sandbox.state);
+
+    let run = call(
+        &sandbox.args(
+            "revise",
+            &[
+                "--base",
+                &sandbox.revision,
+                "--change-dir",
+                path(&unchanged),
+            ],
+        ),
+        &Fakes::resumed_run(),
+    );
+
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    let report = stdout_of(&run);
+    assert_eq!(report["command"], "revise");
+    assert_eq!(report["base"], sandbox.revision.as_str());
+    assert_eq!(report["revision"], sandbox.revision.as_str());
+    assert_eq!(
+        report["network"],
+        network.as_str(),
+        "the network is the base network"
+    );
+    assert_eq!(
+        report["already_applied"], true,
+        "the base revision already has its head, so the report is rebuilt and nothing runs"
+    );
+    assert_eq!(report["check_runs"], 0);
+    assert_eq!(report["spent_usd"], "0.000000");
+    assert!(run.stderr.is_empty());
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "the store and the scratch are unchanged"
+    );
+    assert!(!sandbox.scratch().exists(), "the exports were removed");
+}
+
+#[test]
+fn a_defect_revision_reports_the_behavior_change_and_the_downgrades() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+
+    let run = call(
+        &sandbox.args(
+            "revise",
+            &["--base", &sandbox.revision, "--change-dir", path(&defect)],
+        ),
+        &Fakes::resumed_run(),
+    );
+
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    let report = stdout_of(&run);
+    assert_eq!(report["base"], sandbox.revision.as_str());
+    assert_eq!(report["check_runs"], 2);
+    assert_eq!(report["already_applied"], false);
+    assert!(
+        is_digest(&report["revision"]),
+        "a directory change is revised at its snapshot digest"
+    );
+    assert!(
+        report["findings"]
+            .to_string()
+            .contains("\"kind\":\"behavior_changed\""),
+        "a changed check result is a Behavior Changed finding: {}",
+        report["findings"]
+    );
+    let downgraded = report["downgraded"].as_array().expect("downgraded");
+    assert!(
+        !downgraded.is_empty(),
+        "the claims that depended on the guard lapse: {report}"
+    );
+    assert!(run.stderr.is_empty());
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_defect_committed_then_revised_by_commit_is_applied_at_the_commit() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    write_tree(&sandbox.repo, &defective_files());
+    git(&sandbox.repo, &["add", "-A"]);
+    git(
+        &sandbox.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "defect"],
+    );
+    let defect_commit = git(&sandbox.repo, &["rev-parse", "HEAD"]);
+
+    let run = call(
+        &sandbox.args(
+            "revise",
+            &[
+                "--base",
+                &sandbox.revision,
+                "--change-commit",
+                &defect_commit,
+            ],
+        ),
+        &Fakes::resumed_run(),
+    );
+
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    let report = stdout_of(&run);
+    assert_eq!(report["revision"], defect_commit.as_str());
+    assert_eq!(report["check_runs"], 2);
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn checks_that_do_not_run_are_fault_lines_and_results_that_do_not_count_corroborate_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+
+    // The checks at the base revision come first: a check refuses the revision after a stored network's previous one.
+    let failing = Fakes {
+        fail_checks: true,
+        ..Fakes::default()
+    };
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &failing,
+    );
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    assert!(
+        !stdout_of(&checked)["check_errors"]
+            .as_array()
+            .expect("array")
+            .is_empty()
+    );
+    assert!(
+        checked
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("fault check ")
+                && line.contains("the fixture runner cannot run this check")),
+        "{:?}",
+        checked.stderr
+    );
+
+    // A result that counts corroborates a claim; a result whose control passes does not.
+    let counting = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::default(),
+    );
+    assert_eq!(counting.code, 0, "stderr: {:?}", counting.stderr);
+    assert!(
+        !stdout_of(&counting)["corroborated"]
+            .as_array()
+            .expect("array")
+            .is_empty(),
+        "a counting result corroborates a claim: {}",
+        stdout_of(&counting)
+    );
+    let non_counting = Fakes {
+        non_counting: true,
+        ..Fakes::default()
+    };
+    let not_counted = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &non_counting,
+    );
+    assert_eq!(not_counted.code, 0, "stderr: {:?}", not_counted.stderr);
+    assert!(
+        stdout_of(&not_counted)["corroborated"]
+            .as_array()
+            .expect("array")
+            .is_empty(),
+        "a result whose control passes corroborates nothing: {}",
+        stdout_of(&not_counted)
+    );
+
+    // A revision whose checks cannot run reports a fault line for each one.
+    let revised = call(
+        &sandbox.args(
+            "revise",
+            &["--base", &sandbox.revision, "--change-dir", path(&defect)],
+        ),
+        &failing,
+    );
+    assert_eq!(revised.code, 0, "stderr: {:?}", revised.stderr);
+    assert!(
+        revised
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("fault revise ")
+                && line.contains("the fixture runner cannot run this check")),
+        "{:?}",
+        revised.stderr
+    );
+}
+
+#[test]
+fn an_unavailable_runner_at_the_gate_exits_4_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let gate = Fakes::with_gate("the Docker CLI is not installed");
+
+    let fresh = call(&sandbox.build_args(&[]), &gate);
+    assert_eq!(fresh.code, 4);
+    assert!(fresh.stdout.is_none());
+    assert_eq!(
+        fresh.stderr,
+        vec!["error: runner unavailable: the Docker CLI is not installed".to_owned()]
+    );
+    assert!(!sandbox.state.exists(), "a refused build creates no state");
+
+    built(&sandbox);
+    let before = tree(&sandbox.state);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    for run in [
+        call(
+            &sandbox.args("check", &["--revision", &sandbox.revision]),
+            &gate,
+        ),
+        call(
+            &sandbox.args(
+                "revise",
+                &["--base", &sandbox.revision, "--change-dir", path(&defect)],
+            ),
+            &gate,
+        ),
+    ] {
+        assert_eq!(run.code, 4, "stderr: {:?}", run.stderr);
+        assert!(run.stdout.is_none());
+        assert_eq!(run.stderr.len(), 1);
+    }
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "the store and the scratch are unchanged"
+    );
+}
+
+#[test]
+fn an_invalid_argument_is_refused_before_the_runner_is_asked_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let gate = Fakes::with_gate("the Docker CLI is not installed");
+    let cases = [
+        // A target name the store refuses, with the runner unavailable: usage, not exit 4.
+        sandbox
+            .args("check", &["--revision", &sandbox.revision])
+            .into_iter()
+            .map(|word| {
+                if word == TARGET {
+                    "../escape".to_owned()
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>(),
+        // An absolute target name would create a file elsewhere.
+        sandbox
+            .build_args(&[])
+            .into_iter()
+            .map(|word| {
+                if word == TARGET {
+                    "/tmp/escape".to_owned()
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>(),
+    ];
+    for args in cases {
+        let run = call(&args, &gate);
+        assert_eq!(run.code, 2, "{:?}", run.stderr);
+        assert!(run.stdout.is_none());
+        assert_eq!(run.stderr.len(), 1);
+        assert!(run.stderr[0].starts_with("error: "), "{:?}", run.stderr);
+    }
+    assert!(
+        !sandbox.state.exists(),
+        "nothing is created for a refused target"
+    );
+}
+
+#[test]
+fn a_resume_of_an_unknown_run_writes_nothing() {
+    let sandbox = Sandbox::new();
+
+    let fresh = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(fresh.code, 1, "{:?}", fresh.stderr);
+    assert!(fresh.stdout.is_none());
+    assert!(
+        !sandbox.state.exists(),
+        "no store skeleton is created for a resume"
+    );
+
+    built(&sandbox);
+    let before = tree(&sandbox.state);
+    let unknown = call(
+        &sandbox.build_args(&["--resume", "run-0009"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(unknown.code, 1, "{:?}", unknown.stderr);
+    assert!(unknown.stdout.is_none());
+    assert_eq!(tree(&sandbox.state), before, "the store is unchanged");
+}
+
+#[test]
+fn a_change_dir_that_overlaps_the_state_is_refused_and_nothing_is_cleared() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let kept = sandbox.scratch().join("changed").join("keep.txt");
+    fs::create_dir_all(kept.parent().expect("parent")).expect("dir");
+    fs::write(&kept, b"the user's file").expect("write");
+    let before = tree(&sandbox.state);
+
+    for dir in [
+        sandbox.state.clone(),
+        sandbox.scratch().join("changed"),
+        sandbox.root.clone(),
+    ] {
+        let run = call(
+            &sandbox.args(
+                "revise",
+                &["--base", &sandbox.revision, "--change-dir", path(&dir)],
+            ),
+            &Fakes::resumed_run(),
+        );
+        assert_eq!(run.code, 2, "{}: {:?}", dir.display(), run.stderr);
+        assert!(run.stdout.is_none());
+    }
+    assert_eq!(fs::read(&kept).expect("kept"), b"the user's file");
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "nothing is written or cleared"
+    );
+}
+
+#[test]
+fn a_live_build_refuses_to_start_a_store_over_an_earlier_transfer_log_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let log = sandbox
+        .state
+        .join("transfer-logs")
+        .join(format!("{TARGET}.jsonl"));
+    fs::create_dir_all(log.parent().expect("parent")).expect("dir");
+    fs::write(&log, b"").expect("log");
+    let before = tree(&sandbox.state);
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &[]),
+        &Fakes::first_run(),
+    );
+
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "no store is created over the log"
+    );
+}
+
+#[test]
+fn a_store_verifies_with_its_transfer_log_beside_it() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let log = sandbox
+        .state
+        .join("transfer-logs")
+        .join(format!("{TARGET}.jsonl"));
+    fs::create_dir_all(log.parent().expect("parent")).expect("dir");
+    fs::write(&log, b"").expect("log");
+
+    let verified = sandbox.verify();
+    assert_eq!(verified.code, 0, "{:?}", verified.stderr);
+}
+
+#[test]
+fn a_tampered_store_exits_5_with_fault_lines() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let objects = sandbox.target_dir().join("objects");
+    let victim = fs::read_dir(&objects)
+        .expect("objects")
+        .next()
+        .expect("a shard")
+        .expect("entry")
+        .path();
+    let file = fs::read_dir(&victim)
+        .expect("shard")
+        .next()
+        .expect("an object")
+        .expect("entry")
+        .path();
+    fs::write(&file, b"tampered").expect("tamper");
+
+    let invalid = sandbox.verify();
+    assert_eq!(invalid.code, 5);
+    assert_eq!(stdout_of(&invalid)["ok"], false);
+    let first_notice = invalid
+        .stderr
+        .iter()
+        .position(|line| line.starts_with("notice verify "));
+    let last_fault = invalid
+        .stderr
+        .iter()
+        .rposition(|line| line.starts_with("fault verify "));
+    assert!(last_fault.is_some(), "{:?}", invalid.stderr);
+    assert!(
+        first_notice.is_none_or(|notice| notice > last_fault.expect("a fault")),
+        "{:?}",
+        invalid.stderr
+    );
+}
+
+#[test]
+fn check_on_a_missing_store_cannot_run_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let run = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1);
+    assert!(!sandbox.state.exists(), "a check on no store creates none");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The binary: usage, the version and the refusals that happen before any port is touched.
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn binary(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hypertrial"))
+        .args(args)
+        .output()
+        .expect("run hypertrial")
+}
+
+fn stderr_lines(output: &Output) -> Vec<String> {
+    String::from_utf8(output.stderr.clone())
+        .expect("utf-8")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn version_is_a_bare_command() {
+    for args in [vec!["version"], vec!["--version", "--json"]] {
+        let output = binary(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(value["name"], "hypertrial");
+    }
+    let extra = binary(&["version", "--json"]);
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(extra.stdout.is_empty());
+}
+
+#[test]
+fn usage_errors_exit_two_with_nothing_on_stdout() {
+    let sandbox = Sandbox::new();
+    let revise_both = sandbox.args(
+        "revise",
+        &[
+            "--base",
+            &sandbox.revision,
+            "--change-dir",
+            "/nowhere",
+            "--change-commit",
+            &sandbox.revision,
+        ],
+    );
+    let cases: Vec<Vec<String>> = vec![
+        vec!["build".to_owned()],
+        sandbox.build_args(&["--grow"]),
+        revise_both,
+        sandbox.args(
+            "revise",
+            &[
+                "--base",
+                &sandbox.revision,
+                "--change-dir",
+                "/nowhere",
+                "--max-dollars",
+                "1",
+            ],
+        ),
+        vec!["report".to_owned()],
+        vec!["bogus".to_owned()],
+    ];
+    for args in cases {
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = binary(&borrowed);
+        assert_eq!(output.status.code(), Some(2), "args {args:?}");
+        assert!(output.stdout.is_empty(), "args {args:?}");
+        let lines = stderr_lines(&output);
+        assert_eq!(lines.len(), 1, "args {args:?}: {lines:?}");
+        assert!(lines[0].starts_with("error: "), "args {args:?}: {lines:?}");
+    }
+    assert!(String::from_utf8_lossy(&binary(&["report"]).stderr).contains("not built"));
+    assert!(!sandbox.state.exists());
+}
+
+#[test]
+fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_read_or_written() {
+    let sandbox = Sandbox::new();
+    let base = sandbox.build_args(&[]);
+    let without = |flag: &str| {
+        let mut words = base.clone();
+        let at = words.iter().position(|word| word == flag).expect("flag");
+        words.drain(at..at + 2);
+        words
+    };
+    let mut zero = base.clone();
+    let at = zero
+        .iter()
+        .position(|word| word == "--max-dollars")
+        .expect("flag");
+    zero[at + 1] = "0".to_owned();
+    let cases = [without("--max-dollars"), zero, without("--model")];
+    for mut args in cases {
+        args.extend(["--model-mode".to_owned(), "live".to_owned()]);
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = binary(&borrowed);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+    assert!(
+        !sandbox.state.exists(),
+        "nothing is created before the arguments are checked"
+    );
+}
