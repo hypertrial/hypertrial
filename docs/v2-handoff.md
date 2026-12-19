@@ -93,7 +93,7 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 None blocks work. The full list with reasons is the Open decisions table in [the orchestration design](v2-orchestration.md) and the decisions sections of the briefs. The ones most likely to be changed:
 
 - `--max-dollars` caps the cumulative spend recorded for a target, not one invocation.
-- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. A complete (newline-terminated) non-JSON index line makes `build --resume` exit 1; a torn last line exits 5 (a known follow-up).
+- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. `build --resume` exits 1, not 5, on a run-index line that passes the store's line checks but is not JSON; an empty, carriage-return, over-long or torn line exits 5 (a known follow-up).
 - A build over an existing head is refused.
 - Stub runs execute only the check's body. A stub verdict is read from its call count, the body's outcome and whether the real subject ran, and counts only with its check's normal result.
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
