@@ -3,8 +3,12 @@
 //! same bytes.
 
 use super::journal::Ledger;
-use super::state::{DisagreeInput, HeldClaim, Rejected, State};
-use super::{BuildError, Run};
+use super::search::FORMULA;
+use super::state::{
+    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus, State,
+    Survivor, Suspected,
+};
+use super::{BuildError, Run, Search};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -24,6 +28,13 @@ pub struct BuildReport {
     pub obligations: ObligationCounts,
     /// What became of the checks.
     pub checks: CheckCounts,
+    /// The search for useless implementations: whether it ran, its verdicts and its survivors.
+    pub search: SearchReport,
+    /// Each survivor, with the proposed claims written for it. A survivor with no accepted proposal has none.
+    pub gaps: Vec<Gap>,
+    /// Questions listed for a reader, which are never findings: stated claims that derive no obligation, and the
+    /// Sources Disagree questions the model judged.
+    pub suspected: Vec<Suspected>,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
     /// What this report does not show. The same three limits are stated in every report, because a passing check and a
@@ -40,14 +51,29 @@ pub struct BuildReport {
     pub calls: CallCounts,
     /// Set when the build stopped before it finished, with the stage that stopped it and why.
     pub stopped: Option<Stopped>,
+    /// What the missing-claim stage (S8) did: it is off under `--no-search` and skipped when the search is skipped.
+    pub missing_claims: Option<StageStatus>,
+    /// What the Sources Disagree stage (S9) did. It does not depend on the search.
+    pub sources_disagree: Option<StageStatus>,
 }
 
-/// The limits every report states. They are facts about the method, not findings about a target.
-const LIMITS: [&str; 3] = [
-    "A citation shows that its quote is in the cited lines. It does not show that the quote supports the claim.",
-    "A file's role comes from its path and extension. A file under a tests directory is a test, whatever it contains.",
-    "The body, the failing control and the witness are written by the model. A passing check proves the scenario the model chose.",
-];
+/// The search for useless implementations (V2-007). Its cost is stated as a formula, since it is harness runs and no model
+/// spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SearchReport {
+    /// Whether the search ran, was skipped for its cap, or was off. `None` when the build stopped before the search.
+    pub status: Option<SearchStatus>,
+    /// How the search's cost is counted.
+    pub formula: String,
+    /// The verdicts, one per implementation and claim of the implementation's own subject.
+    pub outcomes: Vec<SearchEntry>,
+    /// The survivors that the V2-004 gate raises: an implementation that passes every check of a stated claim.
+    pub survivors: Vec<Survivor>,
+    /// The cap on stub runs the build was given, when the search was on.
+    pub cap: Option<u64>,
+    /// The digest of the search result object, which holds every stub run. `None` when the search did not run.
+    pub object: Option<Digest>,
+}
 
 /// The claims of the network, by status and basis, and the claim items refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,6 +82,8 @@ pub struct ClaimCounts {
     pub observed: u64,
     /// Claims with status `corroborated`.
     pub corroborated: u64,
+    /// Claims with status `proposed`: the missing claims the search proposed.
+    pub proposed: u64,
     /// Claims whose basis is `stated`.
     pub stated: u64,
     /// Claims whose basis is `inferred`.
@@ -102,7 +130,8 @@ pub struct CallCounts {
     pub attempted: u64,
     /// Calls with a positive cost: a charged transfer, or an interrupted call charged its worst case.
     pub billed: u64,
-    /// Calls whose transfer is not a reply: refused, failed, or stopped by the budget before they were sent.
+    /// Calls whose transfer is refused or failed. A call the budget stopped before it was sent is `not_sent`, and is not
+    /// counted here.
     pub failed: u64,
     /// Calls answered from the index in this invocation, which cost nothing.
     pub replayed: u64,
@@ -130,6 +159,7 @@ pub(crate) fn assemble(
     let mut claims = ClaimCounts {
         observed: 0,
         corroborated: 0,
+        proposed: 0,
         stated: 0,
         inferred: 0,
         refused: 0,
@@ -143,6 +173,7 @@ pub(crate) fn assemble(
                 match claim.status() {
                     ClaimStatus::Observed => claims.observed += 1,
                     ClaimStatus::Corroborated => claims.corroborated += 1,
+                    ClaimStatus::Proposed => claims.proposed += 1,
                     _ => {}
                 }
                 match claim.basis() {
@@ -165,7 +196,10 @@ pub(crate) fn assemble(
         state
             .rejected
             .iter()
-            .filter(|item| item.stage.starts_with("claims-"))
+            .filter(|item| {
+                item.stage.starts_with("claims-")
+                    || item.stage == crate::prompt::missing_claim::STAGE
+            })
             .count(),
     );
     let unchecked: Vec<String> = obligations.difference(&tested).cloned().collect();
@@ -184,6 +218,19 @@ pub(crate) fn assemble(
             uncovered,
             unchecked,
         },
+        gaps: state.gaps.clone(),
+        suspected: state.suspected.clone(),
+        search: SearchReport {
+            cap: match run.search {
+                Search::On { max_stub_runs } => Some(max_stub_runs),
+                Search::Off => None,
+            },
+            status: state.search_status,
+            formula: FORMULA.to_owned(),
+            outcomes: state.search.clone(),
+            survivors: state.survivors.clone(),
+            object: state.search_object,
+        },
         checks: CheckCounts {
             accepted: count(state, "checks.accepted"),
             refused_control: count(state, "checks.refused_control"),
@@ -193,9 +240,14 @@ pub(crate) fn assemble(
             refused_extra: count(state, "checks.refused_extra"),
         },
         rejected: state.rejected.clone(),
-        limits: LIMITS.iter().map(|limit| (*limit).to_owned()).collect(),
+        limits: crate::report::LIMITS
+            .iter()
+            .map(|limit| (*limit).to_owned())
+            .collect(),
         held: state.holds.clone(),
         sources_disagree_inputs: disagree,
+        missing_claims: state.missing_status,
+        sources_disagree: state.disagree_status,
         model_cost: ledger.spent,
         calls: CallCounts {
             attempted: ledger.attempted,

@@ -7,7 +7,8 @@
 
 use crate::Error;
 use hypertrial_contracts::{
-    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Text,
+    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision,
+    RunOutcome, Symbol, Text,
 };
 use hypertrial_repository::{Snapshot, SourceText};
 use std::fmt;
@@ -152,6 +153,9 @@ pub struct CheckInputs {
     pub revision: Revision,
     /// A nonce from a [`NonceSource`].
     pub nonce: String,
+    /// The symbols the check is about, sorted: the subjects of the claims whose obligations the check discharges. A runner
+    /// counts a run only when it reaches one of them, so a result that reached none of them is not evidence of the claim.
+    pub subjects: Vec<Symbol>,
 }
 
 /// What a check run produced: the result record and the log the run wrote.
@@ -175,8 +179,12 @@ impl CheckOutcome {
     }
 
     /// Checks that this outcome belongs to `inputs`: the result's identifier is `inputs.result_id`, its revision is
-    /// `inputs.revision`, and its log matches its digest. Orchestration calls this on every outcome it receives.
+    /// `inputs.revision`, and its log matches its digest. A passing or failing result also reached at least one of
+    /// `inputs.subjects`, since a run that reached none of the check's subjects cannot judge a claim about them. Orchestration
+    /// calls this on every outcome it receives.
     pub fn validate_against(&self, inputs: &CheckInputs) -> Result<(), OutcomeMismatch> {
+        let verdict = matches!(self.result.outcome, RunOutcome::Passed | RunOutcome::Failed);
+        let reached = self.result.coverage.reached();
         let reason = if self.result.common.id != inputs.result_id {
             format!(
                 "the result is {}, not {}",
@@ -187,6 +195,13 @@ impl CheckOutcome {
                 "the result is at revision {}, not {}",
                 self.result.common.revision, inputs.revision
             )
+        } else if verdict
+            && !inputs
+                .subjects
+                .iter()
+                .any(|subject| reached.contains(subject))
+        {
+            "the run reached none of the check's subjects".to_owned()
         } else if !self.log_matches_result() {
             "the log does not hash to the result's log_digest".to_owned()
         } else {
@@ -220,6 +235,28 @@ impl std::error::Error for OutcomeMismatch {}
 pub struct CheckRunError {
     /// Why it did not run, in words.
     pub reason: String,
+    /// Whether the runner is unavailable, rather than this check having failed to run. An unavailable runner stops the build
+    /// or the revision at once: nothing is recorded for the check, and a resumed build runs it again under the same
+    /// identifiers.
+    pub unavailable: bool,
+}
+
+impl CheckRunError {
+    /// A check that did not run, for a reason of its own.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unavailable: false,
+        }
+    }
+
+    /// A runner that cannot run checks at all, so the run is a stop and not a failed check.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unavailable: true,
+        }
+    }
 }
 
 impl fmt::Display for CheckRunError {
@@ -229,6 +266,80 @@ impl fmt::Display for CheckRunError {
 }
 
 impl std::error::Error for CheckRunError {}
+
+/// One of the five fixed degenerate implementations of the search for useless implementations (V2-007). The engine
+/// writes each as a stub that the pinned harness applies. No model proposes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum StubKind {
+    /// The subject does nothing.
+    Empty,
+    /// The subject returns a constant.
+    Constant,
+    /// The subject returns its input unchanged.
+    Identity,
+    /// The subject rejects every input.
+    AlwaysReject,
+    /// The subject aborts on every input.
+    AlwaysAbort,
+}
+
+impl StubKind {
+    /// Every kind, in the order the search runs them.
+    pub const ALL: [StubKind; 5] = [
+        StubKind::Empty,
+        StubKind::Constant,
+        StubKind::Identity,
+        StubKind::AlwaysReject,
+        StubKind::AlwaysAbort,
+    ];
+
+    /// The kind's name, as an implementation's name starts with it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Constant => "constant",
+            Self::Identity => "identity",
+            Self::AlwaysReject => "always_reject",
+            Self::AlwaysAbort => "always_abort",
+        }
+    }
+}
+
+/// A stub implementation: one kind applied to one symbol of the package. Its name is `<kind>@<subject>`, and its results
+/// cover only the checks of that subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stub {
+    /// The symbol the stub replaces.
+    pub subject: Symbol,
+    /// The kind of the stub.
+    pub kind: StubKind,
+}
+
+impl Stub {
+    /// The implementation's name, `<kind>@<subject>`.
+    pub fn name(&self) -> String {
+        format!("{}@{}", self.kind.name(), self.subject)
+    }
+}
+
+/// What a stubbed run of a check found. It is not a check result: the stubbed run executes the check's body under the stub,
+/// and reports no control or witness fact. Those come from the check's normal result at the same revision (open decision
+/// O1), which the search pairs with this outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StubOutcome {
+    /// The body passed, and the stub was called at least once.
+    Survives,
+    /// The body failed, and the stub was called.
+    Killed,
+    /// The stub was never called.
+    NotReached,
+    /// The subject cannot be stubbed, for the reason given.
+    NotApplicable {
+        /// Why the subject cannot be stubbed.
+        reason: String,
+    },
+}
 
 /// Runs checks against a snapshot of the target.
 pub trait CheckRunner {
@@ -242,6 +353,24 @@ pub trait CheckRunner {
         check: &Check,
         inputs: &CheckInputs,
     ) -> Result<CheckOutcome, CheckRunError>;
+
+    /// Runs the body of `check` against `snapshot` with `stub` in place of its subject, and reports what the stub saw. An
+    /// `Err` means the stub did not run. A runner that applies no stubs refuses every one, so a runner opts in.
+    fn run_stub(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        stub: &Stub,
+    ) -> Result<StubOutcome, CheckRunError> {
+        let _ = (snapshot, check, stub);
+        Err(CheckRunError {
+            reason: format!(
+                "this runner applies no stubs, so {} did not run",
+                stub.name()
+            ),
+            unavailable: false,
+        })
+    }
 }
 
 /// One piece of a model request. The request text and the included files travel together, so the sent set is known.
