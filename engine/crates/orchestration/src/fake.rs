@@ -20,12 +20,24 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A model that replies from a script, keyed by stage, and records every request. An unscripted call fails with
-/// nothing charged.
+/// What a scripted reply is keyed by: the stage that makes the call, or one call's identifier.
+#[derive(Debug)]
+enum Key {
+    Stage(String),
+    Call(String),
+}
+
+/// A model that replies from a script and records every request.
+///
+/// A reply is keyed by stage (the next call of that stage takes it) or by call identifier (that call takes it, and it
+/// is preferred to a stage reply). Every outcome echoes the request's call, as the adapter does, whatever call the
+/// script held. A call with no script fails with nothing charged. [`ModelCalls::worst_case`] returns the cost set by
+/// [`FakeModel::set_worst_case`], or zero.
 #[derive(Debug, Default)]
 pub struct FakeModel {
-    scripted: Mutex<Vec<(String, Result<ModelReply, ModelCallError>)>>,
+    scripted: Mutex<Vec<(Key, Result<ModelReply, ModelCallError>)>>,
     requests: Mutex<Vec<ModelRequest>>,
+    worst_case: Mutex<Option<Cost>>,
 }
 
 impl FakeModel {
@@ -36,7 +48,17 @@ impl FakeModel {
 
     /// Queues `reply` as the answer to the next call of `stage`.
     pub fn script(&self, stage: &str, reply: Result<ModelReply, ModelCallError>) {
-        locked(&self.scripted).push((stage.to_owned(), reply));
+        locked(&self.scripted).push((Key::Stage(stage.to_owned()), reply));
+    }
+
+    /// Queues `reply` as the answer to the call with identifier `call`, whatever its stage.
+    pub fn script_call(&self, call: &RecordId, reply: Result<ModelReply, ModelCallError>) {
+        locked(&self.scripted).push((Key::Call(call.as_str().to_owned()), reply));
+    }
+
+    /// Sets the worst case that every request reports.
+    pub fn set_worst_case(&self, cost: Cost) {
+        *locked(&self.worst_case) = Some(cost);
     }
 
     /// Every request received, in order.
@@ -46,18 +68,51 @@ impl FakeModel {
 }
 
 impl ModelCalls for FakeModel {
+    fn worst_case(&self, _request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        Ok(locked(&self.worst_case).unwrap_or(Cost::from_micro_dollars(0)))
+    }
+
     fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
         locked(&self.requests).push(request.clone());
         let mut scripted = locked(&self.scripted);
-        match scripted
+        let by_call = scripted
             .iter()
-            .position(|(stage, _)| stage == request.stage.as_str())
-        {
+            .position(|(key, _)| matches!(key, Key::Call(call) if call == request.call.as_str()));
+        let by_stage = || {
+            scripted.iter().position(
+                |(key, _)| matches!(key, Key::Stage(stage) if stage == request.stage.as_str()),
+            )
+        };
+        let outcome = match by_call.or_else(by_stage) {
             Some(index) => scripted.remove(index).1,
             None => Err(ModelCallError::Failed {
+                call: request.call.clone(),
                 charged: Cost::from_micro_dollars(0),
             }),
-        }
+        };
+        echo(request, outcome)
+    }
+}
+
+/// The outcome with the request's call written into it, as the adapter echoes it. A budget stop names no call.
+fn echo(
+    request: &ModelRequest,
+    outcome: Result<ModelReply, ModelCallError>,
+) -> Result<ModelReply, ModelCallError> {
+    match outcome {
+        Ok(reply) => Ok(ModelReply {
+            call: request.call.clone(),
+            ..reply
+        }),
+        Err(ModelCallError::Refused { charged, .. }) => Err(ModelCallError::Refused {
+            call: request.call.clone(),
+            charged,
+        }),
+        Err(ModelCallError::Failed { charged, .. }) => Err(ModelCallError::Failed {
+            call: request.call.clone(),
+            charged,
+        }),
+        Err(stop @ ModelCallError::BudgetStop { .. }) => Err(stop),
     }
 }
 

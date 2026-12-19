@@ -17,8 +17,32 @@ pub const IMAGE: &str = "sha256:000000000000000000000000000000000000000000000000
 /// A nonce the crate accepts: 32 lowercase hexadecimal digits.
 pub const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
-/// The JSON report a pinned harness writes, with the given outcome, nonce and reached symbols.
+/// The JSON report a pinned harness writes, with the given outcome, nonce and reached symbols and no steps.
 pub fn report(outcome: &str, nonce: &str, reached: &[&str]) -> String {
+    report_with_steps(outcome, nonce, reached, &[])
+}
+
+/// The JSON report a pinned harness writes. `steps` gives each step's status (`matched`, `mismatched` or `unattempted`)
+/// and the symbols it entered.
+pub fn report_with_steps(
+    outcome: &str,
+    nonce: &str,
+    reached: &[&str],
+    steps: &[(&str, &[&str])],
+) -> String {
+    let steps: Vec<serde_json::Value> = steps
+        .iter()
+        .enumerate()
+        .map(|(index, (status, entered))| {
+            serde_json::json!({
+                "index": index,
+                "status": status,
+                "call": {"status": "returned", "value": null},
+                "observations": [],
+                "reached": entered,
+            })
+        })
+        .collect();
     let document = serde_json::json!({
         "report": "hypertrial-trace-report",
         "version": 1,
@@ -28,7 +52,7 @@ pub fn report(outcome: &str, nonce: &str, reached: &[&str]) -> String {
         "outcome": outcome,
         "reason": if outcome == "error" { serde_json::json!("scripted error") } else { serde_json::Value::Null },
         "reached": reached,
-        "steps": [],
+        "steps": steps,
         "target": null,
         "interpreter": "3.14.5",
     });

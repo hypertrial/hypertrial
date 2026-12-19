@@ -318,6 +318,10 @@ impl Included {
 /// A request to a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequest {
+    /// The identifier of this call, `call-<run>-<n>`, minted by orchestration. The adapter passes it to the model
+    /// gateway as the gateway's call id, so the gateway's transfer log and the run journal share ids. The reply and
+    /// every error that reports a charge echo it.
+    pub call: RecordId,
     /// The stage that makes the call, such as `claims-stated`.
     pub stage: Text,
     /// The version of the prompt the stage uses.
@@ -335,7 +339,7 @@ pub struct ModelRequest {
 pub struct ModelReply {
     /// The reply, as JSON. It is validated by the stage, not trusted.
     pub value: serde_json::Value,
-    /// The identifier of this call, for provenance.
+    /// The identifier of this call, echoed from [`ModelRequest::call`].
     pub call: RecordId,
     /// The model that answered.
     pub model: Text,
@@ -347,18 +351,23 @@ pub struct ModelReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelCallError {
-    /// The call was not made because it would exceed the budget. `spent` is what had been spent before it.
+    /// The call was not made because it would exceed the budget. `spent` is what had been spent before it. Nothing was
+    /// sent, so the caller already has the call's identifier in its request.
     BudgetStop {
         /// The spend so far.
         spent: Cost,
     },
     /// The model refused the request. `charged` is what the refused attempt cost.
     Refused {
+        /// The call the refusal answers.
+        call: RecordId,
         /// The cost of the refused attempt.
         charged: Cost,
     },
     /// The call failed after it was sent. `charged` is what the failed attempt cost.
     Failed {
+        /// The call that failed.
+        call: RecordId,
         /// The cost of the failed attempt.
         charged: Cost,
     },
@@ -378,6 +387,12 @@ impl std::error::Error for ModelCallError {}
 
 /// Calls a model.
 pub trait ModelCalls {
-    /// Makes one call. An `Err` says what was charged, so spend is never lost.
+    /// The most `request.call` may cost, computed without sending anything. An adapter returns the worst case the model
+    /// crate reserves for the request, so the journal's intent and the budget agree. Orchestration does not estimate
+    /// cost itself (decision D5). An `Err` means nothing was sent: [`ModelCallError::BudgetStop`] when the worst case
+    /// would exceed what remains.
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError>;
+
+    /// Makes one call. An `Err` says what was charged, so spend is never lost. The reply echoes `request.call`.
     fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError>;
 }
