@@ -27,7 +27,8 @@ provider's HTTPS call, which tests never make.
   it before each attempt, makes attempts under a `RetryPolicy`, settles the budget, and writes an outcome after each
   attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
 - `Gateway::worst_case` runs the checks `call` runs before its reservation, through the same code, and returns the amount
-  `call` would reserve for one attempt of the request. It refuses what `call` refuses, with the same error. It sends
+  `call` would reserve for one attempt of the request. It refuses what `call` refuses before its reservation for the request's content (the allow rule, an unsupported schema, an
+  unpriced model, a request that cannot be encoded), with the same error. It sends
   nothing, logs nothing, claims no call id and reserves no budget. It applies the pre-send content refusals only: request
   validity, encoding, the allow rule, the model's price and pricing. It does not check a duplicate call id, the budget,
   or whether the log is writable, so a gateway that has stopped writing still gets a worst case. A caller compares the
@@ -91,14 +92,14 @@ provider's HTTPS call, which tests never make.
   charged its worst case. A refused structured answer is charged the reply's usage, because the reply itself was read. Free
   text is not parsed, so its keys are not checked. The status of an error body decides its class, as before. Its message is read only from a body that
   parses strictly and holds no key in any decoded string or object key. Any other body gives a fixed phrase with the
-  status, the length and the digest of the body, and no body text. A key found in a body gives `invalid`.
+  status, the length and the digest of the body, and no body text. A body that parses strictly and holds the key in a decoded string or object key gives `invalid`. A body that does not parse strictly gives the fixed phrase, whether or not it holds the key.
 - **The answer's text.** `Response::text` is the answer as the provider sent it, after JSON string decoding. For a
   structured request it has passed the key check and the strict parse, and `Response::json` is the parse of it. A caller
   may parse `text` again with its own rules, and digest it with `hypertrial_contracts::Digest::of_bytes`.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key, and an error body that contains the key is replaced by `invalid`. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Response headers are not read at all, except `request-id`, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body that parses strictly and contains the key is replaced by `invalid`, and one that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Response headers are not read at all, except `request-id`, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
@@ -149,7 +150,7 @@ contain. The adapter maps the port to this crate as follows.
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
   set to `completion.cost`.
 - **Each `CallError`** becomes one `ModelCallError`. The charge is the total the error carries across every attempt the
-  call made. `Failed` and `Refused` with a charge mean the call was sent, and the other refusals mean nothing was sent.
+  call made. `Failed` and `Refused` with a charge mean the call was sent, and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
 
 | `CallError` | `ModelCallError` | `charged` |
 | --- | --- | --- |
