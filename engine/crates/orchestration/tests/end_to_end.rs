@@ -8,6 +8,11 @@
 //! So the step shows that a failing check on the changed revision is reported as one Behavior Changed finding and that the
 //! claim it names is downgraded. It does not measure whether a real check run detects a real defect: that is the live run's
 //! question (O45 in `docs/v2-orchestration.md`).
+//!
+//! Regenerating the goldens. `HYPERTRIAL_WRITE_GOLDEN=1 cargo test --test end_to_end` writes every golden file and then fails
+//! on purpose: the test's end asserts that the variable is unset, so a run that only writes goldens never passes. This is
+//! the intended method. Unset the variable and run the test again to compare the new goldens, and review the change as a
+//! diff of the golden files.
 
 use hypertrial_contracts::{
     Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,

@@ -154,20 +154,33 @@ pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Erro
                 other => other,
             }),
         None => {
-            if store.network_manifest(&network)?.previous.is_some() {
+            let not_stored = |error: Error| match error {
+                Error::Missing { .. } => Error::NoReport {
+                    revision: revision.clone(),
+                    reason: "a record that its network or its build made is not stored".to_owned(),
+                },
+                other => other,
+            };
+            if store
+                .network_manifest(&network)
+                .map_err(not_stored)?
+                .previous
+                .is_some()
+            {
                 return Err(Error::NoReport {
                     revision: revision.clone(),
                     reason: "its head names no report, but a check or a revise made its network"
                         .to_owned(),
                 });
             }
-            let Some(manifest) = store.run_manifest_of(&network)? else {
+            let Some(manifest) = store.run_manifest_of(&network).map_err(not_stored)? else {
                 return Err(Error::NoReport {
                     revision: revision.clone(),
                     reason: "the build that made its network has not completed".to_owned(),
                 });
             };
-            let report = crate::build::stored::engine_report(store, &manifest)?;
+            let report =
+                crate::build::stored::engine_report(store, &manifest).map_err(not_stored)?;
             report.canonical_json().map_err(|source| Error::Encode {
                 reason: source.to_string(),
             })

@@ -74,14 +74,16 @@ pub(super) fn run_all(
             }
         };
         validate(&outcome, check, &inputs)?;
-        let log_digest = ledger.put_log(&outcome.log)?;
+        // An errored run's log is not stored: no result names it, so a committed revise would leave it unreferenced.
+        // Its reason says only that the run ended in an error.
         if outcome.result.outcome == RunOutcome::Error {
             round.errors.push(CheckError {
                 check: check_id,
-                reason: format!("the check ended in an error; its log is {log_digest}"),
+                reason: "the check ended in an error; its log is not stored".to_owned(),
             });
             continue;
         }
+        ledger.put_log(&outcome.log)?;
         let edge = Evidences {
             common: Common {
                 id: edge_id,

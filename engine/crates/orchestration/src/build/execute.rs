@@ -87,6 +87,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             restore(run, state, delta)?;
             continue;
         }
+        run.environment_ready()?;
         let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
         let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,

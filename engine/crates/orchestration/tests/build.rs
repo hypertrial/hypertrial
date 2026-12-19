@@ -4372,6 +4372,32 @@ fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returne
 }
 
 #[test]
+fn a_build_head_whose_network_is_not_stored_has_no_stored_report() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let network = fixture
+        .store
+        .head(&fixture.revision())
+        .expect("head")
+        .expect("a head");
+    let hex = network.to_string();
+    let file = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("networks")
+        .join(format!("{hex}.json"));
+    fs::remove_file(&file).expect("network removed");
+    assert!(
+        matches!(
+            stored_report(&fixture.store, &fixture.revision()),
+            Err(StoreError::NoReport { .. })
+        ),
+        "a head whose network is not stored has no report to return"
+    );
+}
+
+#[test]
 fn a_clean_build_has_no_notices_and_an_orphaned_log_or_object_is_one() {
     let fixture = Fixture::new(&[]);
     run(&fixture, &happy_model(), &Runner::default()).expect("build");
@@ -4582,7 +4608,7 @@ fn the_run_records_its_environment_and_a_resume_under_another_is_refused() {
         Some(&stopped.run),
     );
     assert!(
-        matches!(&refused, Err(BuildError::Input(reason)) if reason.contains("another harness or image")),
+        matches!(&refused, Err(BuildError::ResumeEnvironment { run, .. }) if *run == stopped.run),
         "{refused:?}"
     );
     assert_eq!(
@@ -4600,6 +4626,70 @@ fn the_run_records_its_environment_and_a_resume_under_another_is_refused() {
     .expect("the resume under the first environment");
     assert!(resumed.network.is_some());
     assert_verifies(fixture);
+}
+
+#[test]
+fn a_run_stranded_after_its_head_moved_finishes_under_another_environment_when_it_only_replays() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    // The crash after HEAD moved: no complete entry. Every check and stub of the run is already in its index.
+    remove_first_line(&fixture, &first.run, "complete");
+
+    let other = Imaged {
+        inner: &Runner::default(),
+        image: "image-other",
+    };
+    let resumed = run_on(
+        &fixture,
+        &happy_model(),
+        &other,
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("a replay that runs no check finishes under another environment");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, first.network);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_run_that_records_no_environment_is_refused_at_its_manifest_and_writes_no_complete_entry() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    remove_first_line(&fixture, &first.run, "complete");
+    // A run started before the environment was recorded: its `run` line names no environment.
+    let (path, mut lines) = index_of(&fixture);
+    let position = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"run\""))
+        .expect("the run line");
+    let mut line: Value = serde_json::from_str(&lines[position]).expect("the run line");
+    line.as_object_mut()
+        .expect("an object")
+        .remove("environment");
+    lines[position] = line.to_string();
+    write_index(&path, &lines);
+
+    let refused = run_on(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(BuildError::ResumeEnvironment { recorded: None, .. })
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        !fs::read_to_string(&path)
+            .expect("index")
+            .contains("\"kind\":\"complete\""),
+        "the refused resume wrote no complete entry"
+    );
 }
 
 #[test]

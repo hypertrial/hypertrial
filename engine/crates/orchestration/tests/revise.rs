@@ -1289,7 +1289,7 @@ fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     assert!(
         report.check_errors[0]
             .reason
-            .starts_with("the check ended in an error; its log is "),
+            .starts_with("the check ended in an error; its log is not stored"),
         "{}",
         report.check_errors[0].reason
     );
@@ -1310,6 +1310,13 @@ fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     assert_eq!(
         report.identity.orphans[0].check_errors, report.check_errors,
         "the orphan carries the reason its check did not produce a result"
+    );
+    let verified = ws.store.verify();
+    assert!(verified.ok(), "{verified:?}");
+    assert!(
+        verified.notices.is_empty(),
+        "a committed revise with an errored check leaves no unreferenced log: {:?}",
+        verified.notices
     );
 }
 
