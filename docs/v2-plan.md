@@ -4,7 +4,7 @@
 
 Approved by the owner on 2026-12-18. v2 is approved as a design (Notion: "v2 — A Living, Checked Specification", V2-001 to V2-028) and has a merged step-1 brief (`docs/v2-prototype.md`, #243). Nothing is built: the repo holds only the v1 Python engine and Duke. This plan takes v2 from an empty `engine/` to a replayed-history evaluation on Iceberg-Go, which decides whether 2.0.0 is cut.
 
-Decisions the owner made on 2026-12-18, which the plan follows. "You" below is the owner:
+Decisions the owner made on 2026-12-18, which the plan follows. The last five rows, on how the work is done, were added on 2026-12-19. "You" below is the owner:
 
 | Topic | Decision |
 | --- | --- |
@@ -27,12 +27,17 @@ Decisions the owner made on 2026-12-18, which the plan follows. "You" below is t
 | Budget | A dollar cap per phase, set by you before the phase starts |
 | Stale Notion pages | All brought in line before engine work |
 | Plan and versions | This plan is committed as `docs/v2-plan.md`. Each phase ends in a tag `2.0.0-alpha.N` |
+| Merging | Pull requests that touch only `engine/`, `ui/` or `docs/` are merged by the orchestrating agent once accepted: an independent code review with every must-fix closed, a verifier acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Anything touching v1, CI configuration, `tests/test_lean_ci.py`, another repository, a tag, or model credit waits for the owner |
+| Parallel work | Up to eight agents at once, each writer in its own worktree with its own directories. Review, verification and added tests start together on the same commit, with a final verifier pass on the tip |
+| Schema changes | One serialized lane: one small `contracts` pull request at a time, merged first |
+| Live tests | One live lane on the runner VM: one agent at a time |
+| Design decisions | Made by the build, recorded in the phase brief or design document, and listed for the owner to accept or change |
 
 ## How every change is made
 
 - **Spec first.** Each phase starts with a brief `docs/v2-phase-N.md` (scope by requirement ID, record changes, pass bars, exit criterion), reviewed and merged before code. Phase 1's brief is `docs/v2-prototype.md`
 - **Pipeline per change.** `implementer` writes, `test-engineer` adds tests, `code-reviewer` reviews, `verifier` runs the gates. Findings go back to the implementer. No agent reviews its own work, and two agents never write the same files at once
-- **One PR per coherent change**, through the required CI check, squash-merged by you or on your word
+- **One PR per coherent change**, through the required CI check, squash-merged under the Merging rule above
 - **Gates.** `make check` and `make ci` extended to cover `engine/` and the UI. Docker-dependent tests run through a v2 equivalent of `scripts/verify-docker`, and a change that needs the runner is incomplete without it
 - **Spend.** No comparison run starts without that phase's cap and its frozen revision, models and prices recorded in the brief
 
@@ -95,6 +100,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 - Refute before prove, with witnesses (V2-010); cost-based proof selection for high-risk claims
 - Refinement edges from intent to deployment with their own evidence (V2-025) and trusted-base nodes with staleness on change (V2-026)
 - v1 reference: `proof_lean.py`, `proof_checker.py`
+- Investigation notes: [`v2-notes-lean.md`](v2-notes-lean.md)
 
 ## Phase 4: the web app → `2.0.0-alpha.4`
 
@@ -109,6 +115,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 - Go trace harness in `adapters`, pinned and reviewed, proven first on the org's Go targets (`table-store`, `scheduler`)
 - **Specification Gap cohort** on six existing Python and Go targets. Proposed: `waiting-queue`, `ledger`, `warehouse`, `scheduler`, `table-store`, `access`. You confirm the six. Seeded gaps and complete-specification controls are written by an agent with no access to the engine or this plan, then preregistered in `hypertrial-targets-eval`
 - Run G2, G3 and G4 at a matched budget. Report gap recall, false positives, review time and cost per confirmed gap
+- Investigation notes: [`v2-notes-go.md`](v2-notes-go.md)
 
 ## Phase 6: Iceberg-Go replay → `2.0.0-alpha.6`, then the 2.0.0 decision
 
