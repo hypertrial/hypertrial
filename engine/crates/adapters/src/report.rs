@@ -22,7 +22,10 @@ pub struct RunVerdict {
     pub reason: Option<String>,
     /// The symbols the run entered, sorted and without repeats. Empty unless the report was well formed.
     pub reached: Vec<Symbol>,
-    /// The report as parsed, or `null` when none could be read. It is recorded in the log whatever it says.
+    /// Each step of the trace, in order: whether its expectation mismatched, and the symbols it entered while it ran.
+    /// Empty unless the report was well formed.
+    pub(crate) steps: Vec<StepReach>,
+    /// The report as parsed, without its `nonce` field, or `null` when none could be read. It is recorded in the log.
     pub report: Value,
 }
 
@@ -32,14 +35,34 @@ impl RunVerdict {
             outcome: RunOutcome::Error,
             reason: Some(reason.into()),
             reached: Vec::new(),
+            steps: Vec::new(),
             report,
         }
     }
 }
 
+/// One step as the harness judged it: whether an expectation or observation of the step mismatched, and the symbols
+/// the step entered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepReach {
+    /// True when the step's call or one of its observations mismatched its expectation.
+    pub(crate) mismatched: bool,
+    /// The symbols entered while the step ran, not counting import time.
+    pub(crate) reached: Vec<Symbol>,
+}
+
 /// The verdict on one run. `nonce` is the nonce the run was given on standard input; `pinned_sha256` is the digest the
-/// harness must report.
+/// harness must report. The report it returns has no `nonce` field: the nonce is checked here and then dropped, so a log
+/// that holds the report does not depend on the nonce, and the same runs give the same log whatever nonce they used.
 pub fn judge(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
+    let mut verdict = judge_run(run, nonce, pinned_sha256);
+    if let Some(fields) = verdict.report.as_object_mut() {
+        fields.remove("nonce");
+    }
+    verdict
+}
+
+fn judge_run(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict {
     match run.outcome {
         Outcome::Exited { code: 0 } => judge_report(run, nonce, pinned_sha256),
         Outcome::Exited { code } => RunVerdict::error(
@@ -103,9 +126,9 @@ fn judge_report(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict
         Some("error") => RunOutcome::Error,
         _ => return RunVerdict::error("the report has no known outcome", report),
     };
-    if fields.get("steps").and_then(Value::as_array).is_none() {
-        return RunVerdict::error("the report has no list of steps", report);
-    }
+    let Some(steps) = step_reaches(fields.get("steps")) else {
+        return RunVerdict::error("the report's steps are malformed", report);
+    };
     let reached = match reached_symbols(fields.get("reached")) {
         Some(symbols) => symbols,
         None => return RunVerdict::error("the report's reached symbols are malformed", report),
@@ -121,6 +144,7 @@ fn judge_report(run: &RunResult, nonce: &str, pinned_sha256: &str) -> RunVerdict
         outcome,
         reason,
         reached,
+        steps,
         report,
     }
 }
@@ -136,4 +160,23 @@ fn reached_symbols(field: Option<&Value>) -> Option<Vec<Symbol>> {
     symbols.sort();
     symbols.dedup();
     Some(symbols)
+}
+
+/// The steps of a report: each a status and a list of symbols. `None` when the field is not a list of such steps.
+fn step_reaches(field: Option<&Value>) -> Option<Vec<StepReach>> {
+    field?
+        .as_array()?
+        .iter()
+        .map(|step| {
+            let mismatched = match step.get("status")?.as_str()? {
+                "mismatched" => true,
+                "matched" | "unattempted" => false,
+                _ => return None,
+            };
+            Some(StepReach {
+                mismatched,
+                reached: reached_symbols(step.get("reached"))?,
+            })
+        })
+        .collect()
 }
