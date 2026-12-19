@@ -68,6 +68,10 @@ struct RawPrice {
     /// reply that reports cache tokens is charged the worst case.
     #[serde(default)]
     cache_confirmed: bool,
+    /// Whether an answer with an HTTP status and no usage (400, 401, 403, 404, 413, 422, 429, 503 or 529) is confirmed
+    /// to cost nothing. Until it is, such a status is charged the worst case.
+    #[serde(default)]
+    zero_status_confirmed: bool,
     /// Model ids the provider may echo in a reply for this model, besides the id requested. An alias may come back as a
     /// dated id. Each entry is configuration that the live call must confirm. Empty means the echo must match exactly.
     #[serde(default)]
@@ -89,6 +93,7 @@ pub struct Price {
     standard: Rates,
     long_prompt: Option<LongPrompt>,
     cache_confirmed: bool,
+    zero_status_confirmed: bool,
     accepted_model_ids: Vec<String>,
 }
 
@@ -101,6 +106,11 @@ impl Price {
                 .accepted_model_ids
                 .iter()
                 .any(|accepted| accepted == echo)
+    }
+
+    /// Whether the price table confirms that an answer with a status and no usage costs nothing.
+    pub fn zero_status_confirmed(&self) -> bool {
+        self.zero_status_confirmed
     }
 
     /// The rates that apply to a call with this usage. A prompt above the long-prompt threshold uses the long tier.
@@ -249,6 +259,7 @@ impl PriceTable {
                     standard: price.standard,
                     long_prompt: price.long_prompt,
                     cache_confirmed: price.cache_confirmed,
+                    zero_status_confirmed: price.zero_status_confirmed,
                     accepted_model_ids: price.accepted_model_ids,
                 },
             );

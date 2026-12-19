@@ -13,8 +13,8 @@ use crate::request::{Included, InvalidRequest, Request};
 use crate::response::{Response, Usage};
 use crate::schema;
 use crate::transfer::{
-    Declared, FailureClass, LedgerError, LogEvent, Outcome, RefusalReason, SinkError,
-    TransferEntry, TransferIntent, TransferSink, spend_so_far,
+    CapOverride, Declared, FailureClass, LedgerError, LogEvent, MAX_ATTEMPTS, Outcome,
+    RefusalReason, SinkError, TransferEntry, TransferIntent, TransferSink, spend_so_far,
 };
 use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use std::collections::HashSet;
@@ -209,9 +209,35 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// A gateway over the log of earlier runs. `prior` is the log's events, or an empty slice for a new log. The budget
-    /// starts with the spend `prior` records, and the call ids in `prior` are refused. Every run must construct its
-    /// gateway this way, so no restart can ignore prior spend.
+    /// A gateway over the transfer log at `path`, created when it does not exist. The log is read with the strict
+    /// reader. The budget starts with the spend it records, its call ids are refused, and every event is appended to
+    /// the same file. An exhausted log leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap
+    /// given here applies until the first override in the log.
+    pub fn open(
+        provider: Box<dyn Provider>,
+        prices: Arc<PriceTable>,
+        cap: Cost,
+        allow: AllowRule,
+        path: &std::path::Path,
+    ) -> Result<Self, LedgerError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return Err(LedgerError::unreadable()),
+        };
+        let events = crate::transfer::read_log(&text).map_err(|_| LedgerError::invalid_line())?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|_| LedgerError::unreadable())?;
+        let sink: Arc<dyn TransferSink> = Arc::new(crate::transfer::JsonLinesSink::new(file));
+        Self::resume(provider, prices, cap, allow, sink, &events)
+    }
+
+    /// A gateway over an in-memory sink, for tests. `prior` holds the events of an earlier run, or is empty for a new
+    /// run. Nothing is durable: real runs use [`Gateway::open`].
+    #[cfg(feature = "fake")]
     pub fn new(
         provider: Box<dyn Provider>,
         prices: Arc<PriceTable>,
@@ -220,19 +246,45 @@ impl Gateway {
         sink: Arc<dyn TransferSink>,
         prior: &[LogEvent],
     ) -> Result<Self, LedgerError> {
-        let spent = spend_so_far(prior)?;
+        Self::resume(provider, prices, cap, allow, sink, prior)
+    }
+
+    /// Rebuilds the gateway from the events of an earlier run.
+    fn resume(
+        provider: Box<dyn Provider>,
+        prices: Arc<PriceTable>,
+        cap: Cost,
+        allow: AllowRule,
+        sink: Arc<dyn TransferSink>,
+        events: &[LogEvent],
+    ) -> Result<Self, LedgerError> {
+        let spent = spend_so_far(events)?;
         let mut call_ids = HashSet::new();
-        for event in prior {
-            let id = match event {
-                LogEvent::Intent(intent) => intent.call_id.as_str(),
-                LogEvent::Outcome(entry) => entry.call_id.as_str(),
-            };
-            call_ids.insert(id.to_owned());
+        let mut effective = cap;
+        let mut exhausted = false;
+        for event in events {
+            match event {
+                LogEvent::Intent(intent) => {
+                    call_ids.insert(intent.call_id.as_str().to_owned());
+                }
+                LogEvent::Outcome(entry) => {
+                    call_ids.insert(entry.call_id.as_str().to_owned());
+                    exhausted |= entry.outcome == Outcome::BoundExceeded;
+                }
+                LogEvent::CapOverride(set) => {
+                    effective = set.cap;
+                    exhausted = false;
+                }
+            }
+        }
+        let budget = Budget::resumed(effective, spent);
+        if exhausted {
+            budget.exhaust();
         }
         Ok(Self {
             provider,
             prices,
-            budget: Arc::new(Budget::resumed(cap, spent)),
+            budget: Arc::new(budget),
             allow,
             sink,
             retry: RetryPolicy::default(),
@@ -242,6 +294,15 @@ impl Gateway {
                 poisoned: false,
             }),
         })
+    }
+
+    /// Sets a new cap and clears an exhausted budget. The change is logged first, so a restart applies it too. A write
+    /// that fails changes nothing.
+    pub fn override_cap(&self, cap: Cost) -> Result<(), CallError> {
+        self.ensure_writable()?;
+        self.record(LogEvent::CapOverride(CapOverride { cap }), 0)?;
+        self.budget.override_cap(cap);
+        Ok(())
     }
 
     /// The same gateway with a different retry policy.
@@ -271,6 +332,11 @@ impl Gateway {
     /// reserved before the first attempt and settled after the last. A failed log write makes every later call refuse.
     pub fn call(&self, request: &Request) -> Result<Completion, CallError> {
         self.ensure_writable()?;
+        // The id is claimed before anything else, so a reused id is refused the same way before and after a restart.
+        // A refused duplicate is not logged: the id's first use already is.
+        if !self.claim(&request.call_id) {
+            return Err(CallError::DuplicateCallId(request.call_id.clone()));
+        }
         if let Err(invalid) = request.validate() {
             let base = Base::new(
                 request,
@@ -321,10 +387,6 @@ impl Gateway {
             &self.provider.destination(),
             &body,
         );
-        if !self.claim(&request.call_id) {
-            self.refuse(&base, RefusalReason::DuplicateCallId)?;
-            return Err(CallError::DuplicateCallId(request.call_id.clone()));
-        }
         if let Err(refused) = self.allow.check(&request.inclusions()) {
             self.refuse(&base, RefusalReason::NotAllowed)?;
             return Err(CallError::NotAllowed(refused));
@@ -405,36 +467,32 @@ impl Gateway {
         state.call_ids.insert(id.as_str().to_owned())
     }
 
-    fn attempts(
-        &self,
-        call: &Call<'_>,
-        reservation: Reservation<'_>,
-    ) -> Result<Completion, CallError> {
+    /// Runs the attempts of one call. Each attempt holds its own reservation of the worst case, and a retry is made only
+    /// when the budget can cover another worst case.
+    fn attempts(&self, call: &Call<'_>, first: Reservation<'_>) -> Result<Completion, CallError> {
+        let mut current = first;
         let mut waits = Vec::new();
         let mut wait_before = Duration::ZERO;
         let mut charged: u64 = 0;
         let mut accounted = Duration::ZERO;
         let mut number: u32 = 0;
         loop {
-            number = number.saturating_add(1);
+            number += 1;
             // The intent is written and synced before the send. If it cannot be written, nothing is sent.
             if let Err(error) = self.record(call.base.intent(number, call.worst), charged) {
-                reservation.settle(charged);
+                current.settle(0);
                 return Err(error);
             }
             accounted = accounted.saturating_add(call.time_limit);
             let attempt = Attempt::new(call.request, call.body, number);
             let checked = match self.provider.exchange(attempt) {
                 Ok(response) => call.check(response),
-                Err(error) => {
-                    let cost = call.charge(&error);
-                    Checked::Rejected(error, cost)
-                }
+                Err(error) => call.check_error(error),
             };
+            let over_bound = matches!(checked, Checked::OverBound(..));
             match checked {
                 Checked::Accepted(response, cost) => {
                     charged = charged.saturating_add(cost);
-                    reservation.settle(charged);
                     let mut entry = call.base.entry(
                         number,
                         wait_before,
@@ -444,13 +502,12 @@ impl Gateway {
                     entry.usage = Some(response.usage);
                     entry.response_digest = Some(response.response_digest);
                     entry.provider_request_id = response.provider_request_id.clone();
-                    self.record(LogEvent::Outcome(entry), charged)?;
+                    self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Ok(call.completion(response, charged, number, waits));
                 }
                 Checked::BoundExceeded(response, cost) => {
                     charged = charged.saturating_add(cost);
                     self.budget.exhaust();
-                    reservation.settle(charged);
                     let mut entry = call.base.entry(
                         number,
                         wait_before,
@@ -460,37 +517,65 @@ impl Gateway {
                     entry.usage = Some(response.usage);
                     entry.response_digest = Some(response.response_digest);
                     entry.provider_request_id = response.provider_request_id.clone();
-                    self.record(LogEvent::Outcome(entry), charged)?;
+                    self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
                         actual: Cost::from_micro_dollars(cost),
                         completion: Box::new(call.completion(response, charged, number, waits)),
                     });
                 }
-                Checked::Rejected(error, cost) => {
+                Checked::Rejected(error, cost) | Checked::OverBound(error, cost) => {
                     charged = charged.saturating_add(cost);
+                    if over_bound {
+                        self.budget.exhaust();
+                    }
+                    let outcome = if over_bound {
+                        Outcome::BoundExceeded
+                    } else {
+                        Outcome::Failed(error.class())
+                    };
                     let mut entry = call.base.entry(
                         number,
                         wait_before,
-                        Outcome::Failed(error.class()),
+                        outcome,
                         Cost::from_micro_dollars(cost),
                     );
                     entry.usage = error.usage();
                     let seed = jitter_seed(&call.base.call_id, number);
-                    match self.retry_wait(error.retry(), number, seed, accounted, call.time_limit) {
-                        Some(wait) => {
-                            if let Err(log_error) = self.record(LogEvent::Outcome(entry), charged) {
-                                reservation.settle(charged);
+                    let wait = if over_bound {
+                        None
+                    } else {
+                        self.retry_wait(error.retry(), number, seed, accounted, call.time_limit)
+                    };
+                    // The next attempt's reservation is taken before this outcome is written, so a retry is never
+                    // started without the budget for its worst case.
+                    let next = wait.and_then(|_| self.budget.reserve(call.worst).ok());
+                    match (wait, next) {
+                        (Some(wait), Some(next)) => {
+                            if let Err(log_error) = self.finish(
+                                current,
+                                LogEvent::Outcome(entry),
+                                cost,
+                                charged,
+                                call.worst,
+                            ) {
+                                next.settle(0);
                                 return Err(log_error);
                             }
+                            current = next;
                             self.sleeper.sleep(wait);
                             waits.push(wait);
                             accounted = accounted.saturating_add(wait);
                             wait_before = wait;
                         }
-                        None => {
-                            reservation.settle(charged);
-                            self.record(LogEvent::Outcome(entry), charged)?;
+                        _ => {
+                            self.finish(
+                                current,
+                                LogEvent::Outcome(entry),
+                                cost,
+                                charged,
+                                call.worst,
+                            )?;
                             return Err(CallError::Provider {
                                 error,
                                 attempts: number,
@@ -500,6 +585,29 @@ impl Gateway {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Writes an attempt's outcome, then settles its reservation at the cost it was charged. When the write fails, the
+    /// reservation is settled at its worst case, because the intent is then the only record of the attempt.
+    fn finish(
+        &self,
+        reservation: Reservation<'_>,
+        event: LogEvent,
+        cost: u64,
+        charged: u64,
+        worst: u64,
+    ) -> Result<(), CallError> {
+        match self.record(event, charged) {
+            Ok(()) => {
+                reservation.settle(cost);
+                Ok(())
+            }
+            Err(error) => {
+                reservation.settle(worst);
+                let before = charged.saturating_sub(cost);
+                Err(with_cost(error, before.saturating_add(worst)))
             }
         }
     }
@@ -515,7 +623,7 @@ impl Gateway {
         accounted: Duration,
         time_limit: Duration,
     ) -> Option<Duration> {
-        if attempts_made >= self.retry.max_attempts.max(1) {
+        if attempts_made >= self.retry.max_attempts.clamp(1, MAX_ATTEMPTS) {
             return None;
         }
         let wait = match retry {
@@ -653,6 +761,8 @@ enum Checked {
     BoundExceeded(Response, u64),
     /// The attempt failed, and costs this much.
     Rejected(ProviderError, u64),
+    /// The failed reply reported more tokens than the bound allowed. It costs this much, and the budget is exhausted.
+    OverBound(ProviderError, u64),
 }
 
 /// One call in progress: its request, its priced bounds, and what it is allowed to cost.
@@ -679,6 +789,11 @@ impl Call<'_> {
     /// What a failed attempt is charged, in micro-dollars.
     fn charge(&self, error: &ProviderError) -> u64 {
         match error.billing() {
+            // Until the price table confirms that a status answered without usage costs nothing, such a status is charged
+            // the worst case. A failure before any request was sent costs nothing.
+            Billing::Nothing if error.answered() && !self.price.zero_status_confirmed() => {
+                self.worst
+            }
             Billing::Nothing => 0,
             Billing::WorstCase => self.worst,
             Billing::Reported(usage) => self.cost_of(&usage),
@@ -705,6 +820,41 @@ impl Call<'_> {
         }
     }
 
+    /// Whether a usage report is within the bound the reservation was made on.
+    fn within(&self, usage: &Usage) -> bool {
+        usage
+            .prompt_tokens()
+            .is_some_and(|prompt| prompt <= self.input_bound)
+            && usage.output_tokens <= self.max_output
+    }
+
+    /// Checks a failed reply. A failure that reports usage is checked as a successful reply is: the model it names must
+    /// be the requested one, and the usage must be within the bound.
+    fn check_error(&self, error: ProviderError) -> Checked {
+        if let Some(echo) = error.model()
+            && !self.price.accepts_echo(self.request.model.as_str(), echo)
+        {
+            return Checked::Rejected(
+                ProviderError::Malformed {
+                    reason: "the reply names a different model",
+                    usage: None,
+                    model: None,
+                },
+                self.worst,
+            );
+        }
+        let Some(usage) = error.usage() else {
+            let cost = self.charge(&error);
+            return Checked::Rejected(error, cost);
+        };
+        let cost = self.cost_of(&usage);
+        if self.within(&usage) {
+            Checked::Rejected(error, cost)
+        } else {
+            Checked::OverBound(error, cost)
+        }
+    }
+
     /// Checks a reply. The model it names must be the requested model or one the price table accepts for it. A reply
     /// from another model names a different price, so its usage is not trusted and the attempt is charged the worst case.
     /// A reply above the reservation bound is a bound violation. Any other failed check is a malformed reply, charged the
@@ -718,23 +868,26 @@ impl Call<'_> {
                 ProviderError::Malformed {
                     reason: "the reply names a different model",
                     usage: None,
+                    model: None,
                 },
                 self.worst,
             );
         }
         let cost = self.cost_of(&response.usage);
-        let within = response
-            .usage
-            .prompt_tokens()
-            .is_some_and(|prompt| prompt <= self.input_bound)
-            && response.usage.output_tokens <= self.max_output;
-        if !within {
+        if !self.within(&response.usage) {
             return Checked::BoundExceeded(response, cost);
         }
         if let Some(schema) = &self.request.schema {
             let usage = Some(response.usage);
             let reject = |reason: &'static str| {
-                Checked::Rejected(ProviderError::Malformed { reason, usage }, cost)
+                Checked::Rejected(
+                    ProviderError::Malformed {
+                        reason,
+                        usage,
+                        model: None,
+                    },
+                    cost,
+                )
             };
             let Some(json) = &response.json else {
                 return reject("the reply has no JSON for a structured request");
@@ -744,5 +897,16 @@ impl Call<'_> {
             }
         }
         Checked::Accepted(response, cost)
+    }
+}
+
+/// The same error with its cost set. Only a log failure carries a cost.
+fn with_cost(error: CallError, cost: u64) -> CallError {
+    match error {
+        CallError::Log { error, .. } => CallError::Log {
+            error,
+            cost: Cost::from_micro_dollars(cost),
+        },
+        other => other,
     }
 }

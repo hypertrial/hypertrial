@@ -151,7 +151,7 @@ fn cache_usage_with_unconfirmed_prices_is_charged_the_worst_case() {
 }
 
 #[test]
-fn a_429_with_a_cut_body_keeps_its_status_and_is_not_billed() {
+fn a_429_with_a_cut_body_keeps_its_status_and_is_charged_the_worst_case() {
     // The server promises 500 bytes, sends a few, and closes. The status is 429, so the call is still rate-limited.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base_url = format!("http://{}", listener.local_addr().expect("address"));
@@ -176,8 +176,8 @@ fn a_429_with_a_cut_body_keeps_its_status_and_is_not_billed() {
         "{error:?}"
     );
     assert_eq!(attempts, 1);
-    assert_eq!(cost.micro_dollars(), 0);
-    assert_eq!(budget.spent().micro_dollars(), 0);
+    assert_eq!(cost.micro_dollars(), budget.spent().micro_dollars());
+    assert!(cost.micro_dollars() > 0);
 }
 
 #[test]
@@ -333,6 +333,7 @@ impl TransferSink for RefusesOutcomes {
                 Ok(())
             }
             LogEvent::Outcome(_) => Err(SinkError::new("disk full")),
+            LogEvent::CapOverride(_) => Ok(()),
         }
     }
 }
@@ -410,11 +411,11 @@ fn gateway_with(
 }
 
 #[test]
-fn every_status_not_on_the_zero_charge_list_is_charged_the_worst_case() {
+fn every_status_is_charged_the_worst_case_until_zero_charge_statuses_are_confirmed() {
     // 400 is on the zero-charge list. 408, 418, 500, 502 and 504 are charged the worst case, as is any other status.
     let req = request();
     let worst = worst_case(&req, req.max_output_tokens);
-    for (status, expect_zero) in [
+    for (status, _) in [
         (400, true),
         (408, false),
         (418, false),
@@ -431,7 +432,7 @@ fn every_status_not_on_the_zero_charge_list_is_charged_the_worst_case() {
             Arc::new(MemorySink::new()),
         );
         let (_, _, cost) = expect_provider(gateway.call(&request()));
-        let expected = if expect_zero { 0 } else { worst };
+        let expected = worst;
         assert_eq!(cost.micro_dollars(), expected, "status {status}");
     }
 }

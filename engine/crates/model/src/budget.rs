@@ -69,6 +69,13 @@ impl Budget {
         self.lock().exhausted = true;
     }
 
+    /// Sets a new cap and clears exhaustion. Only a logged cap override calls this.
+    pub(crate) fn override_cap(&self, cap: Cost) {
+        let mut ledger = self.lock();
+        ledger.cap = cap.micro_dollars();
+        ledger.exhausted = false;
+    }
+
     /// Holds `amount` for one call. Refused, with nothing held, when `amount` exceeds what remains.
     pub(crate) fn reserve(&self, amount: u64) -> Result<Reservation<'_>, BudgetError> {
         let mut ledger = self.lock();

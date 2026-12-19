@@ -168,7 +168,7 @@ fn a_success_entry_records_what_was_sent_and_what_came_back() {
 }
 
 #[test]
-fn a_400_writes_a_failed_entry_with_no_cost() {
+fn a_400_is_charged_the_worst_case_until_zero_charge_statuses_are_confirmed() {
     let stub = Stub::start(vec![Reply::json(400, r#"{"error":{"message":"bad"}}"#)]);
     let sink = Arc::new(MemorySink::new());
     let (gateway, budget) = stub_gateway(
@@ -188,9 +188,12 @@ fn a_400_writes_a_failed_entry_with_no_cost() {
         entries[0].outcome,
         Outcome::Failed(FailureClass::InvalidRequest)
     );
-    assert_eq!(entries[0].cost.micro_dollars(), 0);
+    assert!(entries[0].cost.micro_dollars() > 0);
     assert_eq!(entries[0].usage, None);
-    assert_eq!(budget.spent().micro_dollars(), 0);
+    assert_eq!(
+        budget.spent().micro_dollars(),
+        entries[0].cost.micro_dollars()
+    );
 }
 
 #[test]
@@ -412,7 +415,12 @@ fn an_invalid_request_is_refused_before_anything_is_encoded_or_logged() {
     array_schema.schema = Some(serde_json::json!([1, 2]));
     let mut empty_timestamp = request();
     empty_timestamp.recorded_at = String::new();
-    for bad in [no_messages, zero_output, array_schema, empty_timestamp] {
+    for (i, bad) in [no_messages, zero_output, array_schema, empty_timestamp]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bad = bad;
+        bad.call_id = RecordId::new(&format!("bad-{i}")).expect("id");
         assert!(matches!(
             gateway.call(&bad),
             Err(CallError::InvalidRequest(_))

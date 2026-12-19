@@ -32,7 +32,7 @@ pub trait Provider: Send + Sync {
 }
 
 /// One attempt at sending a request. Only the gateway creates one.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Attempt<'a> {
     request: &'a Request,
     body: &'a [u8],
@@ -61,6 +61,19 @@ impl<'a> Attempt<'a> {
     /// The attempt's number within its call: 1 for the first attempt, 2 for the first retry, and so on.
     pub fn number(&self) -> u32 {
         self.number
+    }
+}
+
+impl std::fmt::Debug for Attempt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attempt")
+            .field("number", &self.number)
+            .field("body_bytes", &self.body.len())
+            .field(
+                "body_digest",
+                &hypertrial_contracts::Digest::of_bytes(self.body),
+            )
+            .finish()
     }
 }
 
@@ -106,11 +119,15 @@ pub enum ProviderError {
     Refused {
         /// The usage the reply reported.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`.
+        model: Option<String>,
     },
     /// The answer reached the output limit before it ended. `usage` is what the reply reported, if readable.
     Truncated {
         /// The usage the reply reported.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`.
+        model: Option<String>,
     },
     /// The reply cannot be used: not JSON, not the expected shape, from another model, or cut short.
     Malformed {
@@ -118,6 +135,8 @@ pub enum ProviderError {
         reason: &'static str,
         /// The usage the reply reported, if it could be read.
         usage: Option<Usage>,
+        /// The model the reply named, scrubbed to an identifier or `invalid`, if it could be read.
+        model: Option<String>,
     },
     /// The attempt exceeded its time limit. Never retried, and assumed to have cost the worst case.
     Timeout,
@@ -132,12 +151,36 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
+    /// The model the reply named, when the error came from a reply that named one.
+    pub fn model(&self) -> Option<&str> {
+        match self {
+            Self::Refused { model, .. }
+            | Self::Truncated { model, .. }
+            | Self::Malformed { model, .. } => model.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether the provider answered with an HTTP status, as opposed to failing before any request was sent.
+    pub fn answered(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidRequest {
+                status: Some(_),
+                ..
+            } | Self::Auth { .. }
+                | Self::RateLimited { .. }
+                | Self::Overloaded { .. }
+                | Self::Api { .. }
+        )
+    }
+
     /// The usage the reply reported with this error, if it reported any.
     pub fn usage(&self) -> Option<Usage> {
         match self {
-            Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
-                *usage
-            }
+            Self::Refused { usage, .. }
+            | Self::Truncated { usage, .. }
+            | Self::Malformed { usage, .. } => *usage,
             _ => None,
         }
     }
@@ -173,9 +216,9 @@ impl ProviderError {
             | Self::Transport {
                 before_send: true, ..
             } => Billing::Nothing,
-            Self::Refused { usage } | Self::Truncated { usage } | Self::Malformed { usage, .. } => {
-                usage.map_or(Billing::WorstCase, Billing::Reported)
-            }
+            Self::Refused { usage, .. }
+            | Self::Truncated { usage, .. }
+            | Self::Malformed { usage, .. } => usage.map_or(Billing::WorstCase, Billing::Reported),
             Self::Api { .. }
             | Self::Timeout
             | Self::Transport {

@@ -12,33 +12,52 @@ const SECRET_PREFIX: &str = "sk-ant-";
 const TEXT_LIMIT: usize = 500;
 
 /// Parses a 200 reply. `structured` says whether the request asked for JSON, which the answer must then parse as. The
-/// model the reply names is returned as written; the gateway decides whether it is the model requested.
+/// model the reply names is returned as an identifier; the gateway decides whether it is the model requested.
 pub(super) fn success(
     body: &[u8],
     structured: bool,
     provider_request_id: Option<String>,
+    key: &str,
 ) -> Result<Response, ProviderError> {
     let root: Value =
-        serde_json::from_slice(body).map_err(|_| malformed("the reply is not JSON", None))?;
+        serde_json::from_slice(body).map_err(|_| malformed("the reply is not JSON", None, None))?;
     let object = root
         .as_object()
-        .ok_or_else(|| malformed("the reply is not a JSON object", None))?;
+        .ok_or_else(|| malformed("the reply is not a JSON object", None, None))?;
     let usage_read = usage(object.get("usage"));
     let reported = usage_read.as_ref().ok().copied();
-    let fail = |reason: &'static str| malformed(reason, reported);
 
     if object.get("type").and_then(Value::as_str) != Some(MESSAGE) {
-        return Err(fail("the reply is not a message"));
+        return Err(malformed("the reply is not a message", reported, None));
     }
-    let message_id = text_field(object, "id").ok_or_else(|| fail("the message has no id"))?;
-    let model = text_field(object, "model").ok_or_else(|| fail("the message names no model"))?;
+    let message_id = identifier(
+        &text_field(object, "id")
+            .ok_or_else(|| malformed("the message has no id", reported, None))?,
+        key,
+    );
+    let model = identifier(
+        &text_field(object, "model")
+            .ok_or_else(|| malformed("the message names no model", reported, None))?,
+        key,
+    );
+    let fail = |reason: &'static str| malformed(reason, reported, Some(model.clone()));
     match object.get("stop_reason").and_then(Value::as_str) {
         Some("end_turn") => {}
-        Some("refusal") => return Err(ProviderError::Refused { usage: reported }),
-        Some("max_tokens") => return Err(ProviderError::Truncated { usage: reported }),
+        Some("refusal") => {
+            return Err(ProviderError::Refused {
+                usage: reported,
+                model: Some(model),
+            });
+        }
+        Some("max_tokens") => {
+            return Err(ProviderError::Truncated {
+                usage: reported,
+                model: Some(model),
+            });
+        }
         _ => return Err(fail("the reply stopped for an unexpected reason")),
     }
-    let usage = usage_read.map_err(|reason| malformed(reason, None))?;
+    let usage = usage_read.map_err(|reason| malformed(reason, None, Some(model.clone())))?;
 
     let blocks = object
         .get("content")
@@ -72,7 +91,7 @@ pub(super) fn success(
         usage,
         provider_request_id,
         message_id,
-        model: model.to_owned(),
+        model,
         response_digest: Digest::of_bytes(body),
     })
 }
@@ -100,8 +119,43 @@ pub(super) fn failure(
     }
 }
 
-fn malformed(reason: &'static str, usage: Option<Usage>) -> ProviderError {
-    ProviderError::Malformed { reason, usage }
+fn malformed(reason: &'static str, usage: Option<Usage>, model: Option<String>) -> ProviderError {
+    ProviderError::Malformed {
+        reason,
+        usage,
+        model,
+    }
+}
+
+/// The value used in place of a provider-supplied string that does not match the strict pattern.
+pub(crate) const INVALID: &str = "invalid";
+const IDENTIFIER_LIMIT: usize = 128;
+
+/// Accepts a provider-supplied identifier (message id, model, request id) only when it is short, made of ASCII letters,
+/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
+pub(crate) fn identifier(text: &str, key: &str) -> String {
+    let strict = !text.is_empty()
+        && text.len() <= IDENTIFIER_LIMIT
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        && !text.contains(SECRET_PREFIX)
+        && (key.is_empty() || !text.contains(key));
+    if strict {
+        text.to_owned()
+    } else {
+        INVALID.to_owned()
+    }
+}
+
+/// Free text from a provider, such as an error message: scrubbed of the key, then kept only when it is printable ASCII
+/// with no key or key prefix left. Anything else is replaced by `invalid`.
+fn plain_text(text: &str, key: &str) -> String {
+    let scrubbed = scrub(text, key);
+    let strict = scrubbed.bytes().all(|b| (b' '..=b'~').contains(&b))
+        && !scrubbed.contains(SECRET_PREFIX)
+        && (key.is_empty() || !scrubbed.contains(key));
+    if strict { scrubbed } else { INVALID.to_owned() }
 }
 
 fn text_field(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -138,11 +192,11 @@ fn error_message(body: &[u8], key: &str) -> String {
         .and_then(|value| value.pointer("/error/message"))
         .and_then(Value::as_str)
         .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
-    scrub(&raw, key)
+    plain_text(&raw, key)
 }
 
 /// Removes the key and anything shaped like one, then shortens the text.
-pub(super) fn scrub(text: &str, key: &str) -> String {
+fn scrub(text: &str, key: &str) -> String {
     let without_key = if key.is_empty() {
         text.to_owned()
     } else {
@@ -230,7 +284,7 @@ mod tests {
             bytes in prop::collection::vec(any::<u8>(), 0..512),
             structured in any::<bool>(),
         ) {
-            let _ = success(&bytes, structured, None);
+            let _ = success(&bytes, structured, None, "");
         }
 
         #[test]
@@ -239,7 +293,7 @@ mod tests {
             structured in any::<bool>(),
         ) {
             let bytes = serde_json::to_vec(&value).expect("JSON encodes");
-            let _ = success(&bytes, structured, None);
+            let _ = success(&bytes, structured, None, "");
         }
 
         #[test]
@@ -269,7 +323,7 @@ mod tests {
     #[test]
     fn a_plain_answer_parses() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
-        let response = success(body, false, Some("r".to_owned())).expect("parses");
+        let response = success(body, false, Some("r".to_owned()), "").expect("parses");
         assert_eq!(response.text, "hi");
         assert_eq!(response.json, None);
         assert_eq!(response.usage.input_tokens, 3);
@@ -282,7 +336,7 @@ mod tests {
     #[test]
     fn a_null_cache_count_is_zero() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":null}}"#;
-        assert!(success(body, true, None).is_ok());
+        assert!(success(body, true, None, "").is_ok());
     }
 
     #[test]
@@ -295,5 +349,73 @@ mod tests {
     #[test]
     fn an_empty_key_does_not_erase_the_text() {
         assert_eq!(scrub("hello", ""), "hello");
+    }
+}
+
+#[cfg(test)]
+mod key_echo_tests {
+    use super::*;
+
+    const KEY: &str = "sk-ant-api03-FAKE-TEST-KEY-0123456789";
+
+    fn reply(id: &str, model: &str, stop: &str) -> Vec<u8> {
+        format!(
+            r#"{{"id":"{id}","type":"message","model":"{model}","content":[{{"type":"text","text":"hi"}}],"stop_reason":"{stop}","usage":{{"input_tokens":3,"output_tokens":1}}}}"#
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_key_in_a_provider_identifier_is_replaced_by_invalid() {
+        let with_key = format!("msg_{KEY}");
+        assert_eq!(identifier(&with_key, KEY), INVALID);
+        let response = success(
+            &reply(&with_key, "claude-haiku-5-5", "end_turn"),
+            false,
+            None,
+            KEY,
+        )
+        .expect("parses");
+        assert_eq!(response.message_id, INVALID);
+        assert!(!format!("{response:?}").contains(KEY));
+
+        let other = success(
+            &reply("msg_1", &format!("claude-{KEY}"), "end_turn"),
+            false,
+            None,
+            KEY,
+        )
+        .expect("parses");
+        assert_eq!(other.model, INVALID);
+        assert!(!format!("{other:?}").contains(KEY));
+
+        let refused = success(
+            &reply("msg_1", &format!("claude-{KEY}"), "refusal"),
+            false,
+            None,
+            KEY,
+        );
+        assert!(
+            matches!(&refused, Err(ProviderError::Refused { model: Some(model), .. }) if model == INVALID),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_in_an_error_is_scrubbed_and_never_shown() {
+        let json = format!(r#"{{"error":{{"message":"bad key {KEY}"}}}}"#);
+        let error = failure(400, json.as_bytes(), None, KEY);
+        assert!(!format!("{error:?} {error}").contains(KEY));
+
+        let raw = failure(500, KEY.as_bytes(), None, KEY);
+        assert!(!format!("{raw:?} {raw}").contains(KEY));
+    }
+
+    #[test]
+    fn a_plausible_identifier_is_kept_and_a_malformed_one_is_not() {
+        assert_eq!(identifier("req_abc-1.2:3", KEY), "req_abc-1.2:3");
+        assert_eq!(identifier("has space", KEY), INVALID);
+        assert_eq!(identifier("", KEY), INVALID);
+        assert_eq!(identifier(&"a".repeat(129), KEY), INVALID);
     }
 }

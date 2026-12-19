@@ -77,6 +77,7 @@ pub enum Outcome {
 
 /// Something sent besides the request's parts, declared by its digest and length: the system text, or the schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Declared {
     /// The SHA-256 of the exact bytes.
     #[serde(deserialize_with = "de_digest")]
@@ -186,7 +187,20 @@ pub struct TransferEntry {
     pub outcome: Outcome,
 }
 
-/// One line of the transfer log.
+/// A cap set by hand after the budget was exhausted. It sets the cap for the calls that follow, and clears the
+/// exhaustion. It spends nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapOverride {
+    /// The new cap, in micro-dollars.
+    #[serde(deserialize_with = "de_cost")]
+    pub cap: Cost,
+}
+
+/// The most attempts one call may make. A log that records more attempts is refused.
+pub const MAX_ATTEMPTS: u32 = 16;
+
+/// One line of the transfer log: an intent before an attempt, an outcome after it, or a cap set by hand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum LogEvent {
@@ -194,6 +208,8 @@ pub enum LogEvent {
     Intent(TransferIntent),
     /// Written after an attempt, or for a refused call.
     Outcome(TransferEntry),
+    /// Written when a cap is set by hand.
+    CapOverride(CapOverride),
 }
 
 fn de_digest<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Digest, D::Error> {
@@ -279,6 +295,22 @@ pub struct LedgerError {
     reason: &'static str,
 }
 
+impl LedgerError {
+    /// The log file cannot be opened or read.
+    pub(crate) fn unreadable() -> Self {
+        Self {
+            reason: "the transfer log cannot be opened",
+        }
+    }
+
+    /// The log holds a line that is not a valid entry.
+    pub(crate) fn invalid_line() -> Self {
+        Self {
+            reason: "the transfer log holds a line that is not a valid entry",
+        }
+    }
+}
+
 impl fmt::Display for LedgerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -347,13 +379,11 @@ struct CallLedger {
 /// Errors when an attempt has two intents or two outcomes, an outcome has no intent, or an attempt number is zero in an
 /// intent.
 pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
-    let overflow = || LedgerError {
-        reason: "the spend overflows",
-    };
     let mut calls: BTreeMap<&str, CallLedger> = BTreeMap::new();
     let mut total: u64 = 0;
     for event in events {
         match event {
+            LogEvent::CapOverride(_) => {}
             LogEvent::Intent(intent) => {
                 if intent.attempt == 0 {
                     return Err(LedgerError {
@@ -372,9 +402,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
                 }
             }
             LogEvent::Outcome(entry) if entry.attempt == 0 => {
-                total = total
-                    .checked_add(entry.cost.micro_dollars())
-                    .ok_or_else(overflow)?;
+                total = total.saturating_add(entry.cost.micro_dollars());
             }
             LogEvent::Outcome(entry) => {
                 let ledger = calls.entry(entry.call_id.as_str()).or_default();
@@ -407,6 +435,11 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
             .max()
             .copied()
             .unwrap_or(0);
+        if last > MAX_ATTEMPTS {
+            return Err(LedgerError {
+                reason: "an attempt number is above the retry limit",
+            });
+        }
         let worst = ledger.intents.values().max().copied().unwrap_or(0);
         for attempt in 1..=last {
             let charged = match (ledger.outcomes.get(&attempt), ledger.intents.get(&attempt)) {
@@ -414,7 +447,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
                 (None, Some(reserved)) => *reserved,
                 (None, None) => worst,
             };
-            total = total.checked_add(charged).ok_or_else(overflow)?;
+            total = total.saturating_add(charged);
         }
     }
     Ok(Cost::from_micro_dollars(total))
@@ -465,7 +498,7 @@ impl MemorySink {
             .into_iter()
             .filter_map(|event| match event {
                 LogEvent::Outcome(entry) => Some(entry),
-                LogEvent::Intent(_) => None,
+                LogEvent::Intent(_) | LogEvent::CapOverride(_) => None,
             })
             .collect()
     }
@@ -618,7 +651,7 @@ mod tests {
             outcome: Outcome::Refused(RefusalReason::NotAllowed),
             ..match outcome("c2", 1, 0) {
                 LogEvent::Outcome(entry) => entry,
-                LogEvent::Intent(_) => unreachable!(),
+                LogEvent::Intent(_) | LogEvent::CapOverride(_) => unreachable!(),
             }
         });
         assert_eq!(spend_so_far(&[refused]).expect("ledger").micro_dollars(), 0);

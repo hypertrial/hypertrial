@@ -70,13 +70,19 @@ pub(crate) fn check_supported(schema: &Value) -> Result<(), String> {
                         if !value.is_number() {
                             return Err(format!("{key} must be a number"));
                         }
+                        let integer_schema =
+                            map.get("type").and_then(Value::as_str) == Some("integer");
+                        if integer_schema && !(value.is_i64() || value.is_u64()) {
+                            return Err(format!(
+                                "{key} of an integer schema must be a whole number"
+                            ));
+                        }
                     }
                     "multipleOf" => {
-                        let positive = value
-                            .as_f64()
-                            .is_some_and(|step| step.is_finite() && step > 0.0);
-                        if !positive {
-                            return Err("multipleOf must be a positive number".to_owned());
+                        if value.as_u64().is_none_or(|step| step < 1) {
+                            return Err(
+                                "multipleOf must be a whole number of at least 1".to_owned()
+                            );
                         }
                     }
                     "items" => check_supported(value)?,
@@ -347,5 +353,19 @@ mod tests {
         assert!(check_instance(&schema, &json!([])).is_err());
         assert!(check_instance(&schema, &json!([true, false, true])).is_err());
         assert!(check_instance(&schema, &json!([1])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod whole_number_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn integer_schemas_take_whole_number_bounds_and_steps_only() {
+        assert!(check_supported(&json!({"type": "integer", "minimum": 1.5})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "maximum": 2.0})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": 0.5})).is_err());
+        assert!(check_supported(&json!({"type": "integer", "multipleOf": 1})).is_ok());
     }
 }

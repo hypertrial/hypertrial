@@ -358,7 +358,8 @@ fn a_refusal_reply_is_refused_and_keeps_its_usage() {
                 input_tokens: 50,
                 output_tokens: 3,
                 ..Usage::default()
-            })
+            }),
+            model: Some("claude-haiku-5-5".to_owned()),
         }
     );
     assert_eq!(attempts, 1);
@@ -373,7 +374,7 @@ fn a_reply_that_hits_the_output_limit_is_truncated() {
     let (gateway, _, _) = gateway(&stub.base_url);
     let (error, _, _) = expect_provider_error(gateway.call(&request()));
     assert!(
-        matches!(error, ProviderError::Truncated { usage: Some(_) }),
+        matches!(error, ProviderError::Truncated { usage: Some(_), .. }),
         "{error:?}"
     );
 }

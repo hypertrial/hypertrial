@@ -241,3 +241,10 @@ proptest! {
         prop_assert!(actual <= worst, "{usage:?} costs {actual:?}, above the worst case {worst:?}");
     }
 }
+
+#[test]
+fn zero_charge_statuses_are_unconfirmed_in_the_builtin_table() {
+    let table = PriceTable::builtin().expect("builtin prices");
+    let price = table.price("claude-haiku-5-5").expect("haiku");
+    assert!(!price.zero_status_confirmed());
+}

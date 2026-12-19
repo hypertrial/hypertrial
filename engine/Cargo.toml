@@ -56,4 +56,4 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 # Shell-style path patterns for the transfer allow rule. No dependencies of its own.
 glob = "0.3"
 # Zeroes secret strings on drop, on the key and the Keychain read.
-zeroize = { version = "1", features = ["zeroize_derive"] }
+zeroize = "1"

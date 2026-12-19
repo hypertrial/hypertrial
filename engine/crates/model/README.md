@@ -4,8 +4,9 @@ The model side of the v2 engine: a provider interface, the Claude provider over 
 from the macOS Keychain or a named environment variable, a price table with integer cost, a shared budget, a transfer
 log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
 
-The crate does no file I/O and reads no clock. The caller supplies the transfer sink, the allow rule, the timestamp and
-any price table. Its only network access is the provider's HTTPS call, which tests never make.
+The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
+File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it. Its only network access is the
+provider's HTTPS call, which tests never make.
 
 **The API is unstable** until the schema freeze at the end of Phase 2 of `docs/v2-plan.md`.
 
@@ -17,9 +18,11 @@ any price table. Its only network access is the provider's HTTPS call, which tes
   encoded.
 - `Provider` encodes a `Request` into the exact bytes it sends (`encode`) and makes one attempt (`exchange`). Its
   `Attempt` has no public constructor.
-- `Gateway::new` takes the cap, the allow rule, the sink and the events already in the log (an empty slice for a new
-  log). It builds the budget from the spend those events record, and it refuses every call id they hold. No other
-  constructor exists, so a restart cannot ignore prior spend. `Gateway::call` is the only way to reach a provider.
+- `Gateway::open` takes the cap, the allow rule and a log path. It reads the log with the strict reader, builds the
+  budget from the spend the log records, refuses every call id it holds, and appends every event to the same file. It
+  is the only durable constructor. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
+  `fake` feature. A log that records an exhausted budget leaves the gateway exhausted until `Gateway::override_cap` sets
+  a new cap, which is itself logged. `Gateway::call` is the only way to reach a provider.
 - Each call checks the allow rule, prices the call, reserves the worst case from the budget, writes an intent and syncs
   it before each attempt, makes attempts under a `RetryPolicy`, settles the budget, and writes an outcome after each
   attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
@@ -38,16 +41,16 @@ any price table. Its only network access is the provider's HTTPS call, which tes
   length, the destination, the system text and schema declared by digest and length, the reserved worst case and the
   sources. If that write fails, nothing is sent.
 - **Every refusal before a send writes one entry.** Refusals are an invalid request (including an unsupported schema
-  keyword), a call id already in the log or used by this gateway, a source the allow rule does not permit, an unknown
+  keyword), a call id already in the log or used by this gateway (a refused duplicate writes nothing, since the id's first use is already logged), a source the allow rule does not permit, an unknown
   model, a price that cannot be computed, and a worst case above the remaining budget. Each writes one outcome with
   attempt 0 and the reason. Nothing is sent. Once a log write has failed, the gateway refuses every later call without
   writing, because the log cannot be written.
 - **The sink is strict.** `JsonLinesSink` syncs each line to disk after writing it. After the first failed write it
   refuses every later write, since a partial line may have reached the file. `read_log` refuses a line that is not a
-  complete event with no unknown fields. A final line with no newline is reported as torn, not skipped.
+  complete event with no unknown field at any level. An attempt number above `MAX_ATTEMPTS` is refused. A final line with no newline is reported as torn, not skipped.
 - **The ledger.** `spend_so_far` charges each attempt its outcome's cost. An attempt with an intent and no outcome costs
   its reserved amount. An attempt number missing from a call's sequence costs that call's largest reservation. An outcome
-  with no intent, or an attempt recorded twice, is an error.
+  with no intent, or an attempt recorded twice, is an error. The sums saturate rather than wrap.
 - **Exact bytes.** The intent and outcome record the SHA-256 and length of the exact request body. Encoding is
   deterministic: JSON objects are written with sorted keys, and a golden test pins the bytes.
 - **Budget.** Spent plus reserved never exceeds the cap, even under concurrent calls. A reservation that is dropped
@@ -59,15 +62,16 @@ any price table. Its only network access is the provider's HTTPS call, which tes
 - **Cost.** Integer micro-dollars, rounded up once per call. Every sum is checked, and a zero rate is refused. An unknown
   model is an error, never a zero cost. Cache tokens are priced only when the table confirms the cache prices for that
   model. Until then, a reply that reports cache tokens is charged the worst case. The builtin table confirms none.
-- **Billing by outcome.** Only these are charged nothing: a request the provider rejected before any work (400, 401,
-  403, 404, 413, 422), a rate limit (429), an overload (503, 529), and a connection refused before any byte was written.
-  Every other failure is charged the worst case, unless the reply reported usage. A reply that reports usage is charged
-  that usage.
-- **Retries.** Only rate limits, overload and connections refused before any byte was written are retried. An invalid
+- **Billing by outcome.** A failure before any byte is sent (a connection that cannot be opened, including a DNS failure
+  or a refusal) is charged nothing. So is a request the provider rejected (400, 401, 403, 404, 413, 422), a rate limit
+  (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
+  are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
+  reply reported usage. A reply that reports usage is charged that usage.
+- **Retries.** Only rate limits, overload and connections that cannot be opened before any byte is sent are retried. An invalid
   request is never retried. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
   half and all of its base, from the call id and attempt, so it is the same on every run. The overall deadline counts
-  each attempt at the provider's time limit and each wait. The crate reads no clock, so this is an accounted bound, not a
-  measurement.
+  each attempt at the provider's time limit and each wait. The crate reads no wall clock, so the deadline is an accounted
+  bound from the time limits, not a measurement.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors, and nothing is parsed from them. No input panics the parser.
@@ -144,7 +148,8 @@ in the phase notes:
 6. The prices in `data/prices.json` match the published list, and the cache write and read prices are confirmed. Until
    they are, a reply with cache tokens is charged the worst case.
 7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
-   list above. Any other status is charged the worst case until it is confirmed.
+   list above, and `zero_status_confirmed` is set for a model only after this is confirmed. Until then, every such status
+   is charged the worst case.
 
 ## Models and prices
 

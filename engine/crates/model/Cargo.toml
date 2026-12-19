@@ -16,7 +16,7 @@ zeroize.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 # Enables the loopback test constructor for this crate's own tests. Other crates cannot reach it.
-hypertrial-model = { path = ".", features = ["loopback-test"] }
+hypertrial-model = { path = ".", features = ["loopback-test", "fake"] }
 
 [features]
 # A scripted provider for other crates' tests. It goes through Gateway like any provider.

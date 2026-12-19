@@ -175,7 +175,12 @@ impl Provider for ClaudeProvider {
             .limit(MAX_REPLY_BYTES)
             .read_to_vec();
         match (status, read) {
-            (200, Ok(body)) => reply::success(&body, request.schema.is_some(), request_id),
+            (200, Ok(body)) => reply::success(
+                &body,
+                request.schema.is_some(),
+                request_id,
+                self.key.expose(),
+            ),
             (200, Err(error)) => Err(body_error(error)),
             (_, Ok(body)) => Err(reply::failure(
                 status,
@@ -200,21 +205,7 @@ fn message_value(message: &Message) -> Value {
 /// The request id, kept only when it is short and made of letters, digits, `_` and `-`, and does not contain the key
 /// or the `sk-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log as written.
 fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
-    let value = value?;
-    let text = value.to_str().ok();
-    let plausible = text.is_some_and(|text| {
-        !text.is_empty()
-            && text.len() <= 128
-            && text
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && !text.contains("sk-")
-            && (key.is_empty() || !text.contains(key))
-    });
-    Some(match (plausible, text) {
-        (true, Some(text)) => text.to_owned(),
-        _ => "invalid".to_owned(),
-    })
+    value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }
 
 /// Connection failures. Only a refused connection or a failed name lookup is known to have sent nothing.
@@ -250,10 +241,12 @@ fn body_error(error: ureq::Error) -> ProviderError {
         ureq::Error::BodyExceedsLimit(_) => ProviderError::Malformed {
             reason: "the reply is larger than the limit",
             usage: None,
+            model: None,
         },
         _ => ProviderError::Malformed {
             reason: "the reply was cut short",
             usage: None,
+            model: None,
         },
     }
 }

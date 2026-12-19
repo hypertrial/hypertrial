@@ -102,6 +102,7 @@ impl Provider for FakeProvider {
             None => Err(ProviderError::Malformed {
                 reason: "the fake provider has no scripted step",
                 usage: None,
+                model: None,
             }),
             Some(Step::Fail(error)) => Err(error),
             Some(Step::Answer { text, usage }) => {
@@ -111,6 +112,7 @@ impl Provider for FakeProvider {
                         serde_json::from_str(&text).map_err(|_| ProviderError::Malformed {
                             reason: "the structured answer is not JSON",
                             usage: Some(usage),
+                            model: None,
                         })?,
                     )
                 } else {
