@@ -1,6 +1,7 @@
 //! Supervision tests against a stand-in `docker` program: a shell script that logs its invocations and behaves as each
-//! test scripts it to. They exercise the real process handling (create, copy, start, timeouts, output limits, stdin,
-//! state reading, removal, error mapping) without a daemon. They do not test what Docker does; `tests/docker.rs` does.
+//! test scripts it to. They exercise the real process handling (volumes, copy, create, start, events, timeouts, output
+//! limits, stdin, state reading, removal, the startup sweep, error mapping) without a daemon. They do not test what
+//! Docker does; `tests/docker.rs` does.
 
 #![cfg(all(unix, feature = "fake"))]
 
@@ -11,12 +12,16 @@ use hypertrial_runner::{
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const IMAGE_REF: &str =
     "python@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DIE: &str = r#"{"Action":"die","Actor":{"Attributes":{"exitCode":"0"}}}"#;
+const KILL: &str = r#"{"Action":"kill","Actor":{"Attributes":{"signal":"9"}}}"#;
+const STOP: &str = r#"{"Action":"stop"}"#;
 
 fn scratch_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -29,7 +34,7 @@ fn scratch_dir(label: &str) -> PathBuf {
     dir
 }
 
-/// The shell snippets and output of a fake CLI. Each field is the body of one `case` branch.
+/// The body of each `case` branch of the fake CLI, and the data the sweep and the events watch read.
 #[derive(Clone)]
 struct Behaviour {
     info: String,
@@ -39,11 +44,24 @@ struct Behaviour {
     start: String,
     state: String,
     ps: String,
+    /// The JSON lines `docker events` prints, then ends.
+    events: String,
+    /// The `name owner-pid` lines the container sweep lists.
+    sweep_containers: String,
+    /// The volume names the volume sweep lists.
+    sweep_volumes: String,
+    /// The owner pid the sweep reads for a volume whose name contains `dead`, and for any other.
+    dead_owner: String,
+    live_owner: String,
+    /// Whether `volume rm` fails, leaving the volume listed.
+    volume_rm_fails: bool,
+    /// Whether every volume name appears to exist, as if a volume of the same name were already there.
+    volume_always_exists: bool,
 }
 
 impl Behaviour {
-    /// A healthy VM, an image that is present, a create and copy that succeed, and a container that is gone after
-    /// removal. Tests change the fields they exercise.
+    /// A healthy VM, an image that is present, a create and copy that succeed, a clean exit, and no outside stop. Tests
+    /// change the fields they exercise.
     fn healthy() -> Self {
         Self {
             info: "echo 'linux/aarch64 29.0.0 true true true'; exit 0".to_owned(),
@@ -56,11 +74,19 @@ impl Behaviour {
             state: "{\"Status\":\"exited\",\"ExitCode\":0,\"OOMKilled\":false,\"Error\":\"\"}"
                 .to_owned(),
             ps: "exit 0".to_owned(),
+            events: DIE.to_owned(),
+            sweep_containers: String::new(),
+            sweep_volumes: String::new(),
+            dead_owner: String::new(),
+            live_owner: String::new(),
+            volume_rm_fails: false,
+            volume_always_exists: false,
         }
     }
 }
 
-/// A fake `docker` program that logs each invocation (with its environment) and runs the scripted behaviour.
+/// A fake `docker` program that logs each invocation and runs the scripted behaviour. Volumes are marker files in its
+/// directory, so the existence checks are real.
 struct Fake {
     program: PathBuf,
     log: PathBuf,
@@ -73,8 +99,19 @@ impl Fake {
         let log = dir.join("calls.log");
         let archive = dir.join("archive.tar");
         let program = dir.join("docker");
+        let volume_rm = if behaviour.volume_rm_fails {
+            "echo 'volume is in use' >&2; exit 1".to_owned()
+        } else {
+            "for a in \"$@\"; do last=$a; done; rm -f \"$DIR/$last\"; exit 0".to_owned()
+        };
+        let always = if behaviour.volume_always_exists {
+            "true"
+        } else {
+            "false"
+        };
         let script = format!(
             "#!/bin/sh\n\
+             DIR='{dir}'\n\
              printf '%s\\n' \"$*\" >> '{log}'\n\
              printf 'ENV DOCKER_HOST=%s DOCKER_CONTEXT=%s DOCKER_CONFIG=%s\\n' \"${{DOCKER_HOST-unset}}\" \"${{DOCKER_CONTEXT-unset}}\" \"${{DOCKER_CONFIG-unset}}\" >> '{log}'\n\
              ARCHIVE='{archive}'\n\
@@ -87,12 +124,22 @@ impl Fake {
              cp) {cp} ;;\n\
              start) {start} ;;\n\
              container) printf '%s' '{state}'; exit 0 ;;\n\
-             ps) {ps} ;;\n\
-             volume) exit 0 ;;\n\
+             events) cat <<'EOS'\n{events}\nEOS\nexit 0 ;;\n\
+             ps) case \"$*\" in *label=*) cat <<'EOS'\n{sweep_containers}\nEOS\nexit 0 ;; esac; {ps} ;;\n\
+             volume) case \"$2\" in\n\
+             create) for a in \"$@\"; do last=$a; done; touch \"$DIR/$last\"; exit 0 ;;\n\
+             rm) {volume_rm} ;;\n\
+             inspect) case \"$*\" in *dead*) echo '{dead}' ;; *) echo '{live}' ;; esac; exit 0 ;;\n\
+             ls) case \"$*\" in *label=*) cat <<'EOS'\n{sweep_volumes}\nEOS\nexit 0 ;; esac\n\
+             for a in \"$@\"; do case \"$a\" in name=^*) n=${{a#name=^}}; n=${{n%\\$}}; if [ -e \"$DIR/$n\" ] || {always}; then echo \"$n\"; fi ;; esac; done\n\
+             exit 0 ;;\n\
+             *) exit 0 ;;\n\
+             esac ;;\n\
              kill|rm) exit 0 ;;\n\
              *) exit 0 ;;\n\
              esac\n\
              exit 0\n",
+            dir = dir.display(),
             log = log.display(),
             archive = archive.display(),
             info = behaviour.info,
@@ -101,7 +148,14 @@ impl Fake {
             cp = behaviour.cp,
             start = behaviour.start,
             state = behaviour.state,
+            events = behaviour.events,
             ps = behaviour.ps,
+            sweep_containers = behaviour.sweep_containers,
+            sweep_volumes = behaviour.sweep_volumes,
+            dead = behaviour.dead_owner,
+            live = behaviour.live_owner,
+            volume_rm = volume_rm,
+            always = always,
         );
         fs::write(&program, script).expect("write fake docker");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
@@ -142,6 +196,25 @@ impl Fake {
         }
         panic!("no --name in the logged create: {line}");
     }
+
+    /// The number of logged calls whose line starts with `prefix` (after `--context X` is dropped).
+    fn count(&self, prefix: &str) -> usize {
+        self.calls()
+            .lines()
+            .filter(|line| {
+                line.trim_start_matches("--context colima-hypertrial-runner ")
+                    .starts_with(prefix)
+            })
+            .count()
+    }
+}
+
+/// A pid of a process that has exited and been reaped, so it is certainly gone.
+fn dead_pid() -> u32 {
+    let mut child = Command::new("/usr/bin/true").spawn().expect("true runs");
+    let pid = child.id();
+    child.wait().expect("true exits");
+    pid
 }
 
 fn request(argv: &[&str], snapshot: &Path) -> RunRequest {
@@ -194,22 +267,42 @@ fn a_finished_command_reports_its_status_output_image_and_log_digest() {
         !calls.contains("--rm"),
         "the container must not be removed by the run itself: {calls}"
     );
+    assert!(calls.contains("--label org.hypertrial.runner=1"), "{calls}");
+    assert!(calls.contains("--ulimit core=0"), "{calls}");
+    assert!(calls.contains(" start --attach --interactive "), "{calls}");
     assert!(
         calls.contains("--mount type=volume,source=hypertrial-run-")
             && !calls.contains("type=bind"),
         "the snapshot must come from a runner volume, never a host directory: {calls}"
     );
     assert!(
-        calls.contains(",target=/snapshot,readonly"),
+        calls.contains(",target=/snapshot,volume-nocopy,readonly"),
         "the snapshot volume must be mounted read-only: {calls}"
     );
-    assert!(calls.contains("--label org.hypertrial.runner=1"), "{calls}");
-    assert!(calls.contains("--ulimit core=0"), "{calls}");
-    assert!(calls.contains(" start --attach --interactive "), "{calls}");
-    let archive = fake.archive_names();
     assert!(
-        archive.contains("snapshot/target.txt"),
+        fake.archive_names().contains("snapshot/target.txt"),
         "the snapshot is copied in, not mounted"
+    );
+}
+
+#[test]
+fn volumes_are_filled_before_the_target_is_created_and_the_target_starts_last() {
+    let (fake, result) = run_with(Behaviour::healthy(), "order", &["true"]);
+    result.expect("run finishes");
+    let calls = fake.calls();
+    let position = |needle: &str| {
+        calls
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing: {calls}"))
+    };
+    let volume = position("volume create");
+    let stage = position(" create --pull never --network none --entrypoint");
+    let copy = position(" cp - ");
+    let target = position(" create --interactive");
+    let start = position(" start --attach");
+    assert!(
+        volume < stage && stage < copy && copy < target && target < start,
+        "{calls}"
     );
 }
 
@@ -272,6 +365,39 @@ fn an_oom_killed_container_is_out_of_memory() {
     };
     let (_, result) = run_with(behaviour, "oom", &["alloc"]);
     assert_eq!(result.expect("run finishes").outcome, Outcome::OutOfMemory);
+}
+
+#[test]
+fn an_external_kill_is_undetermined_not_an_exit_status() {
+    let behaviour = Behaviour {
+        start: "exit 137".to_owned(),
+        state: "{\"Status\":\"exited\",\"ExitCode\":137,\"OOMKilled\":false,\"Error\":\"\"}"
+            .to_owned(),
+        events: format!("{KILL}\n{DIE}"),
+        ..Behaviour::healthy()
+    };
+    let (_, result) = run_with(behaviour, "external-kill", &["sleep", "60"]);
+    let error = result.expect_err("a kill the runner did not issue is not the target's exit");
+    assert!(
+        matches!(error, RunError::Undetermined { ref detail } if detail.contains("something other than the runner")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_external_stop_of_a_target_that_exits_cleanly_is_undetermined_not_a_pass() {
+    let behaviour = Behaviour {
+        start: "exit 0".to_owned(),
+        events: format!("{KILL}\n{STOP}\n{DIE}"),
+        ..Behaviour::healthy()
+    };
+    let (_, result) = run_with(
+        behaviour,
+        "external-stop",
+        &["sh", "-c", "trap 'exit 0' TERM; sleep 60"],
+    );
+    let error = result.expect_err("a stop the runner did not issue must not read as a pass");
+    assert!(matches!(error, RunError::Undetermined { .. }), "{error:?}");
 }
 
 #[test]
@@ -356,7 +482,7 @@ fn a_client_killed_while_its_container_still_runs_is_undetermined() {
 }
 
 #[test]
-fn a_missing_program_is_never_started_not_an_exit() {
+fn a_program_that_cannot_start_is_never_started_not_an_exit() {
     let behaviour = Behaviour {
         start: "exit 127".to_owned(),
         state: "{\"Status\":\"created\",\"ExitCode\":127,\"OOMKilled\":false,\"Error\":\"exec: no such file or directory\"}"
@@ -377,7 +503,21 @@ fn a_missing_program_is_never_started_not_an_exit() {
 }
 
 #[test]
-fn a_refused_create_is_never_started_and_the_container_is_removed() {
+fn an_exited_container_with_a_runtime_error_is_undetermined_not_an_exit() {
+    let behaviour = Behaviour {
+        start: "exit 0".to_owned(),
+        state: "{\"Status\":\"exited\",\"ExitCode\":0,\"OOMKilled\":false,\"Error\":\"runc: cannot apply seccomp\"}".to_owned(),
+        ..Behaviour::healthy()
+    };
+    let (_, result) = run_with(behaviour, "runtime-error", &["x"]);
+    assert!(
+        matches!(result, Err(RunError::Undetermined { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_refused_create_is_never_started_and_nothing_is_started() {
     let behaviour = Behaviour {
         create: "echo 'Range of CPUs is from 0.01 to 8.00' >&2; exit 125".to_owned(),
         ..Behaviour::healthy()
@@ -413,19 +553,132 @@ fn a_refused_staging_is_never_started() {
 }
 
 #[test]
-fn a_container_that_stays_listed_is_a_cleanup_failure() {
+fn a_volume_whose_name_already_exists_is_refused_before_anything_is_created() {
+    let behaviour = Behaviour {
+        volume_always_exists: true,
+        ..Behaviour::healthy()
+    };
+    let (fake, result) = run_with(behaviour, "volume-exists", &["x"]);
+    assert!(
+        matches!(result, Err(RunError::NeverStarted { step: "volume", .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        fake.count("volume create"),
+        0,
+        "an existing volume must not be reused"
+    );
+    assert_eq!(
+        fake.count("volume rm"),
+        0,
+        "an existing volume was not created by this run and must not be removed"
+    );
+    assert_eq!(fake.count("create "), 0, "no container may be created");
+}
+
+#[test]
+fn a_container_that_stays_listed_is_a_cleanup_failure_that_keeps_the_verdict() {
     let behaviour = Behaviour {
         ps: "echo deadbeef; exit 0".to_owned(),
         ..Behaviour::healthy()
     };
-    let (_, result) = run_with(behaviour, "stuck", &["x"]);
+    let (fake, result) = run_with(behaviour, "stuck", &["x"]);
     match result.expect_err("a container that is still listed is reported") {
-        RunError::CleanupFailed { container, detail } => {
+        RunError::CleanupFailed {
+            container,
+            detail,
+            verdict,
+        } => {
             assert!(container.starts_with("hypertrial-run-"));
             assert!(detail.contains("still listed"), "{detail}");
+            assert_eq!(
+                verdict.map(|result| result.outcome),
+                Some(Outcome::Exited { code: 0 })
+            );
         }
         other => panic!("expected CleanupFailed, got {other:?}"),
     }
+    assert!(
+        fake.calls().contains("rm --force hypertrial-run-"),
+        "every removal is attempted"
+    );
+}
+
+#[test]
+fn a_failed_volume_removal_keeps_the_verdict_attempts_every_removal_and_refuses_the_next_run() {
+    let behaviour = Behaviour {
+        volume_rm_fails: true,
+        ..Behaviour::healthy()
+    };
+    let fake = Fake::new("volume-stuck", behaviour);
+    let snapshot = scratch_dir("volume-stuck-snapshot");
+    let runner = fake.runner();
+    let first = runner.run(&request(&["x"], &snapshot));
+    match first {
+        Err(RunError::CleanupFailed {
+            container, verdict, ..
+        }) => {
+            assert!(container.ends_with("-snapshot"), "{container}");
+            assert_eq!(
+                verdict.map(|result| result.outcome),
+                Some(Outcome::Exited { code: 0 })
+            );
+        }
+        other => panic!("expected the verdict with CleanupFailed, got {other:?}"),
+    }
+    let calls = fake.calls();
+    assert!(
+        calls.contains("rm --force hypertrial-run-"),
+        "the target and helper are removed: {calls}"
+    );
+    assert!(
+        calls.contains("volume rm --force hypertrial-run-") && calls.contains("-snapshot"),
+        "{calls}"
+    );
+
+    let creates_before = fake.count("create ");
+    let second = runner.run(&request(&["x"], &snapshot));
+    assert!(
+        matches!(second, Err(RunError::CleanupFailed { .. })),
+        "{second:?}"
+    );
+    assert_eq!(
+        fake.count("create "),
+        creates_before,
+        "a later run must not start while a leftover remains"
+    );
+}
+
+#[test]
+fn the_startup_sweep_removes_objects_of_dead_processes_and_keeps_live_ones() {
+    let dead = dead_pid();
+    let live = std::process::id();
+    let behaviour = Behaviour {
+        sweep_containers: format!("hypertrial-run-dead {dead}\nhypertrial-run-live {live}"),
+        sweep_volumes: "hypertrial-run-dead-snapshot\nhypertrial-run-live-snapshot".to_owned(),
+        dead_owner: dead.to_string(),
+        live_owner: live.to_string(),
+        ..Behaviour::healthy()
+    };
+    let (fake, result) = run_with(behaviour, "sweep", &["true"]);
+    result.expect("the run proceeds after the sweep");
+    let calls = fake.calls();
+    assert!(
+        calls.contains("rm --force hypertrial-run-dead"),
+        "a dead owner's container is removed: {calls}"
+    );
+    assert!(
+        calls.contains("volume rm --force hypertrial-run-dead-snapshot"),
+        "a dead owner's volume is removed: {calls}"
+    );
+    assert!(
+        !calls.contains("rm --force hypertrial-run-live"),
+        "a live owner's container is kept: {calls}"
+    );
+    assert!(
+        !calls.contains("volume rm --force hypertrial-run-live"),
+        "a live owner's volume is kept: {calls}"
+    );
 }
 
 #[test]
@@ -559,5 +812,20 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
         runner.run(&request(&["x"], &snapshot)),
         Err(RunError::Cancelled),
         "cancel is sticky"
+    );
+}
+
+#[test]
+fn the_fake_runner_models_cancel_without_consuming_a_scripted_result() {
+    use hypertrial_runner::FakeRunner;
+    let cancel = CancelHandle::new();
+    let fake = FakeRunner::new()
+        .with_image(hypertrial_runner::ImageRef::parse(IMAGE_REF).expect("pinned"))
+        .with_cancel(cancel.clone());
+    let snapshot = scratch_dir("fake-cancel");
+    cancel.cancel();
+    assert_eq!(
+        fake.run(&request(&["x"], &snapshot)),
+        Err(RunError::Cancelled)
     );
 }

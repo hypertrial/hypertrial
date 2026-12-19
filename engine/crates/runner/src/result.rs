@@ -145,6 +145,8 @@ pub(crate) struct Facts {
     pub(crate) image_id: String,
     pub(crate) timed_out: bool,
     pub(crate) cancelled: bool,
+    /// A kill or stop of the container that the runner did not issue, seen in the daemon's events during the run.
+    pub(crate) external_stop: bool,
     pub(crate) stdout: Capture,
     pub(crate) stderr: Capture,
     /// `None` when the state could not be read.
@@ -169,6 +171,12 @@ pub(crate) fn decide(facts: Facts) -> Result<RunResult, RunError> {
             });
         }
     }
+    if facts.external_stop {
+        return Err(RunError::Undetermined {
+            detail: "the container was killed or stopped by something other than the runner"
+                .to_owned(),
+        });
+    }
     let outcome = if facts.timed_out {
         Outcome::TimedOut
     } else if facts.stdout.truncated || facts.stderr.truncated {
@@ -181,17 +189,23 @@ pub(crate) fn decide(facts: Facts) -> Result<RunResult, RunError> {
         };
         if state.oom_killed {
             Outcome::OutOfMemory
-        } else if !state.error.is_empty() {
-            return Err(RunError::NeverStarted {
-                step: "start",
-                detail: state.error.clone(),
-            });
         } else if state.status == "created" {
+            let detail = if state.error.is_empty() {
+                "the container was created but never started".to_owned()
+            } else {
+                state.error.clone()
+            };
             return Err(RunError::NeverStarted {
                 step: "start",
-                detail: "the container was created but never started".to_owned(),
+                detail,
             });
         } else if state.status == "exited" {
+            // A runtime error on an exited container means the command's exit status cannot be trusted as its own.
+            if !state.error.is_empty() {
+                return Err(RunError::Undetermined {
+                    detail: format!("the container exited with a runtime error: {}", state.error),
+                });
+            }
             let code = i32::try_from(state.exit_code).map_err(|_| RunError::Undetermined {
                 detail: format!("exit status {} is out of range", state.exit_code),
             })?;
@@ -252,6 +266,7 @@ mod tests {
             image_id: IMAGE.to_owned(),
             timed_out: false,
             cancelled: false,
+            external_stop: false,
             stdout: out,
             stderr: err,
             state,
@@ -390,6 +405,28 @@ mod tests {
         );
         f.cancelled = true;
         assert_eq!(decide(f), Err(RunError::Cancelled));
+    }
+
+    #[test]
+    fn an_external_kill_or_stop_is_undetermined_even_when_the_exit_looks_clean() {
+        let mut f = facts(
+            Some(state("exited", 0, false, "")),
+            Capture::default(),
+            Capture::default(),
+        );
+        f.external_stop = true;
+        assert!(matches!(decide(f), Err(RunError::Undetermined { .. })));
+    }
+
+    #[test]
+    fn an_exited_container_with_a_runtime_error_is_undetermined_not_an_exit() {
+        let error = decide(facts(
+            Some(state("exited", 0, false, "runc: cannot apply seccomp")),
+            Capture::default(),
+            Capture::default(),
+        ))
+        .expect_err("a runtime error on an exit is not the target's exit");
+        assert!(matches!(error, RunError::Undetermined { .. }), "{error:?}");
     }
 
     #[test]

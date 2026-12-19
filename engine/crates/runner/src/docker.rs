@@ -1,9 +1,11 @@
 //! The Docker implementation of [`Runner`]. It drives the Docker CLI of the runner VM's context.
 //!
-//! A run creates two volumes per tree, copies the archived snapshot and inputs into them through a never-started helper
-//! container, creates the target with those volumes mounted read-only, starts it with `start --attach`, reads its state,
-//! and removes everything by name. The target is never created with `--rm`, so its state is still there to read.
-//! Stopping the client does not stop the container, so every path removes the objects by name and confirms they are gone.
+//! A run takes the single run slot, checks the VM, creates the volumes of the snapshot and inputs, copies the archive
+//! into them through a never-started helper container, creates the target with those volumes mounted read-only, and
+//! starts it with `start --attach`. While it runs, the daemon's events for the target are watched, so a kill or stop
+//! the runner did not issue is seen. The target's state is then read and everything is removed by name. The target is
+//! never created with `--rm`, so its state is still there to read. Stopping the client does not stop the container, so
+//! every path removes the objects by name and confirms they are gone.
 
 use crate::args::{self, Names};
 use crate::cancel::CancelHandle;
@@ -11,34 +13,41 @@ use crate::colima;
 use crate::error::{RunError, Unavailable};
 use crate::gate;
 use crate::image::ImageRef;
-use crate::process::{self, ControlOutput, Io, Stop, first_line, stop_child, wait_for_exit};
+use crate::process::{self, ControlOutput, Feed, Io, Stop, first_line, stop_child, wait_for_exit};
 use crate::request::RunRequest;
 use crate::result::{ContainerState, Facts, RunResult, decide};
 use crate::runner::Runner;
-use crate::staging;
+use crate::staging::{self, Plan};
 use hypertrial_contracts::Digest;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::io::{self, BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a control command (info, image inspect, state, kill, rm, ps) may take.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the archive copy into a created container may take.
+/// How long the archive copy into the helper may take.
 const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
-/// How many times removal is attempted and confirmed before the container is reported as possibly present.
+/// How many times a removal is attempted and confirmed before the object is reported as possibly present.
 const CLEANUP_ATTEMPTS: usize = 5;
 /// The pause between removal attempts.
 const CLEANUP_PAUSE: Duration = Duration::from_millis(200);
+/// How long a run waits for the daemon to report that the target's container died. The report follows the death at
+/// once; a longer wait means the daemon has lost the event.
+const DIE_WAIT: Duration = Duration::from_secs(10);
+/// How long the events watch may outlive the run's own timeout, so that it ends by itself if the engine is killed.
+const EVENTS_GRACE: Duration = Duration::from_secs(120);
 /// The `docker info` fields the engine check reads: platform, server version, then the three limit capabilities.
 const ENGINE_FORMAT: &str = "{{.OSType}}/{{.Architecture}} {{.ServerVersion}} {{.MemoryLimit}} {{.CPUCfsQuota}} {{.PidsLimit}}";
-/// Set once the orphan sweep has run in this process.
-static SWEPT: AtomicBool = AtomicBool::new(false);
+/// The only directories the default binaries are looked up in. The runner never resolves a program through `PATH`.
+pub(crate) const SEARCH_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 
 /// Runs containers in the runner VM through the Docker CLI.
 ///
@@ -47,12 +56,37 @@ static SWEPT: AtomicBool = AtomicBool::new(false);
 /// `DOCKER_CONFIG` points at a runner-owned directory that holds no credentials and no plugins: only the context
 /// metadata, linked from the user's Docker configuration.
 ///
-/// Every run first checks the VM against its pin (see the crate README). The runner never starts the VM.
+/// The `docker` and `colima` binaries are absolute paths, fixed at construction. Every run first checks the VM against
+/// its pin (see the crate README). The runner never starts the VM.
 #[derive(Debug, Clone)]
 pub struct DockerRunner {
-    program: PathBuf,
+    docker: PathBuf,
+    colima: PathBuf,
     vm_check: bool,
     cancel: CancelHandle,
+    shared: Arc<Shared>,
+}
+
+/// State shared by clones of one runner: whether the startup sweep has run, and the objects a failed removal left.
+#[derive(Debug, Default)]
+struct Shared {
+    swept: AtomicBool,
+    pending: Mutex<Vec<Object>>,
+}
+
+/// A container or volume the runner created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Object {
+    Container(String),
+    Volume(String),
+}
+
+impl Object {
+    fn name(&self) -> &str {
+        match self {
+            Self::Container(name) | Self::Volume(name) => name,
+        }
+    }
 }
 
 impl Default for DockerRunner {
@@ -62,12 +96,22 @@ impl Default for DockerRunner {
 }
 
 impl DockerRunner {
-    /// A runner for the Hypertrial VM, using `docker` from `PATH`.
+    /// A runner for the Hypertrial VM. `docker` and `colima` are found in `/opt/homebrew/bin`, `/usr/local/bin` or
+    /// `/usr/bin`; a binary that is not there
+    /// is reported as not installed, never looked up on `PATH`.
     pub fn new() -> Self {
+        Self::with_binaries(resolve("docker"), resolve("colima"))
+    }
+
+    /// A runner that uses these binaries. Each must be an absolute path: a relative one is refused at its first use, so
+    /// nothing is ever resolved through `PATH`.
+    pub fn with_binaries(docker: impl Into<PathBuf>, colima: impl Into<PathBuf>) -> Self {
         Self {
-            program: PathBuf::from("docker"),
+            docker: docker.into(),
+            colima: colima.into(),
             vm_check: true,
             cancel: CancelHandle::new(),
+            shared: Arc::new(Shared::default()),
         }
     }
 
@@ -77,9 +121,8 @@ impl DockerRunner {
     #[must_use]
     pub fn with_program(program: impl Into<PathBuf>) -> Self {
         Self {
-            program: program.into(),
             vm_check: false,
-            cancel: CancelHandle::new(),
+            ..Self::with_binaries(program, resolve("colima"))
         }
     }
 
@@ -90,9 +133,19 @@ impl DockerRunner {
         self
     }
 
+    pub(crate) fn colima_path(&self) -> &Path {
+        &self.colima
+    }
+
     /// The Docker CLI command for the runner's context, with the environment set as the type documents.
     pub(crate) fn docker_command(&self) -> io::Result<Command> {
-        let mut command = Command::new(&self.program);
+        if !self.docker.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("docker was not found in {}", SEARCH_DIRS.join(", ")),
+            ));
+        }
+        let mut command = Command::new(&self.docker);
         command
             .env_remove("DOCKER_HOST")
             .env_remove("DOCKER_CONTEXT")
@@ -110,17 +163,17 @@ impl DockerRunner {
         &self,
         args: &[S],
         timeout: Duration,
-        stdin: Option<&[u8]>,
+        feed: Feed,
     ) -> io::Result<ControlOutput> {
         let mut command = self.docker_command()?;
         command.args(args);
-        process::control(command, timeout, stdin)
+        process::control(command, timeout, feed)
     }
 
     fn unavailable_from(&self, error: &io::Error) -> Unavailable {
         match error.kind() {
             io::ErrorKind::NotFound => Unavailable::CliNotFound {
-                program: self.program.display().to_string(),
+                program: self.docker.display().to_string(),
             },
             io::ErrorKind::TimedOut => Unavailable::DaemonUnreachable {
                 detail: error.to_string(),
@@ -143,7 +196,11 @@ impl DockerRunner {
     /// refused, not warned about.
     fn check_engine(&self) -> Result<(), Unavailable> {
         let output = self
-            .docker_control(&["info", "--format", ENGINE_FORMAT], CONTROL_TIMEOUT, None)
+            .docker_control(
+                &["info", "--format", ENGINE_FORMAT],
+                CONTROL_TIMEOUT,
+                Feed::Closed,
+            )
             .map_err(|error| self.unavailable_from(&error))?;
         if output.code != Some(0) {
             return Err(Unavailable::DaemonUnreachable {
@@ -178,7 +235,7 @@ impl DockerRunner {
             .docker_control(
                 &["image", "inspect", "--format", "{{json .}}", &reference],
                 CONTROL_TIMEOUT,
-                None,
+                Feed::Closed,
             )
             .map_err(|error| RunError::RunnerUnavailable(self.unavailable_from(&error)))?;
         if output.code != Some(0) {
@@ -222,32 +279,31 @@ impl DockerRunner {
         }))
     }
 
-    /// Removes the containers and volumes that earlier processes of this engine left behind: each carries the runner
-    /// label and the id of the process that created it, and an object whose process is gone is removed. Runs once per
-    /// process. Failures are ignored, because the daemon may be down; the run that follows reports that.
+    /// Removes the containers and volumes that earlier processes of this engine left behind. Each carries the runner
+    /// label and the id of the process that created it; an object whose process is gone is removed. Runs once per
+    /// runner (clones share the flag). Failures are recorded as pending, so the next run refuses until they are gone.
     fn sweep_orphans(&self) {
-        if SWEPT.swap(true, Ordering::Relaxed) {
+        if self.shared.swept.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(output) =
-            self.docker_control(&args::container_labelled_args(), CONTROL_TIMEOUT, None)
-            && output.code == Some(0)
+        if let Ok(output) = self.docker_control(
+            &args::container_labelled_args(),
+            CONTROL_TIMEOUT,
+            Feed::Closed,
+        ) && output.code == Some(0)
         {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let mut fields = line.split_whitespace();
-                let (Some(id), Some(owner)) = (fields.next(), fields.next()) else {
+                let (Some(name), Some(owner)) = (fields.next(), fields.next()) else {
                     continue;
                 };
                 if owner.parse::<u32>().is_ok_and(|pid| !process_alive(pid)) {
-                    let _ = self.docker_control(
-                        &args::container_remove_args(id),
-                        CONTROL_TIMEOUT,
-                        None,
-                    );
+                    self.remove_or_keep(Object::Container(name.to_owned()));
                 }
             }
         }
-        let Ok(output) = self.docker_control(&args::volume_labelled_args(), CONTROL_TIMEOUT, None)
+        let Ok(output) =
+            self.docker_control(&args::volume_labelled_args(), CONTROL_TIMEOUT, Feed::Closed)
         else {
             return;
         };
@@ -259,16 +315,22 @@ impl DockerRunner {
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            let owner = self.docker_control(&args::volume_owner_args(name), CONTROL_TIMEOUT, None);
-            let owner = owner.ok().filter(|out| out.code == Some(0));
-            let owner = owner.and_then(|out| {
-                String::from_utf8_lossy(&out.stdout)
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-            });
+            let owner = self
+                .docker_control(
+                    &args::volume_owner_args(name),
+                    CONTROL_TIMEOUT,
+                    Feed::Closed,
+                )
+                .ok()
+                .filter(|out| out.code == Some(0))
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                });
             if owner.is_some_and(|pid| !process_alive(pid)) {
-                let _ = self.docker_control(&args::volume_remove_args(name), CONTROL_TIMEOUT, None);
+                self.remove_or_keep(Object::Volume(name.to_owned()));
             }
         }
     }
@@ -276,7 +338,7 @@ impl DockerRunner {
     /// The container's state, or `None` when it cannot be read.
     fn read_state(&self, name: &str) -> Option<ContainerState> {
         let output = self
-            .docker_control(&args::state_args(name), CONTROL_TIMEOUT, None)
+            .docker_control(&args::state_args(name), CONTROL_TIMEOUT, Feed::Closed)
             .ok()?;
         if output.code != Some(0) {
             return None;
@@ -284,14 +346,20 @@ impl DockerRunner {
         ContainerState::parse(&output.stdout)
     }
 
-    /// Kills a container by name. Best effort: it may have stopped already.
-    fn kill_container(&self, name: &str) {
-        let _ = self.docker_control(&["kill", "--signal", "KILL", name], CONTROL_TIMEOUT, None);
+    /// Stops the target as the runner, not an outside party, does. The watch is told first, so the kill's own event is
+    /// not taken for an outside stop. Best effort: the container may have stopped already.
+    fn stop_container(&self, name: &str, watch: &Watch) {
+        watch.issue_stop();
+        let _ = self.docker_control(
+            &["kill", "--signal", "KILL", name],
+            CONTROL_TIMEOUT,
+            Feed::Closed,
+        );
     }
 
     /// Whether the listing command prints anything, which means the object it names still exists.
     fn listed(&self, arguments: &[String]) -> Result<bool, String> {
-        match self.docker_control(arguments, CONTROL_TIMEOUT, None) {
+        match self.docker_control(arguments, CONTROL_TIMEOUT, Feed::Closed) {
             Ok(output) if output.code == Some(0) => Ok(!output.stdout.trim_ascii().is_empty()),
             Ok(output) => Err(first_line(&output.stderr)
                 .unwrap_or_else(|| format!("docker exited with {:?}", output.code))),
@@ -299,20 +367,26 @@ impl DockerRunner {
         }
     }
 
-    /// Removes an object by force and confirms it is gone, with bounded attempts.
-    fn remove_until_gone(
-        &self,
-        name: &str,
-        remove: &[String],
-        listed: &[String],
-    ) -> Result<(), RunError> {
+    /// Removes one object by force and confirms it is gone, with bounded attempts.
+    fn remove(&self, object: &Object) -> Result<(), RunError> {
+        let name = object.name();
+        let (remove, listed) = match object {
+            Object::Container(name) => (
+                args::container_remove_args(name),
+                args::container_listed_args(name),
+            ),
+            Object::Volume(name) => (
+                args::volume_remove_args(name),
+                args::volume_listed_args(name),
+            ),
+        };
         let mut last = String::from("no removal attempt was made");
         for attempt in 0..CLEANUP_ATTEMPTS {
             if attempt > 0 {
-                std::thread::sleep(CLEANUP_PAUSE);
+                thread::sleep(CLEANUP_PAUSE);
             }
-            let _ = self.docker_control(remove, CONTROL_TIMEOUT, None);
-            match self.listed(listed) {
+            let _ = self.docker_control(&remove, CONTROL_TIMEOUT, Feed::Closed);
+            match self.listed(&listed) {
                 Ok(false) => return Ok(()),
                 Ok(true) => last = "it is still listed after removal".to_owned(),
                 Err(detail) => last = detail,
@@ -321,55 +395,100 @@ impl DockerRunner {
         Err(RunError::CleanupFailed {
             container: name.to_owned(),
             detail: last,
+            verdict: None,
         })
     }
 
-    /// Removes every container and volume of a run, containers first, and confirms each is gone. The first object that
-    /// cannot be confirmed gone is the error.
-    fn remove_run(&self, names: &Names) -> Result<(), RunError> {
-        for name in [names.container.as_str(), names.stage.as_str()] {
-            self.remove_until_gone(
-                name,
-                &args::container_remove_args(name),
-                &args::container_listed_args(name),
-            )?;
+    /// Removes an object, and records it as pending if it cannot be confirmed gone.
+    fn remove_or_keep(&self, object: Object) -> Option<RunError> {
+        match self.remove(&object) {
+            Ok(()) => None,
+            Err(error) => {
+                let mut pending = self.pending();
+                if !pending.contains(&object) {
+                    pending.push(object);
+                }
+                Some(error)
+            }
         }
-        for name in names.volumes() {
-            self.remove_until_gone(
-                name,
-                &args::volume_remove_args(name),
-                &args::volume_listed_args(name),
-            )?;
+    }
+
+    /// Removes the objects of a run: its target and helper, then the volumes this run created. A volume that already
+    /// existed was never created here and is not touched. Every removal is attempted before the first failure is
+    /// reported, and each failure is recorded as pending.
+    fn remove_run(&self, containers: &[String], volumes: &[String]) -> Result<(), RunError> {
+        let mut objects: Vec<Object> = containers.iter().cloned().map(Object::Container).collect();
+        objects.extend(volumes.iter().cloned().map(Object::Volume));
+        let mut first = None;
+        for object in objects {
+            if let Some(error) = self.remove_or_keep(object) {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Retries the objects that earlier runs could not remove. A run is refused while any remains, so a leftover is never
+    /// joined by a second one.
+    fn retry_pending(&self) -> Result<(), RunError> {
+        let pending: Vec<Object> = self.pending().clone();
+        for object in pending {
+            match self.remove(&object) {
+                Ok(()) => self.pending().retain(|kept| kept != &object),
+                Err(error) => {
+                    return Err(RunError::CleanupFailed {
+                        container: object.name().to_owned(),
+                        detail: format!("a previous run's leftover is still present: {error}"),
+                        verdict: None,
+                    });
+                }
+            }
         }
         Ok(())
     }
 
-    /// Creates the volumes and the helper, copies the archive into the volumes, creates the target, starts it and reads
-    /// its state. Errors before the start are [`RunError::NeverStarted`]; the caller removes everything on every path.
+    fn pending(&self) -> MutexGuard<'_, Vec<Object>> {
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Creates the volumes and the helper, copies the plan into the volumes, creates the target, starts it under the
+    /// events watch, and reads its state. Errors before the start are [`RunError::NeverStarted`]; the caller removes
+    /// everything on every path.
     fn execute(
         &self,
         request: &RunRequest,
         image: &ImageInfo,
         names: &Names,
-        archive: &[u8],
+        plan: Plan,
+        created_volumes: &mut Vec<String>,
     ) -> Result<Facts, RunError> {
         let owner = std::process::id();
         for volume in names.volumes() {
+            let exists = self
+                .listed(&args::volume_listed_args(volume))
+                .map_err(|detail| never("volume", detail))?;
+            if exists {
+                return Err(never("volume", format!("volume {volume} already exists")));
+            }
             expect_success(
                 "volume",
                 self.docker_control(
                     &args::volume_create_args(volume, owner),
                     CONTROL_TIMEOUT,
-                    None,
+                    Feed::Closed,
                 ),
             )?;
+            created_volumes.push(volume.to_owned());
         }
         expect_success(
             "stage",
             self.docker_control(
                 &args::stage_create_args(request, names, owner),
                 CONTROL_TIMEOUT,
-                None,
+                Feed::Closed,
             ),
         )?;
         expect_success(
@@ -377,7 +496,7 @@ impl DockerRunner {
             self.docker_control(
                 &["cp", "-", &format!("{}:/", names.stage)],
                 STAGE_TIMEOUT,
-                Some(archive),
+                Feed::Plan(plan),
             ),
         )?;
         expect_success(
@@ -385,50 +504,49 @@ impl DockerRunner {
             self.docker_control(
                 &args::create_args(request, names, owner),
                 CONTROL_TIMEOUT,
-                None,
+                Feed::Closed,
             ),
         )?;
         self.check_cancelled()?;
 
         let name = names.container.as_str();
+        let timeout = request.limits().timeout();
+        let watch =
+            Watch::start(self, name, timeout).map_err(|error| never("start", error.to_string()))?;
         let mut command = self
             .docker_command()
-            .map_err(|error| RunError::NeverStarted {
-                step: "start",
-                detail: error.to_string(),
-            })?;
+            .map_err(|error| never("start", error.to_string()))?;
         command
             .args(args::start_args(name))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| RunError::NeverStarted {
-            step: "start",
-            detail: error.to_string(),
-        })?;
+        let mut child = command
+            .spawn()
+            .map_err(|error| never("start", error.to_string()))?;
         let limit = usize::try_from(request.limits().output_bytes()).unwrap_or(usize::MAX);
         let overflow = Arc::new(AtomicBool::new(false));
-        let io = match Io::start(&mut child, request.stdin(), limit, &overflow) {
+        let io = match Io::start(
+            &mut child,
+            Feed::Bytes(request.stdin().to_vec()),
+            limit,
+            &overflow,
+        ) {
             Ok(io) => io,
             Err(error) => {
                 stop_child(&mut child);
-                self.kill_container(name);
+                self.stop_container(name, &watch);
                 return Err(RunError::Undetermined {
                     detail: format!("the start command could not be supervised: {error}"),
                 });
             }
         };
         let started = Instant::now();
-        let ended = match wait_for_exit(
-            &mut child,
-            request.limits().timeout(),
-            &overflow,
-            self.cancel.flag(),
-        ) {
+        let ended = match wait_for_exit(&mut child, timeout, &overflow, self.cancel.flag()) {
             Ok(ended) => ended,
             Err(error) => {
                 stop_child(&mut child);
-                self.kill_container(name);
+                self.stop_container(name, &watch);
                 let _ = io.finish();
                 return Err(RunError::Undetermined {
                     detail: format!("the start command could not be supervised: {error}"),
@@ -437,31 +555,52 @@ impl DockerRunner {
         };
         let duration = started.elapsed();
         stop_child(&mut child);
-        if ended.stop.is_some() {
-            self.kill_container(name);
-        }
-        let state = self.read_state(name);
-        if ended.stop.is_none() {
-            // The client ended by itself. The state must show the command finished or never began; anything else
-            // means the client was detached from a container that still runs, and nothing it printed is trustworthy.
-            let settled = matches!(
-                state.as_ref().map(|state| state.status.as_str()),
-                Some("exited" | "created")
-            );
-            if !settled {
-                self.kill_container(name);
-                let status = state.map_or_else(|| "unreadable".to_owned(), |state| state.status);
+        let stopped_by_runner = ended.stop.is_some();
+        if stopped_by_runner {
+            self.stop_container(name, &watch);
+            if !watch.await_exit() {
                 let _ = io.finish();
                 return Err(RunError::Undetermined {
-                    detail: format!("the container is {status} after the start command ended"),
+                    detail: "the container did not report its exit after the runner stopped it"
+                        .to_owned(),
                 });
             }
         }
-        let (stdout, stderr) = io.finish();
+        let state = self.read_state(name);
+        let status = state
+            .as_ref()
+            .map(|state| state.status.clone())
+            .unwrap_or_default();
+        if !stopped_by_runner {
+            // The client ended by itself. The state must show the command finished or never began; anything else means
+            // the client was detached from a container that still runs, and nothing it printed is trustworthy.
+            if !matches!(status.as_str(), "exited" | "created") {
+                self.stop_container(name, &watch);
+                let _ = io.finish();
+                let status = if status.is_empty() {
+                    "unreadable".to_owned()
+                } else {
+                    status
+                };
+                return Err(RunError::Undetermined {
+                    detail: format!(
+                        "the container is {status} after the start command ended, so the client was detached"
+                    ),
+                });
+            }
+            if status == "exited" && !watch.await_exit() {
+                let _ = io.finish();
+                return Err(RunError::Undetermined {
+                    detail: "the daemon did not report the container's exit".to_owned(),
+                });
+            }
+        }
+        let (stdout, stderr, _) = io.finish();
         Ok(Facts {
             image_id: image.id.clone(),
             timed_out: ended.stop == Some(Stop::Timeout),
             cancelled: ended.stop == Some(Stop::Cancelled),
+            external_stop: watch.external_stop(),
             stdout,
             stderr,
             state,
@@ -484,6 +623,12 @@ impl Runner for DockerRunner {
 
     fn run(&self, request: &RunRequest) -> Result<RunResult, RunError> {
         self.check_cancelled()?;
+        // The run slot is taken before anything touches the VM, so a queued run does no work while it waits.
+        let Some(_permit) = gate::acquire(self.cancel.flag()) else {
+            return Err(RunError::Cancelled);
+        };
+        self.check_cancelled()?;
+        self.retry_pending()?;
         self.availability().map_err(RunError::RunnerUnavailable)?;
         let image = self
             .image_info(request.image())?
@@ -503,18 +648,175 @@ impl Runner for DockerRunner {
             });
         }
         self.sweep_orphans();
-        let archive = staging::archive(request.snapshot(), request.inputs())?;
-        let Some(_permit) = gate::acquire(self.cancel.flag()) else {
-            return Err(RunError::Cancelled);
-        };
-        self.check_cancelled()?;
-
+        let plan = staging::plan(request.snapshot(), request.inputs()).map_err(RunError::from)?;
         let names = Names::new(&args::unique_name(), request.inputs().is_some());
-        let result = self.execute(request, &image, &names, &archive);
-        // Removal runs on every path, and its failure takes precedence: a container or volume that may still exist is the
-        // most important thing to report.
-        self.remove_run(&names)?;
-        decide(result?)
+        // Removal runs on every path, including a panic, and its failure is never lost behind the verdict. The guard
+        // records each volume as it is created, so a volume that already existed is never removed by this run.
+        let mut cleanup = Cleanup {
+            runner: self,
+            containers: vec![names.container.clone(), names.stage.clone()],
+            volumes: Vec::new(),
+            finished: false,
+        };
+        let verdict = self
+            .execute(request, &image, &names, plan, &mut cleanup.volumes)
+            .and_then(decide);
+        let removal = cleanup.finish();
+        combine(verdict, removal)
+    }
+}
+
+/// Removes a run's objects when it is finished, or when it is dropped on the way out of a panic or an early return.
+struct Cleanup<'a> {
+    runner: &'a DockerRunner,
+    containers: Vec<String>,
+    volumes: Vec<String>,
+    finished: bool,
+}
+
+impl Cleanup<'_> {
+    fn finish(&mut self) -> Result<(), RunError> {
+        self.finished = true;
+        self.runner.remove_run(&self.containers, &self.volumes)
+    }
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.runner.remove_run(&self.containers, &self.volumes);
+        }
+    }
+}
+
+/// Keeps a verdict when cleanup fails: the cleanup error carries the verdict, so neither is lost.
+fn combine(
+    verdict: Result<RunResult, RunError>,
+    removal: Result<(), RunError>,
+) -> Result<RunResult, RunError> {
+    match (verdict, removal) {
+        (verdict, Ok(())) => verdict,
+        (
+            Ok(result),
+            Err(RunError::CleanupFailed {
+                container, detail, ..
+            }),
+        ) => Err(RunError::CleanupFailed {
+            container,
+            detail,
+            verdict: Some(Box::new(result)),
+        }),
+        (
+            Err(error),
+            Err(RunError::CleanupFailed {
+                container, detail, ..
+            }),
+        ) => Err(RunError::CleanupFailed {
+            container,
+            detail: format!("{detail}; the run itself failed: {error}"),
+            verdict: None,
+        }),
+        (_, Err(other)) => Err(other),
+    }
+}
+
+/// Watches the daemon's events for one container during its run. Kills and stops the runner did not issue are recorded
+/// as external. The watch's process ends when the watch is dropped.
+struct Watch {
+    child: Child,
+    state: Arc<WatchState>,
+}
+
+#[derive(Debug, Default)]
+struct WatchState {
+    stop_issued: AtomicBool,
+    external_stop: AtomicBool,
+    died: AtomicBool,
+}
+
+impl Watch {
+    /// Starts `docker events` for `name`. It replays from the moment before it starts, so no event is missed in the gap
+    /// before the daemon subscribes.
+    fn start(runner: &DockerRunner, name: &str, timeout: Duration) -> io::Result<Self> {
+        let now = unix_seconds(SystemTime::now());
+        let until = now + timeout.as_secs() + EVENTS_GRACE.as_secs() + 1;
+        let mut command = runner.docker_command()?;
+        command
+            .args([
+                "events",
+                "--since",
+                &now.to_string(),
+                "--until",
+                &until.to_string(),
+                "--filter",
+                &format!("container={name}"),
+                "--filter",
+                "event=kill",
+                "--filter",
+                "event=stop",
+                "--filter",
+                "event=die",
+                "--format",
+                "{{json .}}",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("the events stream is not piped"))?;
+        let state = Arc::new(WatchState::default());
+        let reader = Arc::clone(&state);
+        thread::Builder::new()
+            .name("runner-events".to_owned())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    match value.get("Action").and_then(Value::as_str) {
+                        // The runner sets its flag before it kills, so an event it caused is always read after the flag.
+                        Some("kill" | "stop") => {
+                            if !reader.stop_issued.load(Ordering::SeqCst) {
+                                reader.external_stop.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Some("die") => reader.died.store(true, Ordering::SeqCst),
+                        _ => {}
+                    }
+                }
+            })?;
+        Ok(Self { child, state })
+    }
+
+    fn issue_stop(&self) {
+        self.state.stop_issued.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for the daemon to report the container's death. Events are read in order, so every kill or stop before the
+    /// death has been seen by the time it returns true.
+    fn await_exit(&self) -> bool {
+        let deadline = Instant::now() + DIE_WAIT;
+        while Instant::now() < deadline {
+            if self.state.died.load(Ordering::SeqCst) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.state.died.load(Ordering::SeqCst)
+    }
+
+    fn external_stop(&self) -> bool {
+        self.state.external_stop.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        stop_child(&mut self.child);
     }
 }
 
@@ -525,6 +827,14 @@ struct ImageInfo {
     volumes_declared: bool,
 }
 
+/// A refusal of a step before the target ran.
+fn never(step: &'static str, detail: impl Into<String>) -> RunError {
+    RunError::NeverStarted {
+        step,
+        detail: detail.into(),
+    }
+}
+
 /// Maps a control command's outcome to a step result: success, or the step that failed and why.
 fn expect_success(
     step: &'static str,
@@ -532,15 +842,12 @@ fn expect_success(
 ) -> Result<ControlOutput, RunError> {
     match result {
         Ok(output) if output.code == Some(0) => Ok(output),
-        Ok(output) => Err(RunError::NeverStarted {
+        Ok(output) => Err(never(
             step,
-            detail: first_line(&output.stderr)
+            first_line(&output.stderr)
                 .unwrap_or_else(|| format!("docker exited with {:?}", output.code)),
-        }),
-        Err(error) => Err(RunError::NeverStarted {
-            step,
-            detail: error.to_string(),
-        }),
+        )),
+        Err(error) => Err(never(step, error.to_string())),
     }
 }
 
@@ -562,11 +869,105 @@ fn config_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Whether a process with this id exists. An unknown answer counts as alive, so nothing is removed on doubt.
+/// The first executable named `program` in [`SEARCH_DIRS`], or the bare name when there is none. A bare name is not
+/// absolute, so the runner refuses to run it.
+fn resolve(program: &str) -> PathBuf {
+    for dir in SEARCH_DIRS {
+        let candidate = Path::new(dir).join(program);
+        if let Ok(metadata) = fs::metadata(&candidate)
+            && metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+        {
+            return candidate;
+        }
+    }
+    PathBuf::from(program)
+}
+
+fn unix_seconds(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Whether a process with this id exists. Only the kernel's "no such process" answer counts as gone; a process owned by
+/// someone else (EPERM) is alive, and so is any answer the check cannot read, so nothing is removed on doubt. The check
+/// runs the absolute `/bin/kill` with the C locale, so the answer is the same on every host.
 fn process_alive(pid: u32) -> bool {
-    Command::new("sh")
-        .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh"])
-        .arg(pid.to_string())
-        .status()
-        .map_or(true, |status| status.success())
+    let Ok(output) = Command::new("/bin/kill")
+        .env("LC_ALL", "C")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    else {
+        return true;
+    };
+    output.status.success() || !String::from_utf8_lossy(&output.stderr).contains("No such process")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_binary_is_refused_at_first_use_and_never_resolved_through_path() {
+        let runner = DockerRunner::with_binaries("docker", "colima");
+        let error = runner
+            .docker_command()
+            .expect_err("relative paths are refused");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(runner.colima_path(), Path::new("colima"));
+    }
+
+    #[test]
+    fn the_search_list_is_fixed_and_absolute() {
+        assert_eq!(
+            SEARCH_DIRS,
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+        );
+        for dir in SEARCH_DIRS {
+            assert!(Path::new(dir).is_absolute());
+        }
+    }
+
+    #[test]
+    fn a_pid_that_does_not_exist_is_dead_and_this_process_is_alive() {
+        let child = Command::new("/usr/bin/true").spawn().expect("true runs");
+        let dead = child.id();
+        let mut child = child;
+        child.wait().expect("true exits");
+        assert!(!process_alive(dead), "a reaped pid must read as gone");
+        assert!(process_alive(std::process::id()));
+    }
+
+    #[test]
+    fn a_failed_removal_keeps_the_verdict_and_names_the_object() {
+        let verdict = Ok(RunResult {
+            outcome: crate::Outcome::Exited { code: 0 },
+            image_id: String::new(),
+            stdout: Vec::new(),
+            stdout_truncated: false,
+            stderr: Vec::new(),
+            stderr_truncated: false,
+            duration: Duration::ZERO,
+            log_digest: crate::log_digest(&[], false, &[], false),
+        });
+        let removal = Err(RunError::CleanupFailed {
+            container: "volume-x".to_owned(),
+            detail: "in use".to_owned(),
+            verdict: None,
+        });
+        match combine(verdict.clone(), removal) {
+            Err(RunError::CleanupFailed {
+                container,
+                verdict: Some(kept),
+                ..
+            }) => {
+                assert_eq!(container, "volume-x");
+                assert_eq!(Ok(*kept), verdict);
+            }
+            other => panic!("the verdict must be kept with the cleanup error, got {other:?}"),
+        }
+    }
 }

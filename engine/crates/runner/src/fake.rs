@@ -1,5 +1,6 @@
 //! An in-process [`Runner`] for other crates' tests. It returns scripted results and records the requests it received.
 
+use crate::cancel::CancelHandle;
 use crate::error::{RunError, Unavailable};
 use crate::image::ImageRef;
 use crate::request::RunRequest;
@@ -16,6 +17,7 @@ pub struct FakeRunner {
     images: Vec<ImageRef>,
     results: Mutex<VecDeque<Result<RunResult, RunError>>>,
     requests: Mutex<Vec<RunRequest>>,
+    cancel: Option<CancelHandle>,
 }
 
 impl Default for FakeRunner {
@@ -32,6 +34,7 @@ impl FakeRunner {
             images: Vec::new(),
             results: Mutex::new(VecDeque::new()),
             requests: Mutex::new(Vec::new()),
+            cancel: None,
         }
     }
 
@@ -47,6 +50,14 @@ impl FakeRunner {
     #[must_use]
     pub fn with_image(mut self, image: ImageRef) -> Self {
         self.images.push(image);
+        self
+    }
+
+    /// Ties the fake to a cancel handle, as [`crate::DockerRunner::with_cancel`] does: once the handle is cancelled, every
+    /// run is refused with [`RunError::Cancelled`] and no scripted result is used.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancelHandle) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -79,6 +90,9 @@ impl Runner for FakeRunner {
             return Err(RunError::ImageMissing {
                 image: request.image().to_string(),
             });
+        }
+        if self.cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            return Err(RunError::Cancelled);
         }
         locked(&self.results).pop_front().unwrap_or_else(|| {
             Err(RunError::Undetermined {

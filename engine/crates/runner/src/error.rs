@@ -49,6 +49,14 @@ pub enum RequestError {
         /// What is wrong with it.
         reason: String,
     },
+    /// The snapshot and inputs together exceed a staging cap: their archive is longer than the byte cap, or they hold
+    /// more entries than the entry cap. Nothing is created for a refused request.
+    StagingLimit {
+        /// `bytes` or `entries`.
+        what: &'static str,
+        /// The cap that was exceeded.
+        limit: u64,
+    },
     /// The argument list is empty.
     EmptyArgv,
     /// The program, the first argument, is an empty string.
@@ -114,6 +122,10 @@ impl fmt::Display for RequestError {
             Self::UnstageableEntry { path, reason } => {
                 write!(f, "entry {path:?} cannot be delivered: {reason}")
             }
+            Self::StagingLimit { what, limit } => write!(
+                f,
+                "the snapshot and inputs exceed the staging limit of {limit} {what}"
+            ),
             Self::EmptyArgv => f.write_str("the argument list is empty"),
             Self::EmptyProgram => f.write_str("the program (argv[0]) is empty"),
             Self::ArgumentContainsNul { index } => {
@@ -151,7 +163,8 @@ impl std::error::Error for RequestError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unavailable {
-    /// A program the runner needs (`docker` or `colima`) is not installed or not on `PATH`.
+    /// A program the runner needs (`docker` or `colima`) is not in a standard location: `/opt/homebrew/bin`,
+    /// `/usr/local/bin` or `/usr/bin`. The runner never looks programs up on `PATH`.
     CliNotFound {
         /// The program that was looked for.
         program: String,
@@ -193,7 +206,10 @@ pub enum Unavailable {
 impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CliNotFound { program } => write!(f, "{program} is not installed or not on PATH"),
+            Self::CliNotFound { program } => write!(
+                f,
+                "{program} is not installed in /opt/homebrew/bin, /usr/local/bin or /usr/bin"
+            ),
             Self::CliFailed { detail } => {
                 write!(f, "the Docker CLI could not complete a check: {detail}")
             }
@@ -251,12 +267,16 @@ pub enum RunError {
     },
     /// The run was cancelled through its runner's cancel handle. The container was killed and removed.
     Cancelled,
-    /// The container could not be shown to be gone. It may still exist.
+    /// Something the run created could not be shown to be gone. It may still exist, and later runs are refused until it
+    /// is confirmed gone. The run's verdict is kept when there was one, so a valid result is never lost to a cleanup
+    /// failure. When the verdict was itself an error, that error's text is part of `detail`.
     CleanupFailed {
-        /// The container's name.
+        /// The name of the object that may remain: a container or a volume.
         container: String,
         /// What the last removal or listing reported.
         detail: String,
+        /// The run's result, when the run produced one.
+        verdict: Option<Box<crate::RunResult>>,
     },
 }
 
@@ -277,9 +297,11 @@ impl fmt::Display for RunError {
                 write!(f, "the run has no trustworthy result: {detail}")
             }
             Self::Cancelled => f.write_str("the run was cancelled"),
-            Self::CleanupFailed { container, detail } => write!(
+            Self::CleanupFailed {
+                container, detail, ..
+            } => write!(
                 f,
-                "container {container} could not be confirmed removed, so it may still exist: {detail}"
+                "{container} could not be confirmed removed, so it may still exist: {detail}"
             ),
         }
     }

@@ -238,7 +238,7 @@ pub(crate) fn container_listed_args(name: &str) -> Vec<String> {
     ]
 }
 
-/// The arguments that list the runner's containers with their owner's process id.
+/// The arguments that list the runner's containers as `name owner-pid`. Names, not ids, so removal can confirm by name.
 pub(crate) fn container_labelled_args() -> Vec<String> {
     vec![
         "ps".to_owned(),
@@ -246,7 +246,7 @@ pub(crate) fn container_labelled_args() -> Vec<String> {
         "--filter".to_owned(),
         format!("label={LABEL}"),
         "--format".to_owned(),
-        format!("{{{{.ID}}}} {{{{.Label \"{OWNER_LABEL}\"}}}}"),
+        format!("{{{{.Names}}}} {{{{.Label \"{OWNER_LABEL}\"}}}}"),
     ]
 }
 
@@ -263,7 +263,8 @@ pub(crate) fn unique_name() -> String {
 
 /// A `--mount` value for a named volume at `target`, read-only when asked.
 fn volume_mount(source: &str, target: &str, read_only: bool) -> String {
-    let mut value = format!("type=volume,source={source},target={target}");
+    // volume-nocopy: the image's content at the target is never copied in, so the volume holds exactly what was staged.
+    let mut value = format!("type=volume,source={source},target={target},volume-nocopy");
     if read_only {
         value.push_str(",readonly");
     }
@@ -381,7 +382,9 @@ mod tests {
         let args = create_args(&request(), &names(), 1);
         assert_eq!(
             values(&args, "--mount"),
-            ["type=volume,source=hypertrial-run-test-snapshot,target=/snapshot,readonly"]
+            [
+                "type=volume,source=hypertrial-run-test-snapshot,target=/snapshot,volume-nocopy,readonly"
+            ]
         );
         assert_eq!(
             values(&args, "--tmpfs"),
@@ -396,8 +399,8 @@ mod tests {
         assert_eq!(
             values(&args, "--mount"),
             [
-                "type=volume,source=hypertrial-run-test-snapshot,target=/snapshot,readonly",
-                "type=volume,source=hypertrial-run-test-inputs,target=/inputs,readonly",
+                "type=volume,source=hypertrial-run-test-snapshot,target=/snapshot,volume-nocopy,readonly",
+                "type=volume,source=hypertrial-run-test-inputs,target=/inputs,volume-nocopy,readonly",
             ]
         );
     }
@@ -414,8 +417,8 @@ mod tests {
         assert_eq!(
             values(&args, "--mount"),
             [
-                "type=volume,source=hypertrial-run-test-snapshot,target=/snapshot",
-                "type=volume,source=hypertrial-run-test-inputs,target=/inputs",
+                "type=volume,source=hypertrial-run-test-snapshot,target=/snapshot,volume-nocopy",
+                "type=volume,source=hypertrial-run-test-inputs,target=/inputs,volume-nocopy",
             ]
         );
         assert_eq!(values(&args, "--entrypoint"), [""]);

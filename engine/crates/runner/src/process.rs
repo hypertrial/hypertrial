@@ -37,30 +37,45 @@ pub(crate) struct Ended {
     pub(crate) stop: Option<Stop>,
 }
 
+/// What a client's standard input receives.
+pub(crate) enum Feed {
+    /// Nothing: the input is closed at once.
+    Closed,
+    /// These bytes, then closed.
+    Bytes(Vec<u8>),
+    /// The archive of a staging plan, streamed then closed. Nothing is held beyond the plan's entry list.
+    Plan(crate::staging::Plan),
+}
+
 /// The threads that feed stdin and drain the two output streams of a client.
 pub(crate) struct Io {
+    stdin: Option<JoinHandle<io::Result<()>>>,
     stdout: Option<JoinHandle<Capture>>,
     stderr: Option<JoinHandle<Capture>>,
 }
 
 impl Io {
-    /// Takes the child's pipes. Stdin bytes are written then closed. Each output stream is drained up to `limit`
-    /// bytes; past it, `overflow` is set.
+    /// Takes the child's pipes. The feed is written then closed. Each output stream is drained up to `limit` bytes;
+    /// past it, `overflow` is set.
     pub(crate) fn start(
         child: &mut Child,
-        stdin: &[u8],
+        feed: Feed,
         limit: usize,
         overflow: &Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        if let Some(mut pipe) = child.stdin.take() {
-            let bytes = stdin.to_vec();
-            // Detached on purpose: it ends when the bytes are written, or when the client closes the pipe.
-            thread::Builder::new()
-                .name("runner-stdin".to_owned())
-                .spawn(move || {
-                    let _ = pipe.write_all(&bytes);
-                })?;
-        }
+        let stdin = match child.stdin.take() {
+            Some(mut pipe) => Some(
+                // Detached on purpose: it ends when the feed is written, or when the client closes the pipe.
+                thread::Builder::new()
+                    .name("runner-stdin".to_owned())
+                    .spawn(move || match feed {
+                        Feed::Closed => Ok(()),
+                        Feed::Bytes(bytes) => pipe.write_all(&bytes),
+                        Feed::Plan(plan) => plan.write_to(&mut pipe),
+                    })?,
+            ),
+            None => None,
+        };
         let stdout = child
             .stdout
             .take()
@@ -71,13 +86,24 @@ impl Io {
             .take()
             .map(|pipe| spawn_drain(pipe, limit, overflow))
             .transpose()?;
-        Ok(Self { stdout, stderr })
+        Ok(Self {
+            stdin,
+            stdout,
+            stderr,
+        })
     }
 
-    /// Waits for both readers and returns what they captured. A reader that panicked yields an empty capture with a
-    /// read error, so the caller never mistakes it for complete output.
-    pub(crate) fn finish(self) -> (Capture, Capture) {
-        (join(self.stdout), join(self.stderr))
+    /// Waits for the feed and both readers. Returns what the readers captured, and whether the feed was written in
+    /// full. A reader that panicked yields an empty capture with a read error, so the caller never mistakes it for
+    /// complete output.
+    pub(crate) fn finish(self) -> (Capture, Capture, io::Result<()>) {
+        let fed = match self.stdin {
+            None => Ok(()),
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("the input writer stopped unexpectedly"))),
+        };
+        (join(self.stdout), join(self.stderr), fed)
     }
 }
 
@@ -144,31 +170,23 @@ pub(crate) fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Runs a command to completion with a timeout and bounded output. `stdin` is written then closed; `None` gives a
-/// closed stdin. Timeouts, signals, overflow and read errors are errors, because the output of such a command cannot
-/// be relied on.
+/// Runs a command to completion with a timeout and bounded output. The feed is written to its standard input, then
+/// closed. Timeouts, signals, overflow, read errors and an input that could not be delivered are errors, because the
+/// output of such a command cannot be relied on.
 pub(crate) fn control(
     mut command: Command,
     timeout: Duration,
-    stdin: Option<&[u8]>,
+    feed: Feed,
 ) -> io::Result<ControlOutput> {
+    let piped = !matches!(feed, Feed::Closed);
     command
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(if piped { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
     let overflow = Arc::new(AtomicBool::new(false));
     let never_cancelled = AtomicBool::new(false);
-    let io = match Io::start(
-        &mut child,
-        stdin.unwrap_or(&[]),
-        CONTROL_OUTPUT_LIMIT,
-        &overflow,
-    ) {
+    let io = match Io::start(&mut child, feed, CONTROL_OUTPUT_LIMIT, &overflow) {
         Ok(io) => io,
         Err(error) => {
             stop_child(&mut child);
@@ -200,7 +218,12 @@ pub(crate) fn control(
             ));
         }
     }
-    let (stdout, stderr) = io.finish();
+    let (stdout, stderr, fed) = io.finish();
+    if let Err(error) = fed {
+        return Err(io::Error::other(format!(
+            "the input could not be delivered: {error}"
+        )));
+    }
     if stdout.truncated
         || stderr.truncated
         || stdout.read_error.is_some()

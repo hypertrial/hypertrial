@@ -7,46 +7,49 @@ this crate follows v1's model and differs where noted below.
 
 The crate drives the Docker CLI of the runner VM: the Colima profile `hypertrial-runner` and its Docker context
 `colima-hypertrial-runner`, the same profile v1 uses. It never uses the ambient Docker context, never pulls an image,
-never starts the VM or a daemon, and never writes a record. The schema is unstable until the schema freeze in
-`docs/v2-plan.md`.
+never starts the VM or a daemon, and never writes a record. Only Colima is accepted: a host whose context is not this
+profile's socket, such as a plain Docker Desktop, is refused by the VM check. The schema is unstable until the schema
+freeze in `docs/v2-plan.md`.
 
 ## API
 
 - `Runner` (trait): `availability()`, `image_present(&ImageRef)`, `run(&RunRequest)`.
-- `DockerRunner::new()`: the Docker implementation. `with_cancel(CancelHandle)` ties its runs to a handle.
-- `CancelHandle`: `new()`, `cancel()`, `is_cancelled()`. Cancelling is sticky: a cancelled handle refuses new runs and
-  stops the running one.
+- `DockerRunner::new()`: `docker` and `colima` are looked up only in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`,
+  never on `PATH`. `DockerRunner::with_binaries(docker, colima)` takes absolute paths; a relative one is refused at its
+  first use. `with_cancel(CancelHandle)` ties the runner's runs to a handle.
+- `CancelHandle`: `new()`, `cancel()`, `is_cancelled()`. Cancelling is sticky.
 - `RunRequest::new(image, argv, snapshot)`, then `with_inputs`, `with_stdin`, `with_env`, `with_workdir`, `with_limits`.
   Every setter validates its value, so a `RunRequest` that exists is one the runner accepts.
 - `Limits::new(timeout, memory_mib, cpus, pids, scratch_mib, output_bytes)`, with a `Default` of 300 s, 1024 MiB, 1 CPU,
   256 processes, 256 MiB of scratch and 1 MiB of output per stream.
-- `RunResult`: `outcome`, `image_id` (the image that actually ran), `stdout`/`stderr` with truncation flags, `duration`,
-  and `log_digest`.
+- `RunResult`: `outcome`, `image_id` (the image that ran), `stdout`/`stderr` with truncation flags, `duration`, `log_digest`.
 - `Outcome`: `Exited { code }`, `TimedOut`, `OutOfMemory`, `OutputLimitExceeded`.
-- `RunError`: `Request` (a refused request), `RunnerUnavailable`, `ImageMissing`, `ImageRefused`,
-  `NeverStarted { step, detail }` (the runner failed before the target ran), `Undetermined` (the runner cannot tell what
-  happened), `Cancelled`, `CleanupFailed` (a container or volume may still exist).
+- `RunError`: `Request`, `RunnerUnavailable`, `ImageMissing`, `ImageRefused`, `NeverStarted { step, detail }` (the target
+  never ran), `Undetermined` (no trustworthy result), `Cancelled`, and `CleanupFailed { container, detail, verdict }`.
+  `CleanupFailed` means something the run created may still exist. `verdict` carries the run's result when it had one,
+  so a valid result is never lost to a cleanup failure. When the verdict was an error, its text is in `detail`.
+  Later runs are refused until the leftover is confirmed gone.
 - `Unavailable`: `CliNotFound`, `CliFailed`, `DaemonUnreachable`, `VmNotRunning`, `VmMismatch`, `HostMounts`,
   `EngineUnsuitable`, each with a reason.
-- `log_digest(stdout, stdout_truncated, stderr, stderr_truncated)`: the digest of a run's captured log. The framing is
-  per stream, stdout then stderr: the length of the stream as eight big-endian bytes, the stream's bytes, then one byte
-  that is 1 when the stream was truncated and 0 when not.
-- `FakeRunner` and `DockerRunner::with_program(path)` exist only with the `fake` cargo feature. Production builds cannot
-  skip the VM check.
+- `log_digest(stdout, stdout_truncated, stderr, stderr_truncated)`: per stream, stdout then stderr, the stream's length
+  as eight big-endian bytes, its bytes, then one byte that is 1 when truncated and 0 when not.
+- `FakeRunner` (with `with_cancel`) and `DockerRunner::with_program(path)` exist only with the `fake` cargo feature.
+  `with_program` skips the VM check; production builds cannot.
 - `MAX_CONCURRENT_RUNS` (1), `RUNNER_CONTEXT`, `RUNNER_PROFILE`, `RUNNER_START_COMMAND`.
 
-Container paths are fixed: the snapshot at `/snapshot` and the inputs at `/inputs` (both read-only), and the scratch
-tmpfs at `/scratch` (writable, and the default working directory, `HOME` and `TMPDIR`).
+Container paths are fixed: the snapshot at `/snapshot` and the inputs at `/inputs` (both read-only volumes), and the
+scratch tmpfs at `/scratch` (writable, and the default working directory, `HOME` and `TMPDIR`).
 
 ## The VM
 
 Before every run, `availability()` checks the VM as v1 does:
 
 - the profile exists and is `Running` (`colima list --json`);
-- its CPUs, memory and disk match the pins (8 CPUs, 16 GiB, 60 GiB);
+- its CPUs and memory are at least the pins (8 CPUs, 16 GiB). They are floors: more is accepted. The disk is not pinned;
 - the Docker context's endpoint is the VM's own socket (`colima status --json`, both canonicalized);
-- the VM shares no host directory: a probe reads the VM's mount table and reports `unshared` only when every mount is a
-  system filesystem, a container's own, or containerd's;
+- the VM shares no host directory: `findmnt` inside the VM is classified. Only system filesystems, a container's own
+  overlay under `/var/lib/docker`, and container network namespaces are accepted; a host share is refused, and an empty
+  table is `unknown`, which is also refused;
 - the engine is `linux/arm64` and can enforce memory, CPU and process limits (`docker info`). A daemon that cannot is
   refused, not warned about.
 
@@ -61,28 +64,38 @@ colima start hypertrial-runner --runtime docker --vm-type vz --arch aarch64 \
 
 ## How a run works
 
-1. Availability and the image are checked: the image must be present locally, `linux/arm64`, and must not declare
-   `VOLUME`s. The runner never pulls.
-2. Leftovers from earlier processes are removed once per process: containers and volumes that carry the runner label
-   and whose creating process is gone.
-3. The snapshot and inputs are archived in memory as USTAR, with every entry owned by root and never writable.
-   Symbolic links, special files and non-UTF-8 names are refused, not followed. The archive is capped at 256 MiB.
-4. The run waits for the single slot (`MAX_CONCURRENT_RUNS`, a per-process gate that a cancel interrupts).
-5. A volume per tree is created. A never-started helper container holds those volumes, and the archive is copied into it
-   with `docker cp`.
-6. The target is created with `--read-only`, the volumes mounted `readonly`, and the scratch tmpfs. It is started with
+1. The run slot is taken (`MAX_CONCURRENT_RUNS`, a per-process gate that a cancel interrupts). Nothing touches the VM
+   while a run waits.
+2. Any cleanup left by an earlier run is retried. A leftover that is still present refuses the run.
+3. The VM is checked, the image must be present locally, `linux/arm64`, and must not declare `VOLUME`s. The runner never
+   pulls.
+4. Leftovers of earlier processes are removed, once per runner: containers and volumes that carry the runner label and
+   whose creating process is gone. A process counts as gone only when the kernel answers "no such process".
+5. The snapshot and inputs are planned as USTAR, with every entry owned by root and never writable. Symbolic links,
+   special files and non-UTF-8 names are refused. The plan is capped at 256 MiB of archive and 50 000 entries; it is
+   checked before anything is created.
+6. Each volume is created, after a check that no volume of that name exists. A never-started helper container holds the
+   volumes, and the archive is streamed into it with `docker cp`. A file that changes size after planning fails the copy.
+7. The target is created with `--read-only`, the volumes mounted `readonly` with `volume-nocopy`, and the scratch tmpfs. A
+   watch of the daemon's `kill`, `stop` and `die` events for the target starts before it. The target is started with
    `start --attach --interactive`, and standard input is delivered on that connection.
-7. The target's state is read (`container inspect`). A run ends by the target's own exit, a timeout, an output overflow
-   or a cancel, and each of those stops the container.
-8. The target, the helper and both volumes are removed by name, and each removal is confirmed by listing. Removal runs on
-   every path, and its failure takes precedence over the result.
-9. The result is decided from the state (see `result::decide`): a start error or a `created` state is `NeverStarted`;
-   `OOMKilled` is `OutOfMemory`; a plain 137 is `Exited { 137 }`.
+8. When the target stops, the watch is consulted (see "Outside stops" below). The target's state is read.
+9. The target, the helper and every volume this run created are removed by name, each confirmed by listing. Every removal
+   is attempted before the first failure is reported. A volume that already existed is never touched.
+10. The verdict is decided from the state (`result::decide`). A cleanup failure is returned with the verdict.
 
-The target is never run with `--rm`, so its state is still there to read. The name is chosen before the first create,
-so cleanup reaches a container that was created even when the timeout fires before the runner has its id.
+The target is never run with `--rm`, so its state is still there to read. Every container and volume carries
+`org.hypertrial.runner=1` and `org.hypertrial.runner.owner=<pid>`.
 
-Every container and volume carries `org.hypertrial.runner=1` and `org.hypertrial.runner.owner=<pid>`.
+## Outside stops
+
+A kill or stop that the runner did not issue is not an exit status. The daemon reports each `kill` and `stop` as an
+event, and the runner records any such event that arrives before it has issued its own stop. Such a run is
+`Undetermined`, even when the target exits 0 after a SIGTERM it trapped. The runner's own kills are flagged before they
+are sent. The watch replays from the moment before it starts, so a kill right after the start is not missed.
+
+A target that sends itself a signal produces no kill or stop event. Its exit status is reported as its own, so a target
+that kills itself with SIGKILL is `Exited { 137 }`. A plain 137 is never `OutOfMemory`; only the daemon's `OOMKilled` is.
 
 ## The default `create` arguments
 
@@ -94,7 +107,7 @@ create --interactive --pull never --network none --read-only --cap-drop ALL
 --ulimit core=0 --name <name> --label org.hypertrial.runner=1 --label org.hypertrial.runner.owner=<pid>
 --cpus 1 --memory 1024m --memory-swap 1024m --pids-limit 256
 --tmpfs /scratch:rw,exec,nosuid,nodev,size=256m,mode=1777
---mount type=volume,source=<name>-snapshot,target=/snapshot,readonly
+--mount type=volume,source=<name>-snapshot,target=/snapshot,volume-nocopy,readonly
 --env HOME=/scratch --env TMPDIR=/scratch [--env KEY=VALUE ...] --workdir /scratch --entrypoint ""
 <image> <argv...>
 ```
@@ -103,28 +116,36 @@ There is no `--privileged`, no `--cap-add`, no device, no host namespace, no bin
 
 ## Guarantees and the evidence for each
 
-The live column is from `tests/docker.rs` run against the runner VM (engine 29.5.2, linux/aarch64). Each test is
+The live column is from `tests/docker.rs`, run against the runner VM (engine 29.5.2, linux/aarch64). Each live test is
 `#[ignore]`d and fails rather than skips when its preconditions are missing.
 
 - **No network.** `--network none`. Live: only `lo` exists.
 - **Read-only root.** `--read-only`. Live: a write to `/etc` fails.
-- **Snapshot and inputs read-only to the target.** Each is a volume mounted `readonly`, filled as root. Live: the file
-  is `0 444` (root-owned), and a write to `/snapshot` and to `/inputs` fails.
-- **Non-root, no capabilities, no new privileges.** Live: `id -u` is `65534`, `CapEff` is all zero, `NoNewPrivs` is 1.
-- **Environment is the allowlist.** Only `HOME`, `TMPDIR`, the allowlisted `LANG`, `LC_ALL`, `PATH`, `TZ`, and what the
-  image itself declares reach the target. Live: `env` shows only those keys and Docker's `HOSTNAME`.
-- **Process limit.** Live: with `--pids-limit 32`, a background-process loop stopped after 31 starts with `Cannot fork`.
-- **Memory limit.** Live: an allocation loop under a 64 MiB limit is `OutOfMemory` (the container's `OOMKilled` is true).
+- **Snapshot and inputs read-only to the target.** Volumes mounted `readonly`, filled as root. Live: the file is
+  `0 444`, and writes to `/snapshot` and `/inputs` fail.
+- **Non-root, no capabilities, no new privileges.** Live: uid `65534`, `CapEff` zero, `NoNewPrivs` 1.
+- **Environment is the allowlist.** Live: `env` shows only `HOME`, `TMPDIR`, `TZ`, `PATH`, `HOSTNAME` and the image's
+  own declared variables.
+- **Process limit.** Live: with `--pids-limit 32`, a background-process loop stopped at 31 starts with `Cannot fork`.
+- **Memory limit.** Live: an allocation loop under 64 MiB is `OutOfMemory` (`OOMKilled` is true).
 - **Timeout.** Live: `sleep 120` under a 2 s timeout is `TimedOut` in under a minute, and no container remains.
-- **Output limit.** Live: `head -c 5000000` under a 1000-byte limit is `OutputLimitExceeded`, with exactly 1000 bytes and
-  the truncation flag set.
+- **Output limit.** Live: `head -c 5000000` under 1000 bytes is `OutputLimitExceeded`, with exactly 1000 bytes.
 - **Standard input.** Live: `cat` returns the bytes given with `with_stdin`.
-- **Runner errors are not target exits.** Live: a missing `argv[0]` is `NeverStarted { step: "start" }`, and a create the
+- **Inputs.** Live: `/inputs` is read-only and root-owned.
+- **Runner errors are not target exits.** Live: a missing `argv[0]` is `NeverStarted { step: "start" }`; a create the
   daemon refuses (64 CPUs on an 8-CPU VM) is `NeverStarted { step: "create" }`.
-- **Volumes refused.** Live: an image declaring `VOLUME /data` is `ImageRefused`.
-- **Missing image is not pulled.** Live: an unknown image ID is `ImageMissing`.
-- **No leftovers.** Live: after every test, `docker ps -a` and `docker volume ls` filtered by the label are empty.
-- **Cancellation** and **the startup sweep** are covered by the fake-CLI tests (`tests/fake_docker.rs`), not live.
+- **Outside stops.** Live: an external `kill` of a running target, and an external `stop` of a target that traps SIGTERM
+  and exits 0, are both `Undetermined`.
+- **Volumes refused, images not pulled.** Live: an image declaring `VOLUME` is `ImageRefused`; an unknown image is
+  `ImageMissing`.
+- **Startup sweep.** Live: a dead owner's container and volume are removed, a live owner's are kept, and the objects of
+  an engine process killed mid-run (SIGKILL) are removed by the next runner.
+- **No leftovers.** Live: after every run, containers and volumes filtered by the label are empty.
+
+Covered by the fake-CLI tests (`tests/fake_docker.rs`), not live: a failed volume removal keeps the verdict, attempts
+every removal and refuses the next run; a volume whose name already exists is refused without being removed; a
+`docker cp` that fails or a create that is refused is `NeverStarted`; the sweep's choice between live and dead owners.
+The VM check and the mount classification are unit-tested with fixtures in `src/colima.rs`.
 
 ## Threat model
 
@@ -136,32 +157,31 @@ It **can**:
 - read everything in the snapshot, the inputs and the image;
 - write into scratch (tmpfs), which is removed with the container;
 - print up to the output limit to each stream, and print anything it likes;
-- exit with any status. A status of 137 is `Exited { 137 }`, not `OutOfMemory`; only `OOMKilled` is reported as memory.
+- exit with any status, or signal itself. Its own signals are its own exit (see "Outside stops").
 
 It **cannot**, by design:
 - reach a network, gain capabilities, escalate privileges, or write to the root filesystem, the snapshot or the inputs;
 - see the host environment, the host's Docker configuration, or any host directory;
-- make the runner report a runner error as its own exit: a failure before the target runs, or a daemon that loses the
-  connection while the target might still run, is an error, not an exit status.
+- make the runner report a runner error as its own exit, or an outside stop as its own exit.
 
 ## Limits and constants
 
 - `MAX_CONCURRENT_RUNS = 1`: container runs are serialized within one process. This is a conservative default; raise it
   only after measuring the VM under load. The gate is per process.
-- `MAX_STAGED_BYTES = 256 MiB`: the archive for one run is capped.
-- `CONTROL_TIMEOUT = 30 s` for control commands; `STAGE_TIMEOUT = 120 s` for the copy; `CLEANUP_ATTEMPTS = 5` removals,
-  200 ms apart.
+- `MAX_STAGED_BYTES = 256 MiB` (the whole archive, headers included) and `MAX_STAGED_ENTRIES = 50 000`. Both are checked
+  before any object is created.
+- `CONTROL_TIMEOUT = 30 s`; `STAGE_TIMEOUT = 120 s` for the copy; `DIE_WAIT = 10 s` for the daemon to report a death;
+  `EVENTS_GRACE = 120 s`, beyond the run's timeout, after which the events watch ends by itself; `CLEANUP_ATTEMPTS = 5`
+  removals, 200 ms apart.
 - Limit ranges: timeout 1 s to 24 h; memory 6 to 65536 MiB; CPUs 1 to 64; processes 1 to 65536; scratch 1 to 65536 MiB;
   output 1 B to 1 GiB. A CPU count above the VM's 8 is refused by the daemon at create.
-- The sweep runs once per process and removes only objects whose creating process is gone (pid reuse can keep one alive
-  until the pid is reused and gone).
+- The sweep runs once per runner (clones share it). A reused pid can keep an orphan alive until the pid is gone.
 
 ## Deviations from v1
 
 - **The snapshot is delivered through a volume, not into the target.** The daemon refuses `docker cp` into a container
-  whose root filesystem is read-only (`container rootfs is marked read-only`), so the copy goes into a helper's volume and
-  the target mounts it `readonly`. v1 streams its tree into a writable tmpfs at `/work`, so the target can write to its
-  snapshot; this runner does not.
+  whose root filesystem is read-only, so the copy goes into a helper's volume and the target mounts it `readonly`. v1
+  streams its tree into a writable tmpfs at `/work`, so the target can write to its snapshot; this runner does not.
 - **Owner-labelled, sweep-on-start cleanup** is added. v1 relies on `--rm`.
 - **The image build does not pass `--pull`.** v1's image build does. The base is pinned by digest, so the build fetches
   the same bytes either way, but a stale local base is not refreshed.
@@ -191,13 +211,17 @@ Unit and fake-CLI tests need no daemon and run with the workspace:
 cargo test --locked -p hypertrial-runner
 ```
 
-The live tests need the running VM and a local image. They never skip: a missing precondition fails the test.
+The live tests need the running VM and a local image. They never skip: a missing precondition fails the test. The Docker
+CLI is named explicitly when it is not in a default location; on a host where Docker Desktop provides it, that is
+`/Applications/Docker.app/Contents/Resources/bin/docker`.
 
 ```text
+HYPERTRIAL_RUNNER_DOCKER=<absolute path of the Docker CLI> \
 HYPERTRIAL_RUNNER_TEST_IMAGE=sha256:<id of hypertrial-runner-python:3.14> \
 HYPERTRIAL_RUNNER_VOLUME_TEST_IMAGE=sha256:<id of an image that declares VOLUME /data> \
   cargo test --locked -p hypertrial-runner --test docker -- --ignored --test-threads=1
 ```
 
-The volume-declaring image is any local image built `FROM` the runner image with a `VOLUME` line. Its ID is what
-`HYPERTRIAL_RUNNER_VOLUME_TEST_IMAGE` names.
+`HYPERTRIAL_RUNNER_COLIMA` names Colima when it is not at `/opt/homebrew/bin/colima`. The volume-declaring image is any
+local image built `FROM` the runner image with a `VOLUME` line. The engine-killed test runs the same test binary as a
+child process, so it needs no extra setup.
