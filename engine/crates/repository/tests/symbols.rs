@@ -1,0 +1,448 @@
+//! Symbol inventory and resolution on the fixture package.
+
+mod common;
+
+use common::{
+    DEMO_BINDS, DEMO_CORE, DEMO_PROPS, DEMO_UNICODE, demo_files, line_exact, line_of,
+    nth_line_exact, snapshot_of,
+};
+use hypertrial_contracts::{LineRange, Symbol};
+use hypertrial_repository::{
+    AmbiguityReason, BindingRole, Python, Resolution, Snapshot, SymbolIndex, SymbolKind, Unresolved,
+};
+
+fn demo_index() -> (tempfile::TempDir, Snapshot, SymbolIndex) {
+    let (dir, snapshot) = snapshot_of(&demo_files());
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    (dir, snapshot, index)
+}
+
+fn sym(text: &str) -> Symbol {
+    Symbol::new(text).expect("a valid symbol in the test")
+}
+
+#[test]
+fn inventories_every_qualified_name_in_order() {
+    let (_dir, _snapshot, index) = demo_index();
+    let names: Vec<String> = index.definitions().map(|d| d.symbol.to_string()).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "the inventory is in name order");
+    assert_eq!(
+        names,
+        [
+            "demo",
+            "demo.core",
+            "demo.core.Generic",
+            "demo.core.Generic.get",
+            "demo.core.Shape",
+            "demo.core.Shape.__init__",
+            "demo.core.Shape.count",
+            "demo.core.Shape.load",
+            "demo.core.Shape.make",
+            "demo.core.area",
+            "demo.core.area.scale",
+            "demo.core.decorated",
+            "demo.core.fetch",
+            "demo.core.maybe",
+            "demo.core.maybe",
+            "demo.util",
+            "demo.util.helper",
+        ],
+        "the fixture's names, with the re-defined name listed twice"
+    );
+}
+
+#[test]
+fn records_kinds_async_and_line_ranges() {
+    let (_dir, _snapshot, index) = demo_index();
+    let by_name = |name: &str| {
+        index
+            .definitions()
+            .find(|d| d.symbol.as_str() == name)
+            .unwrap_or_else(|| panic!("{name} is inventoried"))
+            .clone()
+    };
+    let class = by_name("demo.core.Shape");
+    assert_eq!(class.kind, SymbolKind::Class);
+    assert_eq!(class.path.as_str(), "src/demo/core.py");
+    assert_eq!(by_name("demo.core.Shape.count").kind, SymbolKind::Method);
+    assert_eq!(by_name("demo.core.area").kind, SymbolKind::Function);
+    assert_eq!(by_name("demo.core.area.scale").kind, SymbolKind::Function);
+    assert!(by_name("demo.core.fetch").asynchronous);
+    assert!(by_name("demo.core.Shape.load").asynchronous);
+    assert!(!by_name("demo.core.area").asynchronous);
+
+    let decorated = by_name("demo.core.decorated");
+    assert_eq!(
+        decorated.lines.start(),
+        line_of(DEMO_CORE, "@decorator_factory"),
+        "a decorated definition starts at its first decorator"
+    );
+    assert_eq!(decorated.lines.end(), line_exact(DEMO_CORE, "return value"));
+
+    let count = by_name("demo.core.Shape.count");
+    assert_eq!(count.lines.start(), line_of(DEMO_CORE, "@property"));
+    assert_eq!(count.lines.end(), line_of(DEMO_CORE, "return self.sides"));
+
+    let module = by_name("demo.core");
+    assert_eq!(module.kind, SymbolKind::Module);
+    assert_eq!(module.lines.start(), 1);
+    assert_eq!(module.lines.end(), DEMO_CORE.lines().count() as u32);
+}
+
+#[test]
+fn a_package_module_is_named_by_its_package() {
+    let (_dir, _snapshot, index) = demo_index();
+    let package = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo")
+        .expect("the package is inventoried");
+    assert_eq!(package.kind, SymbolKind::Module);
+    assert_eq!(package.path.as_str(), "src/demo/__init__.py");
+}
+
+#[test]
+fn a_file_that_does_not_parse_is_reported_and_defines_nothing() {
+    let (_dir, _snapshot, index) = demo_index();
+    assert!(
+        index
+            .definitions()
+            .all(|d| !d.symbol.as_str().starts_with("demo.broken"))
+    );
+    let faults = index.faults();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(faults[0].path.as_str(), "src/demo/broken.py");
+    assert_eq!(faults[0].line, Some(1));
+    assert!(!faults[0].message.is_empty());
+}
+
+#[test]
+fn resolves_a_definition_by_its_qualified_name() {
+    let (_dir, _snapshot, index) = demo_index();
+    match index.resolve(&sym("demo.core.Shape.count")) {
+        Resolution::Defined(definition) => {
+            assert_eq!(definition.symbol.as_str(), "demo.core.Shape.count");
+            assert_eq!(definition.kind, SymbolKind::Method);
+            assert_eq!(definition.path.as_str(), "src/demo/core.py");
+            assert_eq!(
+                definition.lines,
+                LineRange::new(
+                    line_of(DEMO_CORE, "@property"),
+                    line_of(DEMO_CORE, "return self.sides")
+                )
+                .expect("range")
+            );
+        }
+        other => panic!("expected a definition, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolves_a_name_through_a_package_re_export() {
+    let (_dir, _snapshot, index) = demo_index();
+    // `demo/__init__.py` does `from demo.core import Shape, area` and `from .util import helper as tidy`.
+    let via_package = index.resolve(&sym("demo.Shape.count"));
+    let direct = index.resolve(&sym("demo.core.Shape.count"));
+    assert_eq!(
+        via_package, direct,
+        "the re-export resolves to the same definition"
+    );
+    match via_package {
+        Resolution::Defined(definition) => {
+            assert_eq!(definition.symbol.as_str(), "demo.core.Shape.count");
+        }
+        other => panic!("expected a definition, got {other:?}"),
+    }
+    match index.resolve(&sym("demo.tidy")) {
+        Resolution::Defined(definition) => {
+            assert_eq!(definition.symbol.as_str(), "demo.util.helper");
+        }
+        other => panic!("relative re-export should resolve, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_name_does_not_resolve() {
+    let (_dir, _snapshot, index) = demo_index();
+    for name in [
+        "demo.core.nothere",
+        "demo.core.Shape.count.extra",
+        "nowhere.at.all",
+    ] {
+        assert_eq!(
+            index.resolve(&sym(name)),
+            Resolution::Unresolved(Unresolved::NoSuchSymbol),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_name_defined_in_a_type_checking_branch_resolves_to_the_runtime_definition() {
+    // `maybe` is defined under `if TYPE_CHECKING:` and again under `else:`. The `if` body never runs, so the name is
+    // bound once, at runtime, and resolves to the `else` definition.
+    let (_dir, _snapshot, index) = demo_index();
+    let runtime_line = nth_line_exact(DEMO_CORE, "def maybe() -> None:", 1);
+    match index.resolve(&sym("demo.core.maybe")) {
+        Resolution::Defined(definition) => {
+            assert_eq!(definition.lines.start(), runtime_line);
+        }
+        other => panic!("expected the runtime definition, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_definition_rebound_by_import_resolves_to_the_import_target() {
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/demo/util.py", common::DEMO_UTIL),
+        ("src/demo/binds.py", DEMO_BINDS),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("demo.binds.later")) {
+        Resolution::Defined(definition) => {
+            assert_eq!(definition.symbol.as_str(), "demo.util.helper")
+        }
+        other => panic!("the later import wins, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_name_rebound_by_assignment_is_reported_not_chosen() {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/binds.py", DEMO_BINDS)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("demo.binds.helper")) {
+        Resolution::Unresolved(Unresolved::Ambiguous { reason, bindings }) => {
+            assert_eq!(reason, AmbiguityReason::RebindByAssignment);
+            assert!(bindings.iter().any(|b| b.role == BindingRole::Assignment));
+        }
+        other => panic!("expected ambiguity by assignment, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_name_bound_in_branches_is_reported_not_chosen() {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/binds.py", DEMO_BINDS)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    for name in ["demo.binds.branched", "demo.binds.maybe_helper"] {
+        match index.resolve(&sym(name)) {
+            Resolution::Unresolved(Unresolved::Ambiguous { reason, .. }) => {
+                assert_eq!(reason, AmbiguityReason::BoundInBranches, "{name}");
+            }
+            other => panic!("{name}: expected ambiguity in branches, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_type_checking_import_does_not_bind_at_runtime() {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/binds.py", DEMO_BINDS)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("demo.binds.TypeOnly")),
+        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+    );
+}
+
+#[test]
+fn a_property_chain_and_an_overload_are_one_symbol_each() {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/props.py", DEMO_PROPS)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let size: Vec<_> = index
+        .definitions()
+        .filter(|d| d.symbol.as_str() == "demo.props.Box.size")
+        .collect();
+    assert_eq!(
+        size.len(),
+        1,
+        "the getter, setter and deleter fold into one"
+    );
+    assert_eq!(
+        size[0].lines,
+        LineRange::new(
+            line_of(DEMO_PROPS, "@property"),
+            line_of(DEMO_PROPS, "del self._size")
+        )
+        .expect("range"),
+        "the span covers every part"
+    );
+    let pick: Vec<_> = index
+        .definitions()
+        .filter(|d| d.symbol.as_str() == "demo.props.pick")
+        .collect();
+    assert_eq!(
+        pick.len(),
+        1,
+        "the overloads and the implementation fold into one"
+    );
+    assert_eq!(pick[0].lines.start(), line_of(DEMO_PROPS, "@overload"));
+    assert_eq!(pick[0].lines.end(), line_of(DEMO_PROPS, "return x"));
+    assert!(matches!(
+        index.resolve(&sym("demo.props.pick")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_definition_with_a_non_ascii_name_faults_alone() {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/unicode.py", DEMO_UNICODE)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(
+        index
+            .definitions()
+            .any(|d| d.symbol.as_str() == "demo.unicode.ok")
+    );
+    assert!(
+        index
+            .definitions()
+            .all(|d| !d.symbol.as_str().contains('\u{ef}'))
+    );
+    let faults = index.faults();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert_eq!(
+        faults[0].line,
+        Some(nth_line_exact(DEMO_UNICODE, "def na\u{ef}ve():", 1))
+    );
+}
+
+#[test]
+fn a_file_outside_a_module_name_is_a_fault_not_skipped() {
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/demo/__init__.py", ""),
+        ("scripts/make-docs.py", "def run():\n    pass\n"),
+        ("src/dém/odd.py", "x = 1\n"),
+        ("__init__.py", "x = 1\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let faulted: Vec<&str> = index.faults().iter().map(|f| f.path.as_str()).collect();
+    assert!(faulted.contains(&"scripts/make-docs.py"), "{faulted:?}");
+    assert!(faulted.contains(&"src/dém/odd.py"), "{faulted:?}");
+    assert!(faulted.contains(&"__init__.py"), "{faulted:?}");
+    assert!(
+        index
+            .definitions()
+            .all(|d| d.path.as_str() != "scripts/make-docs.py")
+    );
+}
+
+#[test]
+fn a_name_in_a_file_that_does_not_parse_says_so() {
+    let (_dir, _snapshot, index) = demo_index();
+    match index.resolve(&sym("demo.broken.oops")) {
+        Resolution::Unresolved(Unresolved::ModuleDoesNotParse { path }) => {
+            assert_eq!(path.as_str(), "src/demo/broken.py");
+        }
+        other => panic!("expected ModuleDoesNotParse, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_non_python_file_is_not_indexed() {
+    let (_dir, _snapshot, index) = demo_index();
+    assert!(
+        index
+            .definitions()
+            .all(|d| d.path.as_str().ends_with(".py"))
+    );
+}
+
+/// Resolves `name` in a module `demo.m` whose whole text is `text`.
+fn resolve_in_module(text: &str, name: &str) -> Resolution {
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/m.py", text)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    index.resolve(&sym(name))
+}
+
+/// The reason a resolution is ambiguous, or a panic naming what it was instead.
+fn ambiguity(resolution: Resolution) -> AmbiguityReason {
+    match resolution {
+        Resolution::Unresolved(Unresolved::Ambiguous { reason, .. }) => reason,
+        other => panic!("expected ambiguity, got {other:?}"),
+    }
+}
+
+#[test]
+fn every_module_level_binding_form_counts_against_a_definition() {
+    // Each form rebinds `t` after `def t`, so `t` must not resolve to the definition.
+    let forms = [
+        ("for", "for t in range(3):\n    pass\n"),
+        ("with", "with open('x') as t:\n    pass\n"),
+        (
+            "except",
+            "try:\n    pass\nexcept ValueError as t:\n    pass\n",
+        ),
+        ("walrus", "(t := 3)\n"),
+        ("del", "del t\n"),
+        ("annotated", "t: int = 3\n"),
+        ("augmented", "t += 1\n"),
+        ("match", "match v:\n    case t:\n        pass\n"),
+        ("type alias", "type t = int\n"),
+    ];
+    for (form, rebinding) in forms {
+        let text = format!("def t():\n    pass\n\n{rebinding}");
+        let reason = ambiguity(resolve_in_module(&text, "demo.m.t"));
+        assert!(
+            matches!(
+                reason,
+                AmbiguityReason::RebindByAssignment | AmbiguityReason::BoundInBranches
+            ),
+            "{form}: {reason:?}"
+        );
+    }
+}
+
+#[test]
+fn an_annotation_without_a_value_does_not_bind() {
+    let text = "def t():\n    pass\n\nt: int\n";
+    assert!(matches!(
+        resolve_in_module(text, "demo.m.t"),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_member_of_a_name_bound_in_branches_is_ambiguous() {
+    let text = "if c:\n    class D:\n        def m(self):\n            return 1\n\
+                else:\n    class D:\n        def m(self):\n            return 2\n";
+    assert_eq!(
+        ambiguity(resolve_in_module(text, "demo.m.D.m")),
+        AmbiguityReason::BoundInBranches
+    );
+}
+
+#[test]
+fn a_name_bound_in_one_branch_only_is_ambiguous() {
+    let text = "if c:\n    def only():\n        return 1\n";
+    assert_eq!(
+        ambiguity(resolve_in_module(text, "demo.m.only")),
+        AmbiguityReason::BoundInBranches
+    );
+}
+
+#[test]
+fn a_symbol_longer_than_the_contracts_limit_says_so() {
+    let long = "a".repeat(150);
+    let member = "b".repeat(150);
+    let text = format!("class {long}:\n    def {member}(self):\n        return 1\n");
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/m.py", &text)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let faults = index.faults();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].message.contains("256-byte limit"), "{faults:?}");
+    assert!(
+        !faults[0].message.contains("ASCII identifier"),
+        "{faults:?}"
+    );
+    assert!(
+        faults[0]
+            .message
+            .contains(&format!("demo.m.{long}.{member}")),
+        "the fault names the symbol: {faults:?}"
+    );
+    assert!(
+        index
+            .definitions()
+            .any(|d| d.symbol.as_str() == format!("demo.m.{long}")),
+        "the class itself is within the limit"
+    );
+}
