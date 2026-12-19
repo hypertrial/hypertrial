@@ -2,6 +2,7 @@
 //! crate's, not the harness's, so a Go harness reads the same bytes.
 
 use crate::error::AdapterError;
+use crate::stub::Stub;
 use hypertrial_contracts::Trace;
 use serde_json::{Value, json};
 
@@ -17,6 +18,21 @@ pub fn is_package_name(name: &str) -> bool {
 
 /// The bytes of the trace document for `trace` against `package`.
 pub fn encode(package: &str, trace: &Trace) -> Result<Vec<u8>, AdapterError> {
+    document(package, trace, None)
+}
+
+/// The bytes of the trace document for `trace` against `package`, with `stub` in place: the document asks the harness to
+/// replace the stub's subject with its kind before the first step. Nothing else differs from [`encode`].
+pub(crate) fn encode_stubbed(
+    package: &str,
+    trace: &Trace,
+    stub: &Stub,
+) -> Result<Vec<u8>, AdapterError> {
+    let replace = json!({"symbol": stub.subject.as_str(), "with": stub.kind.name()});
+    document(package, trace, Some(replace))
+}
+
+fn document(package: &str, trace: &Trace, replace: Option<Value>) -> Result<Vec<u8>, AdapterError> {
     if !is_package_name(package) {
         return Err(AdapterError::InvalidInput {
             what: "target package",
@@ -26,11 +42,14 @@ pub fn encode(package: &str, trace: &Trace) -> Result<Vec<u8>, AdapterError> {
     let steps = serde_json::to_value(trace.steps()).map_err(|error| AdapterError::Log {
         detail: error.to_string(),
     })?;
-    let document: Value = json!({
+    let mut document: Value = json!({
         "format": TRACE_FORMAT,
         "package": package,
         "steps": steps,
     });
+    if let Some(replace) = replace {
+        document["replace"] = replace;
+    }
     serde_json::to_vec(&document).map_err(|error| AdapterError::Log {
         detail: error.to_string(),
     })
@@ -39,6 +58,7 @@ pub fn encode(package: &str, trace: &Trace) -> Result<Vec<u8>, AdapterError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stub::StubKind;
     use hypertrial_contracts::{Call, Expectation, Integer, Scalar, Step, Symbol};
 
     fn trace() -> Trace {
@@ -84,6 +104,31 @@ mod tests {
             document["steps"][1]["expect"],
             json!({"raises": "waiting_queue.queue.QueueFull"})
         );
+    }
+
+    #[test]
+    fn a_stubbed_document_differs_from_the_normal_one_only_by_the_replace_key() {
+        let stub = Stub {
+            subject: Symbol::new("waiting_queue.queue.WaitingQueue.enqueue").expect("symbol"),
+            kind: StubKind::Constant,
+        };
+        let plain: Value =
+            serde_json::from_slice(&encode("waiting_queue", &trace()).expect("encodes"))
+                .expect("json");
+        let stubbed: Value = serde_json::from_slice(
+            &encode_stubbed("waiting_queue", &trace(), &stub).expect("encodes"),
+        )
+        .expect("json");
+        assert_eq!(
+            stubbed["replace"],
+            json!({"symbol": "waiting_queue.queue.WaitingQueue.enqueue", "with": "constant"})
+        );
+        let mut without = stubbed;
+        without
+            .as_object_mut()
+            .expect("an object")
+            .remove("replace");
+        assert_eq!(without, plain);
     }
 
     #[test]

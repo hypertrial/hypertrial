@@ -1,0 +1,159 @@
+{
+  "format": "hypertrial-adapter-log/1",
+  "harness": {
+    "name": "python",
+    "sha256": "<harness>"
+  },
+  "package": "stubpkg",
+  "result": "result-live",
+  "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+  "runs": [
+    {
+      "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+      "outcome": "passed",
+      "reason": null,
+      "report": {
+        "harness_sha256": "<harness>",
+        "interpreter": "3.14.5",
+        "isolation": "non-dumpable",
+        "outcome": "passed",
+        "reached": [
+          "stubpkg.core.double"
+        ],
+        "reason": null,
+        "report": "hypertrial-trace-report",
+        "steps": [
+          {
+            "call": {
+              "status": "returned",
+              "value": 6
+            },
+            "index": 0,
+            "observations": [],
+            "reached": [
+              "stubpkg.core.double"
+            ],
+            "status": "matched"
+          }
+        ],
+        "target": {
+          "exit_code": 0,
+          "stderr_bytes": 0,
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "version": 1
+      },
+      "role": "body",
+      "runner": {
+        "log_digest": "<log_digest>",
+        "outcome": "exited:0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_truncated": false,
+        "stdout_sha256": "<stdout>",
+        "stdout_truncated": false
+      },
+      "trace_sha256": "779d9226f94847ec70fb39207394efeebec8b9ec71bf7d0aace324ed316ac386"
+    },
+    {
+      "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+      "outcome": "failed",
+      "reason": null,
+      "report": {
+        "harness_sha256": "<harness>",
+        "interpreter": "3.14.5",
+        "isolation": "non-dumpable",
+        "outcome": "failed",
+        "reached": [
+          "stubpkg.core.double"
+        ],
+        "reason": null,
+        "report": "hypertrial-trace-report",
+        "steps": [
+          {
+            "call": {
+              "status": "returned",
+              "value": 6
+            },
+            "index": 0,
+            "observations": [],
+            "reached": [
+              "stubpkg.core.double"
+            ],
+            "status": "mismatched"
+          }
+        ],
+        "target": {
+          "exit_code": 0,
+          "stderr_bytes": 0,
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "version": 1
+      },
+      "role": "control",
+      "runner": {
+        "log_digest": "<log_digest>",
+        "outcome": "exited:0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_truncated": false,
+        "stdout_sha256": "<stdout>",
+        "stdout_truncated": false
+      },
+      "trace_sha256": "a08e7f251fd00d3dd4aac44b58cc0d5c74f71bb416b9e808b6b044f852460e54"
+    },
+    {
+      "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
+      "outcome": "passed",
+      "reason": null,
+      "report": {
+        "harness_sha256": "<harness>",
+        "interpreter": "3.14.5",
+        "isolation": "non-dumpable",
+        "outcome": "passed",
+        "reached": [
+          "stubpkg.core.double"
+        ],
+        "reason": null,
+        "report": "hypertrial-trace-report",
+        "steps": [
+          {
+            "call": {
+              "status": "returned",
+              "value": 6
+            },
+            "index": 0,
+            "observations": [],
+            "reached": [
+              "stubpkg.core.double"
+            ],
+            "status": "matched"
+          }
+        ],
+        "target": {
+          "exit_code": 0,
+          "stderr_bytes": 0,
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stdout_bytes": 0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "version": 1
+      },
+      "role": "witness",
+      "runner": {
+        "log_digest": "<log_digest>",
+        "outcome": "exited:0",
+        "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "stderr_truncated": false,
+        "stdout_sha256": "<stdout>",
+        "stdout_truncated": false
+      },
+      "trace_sha256": "779d9226f94847ec70fb39207394efeebec8b9ec71bf7d0aace324ed316ac386"
+    }
+  ],
+  "snapshot": {
+    "tree_sha256": "134c53142fbf28baec04e49c997f32ec343c61d51879ffcb5101a4a56772d665"
+  }
+}
