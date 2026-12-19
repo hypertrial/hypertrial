@@ -15,6 +15,7 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
     NonceSource, Part, RunEnvironment, Stub, StubKind,
 };
+use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -3008,4 +3009,59 @@ fn a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault() {
         "{:?}",
         verdict.faults
     );
+}
+
+#[test]
+fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_resumed() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let resumed = run_on(
+        &fixture,
+        &FakeModel::new(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("resumed");
+
+    let report = EngineReport::from_build(&first).expect("report");
+    let bytes = report.canonical_json().expect("canonical");
+    assert_eq!(
+        bytes,
+        EngineReport::from_build(&resumed)
+            .expect("report")
+            .canonical_json()
+            .expect("canonical"),
+        "a resumed completed run gives the loop's report"
+    );
+    let value: Value = serde_json::from_slice(&bytes).expect("JSON");
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "error",
+            "findings",
+            "format",
+            "gaps",
+            "identity",
+            "limits",
+            "network",
+            "revision",
+            "run",
+            "search",
+            "spent_usd",
+            "suspected",
+        ]
+    );
+    assert_eq!(value["format"], "hypertrial-engine-report/1");
+    assert_eq!(value["spent_usd"], "0.037000");
+    assert_eq!(value["error"], Value::Null);
+    assert_eq!(value["limits"]["max_stub_runs"], Value::Null);
+    assert_eq!(value["identity"], Value::Null, "a build has no identity");
 }

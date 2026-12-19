@@ -1,0 +1,101 @@
+//! The engine report: one canonical JSON object for a build or a revise, with the fields section 7 of
+//! `docs/v2-orchestration.md` lists. It is made from the report the loop returned, so a loop and its report agree by
+//! construction. A report made from a store is not built: revise findings and identity are not stored (open decision O35).
+
+use crate::build::{BuildReport, SearchReport, Stopped, Suspected};
+use crate::revise::{FindingEntry, Identity, ReviseReport};
+use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
+use serde::Serialize;
+use serde_json::Value;
+
+/// The format name of the engine report.
+pub const FORMAT: &str = "hypertrial-engine-report/1";
+
+/// One build or revise, as the engine reports it. Fields that a command does not produce are `null` or empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineReport {
+    /// The format name, `hypertrial-engine-report/1`.
+    pub format: &'static str,
+    /// The run that made the report. A revise has none.
+    pub run: Option<RecordId>,
+    /// The revision the report is about.
+    pub revision: Revision,
+    /// The network digest of the revision, when one was written.
+    pub network: Option<Digest>,
+    /// What the model calls cost, in dollars.
+    pub spent_usd: Cost,
+    /// The findings of a revise. A build raises none.
+    pub findings: Vec<FindingEntry>,
+    /// The questions listed for a reader, which are never findings.
+    pub suspected: Vec<Suspected>,
+    /// How the claims of the base network fared. A build has none.
+    pub identity: Option<Identity>,
+    /// The search for useless implementations. A revise runs none.
+    pub search: Option<SearchReport>,
+    /// The gaps: each survivor and the claims proposed for it, as the loop wrote them.
+    pub gaps: Vec<Value>,
+    /// Where a build stopped, when it did not complete.
+    pub error: Option<Stopped>,
+    /// The limits the command ran under.
+    pub limits: Limits,
+}
+
+/// The limits a command ran under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Limits {
+    /// The cap on stub runs, when the search was on.
+    pub max_stub_runs: Option<u64>,
+}
+
+impl EngineReport {
+    /// The report of a build.
+    pub fn from_build(report: &BuildReport) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            format: FORMAT,
+            run: Some(report.run.clone()),
+            revision: report.revision.clone(),
+            network: report.network,
+            spent_usd: report.model_cost,
+            findings: Vec::new(),
+            suspected: report.suspected.clone(),
+            identity: None,
+            search: Some(report.search.clone()),
+            gaps: entries(&report.gaps)?,
+            error: report.stopped.clone(),
+            limits: Limits {
+                max_stub_runs: report.search.cap,
+            },
+        })
+    }
+
+    /// The report of a revise.
+    pub fn from_revise(report: &ReviseReport) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            format: FORMAT,
+            run: None,
+            revision: report.revision.clone(),
+            network: Some(report.network),
+            spent_usd: report.model_cost,
+            findings: report.findings.clone(),
+            suspected: Vec::new(),
+            identity: Some(report.identity.clone()),
+            search: None,
+            gaps: entries(&report.gaps)?,
+            error: None,
+            limits: Limits {
+                max_stub_runs: None,
+            },
+        })
+    }
+
+    /// The canonical JSON of the report: sorted keys, no insignificant whitespace, so two equal reports have the same bytes.
+    pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json_canonicalizer::to_vec(self)
+            .map_err(|error| serde_json::Error::io(std::io::Error::other(error.to_string())))
+    }
+}
+
+/// The entries of a list as JSON values, in order.
+fn entries<T: Serialize>(items: &[T]) -> Result<Vec<Value>, serde_json::Error> {
+    items.iter().map(serde_json::to_value).collect()
+}

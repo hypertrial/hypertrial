@@ -7,7 +7,7 @@ use super::search::FORMULA;
 use super::state::{
     DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, State, Survivor, Suspected,
 };
-use super::{BuildError, Run};
+use super::{BuildError, Run, Search};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -71,6 +71,8 @@ pub struct SearchReport {
     pub outcomes: Vec<SearchEntry>,
     /// The survivors that the V2-004 gate raises: an implementation that passes every check of a stated claim.
     pub survivors: Vec<Survivor>,
+    /// The cap on stub runs the build was given, when the search was on.
+    pub cap: Option<u64>,
     /// The digest of the search result object, which holds every stub run. `None` when the search did not run.
     pub object: Option<Digest>,
 }
@@ -217,6 +219,10 @@ pub(crate) fn assemble(
         gaps: state.gaps.clone(),
         suspected: state.suspected.clone(),
         search: SearchReport {
+            cap: match run.search {
+                Search::On { max_stub_runs } => Some(max_stub_runs),
+                Search::Off => None,
+            },
             status: state.search_status,
             formula: FORMULA.to_owned(),
             outcomes: state.search.clone(),

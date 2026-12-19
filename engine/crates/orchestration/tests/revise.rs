@@ -13,6 +13,7 @@ use hypertrial_orchestration::fake::CounterNonce;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
 };
+use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
     FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports, ReviseError,
     ReviseReport, check, revise,
@@ -645,6 +646,16 @@ fn no_op_change_runs_nothing_and_writes_nothing() {
     assert!(report.identity.removed.is_empty());
     assert!(report.findings.is_empty());
     assert_eq!(report.model_cost, Cost::from_micro_dollars(0));
+    let engine = EngineReport::from_revise(&report).expect("engine report");
+    let json: serde_json::Value =
+        serde_json::from_slice(&engine.canonical_json().expect("canonical")).expect("JSON");
+    assert_eq!(json["run"], serde_json::Value::Null, "a revise has no run");
+    assert_eq!(
+        json["search"],
+        serde_json::Value::Null,
+        "a revise runs no search"
+    );
+    assert_eq!(json["spent_usd"], "0.000000");
     assert_eq!(ws.store.head(&revision).expect("head"), head);
     assert_eq!(listing(&ws.target_dir()), before, "no file was written");
 }
