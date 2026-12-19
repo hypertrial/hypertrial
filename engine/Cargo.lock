@@ -194,6 +194,11 @@ dependencies = [
 [[package]]
 name = "hypertrial-adapters"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "hypertrial-runner",
+ "serde_json",
+]
 
 [[package]]
 name = "hypertrial-cli"

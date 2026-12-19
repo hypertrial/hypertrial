@@ -1,0 +1,18 @@
+{"type":"check","id":"check-full-queue-rejects","revision":"246b8b2f94f7004707a42582b1560eba41178ea7","provenance":"engine","method":"trace",
+ "body":{"steps":[
+  {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[{"name":"WaitingQueue.capacity","value":1}]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["a"]},"expect":{"returns":null},"observations":[]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["b"]},"expect":{"raises":"waiting_queue.queue.QueueFull"},"observations":[]},
+  {"call":{"operation":"WaitingQueue.dequeue","args":[]},"expect":{"returns":"a"},"observations":[]},
+  {"call":{"operation":"WaitingQueue.dequeue","args":[]},"expect":{"raises":"waiting_queue.queue.QueueEmpty"},"observations":[]}
+ ]},
+ "failing_control":{"steps":[
+  {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["a"]},"expect":{"returns":null},"observations":[]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["b"]},"expect":{"returns":null},"observations":[]}
+ ]},
+ "witness":{"steps":[
+  {"call":{"operation":"WaitingQueue.__init__","args":[1]},"expect":{"returns":null},"observations":[]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["a"]},"expect":{"returns":null},"observations":[]},
+  {"call":{"operation":"WaitingQueue.enqueue","args":["b"]},"expect":{"raises":"waiting_queue.queue.QueueFull"},"observations":[]}
+ ]}}
