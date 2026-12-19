@@ -54,7 +54,8 @@ pub struct BuildInput<'a> {
     /// The target's name, as the store was created with it.
     pub target: &'a str,
     /// The run to resume, from an earlier build of this revision and package. `None` starts a new run. A resumed run
-    /// keeps its completed calls and stages, and an interrupted call is charged its worst case.
+    /// keeps its completed calls, stages and checks, and an interrupted call is charged its worst case. A run that
+    /// completed is not run or written again. The CLI is to expose this as `--resume RUN`; no build command exists yet.
     pub resume: Option<&'a RecordId>,
     /// The model port.
     pub models: &'a dyn ModelCalls,
@@ -73,6 +74,14 @@ pub enum BuildError {
     Input(String),
     /// The repository refused the revision or the export.
     Repository(RepositoryError),
+    /// The target has an entry the snapshot cannot represent, such as a symbolic link or a submodule. Phase 1 refuses
+    /// such a target, anywhere in its tree.
+    UnsupportedEntry {
+        /// The path of the entry in the tree.
+        path: String,
+        /// What the entry is, in words.
+        kind: String,
+    },
     /// The store refused a read or a write.
     Store(StoreError),
     /// A record the build made did not validate. This is an engine fault, not a model fault.
@@ -101,6 +110,10 @@ impl fmt::Display for BuildError {
         match self {
             Self::Input(reason) => write!(f, "build input refused: {reason}"),
             Self::Repository(error) => write!(f, "repository: {error}"),
+            Self::UnsupportedEntry { path, kind } => write!(
+                f,
+                "the target has {kind} at {path}: a target with a symbolic link or a submodule is refused"
+            ),
             Self::Store(error) => write!(f, "store: {error}"),
             Self::Record(reason) => write!(f, "a record did not validate: {reason}"),
             Self::Decision(error) => write!(f, "decision: {error}"),
@@ -219,7 +232,18 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let outcome = pipeline(&mut run, &inventory, &mut state);
     let ledger = run.ledger().map_err(into_error)?;
     match outcome {
-        Ok(network) => report::assemble(&run, &state, &ledger, network, None),
+        Ok(network) => {
+            // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
+            if let (None, Some(digest)) = (run.index.complete(), network) {
+                run.index
+                    .append(
+                        &run.dir,
+                        &json!({"kind": "complete", "network": digest.to_string()}),
+                    )
+                    .map_err(into_error)?;
+            }
+            report::assemble(&run, &state, &ledger, network, None)
+        }
         Err(Halt::Stop { stage, reason }) => {
             let stopped = Stopped {
                 stage: stage.to_owned(),

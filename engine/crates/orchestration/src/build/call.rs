@@ -186,8 +186,9 @@ impl Run<'_> {
     }
 
     /// Runs a prompt through the model and returns the accepted items. Refused items are listed in `out`. When some were
-    /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept. A call
-    /// that does not reply stops the stage.
+    /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept. Items refused
+    /// inside a well-formed reply are listed and the rest proceeds. A reply refused as a whole after the repair, or a call
+    /// that does not reply, stops the stage.
     pub(crate) fn gather<T: Keyed>(
         &mut self,
         stage: &'static str,
@@ -198,10 +199,23 @@ impl Run<'_> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         let mut request = prompt.request(self.next_call()?)?;
+        let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
+            sent.push(request_key(&request)?);
             let reply = self.ask(stage, &request)?;
             let checked = match validate(&reply.value, &reply.info) {
                 Ok(checked) => checked,
+                // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused call.
+                // Its replies are voided, so a resume asks the stage again under new call identifiers.
+                Err(shape) if attempt == 1 => {
+                    for key in &sent {
+                        self.index.void(&self.dir, key)?;
+                    }
+                    return Err(Halt::Stop {
+                        stage,
+                        reason: format!("the repaired reply is still malformed: {shape}"),
+                    });
+                }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
             let mut refusals = Vec::new();

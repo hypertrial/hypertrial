@@ -5,7 +5,7 @@
 use super::BuildError;
 use crate::validate::subjects::defining_file;
 use hypertrial_contracts::{RelPath, Revision, SourceRole, Symbol};
-use hypertrial_repository::{Python, Repository, Snapshot, SymbolIndex};
+use hypertrial_repository::{Python, Repository, RepositoryError, Snapshot, SymbolIndex};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,8 +64,8 @@ pub fn take(
     package: &Symbol,
     scratch: &Path,
 ) -> Result<Inventory, BuildError> {
-    let repository = Repository::open(repo).map_err(BuildError::Repository)?;
-    let revision = repository.pin(requested).map_err(BuildError::Repository)?;
+    let repository = Repository::open(repo).map_err(repository_error)?;
+    let revision = repository.pin(requested).map_err(repository_error)?;
     let out: PathBuf = scratch.join(revision.as_str());
     match fs::symlink_metadata(&out) {
         Ok(_) => fs::remove_dir_all(&out).map_err(|source| BuildError::Scratch {
@@ -86,8 +86,8 @@ pub fn take(
     })?;
     let snapshot = repository
         .export(&revision, &out)
-        .map_err(BuildError::Repository)?;
-    let index = SymbolIndex::build(&snapshot, &[&Python]).map_err(BuildError::Repository)?;
+        .map_err(repository_error)?;
+    let index = SymbolIndex::build(&snapshot, &[&Python]).map_err(repository_error)?;
     let mut roles = BTreeMap::new();
     let mut skipped = Vec::new();
     for (path, _) in snapshot.files() {
@@ -128,4 +128,15 @@ pub fn role_of(package: &str, path: &RelPath) -> Option<SourceRole> {
         return Some(SourceRole::Code);
     }
     None
+}
+
+/// A repository error as a build error. An entry the snapshot cannot hold is named by its path.
+fn repository_error(error: RepositoryError) -> BuildError {
+    match error {
+        RepositoryError::UnsupportedEntry { path, kind } => BuildError::UnsupportedEntry {
+            path,
+            kind: kind.to_owned(),
+        },
+        other => BuildError::Repository(other),
+    }
 }

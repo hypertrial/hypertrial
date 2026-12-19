@@ -125,6 +125,9 @@ pub struct Index {
     build: Option<(RecordId, String)>,
     replies: BTreeMap<String, (RecordId, Digest)>,
     stages: BTreeMap<String, Digest>,
+    begun: BTreeMap<String, (RecordId, String)>,
+    checks: BTreeMap<String, Digest>,
+    complete: Option<Digest>,
 }
 
 impl Index {
@@ -134,6 +137,9 @@ impl Index {
             build: None,
             replies: BTreeMap::new(),
             stages: BTreeMap::new(),
+            begun: BTreeMap::new(),
+            checks: BTreeMap::new(),
+            complete: None,
         };
         for line in run.index_lines()? {
             let entry: Value =
@@ -171,6 +177,35 @@ impl Index {
                     return Err(corrupt(&format!("stage {stage} is complete twice")));
                 }
             }
+            "void" => {
+                // A reply that a stopped stage refused as a whole is not replayed: the stage is asked again.
+                let key = field(entry, "key")?;
+                self.replies.remove(key);
+            }
+            "check_begun" => {
+                let check = field(entry, "check")?.to_owned();
+                let result = RecordId::new(field(entry, "result")?)
+                    .map_err(|_| corrupt("a result identifier"))?;
+                let nonce = field(entry, "nonce")?.to_owned();
+                if self.begun.insert(check.clone(), (result, nonce)).is_some() {
+                    return Err(corrupt(&format!("check {check} began twice")));
+                }
+            }
+            "check" => {
+                let check = field(entry, "check")?.to_owned();
+                let log =
+                    Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
+                if self.checks.insert(check.clone(), log).is_some() {
+                    return Err(corrupt(&format!("check {check} is complete twice")));
+                }
+            }
+            "complete" => {
+                let network = Digest::from_hex(field(entry, "network")?)
+                    .map_err(|_| corrupt("a network digest"))?;
+                if self.complete.replace(network).is_some() {
+                    return Err(corrupt("the run is complete twice"));
+                }
+            }
             other => return Err(corrupt(&format!("an index entry has the kind {other:?}"))),
         }
         Ok(())
@@ -199,6 +234,29 @@ impl Index {
     /// The log of a completed stage.
     pub fn stage(&self, stage: &str) -> Option<Digest> {
         self.stages.get(stage).copied()
+    }
+
+    /// Voids the reply recorded for the request `key`, if there is one, so that the request is asked again on resume.
+    pub fn void(&mut self, run: &RunDir<'_>, key: &str) -> Step<()> {
+        if !self.replies.contains_key(key) {
+            return Ok(());
+        }
+        self.append(run, &json!({"kind": "void", "key": key}))
+    }
+
+    /// The identifiers a check began with: its result identifier and its nonce. A check that completed is not begun again.
+    pub fn begun(&self, check: &str) -> Option<(RecordId, String)> {
+        self.begun.get(check).cloned()
+    }
+
+    /// The log of a completed check: what it added to the build.
+    pub fn check(&self, check: &str) -> Option<Digest> {
+        self.checks.get(check).copied()
+    }
+
+    /// The network digest of a run that completed, which is recorded when its build finished.
+    pub fn complete(&self) -> Option<Digest> {
+        self.complete
     }
 }
 

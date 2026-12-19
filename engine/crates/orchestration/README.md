@@ -7,8 +7,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 
 - **Build** (`src/build/`). Stages S0 to S6 of the build loop, offline against the ports. A build runs as a run
   (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
-  completed stage. A stopped build resumes from its run, named by `BuildInput::resume`. Its tests are in
-  `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+  completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
+  (the CLI is to expose it as `--resume RUN`). A completed run is not run again. Its tests are in `tests/build.rs`, with a
+  fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
@@ -25,8 +26,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 - The search results (`search/`) and the rejected-output log (`rejected/`). The run directory (`runs/<run>/`) exists
   for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
 - The `build`, `revise`, `check` and `report` commands.
-- Any use of `hypertrial-runner` or `hypertrial-decision` in the crate itself. The runner is a test-only dependency, used
-  to show that the runner's digest is not a result's log digest.
+- Any use of `hypertrial-runner` outside one test. It is a dev-dependency, used by `tests/ports.rs` to show that the
+  runner's digest is not a result's log digest.
 
 ## Ports
 
@@ -127,6 +128,12 @@ journal refuses one that does.
 ## Limits
 
 - The store does not check claims against the code. That is the repository crate.
+- A target with a symbolic link or a submodule anywhere in its tree is refused: the build fails with
+  `BuildError::UnsupportedEntry`, which names the path. The snapshot rule is the repository crate's.
+- Every build report states three limits (`BuildReport::limits`): a citation shows only that its quote is in the cited
+  lines, roles come from path and extension, and the body, control and witness are written by the model.
+- A reply's duplicate keys cannot be seen here: the port hands over a parsed `serde_json::Value`, so the text is gone
+  before the build reads it (open decision O31).
 - The journal is written only through a run directory. The build drives calls through `ModelCalls`, but only with a fake
   port: no adapter exists yet, so no real model call is made.
 - `Store::open` reads every network manifest to check the counters, which costs one read per network. It does not read

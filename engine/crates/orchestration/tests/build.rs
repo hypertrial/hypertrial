@@ -10,13 +10,15 @@ use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    Part, RunEnvironment,
+    NonceSource, Part, RunEnvironment,
 };
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -490,11 +492,87 @@ fn run_with(
     runner: &Runner,
     resume: Option<&RecordId>,
 ) -> Result<BuildReport, BuildError> {
-    let nonces = CounterNonce::default();
+    run_on(fixture, model, runner, &CounterNonce::default(), resume)
+}
+
+/// Runs the build over the given ports. The nonces are the caller's, so a resumed build can continue the sequence of the
+/// build it resumes.
+fn run_on(
+    fixture: &Fixture,
+    models: &dyn ModelCalls,
+    checks: &dyn CheckRunner,
+    nonces: &dyn NonceSource,
+    resume: Option<&RecordId>,
+) -> Result<BuildReport, BuildError> {
     build(&BuildInput {
+        repo: &fixture.repo,
+        revision: &fixture.revision,
+        package: PACKAGE,
+        scratch: &fixture.scratch,
+        store: &fixture.store,
+        state: &fixture.state,
+        target: TARGET,
         resume,
-        ..fixture.input(model, runner, &nonces)
+        models,
+        checks,
+        nonces,
     })
+}
+
+/// Counts the check runs it passes on, and panics on the run numbered `kill_at`, as a build killed during its checks would.
+struct Killer<'r> {
+    inner: &'r Runner,
+    runs: Cell<usize>,
+    kill_at: Option<usize>,
+}
+
+impl CheckRunner for Killer<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if self.kill_at == Some(number) {
+            panic!("the build was killed during check run {number}");
+        }
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// The one run the fixture's build made.
+fn only_run(fixture: &Fixture) -> RecordId {
+    let runs = fixture.state.join("targets").join(TARGET).join("runs");
+    let entry = fs::read_dir(&runs)
+        .expect("runs")
+        .next()
+        .expect("one run")
+        .expect("entry");
+    RecordId::new(entry.file_name().to_str().expect("a run name")).expect("run id")
+}
+
+/// Every file under `root`, with its bytes, by path relative to `root`.
+fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).expect("below root").to_owned();
+                out.insert(relative, fs::read(&path).expect("file"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
 }
 
 /// Counts the records of each type in a network.
@@ -528,6 +606,8 @@ fn happy_path_writes_a_valid_network_with_the_expected_counts() {
     assert_eq!(report.claims.stated, 1);
     assert_eq!(report.claims.inferred, 1);
     assert_eq!(report.claims.refused, 0);
+    assert_eq!(report.limits.len(), 3, "{:?}", report.limits);
+    assert!(report.limits[1].contains("path and extension"));
     assert_eq!(report.obligations.written, 2);
     assert_eq!(
         report.obligations.dropped, 1,
@@ -1508,7 +1588,7 @@ fn a_refused_fidelity_call_stops_the_build_at_fidelity() {
 }
 
 #[test]
-fn a_malformed_reply_is_refused_twice_and_the_stage_completes_empty() {
+fn a_malformed_reply_refused_twice_stops_the_stage_and_a_resume_asks_again() {
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
@@ -1520,16 +1600,25 @@ fn a_malformed_reply_is_refused_twice_and_the_stage_completes_empty() {
         "claims-inferred",
         ok("call-b", 1_000, json!({"claims": "nope"})),
     );
-    let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
-    let refused = rejected_in(&report, "claims-inferred");
-    assert_eq!(refused.len(), 2, "both replies are listed: {refused:?}");
-    assert!(refused[0].contains("claims"), "{refused:?}");
-    assert_eq!(report.claims.inferred, 0);
-    // With fewer than two claims the edges stage makes no call, so the build stops at the obligations call.
+    let stopped = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "claims-inferred");
+    assert!(stop.reason.contains("still malformed"), "{}", stop.reason);
+    assert_eq!(stopped.claims.inferred, 0);
+    assert_eq!(stopped.network, None);
     assert_eq!(
-        report.stopped.map(|stop| stop.stage),
-        Some("obligations".to_owned())
+        fixture.store.head(&fixture.revision()).expect("head"),
+        None,
+        "no head moves"
     );
+
+    let second = FakeModel::new();
+    happy_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.claims.inferred, 1);
+    assert!(resumed.network.is_some());
 }
 
 #[test]
@@ -1861,4 +1950,109 @@ fn verify_reports_no_faults_after_a_build_stopped_by_a_refused_call() {
     let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
     assert!(report.stopped.is_some());
     assert_verifies(fixture);
+}
+
+#[test]
+fn a_completed_run_resumed_runs_and_writes_nothing() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let before = tree_bytes(&fixture.state);
+    let head = fixture.store.head(&fixture.revision()).expect("head");
+    let checks = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let model = FakeModel::new();
+    let resumed = run_on(
+        &fixture,
+        &model,
+        &checks,
+        &CounterNonce::default(),
+        Some(&first.run),
+    )
+    .expect("resumed");
+    assert_eq!(checks.runs.get(), 0, "no check runs");
+    assert!(model.requests().is_empty(), "no model call");
+    assert_eq!(resumed.network, first.network);
+    assert_eq!(resumed.checks.accepted, first.checks.accepted);
+    assert_eq!(resumed.model_cost, first.model_cost);
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        head,
+        "HEAD does not move"
+    );
+    assert_eq!(tree_bytes(&fixture.state), before, "the store is unchanged");
+}
+
+#[test]
+fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
+    let uninterrupted = Fixture::new(&[]);
+    let clean_checks = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let clean = run_on(
+        &uninterrupted,
+        &happy_model(),
+        &clean_checks,
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    let total = clean_checks.runs.get();
+    assert!(total >= 2, "the happy path runs more than one check");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(&fixture, &happy_model(), &killer, &nonces, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+
+    let run = only_run(&fixture);
+    let resumer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let resumed = run_on(&fixture, &happy_model(), &resumer, &nonces, Some(&run)).expect("resumed");
+    assert_eq!(
+        resumer.runs.get(),
+        total - 1,
+        "only the checks that did not finish run"
+    );
+    assert_eq!(resumed.network, clean.network);
+}
+
+#[test]
+fn a_symbolic_link_in_the_target_is_refused_with_its_path() {
+    let fixture = Fixture::new(&[]);
+    std::os::unix::fs::symlink("README.md", fixture.repo.join("link.md")).expect("symlink");
+    git(&fixture.repo, &["add", "-A"]);
+    git(
+        &fixture.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "link"],
+    );
+    let revision = git(&fixture.repo, &["rev-parse", "HEAD"]);
+    let model = FakeModel::new();
+    let nonces = CounterNonce::default();
+    let error = build(&BuildInput {
+        revision: &revision,
+        ..fixture.input(&model, &Runner::default(), &nonces)
+    })
+    .expect_err("a target with a symbolic link is refused");
+    match error {
+        BuildError::UnsupportedEntry { path, kind } => {
+            assert_eq!(path, "link.md");
+            assert!(kind.contains("symbolic link"), "{kind}");
+        }
+        other => panic!("expected an unsupported entry, got {other}"),
+    }
 }

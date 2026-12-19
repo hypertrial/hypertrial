@@ -26,6 +26,9 @@ pub struct BuildReport {
     pub checks: CheckCounts,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
+    /// What this report does not show. The same three limits are stated in every report, because a passing check and a
+    /// present citation are weaker than they look.
+    pub limits: Vec<String>,
     /// The claims the status rule holds back, each with its reasons. A claim that is not held is corroborated.
     pub held: Vec<HeldClaim>,
     /// The failing bodies of stated claims, which are the inputs to Sources Disagree. Such a claim is never corroborated
@@ -38,6 +41,13 @@ pub struct BuildReport {
     /// Set when the build stopped before it finished, with the stage that stopped it and why.
     pub stopped: Option<Stopped>,
 }
+
+/// The limits every report states. They are facts about the method, not findings about a target.
+const LIMITS: [&str; 3] = [
+    "A citation shows that its quote is in the cited lines. It does not show that the quote supports the claim.",
+    "A file's role comes from its path and extension. A file under a tests directory is a test, whatever it contains.",
+    "The body, the failing control and the witness are written by the model. A passing check proves the scenario the model chose.",
+];
 
 /// The claims of the network, by status and basis, and the claim items refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -183,6 +193,7 @@ pub(crate) fn assemble(
             refused_extra: count(state, "checks.refused_extra"),
         },
         rejected: state.rejected.clone(),
+        limits: LIMITS.iter().map(|limit| (*limit).to_owned()).collect(),
         held: state.holds.clone(),
         sources_disagree_inputs: disagree,
         model_cost: ledger.spent,

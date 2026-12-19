@@ -45,7 +45,6 @@ pub(crate) fn finish(run: &mut Run<'_>, inventory: &Inventory, state: &mut State
     network_of(state)?;
     let mut refs = Vec::with_capacity(state.records.len());
     for record in state.records.values() {
-        run.store.put_record(record)?;
         refs.push(RecordRef {
             id: record.id().clone(),
             digest: record.digest()?,
@@ -58,9 +57,22 @@ pub(crate) fn finish(run: &mut Run<'_>, inventory: &Inventory, state: &mut State
         previous: None,
         records: refs,
     };
-    let digest = run.store.write_network(&manifest)?;
-    run.store.set_head(&run.revision, &digest)?;
-    Ok(digest)
+    let digest = Digest::of_bytes(&manifest.canonical_bytes()?);
+    if let Some(done) = run.index.complete() {
+        // A completed run is not written again. Its network is rebuilt from its logs, and it must be the one it recorded.
+        if done != digest {
+            return Err(Halt::Failed(BuildError::Invariant(format!(
+                "the completed run's network is {digest}, not the {done} it recorded"
+            ))));
+        }
+        return Ok(digest);
+    }
+    for record in state.records.values() {
+        run.store.put_record(record)?;
+    }
+    let written = run.store.write_network(&manifest)?;
+    run.store.set_head(&run.revision, &written)?;
+    Ok(written)
 }
 
 /// The network of the state's records, validated.
@@ -69,6 +81,10 @@ fn network_of(state: &State) -> Step<Network> {
 }
 
 /// The claims' subjects that resolve to a definition in the snapshot's symbol index, at the revision being built.
+///
+/// A claim's subject is always in this set when the claim reaches the state. S1 accepts a subject only when it resolves to
+/// one definition that is not a module (`validate::subjects::subject`), against the index this stage reads. So
+/// `Hold::SubjectUnresolved` cannot arise through `build`, though the decision rule still checks it.
 fn resolving(inventory: &Inventory, state: &State) -> BTreeSet<Symbol> {
     state
         .records

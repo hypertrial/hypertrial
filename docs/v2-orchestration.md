@@ -232,8 +232,8 @@ refused or fails stops the build (see [Stops and resume](#stops-and-resume)).
 | S3 obligations | `obligations/1`, one call per code file | the file, and the claims whose subject it defines | Subject equals the claim's subject. Held until S3f. |
 | S3f fidelity | `fidelity/1`, one call per claim | one claim and its held obligations | A claim is covered only when the reply says so and at least one obligation is kept as `part_of_claim`. An uncovered claim gets one re-derivation (`obligations/1`), then is listed in `uncovered`. |
 | S4 checks | `checks/1`, one call per code file | the kept obligations of that file, and the file | Exactly one check per obligation: a second check is refused and listed. Parsed by `Record::from_value`, then held until S5. |
-| S5 execute | none | none | Each held check runs through `CheckRunner::run_check` at revision 1, then `CheckOutcome::validate_against`. Written as described below. |
-| S6 status | none | none | `decision::corroborate_built` gives the new claim objects, and holds the rest with reasons. The network is validated, its records stored, its manifest written, and HEAD moved. |
+| S5 execute | none | per check (index) | Each held check runs through `CheckRunner::run_check` at revision 1, then `CheckOutcome::validate_against`. Each check is indexed as it completes, as described below (Checks). |
+| S6 status | none | none | `decision::corroborate_built` gives the new claim objects, and holds the rest with reasons. The network is validated, its records stored, its manifest written, and HEAD moved. A completed run is checked against its recorded digest and written nothing. |
 
 **Subject rule (S1).** A subject is a class, function or method of the package, that resolves to exactly one definition.
 A module is refused. The model names subjects; the engine checks them against the symbol index.
@@ -286,14 +286,25 @@ and listed (V2-004, open decision O14). A failing body on a stated claim is writ
 rule holds back a claim whose result did not pass.
 
 **Stops and resume.** A call that the model refuses, or that fails, or that the budget stops before it is sent, stops
-the stage. Nothing of that stage is journaled as complete, and no HEAD moves. The report names the stage and the reason.
-A build is resumed by naming its run (`BuildInput::resume`, and `--resume RUN` in the CLI). Completed stages and completed
-calls are not asked again (see section 5), and the stage that stopped is asked again under new call identifiers.
+the stage. A reply refused as a whole after the repair (its shape is wrong) is a failed call too, and it stops the stage the
+same way. Its replies are voided in the index, so a resumed build asks the stage again under new call identifiers. Items
+refused inside a well-formed reply are listed, and the rest of the reply proceeds. A reply that names another call is an
+adapter fault: it fails the build with an invariant error rather than stopping it (open decision O32). Nothing of a stopped
+stage is journaled as complete, and no HEAD moves. The report names the stage and the reason. A build is resumed by naming
+its run (`BuildInput::resume`, which the CLI is to expose as `--resume RUN`). Completed stages, completed calls and completed
+checks are not asked again (see Checks below and section 5). A run that completed is not run again.
 
 **Inherent limits.** The body, the failing control, the witness, the obligations and the claims are all written by the
-model. So a passing check proves only the scenario the model chose, and a citation proves that the quote exists in the
-cited lines, not that it supports the guarantee. The report states these limits. A reviewer must read the claim, the
-check and the citation together.
+model. So a passing check proves only the scenario the model chose, and a citation proves that the quote exists in the cited
+lines, not that it supports the guarantee. Every report states these limits in its `limits` list, together with the rule that
+a file's role comes from its path and extension. A reviewer must read the claim, the check and the citation together.
+
+**Target limit (Phase 1).** A target with a symbolic link or a submodule anywhere in its tree is refused. The snapshot rule
+belongs to the repository crate, and the build reports `BuildError::UnsupportedEntry` with the path of the entry. A
+target of that kind is not supported in Phase 1.
+
+**Reply text (open).** A reply's duplicate keys and its nesting depth are not checked, because the port hands over a parsed
+value, which has already dropped duplicate keys (open decision O31).
 
 **Journal and replay (as built).** A build starts a run. It allocates `run-NNNN` from the store's `Run` counter before it
 opens the run directory with `Store::run_dir`, and the run's index names the run and the build key. The build key is
@@ -317,6 +328,15 @@ the index is replayed at no charge.
 
 A budget stop writes a `not_sent` transfer with a zero charge. A refused or failed call writes its transfer with the charge
 it reports.
+
+**Checks (S5) as built.** Each held check is recorded in the index when it completes. Its records, its refusal and any
+Sources Disagree input are stored as a log, and the index names the log. A check that began and did not complete is recorded
+as begun, with its result identifier and nonce, and a resumed build runs it again under those identifiers. A check whose
+entry is in the index is restored from its log and not run again. So a build killed during its checks resumes the remaining
+checks, and writes the network an uninterrupted build writes. One window remains: a kill between the allocation of a result
+identifier and the append of its begun entry leaves that identifier unused (open decision O33). When a run completes, the
+index records the network digest. A resume of a completed run runs no model call and no check, writes nothing to the store,
+and checks that its rebuilt network has the digest it recorded.
 
 **Report.** `BuildReport` gives the revision and the run, the network digest or `None`, claim counts by status and basis,
 obligation counts, the uncovered claims and the unchecked obligations, check counts, the rejected items with their stage, the
@@ -450,8 +470,9 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 - **Resume.** Before each call, an intent with the port's worst case is journaled, and after it a transfer. An intent with no
   transfer is an interrupted call: on resume it is charged its worst case, it is not replayed, and its stage is asked again
   under new call identifiers. A reply in the index is replayed at no charge, and a completed stage is restored from the index
-  without being run again. A refused or failed call stops its stage (section 2). A budget stop, or a call the port refuses
-  before the send, is `not_sent` with no charge.
+  without being run again. A completed check is restored from its log, and a check that began is run again under the
+  identifiers it began with (section 2). A refused or failed call stops its stage (section 2). A budget stop, or a call the
+  port refuses before the send, is `not_sent` with no charge.
 
 ## 6. Determinism
 
@@ -603,8 +624,11 @@ owner to accept or change.
 | O26 | The stated stage lists the package's symbols, not the symbols of the files it sends, because a claim must name a subject the stage has not read. Modules are never listed. | Build's choice, for the owner to accept. | Symbol list test on the fixture. |
 | O27 | Line numbers are not sent. The model counts lines from 1, and a wrong count is refused and repaired. | Build's choice. A port change or a numbered part would change it. | Citation tests with wrong lines. |
 | O28 | Refused and failed calls are asked again on resume under new identifiers. | Adopted (section 2, stops and resume). | Refused-call resume test. |
-| O29 | Resume names the run. The store lists no runs, so an earlier run cannot be found from its build key. | Build's choice: `BuildInput::resume` (`--resume RUN` in the CLI) names the run, and its index must name the same build key. A fresh build allocates a new run. | `a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_call`. Refusing another build's run is not tested. |
+| O29 | Resume names the run. The store lists no runs, so an earlier run cannot be found from its build key. | Build's choice: `BuildInput::resume` (to be exposed by the CLI as `--resume RUN`) names the run, and its index must name the same build key. A fresh build allocates a new run. | `a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_call`. Refusing another build's run is not tested. |
 | O30 | A call the port cannot price is journaled with a zero worst case and a `not_sent` transfer, and the stage stops. | Build's choice (section 2). | `a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage`. |
+| O31 | A reply's duplicate keys and nesting depth are not checked: the port hands over a parsed `serde_json::Value`, which has already dropped duplicate keys. | Open, and a port change. `ModelReply` must carry the reply text as received, and orchestration parses that text with a strict pass in `validate/` that refuses duplicate keys and nesting over 128. Contracts' strict parser is private to `Record::from_json`, so it cannot be reused for an arbitrary reply. Not made here. | None until the port carries the text. |
+| O32 | A reply that names another call fails the build with an invariant error, rather than stopping the stage as a refused call does. | Build's choice: the echo is the adapter contract, and a mismatch means the adapter is broken. The rule for a refused whole reply was stated for the repaired reply; this case was not, so the owner should confirm. | `a_reply_that_names_another_call_fails_the_build`. |
+| O33 | A kill between the allocation of a check's result identifier and the append of its begun entry leaves that identifier unused, so the resumed network's identifier numbering can differ. | Accepted window. Closing it needs the allocation and the begun entry to be one write. | None. |
 | O10 | Traces cannot express every obligation. | List as `ObligationWithoutCheck`. | None. |
 | O11 | `Timestamp` is defined in this crate because contracts has no timestamp type. | Keep it here. Move it to contracts only through the serialized contracts lane. | None. |
 | O12 | The planned exit codes 3 and 4, and the use of 1 for "cannot run". | As in section 7. | None. |
