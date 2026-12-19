@@ -1,0 +1,449 @@
+//! Claim identity: carry-over, behaviour changes, orphans, non-counting runs, and proposed matches.
+
+mod support;
+
+use hypertrial_decision::{
+    CarryClass, CheckRun, DecisionError, Finding, MatchFailure, MatchJudgement, OrphanReason,
+    ProposedMatch, RevisionFacts, Verdict, carry_findings, carry_over, judge_proposals,
+};
+use hypertrial_evidence::RecordChanges;
+use serde_json::json;
+use std::collections::BTreeMap;
+use support::*;
+
+const FULL: &str = "claim-full-rejects";
+const BOUNDED: &str = "claim-size-bounded";
+const CHECK: &str = "check-full-enqueue";
+
+/// A claim written at the new revision that proposes to succeed an orphan. Its subject is the fixture's bounded claim
+/// subject, so it resolves whenever the test's resolving set says so.
+fn with_proposed_claim(values: &mut Vec<serde_json::Value>, name: &str) {
+    let mut claim = value_of(values, BOUNDED);
+    claim["id"] = json!(name);
+    claim["revision"] = json!(NEW_REV);
+    claim["status"] = json!("proposed");
+    values.push(claim);
+}
+
+/// The fixture's previous network with a second check of the full claim, which has no run in the tests that use it.
+fn with_second_check(values: &mut Vec<serde_json::Value>) {
+    let mut check = value_of(values, CHECK);
+    check["id"] = json!("check-full-enqueue-b");
+    values.push(check);
+    let mut edge = value_of(values, "edge-check-discharges-size");
+    edge["id"] = json!("edge-check-b-discharges-size");
+    edge["from"] = json!("check-full-enqueue-b");
+    values.push(edge);
+}
+
+fn carry(
+    previous: &[serde_json::Value],
+    current: &[serde_json::Value],
+    resolving: &[&str],
+    runs_by_check: &[(&str, hypertrial_contracts::CheckResult)],
+) -> Result<hypertrial_decision::CarryoverReport, DecisionError> {
+    let facts = RevisionFacts {
+        resolving: symbols(resolving),
+        runs: runs(runs_by_check),
+    };
+    carry_over(
+        &network_of(previous),
+        &network_of(current),
+        &same_symbols(REV, NEW_REV),
+        &facts,
+    )
+}
+
+fn class_of(report: &hypertrial_decision::CarryoverReport, claim: &str) -> CarryClass {
+    report
+        .claim(&id(claim))
+        .expect("the claim is listed")
+        .class
+        .clone()
+}
+
+#[test]
+fn a_no_op_change_carries_every_claim_and_raises_no_finding() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let changes =
+        RecordChanges::between(&network_of(&previous), &network_of(&current)).expect("computed");
+    assert!(changes.changed.is_empty(), "{changes:?}");
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    assert_eq!(report.carried_count(), report.claims().len());
+    assert_eq!(report.claims().len(), 2);
+    assert!(report.orphans().is_empty());
+    assert!(carry_findings(&report).is_empty());
+}
+
+#[test]
+fn a_check_that_passed_and_fails_now_is_behavior_changed_and_raised() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    assert_eq!(class_of(&report, FULL), CarryClass::BehaviorChanged);
+    assert_eq!(
+        carry_findings(&report),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![id(CHECK)]
+        }]
+    );
+    let full = report.claim(&id(FULL)).expect("listed");
+    assert_eq!(full.checks[0].before, Verdict::Passed);
+    assert_eq!(full.checks[0].now, CheckRun::Failed);
+}
+
+#[test]
+fn a_changed_check_stays_raised_when_another_check_of_the_claim_does_not_run() {
+    let mut previous = fixture_values();
+    with_second_check(&mut previous);
+    let current = next_revision(&fixture_values());
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    let full = report.claim(&id(FULL)).expect("listed");
+    assert_eq!(
+        full.class,
+        CarryClass::Orphaned(vec![OrphanReason::NotRun(id("check-full-enqueue-b"))])
+    );
+    assert_eq!(full.behavior_changed, vec![id(CHECK)]);
+    assert_eq!(
+        carry_findings(&report),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![id(CHECK)]
+        }]
+    );
+    assert_eq!(report.orphans().len(), 1);
+}
+
+#[test]
+fn an_error_now_orphans_the_claim_and_reports_the_error() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let errored = run("error", "failed", true);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, errored)],
+    )
+    .expect("carried");
+    assert_eq!(
+        class_of(&report, FULL),
+        CarryClass::Orphaned(vec![OrphanReason::Errored(id(CHECK))])
+    );
+    assert!(carry_findings(&report).is_empty());
+}
+
+#[test]
+fn a_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    for (outcome, control, witness) in [("failed", "failed", false), ("failed", "passed", true)] {
+        let report = carry(
+            &previous,
+            &current,
+            &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+            &[(CHECK, run(outcome, control, witness))],
+        )
+        .expect("carried");
+        assert_eq!(
+            class_of(&report, FULL),
+            CarryClass::Carried,
+            "{outcome} {control} {witness}"
+        );
+        assert_eq!(
+            report.claim(&id(FULL)).expect("listed").checks[0].now,
+            CheckRun::Inconclusive
+        );
+        assert!(carry_findings(&report).is_empty());
+    }
+}
+
+#[test]
+fn an_unresolved_subject_orphans_the_claim() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    assert_eq!(
+        class_of(&report, FULL),
+        CarryClass::Orphaned(vec![OrphanReason::SubjectUnresolved])
+    );
+    assert_eq!(report.orphans().len(), 1);
+}
+
+#[test]
+fn a_claim_absent_from_the_new_network_without_an_orphan_reason_is_removed() {
+    let previous = fixture_values();
+    let mut current = previous.clone();
+    remove(&mut current, BOUNDED);
+    remove(&mut current, "edge-full-depends-bounded");
+    remove(&mut current, "edge-bounded-cites-code");
+    let current = next_revision(&current);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    assert_eq!(class_of(&report, BOUNDED), CarryClass::Removed);
+    assert!(
+        report
+            .claim(&id(BOUNDED))
+            .expect("listed")
+            .behavior_changed
+            .is_empty()
+    );
+    assert_eq!(report.carried_count(), 1);
+}
+
+#[test]
+fn a_new_revision_must_differ_and_runs_must_be_at_it() {
+    let previous = fixture_values();
+    let same = carry(&previous, &previous, &[ENQUEUE], &[]);
+    assert!(
+        matches!(same, Err(DecisionError::SameRevision(_))),
+        "{same:?}"
+    );
+    let current = next_revision(&previous);
+    let stale = carry(
+        &previous,
+        &current,
+        &[ENQUEUE],
+        &[(CHECK, run_at("passed", "failed", true, REV))],
+    );
+    assert!(
+        matches!(stale, Err(DecisionError::RunRevision { .. })),
+        "{stale:?}"
+    );
+    let unknown = carry(
+        &previous,
+        &current,
+        &[ENQUEUE],
+        &[("check-missing", passing())],
+    );
+    assert!(
+        matches!(unknown, Err(DecisionError::UnknownCheck(_))),
+        "{unknown:?}"
+    );
+}
+
+#[test]
+fn a_proposed_match_counts_when_the_old_checks_pass_identically() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    let report = carry(
+        &previous,
+        &current,
+        &[DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    let proposal = ProposedMatch {
+        edge: id("edge-proposed"),
+        new_claim: id("claim-proposed"),
+        orphan: id(FULL),
+        runs: runs(&[(CHECK, passing())]),
+    };
+    let outcomes = judge_proposals(&network_of(&current), &report, &[proposal]).expect("judged");
+    assert_eq!(outcomes[0].judgement, MatchJudgement::Counts);
+}
+
+#[test]
+fn a_proposed_match_does_not_count_when_a_verdict_changes_or_is_not_judged() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    let report = carry(
+        &previous,
+        &current,
+        &[DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    let cases = [
+        (failing(), MatchFailure::NotIdentical(id(CHECK))),
+        (
+            run("passed", "passed", true),
+            MatchFailure::Inconclusive(id(CHECK)),
+        ),
+    ];
+    for (run, expected) in cases {
+        let proposal = ProposedMatch {
+            edge: id("edge-proposed"),
+            new_claim: id("claim-proposed"),
+            orphan: id(FULL),
+            runs: runs(&[(CHECK, run)]),
+        };
+        let outcomes =
+            judge_proposals(&network_of(&current), &report, &[proposal]).expect("judged");
+        assert_eq!(
+            outcomes[0].judgement,
+            MatchJudgement::DoesNotCount(vec![expected])
+        );
+    }
+    let missing = ProposedMatch {
+        edge: id("edge-proposed"),
+        new_claim: id("claim-proposed"),
+        orphan: id(FULL),
+        runs: BTreeMap::new(),
+    };
+    let outcomes = judge_proposals(&network_of(&current), &report, &[missing]).expect("judged");
+    assert_eq!(
+        outcomes[0].judgement,
+        MatchJudgement::DoesNotCount(vec![MatchFailure::Inconclusive(id(CHECK))])
+    );
+}
+
+#[test]
+fn two_orphans_proposed_for_one_new_claim_are_both_refused_in_any_order() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    let report = carry(&previous, &current, &[DEQUEUE], &[(CHECK, passing())]).expect("carried");
+    let first = ProposedMatch {
+        edge: id("edge-one"),
+        new_claim: id("claim-proposed"),
+        orphan: id(FULL),
+        runs: runs(&[(CHECK, passing())]),
+    };
+    let second = ProposedMatch {
+        edge: id("edge-two"),
+        new_claim: id("claim-proposed"),
+        orphan: id(BOUNDED),
+        runs: BTreeMap::new(),
+    };
+    let network = network_of(&current);
+    let forward =
+        judge_proposals(&network, &report, &[first.clone(), second.clone()]).expect("judged");
+    let backward = judge_proposals(&network, &report, &[second, first]).expect("judged");
+    assert_eq!(forward, backward);
+    for outcome in &forward {
+        let MatchJudgement::DoesNotCount(reasons) = &outcome.judgement else {
+            panic!("a collision does not count: {outcome:?}");
+        };
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| matches!(reason, MatchFailure::Collision(_))),
+            "{reasons:?}"
+        );
+    }
+}
+
+#[test]
+fn a_proposal_to_a_claim_already_carried_over_is_refused() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    let report = carry(
+        &previous,
+        &current,
+        &[DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, passing())],
+    )
+    .expect("carried");
+    let proposal = ProposedMatch {
+        edge: id("edge-proposed"),
+        new_claim: id(BOUNDED),
+        orphan: id(FULL),
+        runs: BTreeMap::new(),
+    };
+    let outcomes = judge_proposals(&network_of(&current), &report, &[proposal]).expect("judged");
+    let MatchJudgement::DoesNotCount(reasons) = &outcomes[0].judgement else {
+        panic!("a carried claim is taken");
+    };
+    assert!(
+        reasons.contains(&MatchFailure::TakenByCarryOver),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn an_orphan_without_checks_cannot_be_matched_and_a_non_orphan_is_refused() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    let report = carry(&previous, &current, &[DEQUEUE], &[(CHECK, passing())]).expect("carried");
+    let no_checks = ProposedMatch {
+        edge: id("edge-proposed"),
+        new_claim: id("claim-proposed"),
+        orphan: id(BOUNDED),
+        runs: BTreeMap::new(),
+    };
+    let outcomes = judge_proposals(&network_of(&current), &report, &[no_checks]).expect("judged");
+    assert_eq!(
+        outcomes[0].judgement,
+        MatchJudgement::DoesNotCount(vec![MatchFailure::NoChecks])
+    );
+    let not_orphan = ProposedMatch {
+        edge: id("edge-proposed"),
+        new_claim: id("claim-proposed"),
+        orphan: id("assumption-single-thread"),
+        runs: BTreeMap::new(),
+    };
+    let refused = judge_proposals(&network_of(&current), &report, &[not_orphan]);
+    assert!(
+        matches!(refused, Err(DecisionError::NotOrphaned(_))),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn two_proposals_sharing_an_edge_id_are_both_refused() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    with_proposed_claim(&mut current, "claim-proposed-2");
+    let report = carry(&previous, &current, &[DEQUEUE], &[(CHECK, passing())]).expect("carried");
+    let first = ProposedMatch {
+        edge: id("edge-shared"),
+        new_claim: id("claim-proposed"),
+        orphan: id(FULL),
+        runs: runs(&[(CHECK, passing())]),
+    };
+    let second = ProposedMatch {
+        edge: id("edge-shared"),
+        new_claim: id("claim-proposed-2"),
+        orphan: id(BOUNDED),
+        runs: BTreeMap::new(),
+    };
+    let outcomes =
+        judge_proposals(&network_of(&current), &report, &[first, second]).expect("judged");
+    assert_eq!(outcomes.len(), 2);
+    for outcome in &outcomes {
+        let MatchJudgement::DoesNotCount(reasons) = &outcome.judgement else {
+            panic!("a shared edge does not count: {outcome:?}");
+        };
+        assert!(
+            reasons.contains(&MatchFailure::DuplicateEdge),
+            "{reasons:?}"
+        );
+    }
+}

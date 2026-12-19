@@ -308,10 +308,21 @@ dependencies = [
 [[package]]
 name = "hypertrial-decision"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "hypertrial-evidence",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "hypertrial-evidence"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "hypertrial-model"
