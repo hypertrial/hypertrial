@@ -219,10 +219,17 @@ impl PriceTable {
         Self::from_json(BUILTIN)
     }
 
-    /// Reads a price table from JSON text. Unknown fields, an unknown unit, an empty table, an empty model id or a zero
-    /// long-prompt threshold are refused.
+    /// Reads a price table from JSON text. Unknown fields, a key repeated at any depth, an unknown unit, an empty table,
+    /// an empty model id or a zero long-prompt threshold are refused.
     pub fn from_json(text: &str) -> Result<Self, PriceError> {
-        let raw: RawTable = serde_json::from_str(text)
+        let value = crate::strict::parse_str(text).map_err(|flaw| {
+            PriceError::Malformed(match flaw {
+                crate::strict::Flaw::Syntax => "it is not the expected JSON",
+                crate::strict::Flaw::DuplicateKey => "it repeats an object key",
+                crate::strict::Flaw::TooDeep => "it nests too deeply",
+            })
+        })?;
+        let raw: RawTable = serde_json::from_value(value)
             .map_err(|_| PriceError::Malformed("it is not the expected JSON"))?;
         if raw.unit != UNIT {
             return Err(PriceError::Malformed(

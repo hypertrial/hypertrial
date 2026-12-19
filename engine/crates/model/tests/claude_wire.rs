@@ -5,8 +5,8 @@ mod support;
 
 use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::{
-    AllowRule, CallError, ClaudeProvider, Completion, Gateway, MemorySink, Outcome, PriceTable,
-    Provider, ProviderError, RetryPolicy, Usage,
+    AllowRule, CallError, ClaudeProvider, Completion, Gateway, LogEvent, MemorySink, Outcome,
+    PriceTable, Provider, ProviderError, RetryPolicy, Usage,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -406,6 +406,86 @@ fn malformed_replies_are_errors_and_never_successes() {
     }
 }
 
+/// The reservation the first intent of a sink recorded.
+fn reserved(sink: &MemorySink) -> Cost {
+    sink.events()
+        .iter()
+        .find_map(|event| match event {
+            LogEvent::Intent(intent) => Some(intent.reserved),
+            _ => None,
+        })
+        .expect("the call wrote an intent")
+}
+
+#[test]
+fn a_reply_that_repeats_a_key_is_refused_and_charged_as_the_strict_rule_allows() {
+    // A repeated key in the reply itself: its usage is not read, so the attempt is charged its worst case.
+    let top = r#"{"id":"m","id":"m2","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{"answer":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}"#;
+    let stub = Stub::start(vec![Reply::json(200, top)]);
+    let (top_level, _, sink) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(top_level.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply repeats an object key",
+            usage: None,
+            model: None,
+        }
+    );
+    assert_eq!(attempts, 1, "a refused reply is not retried");
+    assert_eq!(sink.entries()[0].cost, reserved(&sink));
+
+    // A repeated key in the structured answer: the reply's usage is read, so the attempt is charged that usage, the same
+    // as a valid answer with that usage.
+    let valid_stub = Stub::start(vec![haiku_answer(r#"{"answer":true}"#, 5, 5)]);
+    let (valid, _, _) = gateway(&valid_stub.base_url);
+    let valid_cost = valid
+        .call(&request())
+        .expect("a valid answer completes")
+        .cost;
+
+    let repeated_stub = Stub::start(vec![haiku_answer(
+        r#"{"answer":true,"answer":false}"#,
+        5,
+        5,
+    )]);
+    let (repeated, _, sink) = gateway(&repeated_stub.base_url);
+    let (error, attempts, _) = expect_provider_error(repeated.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the structured answer repeats an object key",
+            usage: Some(Usage {
+                input_tokens: 5,
+                output_tokens: 5,
+                ..Usage::default()
+            }),
+            model: Some("claude-haiku-5-5".to_owned()),
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(sink.entries()[0].cost, valid_cost);
+}
+
+#[test]
+fn a_structured_answer_nested_past_the_bound_is_malformed() {
+    let deep = format!("{}0{}", "[".repeat(65), "]".repeat(65));
+    let stub = Stub::start(vec![haiku_answer(&deep, 5, 5)]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(
+            error,
+            ProviderError::Malformed {
+                reason: "the structured answer nests too deeply",
+                usage: Some(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn a_reply_reporting_more_tokens_than_allowed_exhausts_the_budget_and_returns_the_answer() {
     // 9999 output tokens against a limit of 256 is a bound violation: the actual cost is charged and recorded, the
@@ -469,6 +549,71 @@ fn the_key_never_appears_in_any_error_text_even_when_the_provider_echoes_it() {
     assert!(!log.contains(FAKE_KEY));
     // The key was really sent: the test is not vacuous.
     assert_eq!(stub.received()[0].header("x-api-key"), Some(FAKE_KEY));
+}
+
+#[test]
+fn the_key_never_appears_in_any_error_literal_or_escaped_whatever_the_body_shape() {
+    // The key as the provider might write it: literally, or with its first letter as a JSON escape. Both decode to the key.
+    let escaped = format!("\\u0073{}", &FAKE_KEY[1..]);
+    for key_form in [FAKE_KEY.to_owned(), escaped.clone()] {
+        for status in [200_u16, 400, 500] {
+            // 0: a valid body that carries the key in a decoded string. 1: a repeated key. 2: trailing text.
+            let valid = format!(
+                r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{{\"answer\":true}}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":5,"output_tokens":5}},"extra":"{key_form}"}}"#
+            );
+            let error_valid = format!(r#"{{"error":{{"message":"invalid key {key_form}"}}}}"#);
+            let bodies = if status == 200 {
+                [
+                    valid.clone(),
+                    valid.replacen("\"id\":\"msg_1\"", "\"id\":\"msg_0\",\"id\":\"msg_1\"", 1),
+                    format!("{valid} {key_form}"),
+                ]
+            } else {
+                [
+                    error_valid.clone(),
+                    format!(
+                        r#"{{"error":{{"message":"x"}},"error":{{"message":"invalid key {key_form}"}}}}"#
+                    ),
+                    format!("{error_valid} {key_form}"),
+                ]
+            };
+            for (shape, body) in bodies.iter().enumerate() {
+                let label = format!("status {status}, shape {shape}, key {key_form}");
+                let stub = Stub::start(vec![Reply::json(status, body)]);
+                let (gateway, _, sink) = gateway(&stub.base_url);
+                let result = gateway.call(&request());
+                let rendered = format!("{result:?}");
+                let (error, _, _) = expect_provider_error(result);
+                let shown = format!("{error} {error:?}");
+                let log = format!(
+                    "{:?} {}",
+                    sink.events(),
+                    serde_json::to_string(&sink.events()).expect("the log serializes")
+                );
+                for text in [&rendered, &shown, &log] {
+                    assert!(!text.contains(FAKE_KEY), "{label}: the key leaked: {text}");
+                    assert!(
+                        !text.contains(&escaped),
+                        "{label}: the escaped key leaked: {text}"
+                    );
+                }
+                // The key was really sent, so the test is not vacuous.
+                assert_eq!(
+                    stub.received()[0].header("x-api-key"),
+                    Some(FAKE_KEY),
+                    "{label}"
+                );
+                // A body that cannot be read says so with its status and echoes none of its text. A body with the literal key
+                // is replaced by `invalid` before that check, which is also safe.
+                if status != 200 && shape != 0 {
+                    assert!(
+                        shown.contains("cannot be read") || shown.contains("invalid"),
+                        "{label}: {shown}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

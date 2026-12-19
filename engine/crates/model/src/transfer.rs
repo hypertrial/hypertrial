@@ -350,8 +350,9 @@ impl fmt::Display for LogReadError {
 
 impl std::error::Error for LogReadError {}
 
-/// Reads a JSON-lines log strictly. Every line must be a complete event with no unknown fields. A final line with no
-/// newline is a torn write and is reported, not skipped, and no partial line is merged with the next.
+/// Reads a JSON-lines log strictly. Every line must be a complete event with no unknown fields and no object key repeated
+/// at any depth, and its nesting is bounded. A final line with no newline is a torn write and is reported, not skipped,
+/// and no partial line is merged with the next.
 pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
     let mut events = Vec::new();
     for (index, line) in text.split_inclusive('\n').enumerate() {
@@ -362,7 +363,15 @@ pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
                 reason: "the final line is torn: it has no newline",
             });
         };
-        let event = serde_json::from_str::<LogEvent>(body).map_err(|_| LogReadError {
+        let value = crate::strict::parse_str(body).map_err(|flaw| LogReadError {
+            line: number,
+            reason: match flaw {
+                crate::strict::Flaw::Syntax => "the line is not a complete, valid event",
+                crate::strict::Flaw::DuplicateKey => "the line repeats an object key",
+                crate::strict::Flaw::TooDeep => "the line nests too deeply",
+            },
+        })?;
+        let event = serde_json::from_value::<LogEvent>(value).map_err(|_| LogReadError {
             line: number,
             reason: "the line is not a complete, valid event",
         })?;

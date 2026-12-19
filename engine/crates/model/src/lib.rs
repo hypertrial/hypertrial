@@ -20,6 +20,7 @@ mod provider;
 mod request;
 mod response;
 mod schema;
+mod strict;
 mod transfer;
 
 #[cfg(any(test, feature = "fake"))]
