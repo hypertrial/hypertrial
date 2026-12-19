@@ -21,7 +21,9 @@ mod snapshot;
 pub use change::{Change, ChangeSource, FileChange, SymbolChange, SymbolChangeKind, apply_change};
 pub use error::{PathRefusal, RepositoryError};
 pub use git::Repository;
-pub use index::{Resolution, SymbolIndex, Unresolved};
-pub use language::{Alias, Definition, FileFault, Language, Scan, SymbolKind};
-pub use python::Python;
-pub use snapshot::{FileEntry, Origin, Snapshot, SourceText};
+pub use index::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};
+pub use language::{
+    Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
+};
+pub use python::{MAX_TOKENS, Python};
+pub use snapshot::{FileEntry, MAX_BLOB_BYTES, MAX_SNAPSHOT_BYTES, Origin, Snapshot, SourceText};

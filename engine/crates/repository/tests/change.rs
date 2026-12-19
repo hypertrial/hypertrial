@@ -25,6 +25,7 @@ fn change(path: &str, symbol_name: &str, kind: SymbolChangeKind) -> SymbolChange
         symbol: symbol(symbol_name),
         kind,
         path: rel(path),
+        fault: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn a_renamed_file_with_the_same_bytes_is_one_rename() {
             to: rel("src/demo/helpers.py"),
         }]
     );
+    // The package's `from .util import helper as tidy` now names a module that is gone, so the alias changed too.
     assert_eq!(
         result.symbols,
         vec![
@@ -162,6 +164,11 @@ fn a_renamed_file_with_the_same_bytes_is_one_rename() {
                 "src/demo/helpers.py",
                 "demo.helpers.helper",
                 SymbolChangeKind::Added
+            ),
+            change(
+                "src/demo/__init__.py",
+                "demo.tidy",
+                SymbolChangeKind::BodyChanged
             ),
             change(
                 "src/demo/util.py",
@@ -204,11 +211,18 @@ fn a_removed_file_removes_its_symbols() {
     );
     assert_eq!(
         result.symbols,
-        vec![change(
-            "src/demo/util.py",
-            "demo.util.helper",
-            SymbolChangeKind::Removed
-        )]
+        vec![
+            change(
+                "src/demo/__init__.py",
+                "demo.tidy",
+                SymbolChangeKind::BodyChanged
+            ),
+            change(
+                "src/demo/util.py",
+                "demo.util.helper",
+                SymbolChangeKind::Removed
+            ),
+        ]
     );
 }
 
@@ -221,26 +235,33 @@ fn a_non_python_file_change_is_a_file_change_only() {
 }
 
 #[test]
-fn a_file_that_stops_parsing_is_reported_and_its_symbols_are_not_called_removed() {
+fn a_file_that_stops_parsing_makes_its_symbols_unknown_not_removed() {
     let files = demo_with("src/demo/util.py", |_| "def helper(:\n".to_owned());
     let (_dir, _base, result) = apply_demo(&as_refs(&files));
     assert_eq!(
         result.files,
         vec![FileChange::Modified(rel("src/demo/util.py"))]
     );
+    let util_faults: Vec<_> = result
+        .changed_faults
+        .iter()
+        .filter(|f| f.path.as_str() == "src/demo/util.py")
+        .collect();
+    assert_eq!(util_faults.len(), 1, "{:?}", result.changed_faults);
+    // The helper's own fate is unknown. The alias that names it is compared as usual, and changed.
+    assert_eq!(result.symbols.len(), 2, "{:?}", result.symbols);
+    let helper = result
+        .symbols
+        .iter()
+        .find(|s| s.symbol.as_str() == "demo.util.helper")
+        .expect("the helper is listed");
+    assert_eq!(helper.kind, SymbolChangeKind::Unknown);
+    assert_eq!(helper.path.as_str(), "src/demo/util.py");
+    assert!(helper.fault.is_some(), "an unknown symbol names its fault");
     assert!(
-        result
-            .changed_faults
-            .iter()
-            .any(|f| f.path.as_str() == "src/demo/util.py")
-    );
-    assert!(
-        result
-            .symbols
-            .iter()
-            .all(|s| s.symbol.as_str() != "demo.util.helper"),
-        "{:?}",
-        result.symbols
+        result.symbols.iter().any(|s| {
+            s.symbol.as_str() == "demo.tidy" && s.kind == SymbolChangeKind::BodyChanged
+        })
     );
 }
 
@@ -257,12 +278,11 @@ fn a_file_that_was_broken_and_is_fixed_is_reported_as_a_base_fault() {
         result.files,
         vec![FileChange::Modified(rel("src/demo/broken.py"))]
     );
-    assert!(
-        result
-            .symbols
-            .iter()
-            .all(|s| !s.symbol.as_str().starts_with("demo.broken"))
-    );
+    // The file faulted before and defines `oops` now. The base could not say what `oops` was, so it is unknown.
+    assert_eq!(result.symbols.len(), 1, "{:?}", result.symbols);
+    assert_eq!(result.symbols[0].symbol.as_str(), "demo.broken.oops");
+    assert_eq!(result.symbols[0].kind, SymbolChangeKind::Unknown);
+    assert!(result.symbols[0].fault.is_some());
 }
 
 #[test]
@@ -396,4 +416,84 @@ fn a_commit_change_must_name_a_full_hash() {
         matches!(error, RepositoryError::NotAFullRevision { .. }),
         "{error}"
     );
+}
+
+/// Applies `changed` to a base made of exactly `base` files, and returns the change.
+fn apply_pair(base: &[(&str, &str)], changed: &[(&str, &str)]) -> Change {
+    let (dir, base_snapshot) = snapshot_of(base);
+    let source = changed_tree(dir.path(), "changed-src", changed);
+    let out = dir.path().join("changed-out");
+    apply_change(
+        &base_snapshot,
+        ChangeSource::Directory(&source),
+        &out,
+        &[&Python],
+    )
+    .expect("the change applies")
+}
+
+const CLASS_BASE: &str = "class A:\n    x = 1\n\n    def m(self):\n        return 1\n";
+
+#[test]
+fn blank_lines_and_comments_in_a_class_body_are_not_a_class_change() {
+    let changed =
+        "class A:\n    # a note\n    x = 1\n\n\n    def m(self):\n        return 1  # same\n";
+    let result = apply_pair(
+        &[("src/demo/a.py", CLASS_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert_eq!(
+        result.files,
+        vec![FileChange::Modified(rel("src/demo/a.py"))],
+        "the bytes differ"
+    );
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+}
+
+#[test]
+fn adding_a_method_marks_the_method_added_and_not_the_class() {
+    let changed = "class A:\n    x = 1\n\n    def m(self):\n        return 1\n\n    def n(self):\n        return 2\n";
+    let result = apply_pair(
+        &[("src/demo/a.py", CLASS_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert_eq!(
+        result.symbols,
+        vec![change(
+            "src/demo/a.py",
+            "demo.a.A.n",
+            SymbolChangeKind::Added
+        )]
+    );
+}
+
+#[test]
+fn a_comment_only_edit_inside_a_function_is_not_a_change() {
+    let base = "def f():\n    \"\"\"Doc.\"\"\"\n    return 1\n";
+    let changed = "def f():\n    \"\"\"Doc.\"\"\"\n    # the answer\n\n    return 1  # one\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
+}
+
+#[test]
+fn a_docstring_edit_inside_a_function_is_a_body_change() {
+    let base = "def f():\n    \"\"\"Doc.\"\"\"\n    return 1\n";
+    let changed = "def f():\n    \"\"\"Doc, revised.\"\"\"\n    return 1\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert_eq!(
+        result.symbols,
+        vec![change(
+            "src/demo/a.py",
+            "demo.a.f",
+            SymbolChangeKind::BodyChanged
+        )]
+    );
+}
+
+#[test]
+fn re_indenting_and_wrapping_inside_brackets_are_not_changes() {
+    let base = "def f():\n    x = [\n        1,\n        2,\n    ]\n    return x\n";
+    let changed = "def f():\n  x = [1,\n    2,]\n  return x\n";
+    let result = apply_pair(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(result.symbols.is_empty(), "{:?}", result.symbols);
 }

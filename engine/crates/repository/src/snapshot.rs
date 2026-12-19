@@ -48,6 +48,12 @@ impl FileEntry {
     }
 }
 
+/// The largest file a snapshot holds, in bytes. A larger file is refused before any of its bytes are written or read.
+pub const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The largest total size of a snapshot's files, in bytes. A larger snapshot is refused before any file is written.
+pub const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// The files of a snapshot, keyed by path in byte order.
 pub(crate) type Manifest = BTreeMap<RelPath, FileEntry>;
 
@@ -191,6 +197,13 @@ impl Snapshot {
         if !metadata.is_file() {
             return Err(refused(path.as_str(), PathRefusal::NotAFile));
         }
+        if metadata.len() > MAX_BLOB_BYTES {
+            return Err(RepositoryError::BlobTooLarge {
+                path: path.as_str().to_owned(),
+                size: metadata.len(),
+                limit: MAX_BLOB_BYTES,
+            });
+        }
         let bytes = fs::read(&current).map_err(io_at(&current))?;
         if Digest::of_bytes(&bytes) != entry.digest {
             return Err(RepositoryError::SnapshotChanged {
@@ -316,15 +329,34 @@ pub(crate) fn copy_directory_avoiding(
     let source_root = source.canonicalize().map_err(io_at(source))?;
     let mut all_avoid: Vec<&Path> = avoid.to_vec();
     all_avoid.push(&source_root);
-    prepare_output(out, &all_avoid)?;
     let mut found = Vec::new();
     collect_files(&source_root, "", &mut found)?;
+    // Sizes are checked from metadata before anything is written, so an oversize copy leaves nothing behind.
+    let mut total: u64 = 0;
+    for (path, _, size) in &found {
+        if *size > MAX_BLOB_BYTES {
+            return Err(RepositoryError::BlobTooLarge {
+                path: path.as_str().to_owned(),
+                size: *size,
+                limit: MAX_BLOB_BYTES,
+            });
+        }
+        total = total.saturating_add(*size);
+    }
+    if total > MAX_SNAPSHOT_BYTES {
+        return Err(RepositoryError::SnapshotTooLarge {
+            size: total,
+            limit: MAX_SNAPSHOT_BYTES,
+        });
+    }
+    prepare_output(out, &all_avoid)?;
     let mut manifest = Manifest::new();
-    for (path, file) in found {
+    for (path, file, _) in found {
         let bytes = fs::read(&file).map_err(io_at(&file))?;
         let metadata = fs::metadata(&file).map_err(io_at(&file))?;
+        // Git's rule: a file is executable when its owner may execute it. The group and other bits do not count.
         let entry = FileEntry::new(
-            metadata.permissions().mode() & 0o111 != 0,
+            metadata.permissions().mode() & 0o100 != 0,
             Digest::of_bytes(&bytes),
         );
         write_file(out, &path, entry.executable, &bytes)?;
@@ -334,11 +366,12 @@ pub(crate) fn copy_directory_avoiding(
     Ok(Snapshot::from_manifest(root, Origin::Directory, manifest))
 }
 
-/// Lists the regular files under `dir` in name order, refusing links, special files and `.git` entries.
+/// Lists the regular files under `dir` in name order with their sizes, refusing links, special files and `.git`
+/// entries.
 fn collect_files(
     dir: &Path,
     relative: &str,
-    found: &mut Vec<(RelPath, PathBuf)>,
+    found: &mut Vec<(RelPath, PathBuf, u64)>,
 ) -> Result<(), RepositoryError> {
     let mut names = fs::read_dir(dir)
         .map_err(io_at(dir))?
@@ -350,7 +383,7 @@ fn collect_files(
         let name_text = name.to_str().ok_or_else(|| RepositoryError::InvalidPath {
             path: child.to_string_lossy().into_owned(),
         })?;
-        if name_text == ".git" {
+        if name_text.eq_ignore_ascii_case(".git") {
             return Err(RepositoryError::GitMetadata {
                 path: dir.to_owned(),
             });
@@ -373,7 +406,7 @@ fn collect_files(
             let path = RelPath::new(&joined).map_err(|_| RepositoryError::InvalidPath {
                 path: joined.clone(),
             })?;
-            found.push((path, child));
+            found.push((path, child, metadata.len()));
         } else {
             return Err(RepositoryError::UnsupportedEntry {
                 path: joined,

@@ -16,12 +16,21 @@ Unix only: file modes and permissions are Unix modes.
   snapshot is always the committed tree, whatever the state of the checkout.
 - **Opening.** `Repository::open` accepts only the top level of a non-bare work tree. A subdirectory, a bare
   repository or a plain folder is refused, so a path never silently opens an enclosing repository.
-- **Never writes to the target.** Git runs only read-only subcommands (`rev-parse --show-toplevel`, `cat-file`,
-  `ls-tree`) with `GIT_OPTIONAL_LOCKS=0`. An export must not overlap the repository, so it cannot write into it.
-  Tests fingerprint `.git` and the work tree before and after.
-- **Export.** Writes regular files only, with the executable bit kept. Symbolic links and submodules in the tree are
+- **Objects come only from the named repository.** Before any object is read, a repository is refused
+  (`UnsafeStorage`) when its `.git` is a file (a gitfile or a linked worktree), when it has object alternates
+  (`objects/info/alternates` or `http-alternates`), or when its configuration names a partial clone
+  (`extensions.partialClone`), a promisor remote (`remote.*.promisor`) or a partial-clone filter
+  (`remote.*.partialclonefilter`). Git would otherwise fetch missing objects from elsewhere.
+- **Never writes to the target.** Git runs only read-only subcommands (`rev-parse --show-toplevel`, `config --list`,
+  `cat-file`, `ls-tree`) with `GIT_OPTIONAL_LOCKS=0`. An export must not overlap the repository, so it cannot write
+  into it. Tests fingerprint `.git` and the work tree before and after.
+- **Export.** Writes regular files only. Symbolic links, submodules and any tree path with a `.git` component are
   refused before anything is written. The output must be missing or empty. Files are written read-only, and the
-  snapshot holds no `.git`.
+  snapshot holds no `.git`. A file is executable when its owner may execute it, Git's own rule, so a directory copy
+  and a commit export of the same tree agree.
+- **Size limits.** A file over `MAX_BLOB_BYTES` (16 MiB) or a snapshot whose files total over `MAX_SNAPSHOT_BYTES`
+  (256 MiB) is refused with `BlobTooLarge` or `SnapshotTooLarge`. Sizes are checked before any byte is written, and
+  a blob is streamed rather than allocated from Git's declared size.
 - **Digests.** A snapshot's digest is SHA-256 over one line per file in path order, `"<mode> <file SHA-256> <path>\n"`.
   It does not depend on where the snapshot sits, so a directory copy and a commit export of the same tree agree.
   Each file's digest is SHA-256 of its bytes, the form the contracts `Source` record needs.
@@ -30,13 +39,14 @@ Unix only: file modes and permissions are Unix modes.
   symbolic link on them (checked on disk, so a link planted after export is refused). It also refuses a file whose
   bytes no longer match the recorded digest, and text that is not UTF-8. The result carries the whole file's digest.
 - **Symbols (Python).** `SymbolIndex` lists every module, class, function and method with its file and line range.
-  Resolution takes a `Symbol` and returns exactly one `Definition`, or `Unresolved` with a reason: no such symbol,
-  several definitions (ambiguous), conflicting re-exports, or a module whose file does not parse. Names are never
-  guessed.
-- **Faults.** A file that does not parse, or is not UTF-8, is reported in `faults()` with its line where the parser
-  gives one. It defines no symbols. Nothing panics on bad input.
-- **Change.** `apply_change` exports or copies the changed tree, then reports: files added, removed, modified or
-  renamed, and symbols added, removed or with a changed body. The lists are in a fixed order. An identical tree gives
+  Resolution takes a `Symbol` and returns exactly one `Definition`, or `Unresolved` with a reason. Names are never
+  guessed. See "Binding rules" below.
+- **Faults.** A place that cannot be read is reported in `faults()` with its line where one is known, and the
+  file's path is listed in `faulted_paths()`. Faults include: a file that does not parse, a file that is not UTF-8,
+  a `.py` file whose path names no module, a definition whose name is not an ASCII identifier, and a file over the
+  parser limits. Nothing panics or aborts on bad input.
+- **Change.** `apply_change` exports or copies the changed tree, then reports files added, removed, modified or
+  renamed, and symbols added, removed, changed or unknown. The lists are in a fixed order. An identical tree gives
   `Change::is_empty()`.
 - **Determinism.** No clock, no network, no randomness. The same inputs give the same bytes, digests and lists.
 
@@ -52,46 +62,82 @@ and failures are reported by exit status.
 
 ## Parser choice and its limits
 
-Python is parsed with `rustpython-parser` 0.4.0, which is pure Rust, so no target code runs and no C toolchain is
-needed. Its AST gives byte ranges, and its errors give offsets. It was chosen over `tree-sitter-python` because it is
-pure Rust. `ruff_python_parser` was not used: crates.io marks it as an internal component of Ruff, and its latest
-release there is 0.0.25. `rustpython-parser` 0.4.0 was the latest version on crates.io when this crate was written,
-so its maintenance is a risk to watch.
+Python is parsed with `rustpython-parser` 0.4.0 (pinned exactly), which is pure Rust, so no target code runs and no C
+toolchain is needed. Its AST gives byte ranges, and its errors give offsets. It was chosen over `tree-sitter-python`
+because it is pure Rust. `ruff_python_parser` was not used: crates.io marks it as an internal component of Ruff, and
+its latest release there is 0.0.25. `rustpython-parser` 0.4.0 was the latest version on crates.io when this crate was
+written, so its maintenance is a risk to watch.
 
 - **Syntax.** It accepts PEP 695 generics (`class C[T]`) and `type` statements. It rejects newer syntax with a
   syntax-error fault: PEP 696 type-parameter defaults, PEP 758 unparenthesized `except A, B:`, and PEP 750 template
   strings. Such a file is reported, not skipped silently.
-- **Module names come from paths.** A leading `src/` is dropped. Each directory and the file stem form a dotted name,
-  and `__init__.py` names its package. No `sys.path`, namespace-package or import-root search is done. A `.py` file
-  whose path is not a module name (for example, a hyphen in a name) defines no symbols and is not reported.
+- **Parser limits.** A file is refused as a fault, before it is parsed, when it has more than 100,000 tokens
+  (`MAX_TOKENS`), brackets nest deeper than 200, or indentation is deeper than 100. The walker that reads the parsed
+  tree stops at 1,000 levels of statement nesting, which includes each `elif`, and reports one fault. Parsing runs on
+  a thread with a 512 MiB stack, so the bounded inputs cannot overflow the default thread stack. A file over
+  100,000 tokens (about 10,000 lines of dense code) is therefore not indexed.
+- **Module names come from paths.** A file under `src/` is named relative to `src/`. Any other `.py` file is named
+  relative to the snapshot root. So a flat layout (`pkg/mod.py`), a `src/` layout (`src/pkg/mod.py`) and several
+  top-level packages all work. A directory and the file stem form a dotted name, and `__init__.py` names its
+  package. Each part must be an ASCII identifier and the name must be a symbol; otherwise the file is reported as a
+  fault and defines no symbols. A root-level `__init__.py` names nothing and is a fault. No `sys.path` search is done,
+  and a namespace package is named by its path alone. A `src/` directory that is itself a package cannot be named
+  (its files are named relative to `src/`).
 - **Definitions.** A definition's range runs from its first decorator to the end of the statement. Methods are defined
-  in class bodies. A nested function is qualified by its enclosing function (`mod.f.inner`). Definitions inside
-  `if`, `try`, `with`, `for`, `while` and `match` count as well. Two definitions with one name are `Ambiguous`.
-  Assignments and class attributes are not symbols.
-- **Re-exports.** Only top-level `from X import a [as b]`, absolute or relative, is followed. `import x as y`,
-  star imports, and imports inside a block are not. Re-exports are followed by name, up to a fixed number of hops.
-- **Names.** A symbol must be ASCII identifiers. A definition with a non-ASCII name faults its file.
+  in class bodies. A nested function is qualified by its enclosing function (`mod.f.inner`). A definition inside a
+  block (`if`, `try`, `with`, `for`, `while`, `match`) is inventoried.
+- **Same-name parts fold into one definition.** A property with its `setter`, `getter` and `deleter`, and an
+  `@overload` set with its one plain implementation, are one symbol. Its span covers every part, so a change to any
+  part is a change to the symbol. Parts in a block are not folded.
+- **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
+  name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
+  followed. Imports and assignments inside a function do not bind a module-level name.
+
+## Binding rules
+
+Module and class bodies bind names in file order: definitions, imports and assignments (including annotated and
+augmented ones). Inside a block, a binding is conditional. Resolution of a name:
+
+- A name bound once resolves to that binding. A definition resolves to itself, and an import resolves to its target.
+- A name bound several times, all unconditional definitions and imports, resolves to the last binding, as Python
+  does at runtime. So a def later rebound by an import resolves to the import's target.
+- A name bound in branches (`if`, `else`, `try`, `except`, loops, `with`, `match`) is `Ambiguous` with reason
+  `BoundInBranches`. A name rebound by an assignment, such as `f = wrap(f)`, is `Ambiguous` with reason
+  `RebindByAssignment`. A name bound in two files is `Ambiguous` with reason `SeveralFiles`. Each reports every
+  binding, so nothing is chosen silently.
+- An assignment alone is `NotADefinition`, with its line.
+- A `TYPE_CHECKING` body does not bind at runtime. Its `else` does.
+- A name with no binding is looked up through a re-exported prefix, up to a fixed number of hops.
+- A name in a faulted module that is not found is `ModuleDoesNotParse`, since the fault may have hidden it. A name
+  with no binding in a module that is not faulted is `NoSuchSymbol`.
 
 ## Change detection
 
-- A symbol's body is its own lines: a definition's range without the lines of definitions nested inside it. So
-  a changed method changes the method only, not its class. Moving lines without changing text is not a change.
+- A symbol's body is its token signature: the tokens the definition owns, with comments and blank lines dropped (they
+  produce no token), and with the tokens of nested definitions left out. Docstrings are kept, so editing one changes
+  its function. Re-indenting a block, and wrapping a line inside brackets, are not changes. A changed method changes
+  the method only, not its class. Adding a method marks the new method `Added` and not its class.
 - Module definitions span whole files. They are left out of symbol changes, since the file change already reports
   them.
+- A re-export counts as changed when its target's definition changes or the target name changes. So a package that
+  re-exports `helper` reports a change on the alias when `helper` changes or disappears.
 - A renamed symbol is one removed symbol and one added symbol. There is no similarity matching.
 - A file rename is reported only when the mode and bytes are identical. Two empty files are indistinguishable, so
   one of them can pair with another removed empty file.
-- A file that does not parse on either side has its symbols left out of symbol changes. A fix that adds symbols to a
-  file that was broken is therefore not reported as added symbols. The fault and the file change are reported.
+- **Unknown.** A file that has a fault on either side, and that differs between the sides, reports each symbol it
+  defines on either side as `SymbolChangeKind::Unknown`, with the fault in the change. An unknown symbol may or may
+  not have changed. **Callers must treat `Unknown` as changed.** A file that is the same on both sides is not
+  reported, whatever its faults.
 - A changed tree given as a directory must hold no `.git` entry, and no symbolic link, special file or unusual name.
 
 ## Limits
 
 - **Object integrity.** Git's object contents are not re-hashed against their IDs. Git's own errors are the only check.
-- **Memory.** Files are read whole. There is no size limit, so one very large file uses that much memory.
+- **Memory.** The size limits above bound each file and each snapshot. Each file is read once per index build.
 - **Empty directories** are not part of a snapshot, and so not of its digest.
 - **Re-export cycles and ambiguity** are reported as unresolved, not followed past a fixed number of hops.
-- **No language but Python** is implemented. Go is added by implementing `Language` (Phase 5).
+- **No language but Python** is implemented. Go is added by implementing `Language` (Phase 5). The `Language` trait
+  scans one file at a time; it does not yet receive the package's file list.
 
 ## What is left to other crates
 
@@ -110,6 +156,14 @@ A `SourceText` gives a `Source` record its `path`, `lines` and `content_digest`.
 ## Tests
 
 `cargo test --locked` in `engine/` runs the crate's tests. They build fixture Git repositories and plain directories in
-temporary folders, and need `git` on `PATH`. The test `waiting_queue_enqueue_resolves_at_the_pinned_revision` runs
-against a real checkout of `waiting-queue` at revision `246b8b2` only when `HYPERTRIAL_WAITING_QUEUE` names that
-checkout. Otherwise it prints why it skipped and passes.
+temporary folders, and need `git` on `PATH`.
+
+Two tests use a real checkout of `waiting-queue` at revision `246b8b2`. They are ignored by default, and they fail when
+run without the checkout, so they cannot pass by being skipped. Run them with:
+
+```text
+HYPERTRIAL_WAITING_QUEUE=/path/to/waiting-queue cargo test --locked -p hypertrial-repository --test waiting_queue -- --ignored --nocapture
+```
+
+`waiting_queue_one_off_numbers` prints the fault, definition and resolution counts and checks that the identical tree
+gives an empty change.

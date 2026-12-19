@@ -182,6 +182,97 @@ pub const DEMO_UTIL: &str = "def helper():\n    return 1\n";
 
 pub const DEMO_BROKEN: &str = "def oops(:\n    pass\n";
 
+/// The 1-based line of the `index`-th (from 1) line whose trimmed text is exactly `line`.
+pub fn nth_line_exact(text: &str, line: &str, index: usize) -> u32 {
+    let found = text
+        .lines()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.trim() == line.trim())
+        .nth(index - 1)
+        .map(|(position, _)| position + 1)
+        .unwrap_or_else(|| panic!("occurrence {index} of {line:?} is not in the fixture"));
+    u32::try_from(found).expect("fixture is short")
+}
+
+/// Bindings in one module: a def rebound by assignment, a def rebound by an import, branch-bound names, a
+/// `TYPE_CHECKING` import, and an import that is not a symbol of the package.
+pub const DEMO_BINDS: &str = r#"import os
+from demo.core import area as first_area
+
+
+def helper():
+    return 1
+
+
+helper = wrap(helper)
+
+
+def later():
+    return 2
+
+
+from demo.util import helper as later
+
+
+def branched():
+    return 3
+
+
+def maybe_helper():
+    return 4
+
+
+if SOMETHING:
+    def branched():
+        return 5
+else:
+    def branched():
+        return 6
+
+try:
+    from demo.util import helper as maybe_helper
+except ImportError:
+    pass
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from demo.core import Shape as TypeOnly
+"#;
+
+/// Property getter, setter and deleter, and an overloaded function with its implementation.
+pub const DEMO_PROPS: &str = r#"from typing import overload
+
+
+class Box:
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @size.setter
+    def size(self, value: int) -> None:
+        self._size = value
+
+    @size.deleter
+    def size(self) -> None:
+        del self._size
+
+
+@overload
+def pick(x: int) -> int: ...
+
+
+@overload
+def pick(x: str) -> str: ...
+
+
+def pick(x):
+    return x
+"#;
+
+/// A name that is not an ASCII identifier, next to ordinary definitions.
+pub const DEMO_UNICODE: &str = "def ok():\n    return 1\n\n\ndef na\u{ef}ve():\n    return 2\n";
+
 /// The fixture package `demo` in a `src/` layout, as a list of (path, content).
 pub fn demo_files() -> Vec<(&'static str, &'static str)> {
     vec![

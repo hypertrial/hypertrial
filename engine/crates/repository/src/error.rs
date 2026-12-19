@@ -84,6 +84,30 @@ pub enum RepositoryError {
         /// The output directory.
         path: PathBuf,
     },
+    /// The repository's storage could make Git fetch objects or read them from elsewhere: a partial clone, a promisor
+    /// remote, object alternates, or a `.git` file instead of a directory. Refused before any object is read.
+    UnsafeStorage {
+        /// The work tree.
+        path: PathBuf,
+        /// What was found, in words.
+        reason: &'static str,
+    },
+    /// A blob is larger than `MAX_BLOB_BYTES`. Refused before any of its bytes are written.
+    BlobTooLarge {
+        /// The file's path.
+        path: String,
+        /// The blob's size in bytes.
+        size: u64,
+        /// The limit it exceeds.
+        limit: u64,
+    },
+    /// The snapshot's files add up to more than `MAX_SNAPSHOT_BYTES`. Refused before any file is written.
+    SnapshotTooLarge {
+        /// The total size of the files, in bytes.
+        size: u64,
+        /// The limit it exceeds.
+        limit: u64,
+    },
     /// A snapshot path was refused.
     PathRefused {
         /// The path requested.
@@ -165,6 +189,20 @@ impl fmt::Display for RepositoryError {
                 "output {} is inside the repository or another snapshot",
                 path.display()
             ),
+            Self::UnsafeStorage { path, reason } => write!(
+                f,
+                "{} is refused: {reason}; objects must come only from this repository",
+                path.display()
+            ),
+            Self::BlobTooLarge { path, size, limit } => {
+                write!(f, "{path:?} is {size} bytes, over the {limit}-byte limit")
+            }
+            Self::SnapshotTooLarge { size, limit } => {
+                write!(
+                    f,
+                    "the snapshot is {size} bytes, over the {limit}-byte limit"
+                )
+            }
             Self::PathRefused { path, reason } => write!(f, "{path:?} refused: {reason}"),
             Self::LinesOutOfRange {
                 path,

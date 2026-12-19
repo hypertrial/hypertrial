@@ -2,10 +2,14 @@
 //! snapshot. Only read-only subcommands run (`rev-parse --show-toplevel`, `cat-file`, `ls-tree`).
 
 use crate::error::{RepositoryError, io_at};
-use crate::snapshot::{FileEntry, Manifest, Origin, Snapshot, prepare_output, write_file};
+use crate::snapshot::{
+    FileEntry, MAX_BLOB_BYTES, MAX_SNAPSHOT_BYTES, Manifest, Origin, Snapshot, prepare_output,
+    write_file,
+};
 use hypertrial_contracts::{Digest, RelPath, Revision};
 use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -33,6 +37,7 @@ impl Repository {
             path: path.to_owned(),
         };
         let root = path.canonicalize().map_err(|_| not_a_repository())?;
+        check_storage(&root)?;
         let output = git(&root)
             .args(["rev-parse", "--show-toplevel"])
             .output()
@@ -83,8 +88,10 @@ impl Repository {
         out: &Path,
         avoid: &[&Path],
     ) -> Result<Snapshot, RepositoryError> {
+        check_storage(&self.root)?;
         self.check_commit(revision)?;
         let files = self.tree_files(revision)?;
+        self.check_sizes(&files)?;
         let mut all_avoid: Vec<&Path> = avoid.to_vec();
         all_avoid.push(&self.root);
         prepare_output(out, &all_avoid)?;
@@ -171,6 +178,15 @@ impl Repository {
                 .ok_or_else(|| RepositoryError::InvalidPath {
                     path: path_text.clone(),
                 })?;
+            if path
+                .as_str()
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+            {
+                return Err(RepositoryError::GitMetadata {
+                    path: PathBuf::from(path.as_str()),
+                });
+            }
             let oid = String::from_utf8_lossy(oid).into_owned();
             files.push(TreeFile {
                 path,
@@ -180,6 +196,77 @@ impl Repository {
         }
         files.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(files)
+    }
+
+    /// Checks every blob's declared size against `MAX_BLOB_BYTES` and the total against `MAX_SNAPSHOT_BYTES`, before
+    /// any blob is read, so an oversize export writes nothing.
+    fn check_sizes(&self, files: &[TreeFile]) -> Result<(), RepositoryError> {
+        let mut child = git(&self.root)
+            .args(["cat-file", "--batch-check"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(io_at(&self.root))?;
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            return Err(RepositoryError::Git {
+                command: "cat-file",
+                detail: "the process has no input pipe".to_owned(),
+            });
+        };
+        let oids: Vec<String> = files.iter().map(|file| file.oid.clone()).collect();
+        let writer_oids = oids;
+        let output = std::thread::scope(|scope| {
+            // The writer runs beside `wait_with_output`, which reads both output pipes, so no pipe can stall.
+            scope.spawn(move || {
+                let mut stdin = BufWriter::new(stdin);
+                for oid in &writer_oids {
+                    stdin.write_all(oid.as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+                stdin.flush()
+            });
+            child.wait_with_output()
+        })
+        .map_err(io_at(&self.root))?;
+        if !output.status.success() {
+            return Err(git_failure("cat-file", &output));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut total: u64 = 0;
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != files.len() {
+            return Err(RepositoryError::Git {
+                command: "cat-file",
+                detail: "the size listing does not match the tree".to_owned(),
+            });
+        }
+        for (file, line) in files.iter().zip(lines) {
+            let size = line
+                .rsplit(' ')
+                .next()
+                .and_then(|field| field.parse::<u64>().ok())
+                .ok_or_else(|| RepositoryError::Git {
+                    command: "cat-file",
+                    detail: format!("no size for {}", file.path),
+                })?;
+            if size > MAX_BLOB_BYTES {
+                return Err(RepositoryError::BlobTooLarge {
+                    path: file.path.as_str().to_owned(),
+                    size,
+                    limit: MAX_BLOB_BYTES,
+                });
+            }
+            total = total.saturating_add(size);
+        }
+        if total > MAX_SNAPSHOT_BYTES {
+            return Err(RepositoryError::SnapshotTooLarge {
+                size: total,
+                limit: MAX_SNAPSHOT_BYTES,
+            });
+        }
+        Ok(())
     }
 
     /// Writes the blobs of `files` under `out` through one `cat-file --batch` process, and returns their manifest.
@@ -273,10 +360,16 @@ fn read_blobs(
                 ));
             }
         };
-        let mut content = vec![0_u8; size];
-        reader
-            .read_exact(&mut content)
+        // The size was checked against MAX_BLOB_BYTES before this point. The bytes are read through a bounded reader
+        // into a buffer that grows as they arrive, so the header's claim alone allocates nothing.
+        let mut content = Vec::new();
+        (&mut reader)
+            .take(size as u64)
+            .read_to_end(&mut content)
             .map_err(|error| protocol(&error.to_string()))?;
+        if content.len() != size {
+            return Err(protocol("an object is shorter than its header says"));
+        }
         let mut terminator = [0_u8; 1];
         reader
             .read_exact(&mut terminator)
@@ -289,6 +382,63 @@ fn read_blobs(
             file.path.clone(),
             FileEntry::new(file.executable, Digest::of_bytes(&content)),
         );
+    }
+    Ok(())
+}
+
+/// Refuses storage that could make Git read objects from anywhere but this repository: a `.git` file (a gitfile or a
+/// linked worktree), object alternates, a partial clone, or a promisor remote. Git may fetch a missing object from
+/// a promisor remote, and the remote and its filter come from the target's own configuration, so none of these is
+/// read. Runs before any object read, and again before each export.
+fn check_storage(root: &Path) -> Result<(), RepositoryError> {
+    let dot_git = root.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(RepositoryError::UnsafeStorage {
+                path: root.to_owned(),
+                reason: "its .git is a file or a link, which can point at another repository",
+            });
+        }
+        // A missing .git is left to `rev-parse`, which reports it as not a repository.
+        Err(_) => return Ok(()),
+    }
+    for alternates in ["objects/info/alternates", "objects/info/http-alternates"] {
+        if fs::symlink_metadata(dot_git.join(alternates)).is_ok() {
+            return Err(RepositoryError::UnsafeStorage {
+                path: root.to_owned(),
+                reason: "it borrows objects through alternates",
+            });
+        }
+    }
+    let output = git(root)
+        .args(["config", "--list", "-z"])
+        .output()
+        .map_err(io_at(root))?;
+    if !output.status.success() {
+        return Err(git_failure("config", &output));
+    }
+    for record in output.stdout.split(|byte| *byte == 0) {
+        let key = record
+            .split(|byte| *byte == b'\n')
+            .next()
+            .unwrap_or_default();
+        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+        let reason = if key == "extensions.partialclone" {
+            Some("it is a partial clone (extensions.partialClone)")
+        } else if key.starts_with("remote.")
+            && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter"))
+        {
+            Some("it names a promisor remote or partial-clone filter")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(RepositoryError::UnsafeStorage {
+                path: root.to_owned(),
+                reason,
+            });
+        }
     }
     Ok(())
 }
