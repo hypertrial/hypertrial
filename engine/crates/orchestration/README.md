@@ -42,7 +42,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `Clock` | `now() -> Timestamp` | `Timestamp` is `YYYY-MM-DDTHH:MM:SSZ`, validated here, because contracts has no timestamp type. |
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
-| `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>`, `run_stub(&Snapshot, &Check, &Stub) -> Result<StubOutcome, CheckRunError>` (refuses by default) | An error means the check did not run. With `unavailable` set, the runner is down: the build and revise stop and record nothing for it. |
+| `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>`, `run_stub(&Snapshot, &Check, &Stub) -> Result<StubOutcome, CheckRunError>` (refuses by default) | An error means the check did not run. With `unavailable` set, the runner is down: the build and the search stop, nothing is recorded for the check, and the check's begun entry stays, so `--resume` runs it again under the same identifiers. `revise` and `check` return `ReviseError::Unavailable` and write nothing. |
 | `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }` or `Failed { call, charged }`. Orchestration does not estimate cost. |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
@@ -115,8 +115,9 @@ journal refuses one that does.
   intent with no transfer is valid, so an interrupted call is not an error.
 - A second `Store::open` of a held target fails with `Locked`, and so does a read-only open while a writer holds it.
 - Symbolic links are refused at and below the target directory.
-- `verify` returns every fault, and never writes. Temp files, objects and logs that no network names, a revision with no
-  HEAD, and a missing lock file are notices, not faults.
+- `verify` returns every fault, and never writes. Temp files, objects that no network names, logs that no referenced result
+  names (`unreferenced log: no referenced result names it`), a revision with no HEAD, and a missing lock file are notices, not
+  faults.
 - The journal refuses a torn last line on read. An append removes it and returns a notice. A `\r` in a line is refused.
 - A run's identifier is counter-issued, and `verify` faults a run directory whose counter is behind it.
 
@@ -136,8 +137,12 @@ journal refuses one that does.
 - The store does not check claims against the code. That is the repository crate.
 - A target with a symbolic link or a submodule anywhere in its tree is refused: the build fails with
   `BuildError::UnsupportedEntry`, which names the path. The snapshot rule is the repository crate's.
-- Every build report states three limits (`BuildReport::limits`): a citation shows only that its quote is in the cited
-  lines, roles come from path and extension, and the body, control and witness are written by the model.
+- Every report states the engine's three limits (`report::LIMITS`), and a build report carries the same text. They say what
+  a citation, a file's role, and a check's pass prove, and what the model writes.
+- Resume trust boundary. The run directory is not authenticated: a writer with access to the state directory can change a
+  completed stage's output, and can make a check read as an errored refusal. Stub outcomes are trusted as indexed. What a
+  resume re-derives, and what it does not, is in `docs/v2-orchestration.md` (section 2). The defence is the state directory's
+  file permissions.
 - A reply's duplicate keys cannot be seen here: the port hands over a parsed `serde_json::Value`, so the text is gone
   before the build reads it (open decision O31).
 - The journal is written only through a run directory. The build drives calls through `ModelCalls`, but only with a fake
