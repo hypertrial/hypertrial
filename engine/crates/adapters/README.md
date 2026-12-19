@@ -101,7 +101,9 @@ Submodules are imported when a trace names them. **Any** failure to import one i
 raised at import time, or a missing dependency. It is never a raise by the target, so `raises: Exception` does not match
 it, and it is never `failed`. Only an exception raised by a target callable while a step runs is a raise.
 
-**Unset attributes.** An attribute declared with `__slots__` but never assigned is **not attempted**, not a raise.
+**Unset attributes.** An attribute declared with `__slots__` but never assigned, when a trace observes it directly, is
+**not attempted**, not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
+code, and that is a raise by the target like any other.
 
 **Arguments and results.** Arguments and expected values are JSON scalars: null, booleans, strings and integers with
 absolute value below 2^53. Floats and containers are not scalars. A returned list, tuple or object cannot match an
@@ -256,7 +258,7 @@ adding it here would need an edit outside this crate.
 | Standard output and error, each     | 1 MiB                       | runner      |
 
 Containers run with no network, a read-only root, a non-root user and an environment allowlist (`LANG`, `LC_ALL`, `PATH`,
-`TZ`). The harness runs the target with an empty environment.
+`TZ`). The harness starts the target with an empty environment; CPython then adds `LC_CTYPE` itself.
 
 ## Harness structure
 
@@ -285,8 +287,9 @@ discriminate); they do not catch a target that forges its results.
   `sys.modules["__main__"]`. The executor then writes nothing and exits 0, and the parent reads the forged document.
   This is reproduced live by `known_gap_a_target_can_forge_a_pass_by_replacing_the_reporter`, which passes today and must
   be inverted when the gap closes.
-- **Exiting cleanly after writing.** Identified, not reproduced: the target could write a forged document and call
-  `os._exit(0)`, which would leave the executor's exit status at 0 and the forged document in place.
+- **Exiting cleanly after writing.** Reproduced by an independent live verification, with no test in this crate: the
+  target writes a passing facts document to the descriptor and calls `os._exit(0)`. The executor's exit status is 0, the
+  forged document stays in place, and the run is recorded as passed and counting as evidence with no subject entered.
 - **Mutating frames and functions.** Identified, not reproduced: the target can alter the reporter's functions or frames
   in its own process.
 
