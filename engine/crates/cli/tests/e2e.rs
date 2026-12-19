@@ -703,6 +703,10 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
         network.as_str(),
         "the network is the base network"
     );
+    assert_eq!(
+        report["already_applied"], true,
+        "the base revision already has its head, so the report is rebuilt and nothing runs"
+    );
     assert_eq!(report["check_runs"], 0);
     assert_eq!(report["spent_usd"], "0.000000");
     assert!(run.stderr.is_empty());
