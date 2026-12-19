@@ -232,6 +232,7 @@ impl CheckRunner for Runner {
             Plan::Error => {
                 return Err(CheckRunError {
                     reason: "the harness did not start".to_owned(),
+                    unavailable: false,
                 });
             }
             Plan::Pass | Plan::WrongId => (RunOutcome::Passed, RunOutcome::Failed, true),
@@ -2231,6 +2232,7 @@ impl CheckRunner for Stubs {
         if self.silent {
             return Err(CheckRunError {
                 reason: "the harness did not start".to_owned(),
+                unavailable: false,
             });
         }
         Ok(if self.unreached {
@@ -3431,4 +3433,75 @@ fn each_check_is_run_with_the_subject_of_the_claim_it_discharges() {
     assert_eq!(subject("chk-0001"), vec![ENQUEUE_SUBJECT.to_owned()]);
     assert_eq!(subject("chk-0002"), vec![CLASS_SUBJECT.to_owned()]);
     assert_verifies(fixture);
+}
+
+/// A runner that is unavailable at the `at`th check run, and at every run after it, as a runner that went down would be.
+struct Outage<'r> {
+    inner: &'r dyn CheckRunner,
+    at: usize,
+    runs: Cell<usize>,
+}
+
+impl CheckRunner for Outage<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let number = self.runs.get() + 1;
+        self.runs.set(number);
+        if number >= self.at {
+            return Err(CheckRunError::unavailable("the harness is down"));
+        }
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn an_unavailable_runner_at_the_first_or_last_check_stops_the_build_and_a_resume_reaches_the_same_network()
+ {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = run(&uninterrupted, &happy_model(), &Runner::default()).expect("build");
+    for at in [1, 2] {
+        let fixture = Fixture::new(&[]);
+        let nonces = CounterNonce::default();
+        let inner = Runner::default();
+        let outage = Outage {
+            inner: &inner,
+            at,
+            runs: Cell::new(0),
+        };
+        let stopped = run_on(&fixture, &happy_model(), &outage, &nonces, None)
+            .expect("a stop is a report, not an error");
+        let stop = stopped.stopped.clone().expect("the build stopped");
+        assert_eq!(stop.stage, "execute");
+        assert!(stop.reason.contains("unavailable"), "{}", stop.reason);
+        assert_eq!(stopped.network, None, "no network at check {at}");
+        assert_eq!(
+            fixture.store.head(&fixture.revision()).expect("head"),
+            None,
+            "no head moved at check {at}"
+        );
+        let stopped_run = stopped.run.clone();
+        let resumed = run_on(
+            &fixture,
+            &happy_model(),
+            &Runner::default(),
+            &nonces,
+            Some(&stopped_run),
+        )
+        .expect("resumed");
+        assert_eq!(resumed.stopped, None, "the resume completes at check {at}");
+        assert_eq!(
+            resumed.network, expected.network,
+            "the same network as an uninterrupted build, after an outage at check {at}"
+        );
+        assert_verifies(fixture);
+    }
+    assert_verifies(uninterrupted);
 }

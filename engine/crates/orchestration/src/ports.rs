@@ -224,6 +224,28 @@ impl std::error::Error for OutcomeMismatch {}
 pub struct CheckRunError {
     /// Why it did not run, in words.
     pub reason: String,
+    /// Whether the runner is unavailable, rather than this check having failed to run. An unavailable runner stops the build
+    /// or the revision at once: nothing is recorded for the check, and a resumed build runs it again under the same
+    /// identifiers.
+    pub unavailable: bool,
+}
+
+impl CheckRunError {
+    /// A check that did not run, for a reason of its own.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unavailable: false,
+        }
+    }
+
+    /// A runner that cannot run checks at all, so the run is a stop and not a failed check.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            unavailable: true,
+        }
+    }
 }
 
 impl fmt::Display for CheckRunError {
@@ -335,6 +357,7 @@ pub trait CheckRunner {
                 "this runner applies no stubs, so {} did not run",
                 stub.name()
             ),
+            unavailable: false,
         })
     }
 }

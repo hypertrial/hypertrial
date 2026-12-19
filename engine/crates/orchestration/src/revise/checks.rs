@@ -59,6 +59,12 @@ pub(super) fn run_all(
         round.check_runs += 1;
         let outcome = match ports.runner.run_check(snapshot, check, &inputs) {
             Ok(outcome) => outcome,
+            Err(error) if error.unavailable => {
+                return Err(ReviseError::Unavailable {
+                    check: check_id,
+                    reason: error.reason,
+                });
+            }
             Err(error) => {
                 round.errors.push(CheckError {
                     check: check_id,

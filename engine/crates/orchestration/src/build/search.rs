@@ -364,7 +364,17 @@ fn stub_run(
         })?;
         return Ok((ended.clone(), ended.entry(key)));
     }
-    let ended = Ended::of(run.checks.run_stub(&inventory.snapshot, check, stub));
+    let outcome = run.checks.run_stub(&inventory.snapshot, check, stub);
+    // An unavailable runner stops the search, and nothing is indexed for this stub run, so a resumed search runs it again.
+    if let Err(error) = &outcome
+        && error.unavailable
+    {
+        return Err(Halt::Stop {
+            stage: STAGE,
+            reason: format!("the stub runner is unavailable at {key}: {}", error.reason),
+        });
+    }
+    let ended = Ended::of(outcome);
     run.index.append(
         &run.dir,
         &json!({"kind": "stub", "key": key, "outcome": ended.name(), "reason": ended.reason()}),

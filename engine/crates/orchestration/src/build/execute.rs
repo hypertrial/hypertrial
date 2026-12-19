@@ -90,6 +90,17 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
         let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
         let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
+            // An unavailable runner stops the stage. The begun entry stays, so a resumed build runs this check again under
+            // the same identifiers, and nothing is recorded for it.
+            Err(error) if error.unavailable => {
+                return Err(Halt::Stop {
+                    stage: "execute",
+                    reason: format!(
+                        "the check runner is unavailable at {check_id}: {}",
+                        error.reason
+                    ),
+                });
+            }
             Err(error) => refused(&check_id, "checks.errored", error.reason),
         };
         apply(run, state, &key, delta)?;

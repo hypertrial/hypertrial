@@ -163,6 +163,7 @@ impl CheckRunner for FakeChecks {
         locked(&self.outcomes).get(&id).cloned().unwrap_or_else(|| {
             Err(CheckRunError {
                 reason: format!("no scripted outcome for {id}"),
+                unavailable: false,
             })
         })
     }
@@ -209,6 +210,7 @@ impl CheckRunner for FakeStubs {
     ) -> Result<CheckOutcome, CheckRunError> {
         Err(CheckRunError {
             reason: "FakeStubs runs no checks".to_owned(),
+            unavailable: false,
         })
     }
 
@@ -227,6 +229,7 @@ impl CheckRunner for FakeStubs {
             .unwrap_or_else(|| {
                 Err(CheckRunError {
                     reason: format!("no scripted outcome for {check_id} under {stub_name}"),
+                    unavailable: false,
                 })
             })
     }

@@ -828,6 +828,7 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
         if check.common.id.as_str() == CHECK_SIZE {
             Err(CheckRunError {
                 reason: "the harness did not start".to_owned(),
+                unavailable: false,
             })
         } else {
             Ok(ran(check, inputs, RunOutcome::Passed))
@@ -1691,5 +1692,61 @@ fn each_check_of_a_revise_is_run_with_the_subject_it_is_about() {
     assert!(
         seen.iter().all(|(_, subjects)| !subjects.is_empty()),
         "{seen:?}"
+    );
+}
+
+/// Every file under the state directory, with its bytes.
+fn stored_bytes(ws: &Workspace) -> BTreeMap<PathBuf, Vec<u8>> {
+    listing(&ws.state)
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path).expect("read");
+            (path, bytes)
+        })
+        .collect()
+}
+
+#[test]
+fn an_unavailable_runner_during_revise_commits_nothing_and_a_rerun_applies_the_change() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe");
+    let new_revision = directory_revision(&changed);
+    let before = stored_bytes(&ws);
+
+    let down = Scripted::new(|_, _, _| Err(CheckRunError::unavailable("the harness is down")));
+    let error = run_revise(&ws, &base_revision, &base, &change, &down).expect_err("a stop");
+    assert!(
+        matches!(error, ReviseError::Unavailable { .. }),
+        "got {error}"
+    );
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        None,
+        "no head moved"
+    );
+
+    // The store numbers each identifier as it allocates it, so its counter file changes. Nothing else may.
+    let after = stored_bytes(&ws);
+    let without_counters = |files: &BTreeMap<PathBuf, Vec<u8>>| {
+        files
+            .iter()
+            .filter(|(path, _)| path.file_name().is_none_or(|name| name != "ids.json"))
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_counters(&before),
+        without_counters(&after),
+        "no record, log, network or head was written"
+    );
+
+    let again = change_tree(&ws.scratch("change-again"), "comment");
+    let rerun = run_revise(&ws, &base_revision, &base, &again, &all_pass()).expect("rerun");
+    assert!(!rerun.already_applied, "a stopped revise was not applied");
+    assert_eq!(
+        ws.store.head(&new_revision).expect("head"),
+        Some(rerun.network)
     );
 }
