@@ -32,6 +32,7 @@ fn reply(stage_cost: u64) -> ModelReply {
 
 fn request(stage: &str) -> ModelRequest {
     ModelRequest {
+        call: call_id(1),
         stage: Text::new(stage).expect("stage"),
         prompt_version: Text::new("claims-stated-1").expect("prompt"),
         parts: vec![
@@ -89,6 +90,7 @@ fn fake_model_replies_by_stage_and_records_every_request() {
     model.script(
         "edges",
         Err(ModelCallError::Refused {
+            call: call_id(9),
             charged: Cost::from_micro_dollars(7),
         }),
     );
@@ -100,6 +102,7 @@ fn fake_model_replies_by_stage_and_records_every_request() {
     assert_eq!(
         model.call(&request("edges")),
         Err(ModelCallError::Refused {
+            call: call_id(1),
             charged: Cost::from_micro_dollars(7)
         })
     );
@@ -130,6 +133,73 @@ fn a_budget_stop_is_a_distinct_error_that_reports_spend() {
             spent: Cost::from_micro_dollars(900)
         })
     );
+}
+
+#[test]
+fn a_reply_and_a_refusal_echo_the_call_of_the_request_whatever_the_script_held() {
+    let model = FakeModel::new();
+    model.script("claims-stated", Ok(reply(1)));
+    model.script(
+        "edges",
+        Err(ModelCallError::Failed {
+            call: call_id(42),
+            charged: Cost::from_micro_dollars(3),
+        }),
+    );
+
+    let answered = model.call(&request("claims-stated")).expect("reply");
+    assert_eq!(answered.call, call_id(1), "the reply echoes the request");
+    assert_eq!(
+        model.call(&request("edges")),
+        Err(ModelCallError::Failed {
+            call: call_id(1),
+            charged: Cost::from_micro_dollars(3)
+        })
+    );
+}
+
+#[test]
+fn a_script_keyed_by_call_takes_that_call_before_a_stage_script() {
+    let model = FakeModel::new();
+    model.script("claims-stated", Ok(reply(100)));
+    model.script_call(
+        &call_id(2),
+        Err(ModelCallError::Refused {
+            call: call_id(2),
+            charged: Cost::from_micro_dollars(5),
+        }),
+    );
+
+    let mut second = request("claims-stated");
+    second.call = call_id(2);
+    assert_eq!(
+        model.call(&second),
+        Err(ModelCallError::Refused {
+            call: call_id(2),
+            charged: Cost::from_micro_dollars(5)
+        }),
+        "the call's own script is used first"
+    );
+    let first = model
+        .call(&request("claims-stated"))
+        .expect("the stage script is still queued");
+    assert_eq!(first.cost, Cost::from_micro_dollars(100));
+}
+
+#[test]
+fn the_worst_case_is_reported_without_a_send() {
+    let model = FakeModel::new();
+    assert_eq!(
+        model.worst_case(&request("claims-stated")),
+        Ok(Cost::from_micro_dollars(0)),
+        "zero until one is set"
+    );
+    model.set_worst_case(Cost::from_micro_dollars(20_000));
+    assert_eq!(
+        model.worst_case(&request("claims-stated")),
+        Ok(Cost::from_micro_dollars(20_000))
+    );
+    assert!(model.requests().is_empty(), "a worst case sends nothing");
 }
 
 fn check_for(id: &str) -> Check {
