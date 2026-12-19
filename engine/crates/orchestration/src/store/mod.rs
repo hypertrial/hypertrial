@@ -4,20 +4,27 @@
 //!
 //! ```text
 //! objects/<aa>/<sha256>.json   one record, RFC 8785 bytes; the name is the SHA-256 of those bytes
-//! logs/<aa>/<sha256>.log       one log, raw bytes; the name is the SHA-256 of those bytes
+//! logs/<aa>/<sha256>.log       one log, verbatim bytes; the name is the SHA-256 of those bytes
 //! networks/<sha256>.json       one network manifest, RFC 8785 bytes; the name is the SHA-256 of those bytes
-//! revisions/<revision>/HEAD    the network digest that is the current head of the revision, 64 hex, no newline
-//! ids.json                     the id counters, canonical JSON
-//! .lock                        held by an open Store; a second open fails with Error::Locked
+//! revisions/<revision>/HEAD    the network digest that heads the revision: 64 hex, no newline
+//! ids.json                     the id counters, canonical JSON, one counter per IdKind
+//! .lock                        held by an open store: exclusive for a writer, shared for a read-only verify
 //! ```
 //!
 //! `<aa>` is the first two hex digits of the digest. Writes are atomic: a temp sibling in the same directory is written,
 //! synced, renamed over the name, and the directory is synced. Objects are written once and never overwritten. A
 //! network is committed when its manifest is written and HEAD names it, in that order.
 //!
-//! A `Store` holds the target's lock for its whole life. Opening a target that another `Store` holds fails at once.
-//! Symbolic links are refused at and below the target directory. The state directory itself may be a link, because the
-//! operating system may place it behind one (macOS `/var`), and the refusal applies to what the store writes.
+//! Access. [`Store::open`] takes the exclusive lock, sweeps the temp files that interrupted writes left behind, and
+//! refuses a store whose id counters are missing. [`Store::open_read_only`] takes the shared lock, writes nothing and
+//! sweeps nothing. Its [`Store::verify`] reports the temp files as notices. A store with no lock file is checked
+//! without a lock and reports that as a notice; the lock file is not created.
+//!
+//! Symbolic links are refused at and below the target directory. The state directory itself may be a link, because
+//! the operating system may place it behind one (macOS `/var`).
+//!
+//! Limits. A file over its limit is never read: it is a fault (or, when written, an error). The limits are the
+//! constants below. `.DS_Store` files are skipped everywhere and are neither faults nor notices.
 
 mod ids;
 mod journal;
@@ -29,39 +36,84 @@ mod objects;
 mod report;
 mod run;
 
-pub use journal::Journal;
+pub use journal::{Journal, JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
-pub use report::{Fault, StoreReport};
+pub use report::{Fault, Notice, StoreReport};
 pub use run::{RUN_FORMAT, RunManifest, RunMode};
 
 use crate::Error;
-use hypertrial_contracts::Digest;
+use hypertrial_contracts::{Digest, Record, RecordId};
+use network::Audit;
 use report::relative;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The most bytes of one record object the store reads or writes.
+pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+/// The most bytes of one log the store reads or writes.
+pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes of one network manifest the store reads or writes.
+pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// The most bytes of the id counter file.
+pub const MAX_IDS_BYTES: u64 = 64 * 1024;
+/// The most bytes of a HEAD file. A HEAD holds 64 hex digits.
+pub const MAX_HEAD_BYTES: u64 = 256;
+/// The most bytes of one journal file.
+pub const MAX_JOURNAL_BYTES: u64 = 256 * 1024 * 1024;
+/// The most bytes of one journal line, without its newline.
+pub const MAX_JOURNAL_LINE_BYTES: u64 = 1024 * 1024;
 
 /// The directories a target holds, besides `ids.json` and `.lock`.
 const DIRECTORIES: [&str; 4] = ["objects", "logs", "networks", "revisions"];
 const LOCK_FILE: &str = ".lock";
 const IDS_FILE: &str = "ids.json";
+const DS_STORE: &str = ".DS_Store";
 
-/// The store of one target. Holding it holds the target's lock.
-///
-/// Every method takes `&self`, and the lock is released when the value is dropped.
+/// How the store holds its target.
+#[derive(Debug)]
+enum Access {
+    /// A writer holds the exclusive lock.
+    Exclusive { _lock: fs::File },
+    /// A reader holds the shared lock.
+    Shared { _lock: fs::File },
+    /// There is no lock file, so nothing holds the target. Only reading is allowed.
+    Unlocked,
+}
+
+/// The store of one target. Holding a writer holds the target's lock until the value is dropped.
 #[derive(Debug)]
 pub struct Store {
     root: PathBuf,
-    _lock: fs::File,
+    access: Access,
     temps: AtomicU64,
+    notices: Vec<Notice>,
+}
+
+/// An entry of a directory, as the walks see it.
+struct Entry {
+    path: PathBuf,
+    name: String,
+    kind: fs::FileType,
+}
+
+/// What a verification walk collected from the store, for the cross-checks that need every walk to finish.
+#[derive(Default)]
+struct Walk {
+    records: BTreeMap<Digest, Record>,
+    logs: BTreeSet<Digest>,
+    referenced: BTreeSet<Digest>,
+    ids: Vec<RecordId>,
 }
 
 impl Store {
-    /// Creates the target's directories under `state_dir` if they are missing, then opens the target.
+    /// Creates the target's directories under `state_dir` if they are missing, opens it for writing, and writes zero
+    /// id counters if `ids.json` is absent.
     ///
-    /// Fails when the target name is invalid, when a directory on the way is a symbolic link, or when the target is
-    /// already open elsewhere.
+    /// Fails when the target name is invalid, when a directory on the way is a symbolic link, when the target is
+    /// already open for writing elsewhere, or when the target holds records but no id counters.
     pub fn create(state_dir: &Path, target: &str) -> Result<Self, Error> {
         validate_target(target)?;
         fs::create_dir_all(state_dir).map_err(|source| io_error(state_dir, source))?;
@@ -72,73 +124,86 @@ impl Store {
         for directory in DIRECTORIES {
             ensure_dir(&root.join(directory))?;
         }
-        Self::open(state_dir, target)
+        let store = Self::open(state_dir, target)?;
+        store.ensure_counters()?;
+        Ok(store)
     }
 
-    /// Opens an existing target and takes its lock.
+    /// Opens an existing target for writing: takes the exclusive lock, refuses a store whose id counters are missing
+    /// while it holds records, and sweeps the temp files left by interrupted writes. The swept files are notices of
+    /// the store's next [`Store::verify`].
     ///
-    /// Fails with [`Error::NoStore`] when the target directory is absent, with [`Error::Locked`] when another open
-    /// `Store` holds the lock, and with [`Error::Symlink`] when the target directory or its lock file is a link.
+    /// Fails with [`Error::NoStore`] when the target directory is absent, with [`Error::Locked`] when another store
+    /// holds the lock, and with [`Error::Symlink`] when the target directory or its lock file is a link.
     pub fn open(state_dir: &Path, target: &str) -> Result<Self, Error> {
-        validate_target(target)?;
-        let targets = state_dir.join("targets");
-        refuse_symlink(&targets)?;
-        let root = targets.join(target);
-        match fs::symlink_metadata(&root) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(Error::Symlink { path: root }),
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(Error::Corrupt {
-                    path: root,
-                    reason: "the target path is not a directory".to_owned(),
-                });
-            }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::NoStore { path: root });
-            }
-            Err(source) => return Err(io_error(&root, source)),
-        }
+        let root = target_root(state_dir, target)?;
         let lock_path = root.join(LOCK_FILE);
         refuse_symlink(&lock_path)?;
         let lock = lock::acquire(&lock_path)?;
+        let mut store = Self {
+            root,
+            access: Access::Exclusive { _lock: lock },
+            temps: AtomicU64::new(0),
+            notices: Vec::new(),
+        };
+        store.refuse_missing_counters()?;
+        store.notices = store.sweep_temps()?;
+        Ok(store)
+    }
+
+    /// Opens an existing target read-only: takes the shared lock, writes nothing, and sweeps nothing. A target with no
+    /// lock file is opened without a lock, and [`Store::verify`] says so in a notice. The lock file is not created.
+    ///
+    /// Fails like [`Store::open`], and with [`Error::Locked`] while a writer holds the exclusive lock.
+    pub fn open_read_only(state_dir: &Path, target: &str) -> Result<Self, Error> {
+        let root = target_root(state_dir, target)?;
+        let lock_path = root.join(LOCK_FILE);
+        refuse_symlink(&lock_path)?;
+        let (access, notices) = match lock::acquire_shared(&lock_path)? {
+            Some(lock) => (Access::Shared { _lock: lock }, Vec::new()),
+            None => (
+                Access::Unlocked,
+                vec![Notice {
+                    path: LOCK_FILE.to_owned(),
+                    reason:
+                        "no lock file: nothing holds the target, so it was checked without a lock"
+                            .to_owned(),
+                }],
+            ),
+        };
         Ok(Self {
             root,
-            _lock: lock,
+            access,
             temps: AtomicU64::new(0),
+            notices,
         })
     }
 
-    /// Checks every entry of the store and returns every fault, not only the first. Temp files left by an interrupted
-    /// write are not faults: they are listed in [`StoreReport::ignored`].
+    /// Checks every entry of the store and returns every fault, not only the first. Faults are deduplicated: one
+    /// problem found by two walks is reported once. Notices are not faults: temp files, unreferenced objects and logs,
+    /// and a missing lock file.
     pub fn verify(&self) -> StoreReport {
-        let mut report = StoreReport::default();
-        for (path, name, kind) in self.entries(&self.root, &mut report) {
-            if name == LOCK_FILE {
-                continue;
+        let mut report = StoreReport {
+            faults: Vec::new(),
+            notices: self.notices.clone(),
+        };
+        let mut walk = Walk::default();
+        let mut ids_present = false;
+        for entry in self.entries(&self.root, &mut report) {
+            if entry.name == IDS_FILE && entry.kind.is_file() {
+                ids_present = true;
+            } else if entry.name != LOCK_FILE
+                && !(entry.kind.is_dir() && DIRECTORIES.contains(&entry.name.as_str()))
+            {
+                report.fault(self.rel(&entry.path), "unexpected entry");
             }
-            if name == IDS_FILE && kind.is_file() {
-                if let Err(error) = self.read_counters() {
-                    report.push_error(&self.root, &error);
-                }
-                continue;
-            }
-            if kind.is_dir() && DIRECTORIES.contains(&name.as_str()) {
-                match name.as_str() {
-                    "objects" => {
-                        self.verify_sharded(&path, "json", &mut report, |store, digest| {
-                            store.get_record(digest).map(drop)
-                        })
-                    }
-                    "logs" => self.verify_sharded(&path, "log", &mut report, |store, digest| {
-                        store.get_log(digest).map(drop)
-                    }),
-                    "networks" => self.verify_networks(&path, &mut report),
-                    _ => self.verify_revisions(&path, &mut report),
-                }
-                continue;
-            }
-            report.fault(relative(&self.root, &path), "unexpected entry");
         }
+        self.verify_objects(&mut report, &mut walk);
+        self.verify_logs(&mut report, &mut walk);
+        self.verify_networks(&mut report, &mut walk);
+        self.verify_revisions(&mut report);
+        self.verify_counters(&mut report, &walk, ids_present);
+        self.verify_reachability(&mut report, &walk);
         report.sort();
         report
     }
@@ -148,8 +213,19 @@ impl Store {
         &self.root
     }
 
+    /// Fails unless this store holds the exclusive lock. Every write goes through this check.
+    pub(super) fn require_exclusive(&self) -> Result<(), Error> {
+        match self.access {
+            Access::Exclusive { .. } => Ok(()),
+            Access::Shared { .. } | Access::Unlocked => Err(Error::ReadOnly {
+                path: self.root.clone(),
+            }),
+        }
+    }
+
     /// Creates `parts` below the target directory, one level at a time, refusing symbolic links. Returns the directory.
     pub(super) fn ensure_dirs(&self, parts: &[&str]) -> Result<PathBuf, Error> {
+        self.require_exclusive()?;
         let mut dir = self.root.clone();
         for part in parts {
             dir.push(part);
@@ -185,25 +261,45 @@ impl Store {
         Ok(())
     }
 
-    /// Reads a whole file below the target directory. A missing file is [`Error::Missing`].
-    pub(super) fn read_file(&self, path: &Path) -> Result<Vec<u8>, Error> {
+    /// Reads a file below the target directory, refusing it when it is larger than `limit` bytes. The file is not read
+    /// when its size is over the limit. A missing file is [`Error::Missing`].
+    pub(super) fn read_capped(&self, path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
         self.check_path(path)?;
-        fs::read(path).map_err(|source| match source.kind() {
+        let meta = fs::metadata(path).map_err(|source| match source.kind() {
             io::ErrorKind::NotFound => Error::Missing {
                 path: path.to_owned(),
             },
             _ => io_error(path, source),
-        })
+        })?;
+        if !meta.is_file() {
+            return Err(corrupt(path, "not a regular file"));
+        }
+        if meta.len() > limit {
+            return Err(corrupt(
+                path,
+                format!(
+                    "{} bytes, over the {limit}-byte limit; the file was not read",
+                    meta.len()
+                ),
+            ));
+        }
+        let file = fs::File::open(path).map_err(|source| io_error(path, source))?;
+        let mut bytes = Vec::new();
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| io_error(path, source))?;
+        if bytes.len() as u64 > limit {
+            return Err(corrupt(path, "grew past the limit while it was read"));
+        }
+        Ok(bytes)
     }
 
     /// Writes `bytes` to `dest` through a temp sibling, replacing whatever `dest` held.
     pub(super) fn write_atomic(&self, dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+        self.require_exclusive()?;
         self.check_path(dest)?;
         let Some(directory) = dest.parent() else {
-            return Err(Error::Corrupt {
-                path: dest.to_owned(),
-                reason: "the file has no directory".to_owned(),
-            });
+            return Err(corrupt(dest, "the file has no directory"));
         };
         let name = dest
             .file_name()
@@ -219,18 +315,19 @@ impl Store {
     }
 
     /// Writes an object once. The same bytes already in place are accepted. Different bytes under the same name are
-    /// a [`Error::Conflict`], and the existing file is left alone.
-    pub(super) fn write_once(&self, dest: &Path, bytes: &[u8]) -> Result<(), Error> {
+    /// a [`Error::Conflict`], and the existing file is left alone. Bytes over `limit` are refused before anything is
+    /// written.
+    pub(super) fn write_once(&self, dest: &Path, bytes: &[u8], limit: u64) -> Result<(), Error> {
+        self.require_exclusive()?;
+        check_size(bytes, limit)?;
         self.check_path(dest)?;
-        match fs::read(dest) {
+        match self.read_capped(dest, limit) {
             Ok(existing) if existing == bytes => Ok(()),
             Ok(_) => Err(Error::Conflict {
                 path: dest.to_owned(),
             }),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                self.write_atomic(dest, bytes)
-            }
-            Err(source) => Err(io_error(dest, source)),
+            Err(Error::Missing { .. }) => self.write_atomic(dest, bytes),
+            Err(error) => Err(error),
         }
     }
 
@@ -248,17 +345,81 @@ impl Store {
             .join(format!("{hex}.{extension}"))
     }
 
-    /// Lists the entries of `dir`, sorted by name. Symbolic links are reported and skipped. Temp files are listed in
-    /// the report's `ignored` and skipped.
-    fn entries(
-        &self,
-        dir: &Path,
-        report: &mut StoreReport,
-    ) -> Vec<(PathBuf, String, fs::FileType)> {
+    /// The path of a file in the target, shown relative to the target.
+    fn rel(&self, path: &Path) -> String {
+        relative(&self.root, path)
+    }
+
+    /// Opens an existing store's id counters requirement: a target that holds records must have its counter file.
+    fn refuse_missing_counters(&self) -> Result<(), Error> {
+        if !self.file_exists(IDS_FILE) && self.holds_records() {
+            return Err(corrupt(
+                &self.root.join(IDS_FILE),
+                "ids.json is missing from a store that holds objects, networks or revisions",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `name`, a file directly in the target, exists without following a link.
+    fn file_exists(&self, name: &str) -> bool {
+        fs::symlink_metadata(self.root.join(name)).is_ok()
+    }
+
+    /// Whether any of the directories that hold records has an entry.
+    fn holds_records(&self) -> bool {
+        ["objects", "networks", "revisions"]
+            .iter()
+            .any(|directory| {
+                fs::read_dir(self.root.join(directory))
+                    .map(|mut listing| listing.next().is_some())
+                    .unwrap_or(false)
+            })
+    }
+
+    /// Deletes the temp files of interrupted writes, under the exclusive lock, and returns one notice for each.
+    fn sweep_temps(&self) -> Result<Vec<Notice>, Error> {
+        let mut notices = Vec::new();
+        for directory in self.scan_directories() {
+            let Ok(listing) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in listing.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let path = entry.path();
+                let is_file = entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false);
+                if is_temp(&name) && is_file {
+                    fs::remove_file(&path).map_err(|source| io_error(&path, source))?;
+                    notices.push(Notice {
+                        path: self.rel(&path),
+                        reason: "removed a temp file left by an interrupted write".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(notices)
+    }
+
+    /// Every directory a temp file can be in: the target, the shard directories, the network directory and each
+    /// revision directory. Symbolic links are not followed.
+    fn scan_directories(&self) -> Vec<PathBuf> {
+        let mut found = vec![self.root.clone(), self.root.join("networks")];
+        for parent in ["objects", "logs", "revisions"] {
+            found.extend(subdirectories(&self.root.join(parent)));
+        }
+        found
+    }
+
+    /// Lists the entries of `dir`, sorted by name. `.DS_Store` is skipped. A symbolic link is a fault and is skipped.
+    /// A temp file is a notice and is skipped.
+    fn entries(&self, dir: &Path, report: &mut StoreReport) -> Vec<Entry> {
         let listing = match fs::read_dir(dir) {
             Ok(listing) => listing,
             Err(source) => {
-                report.fault(relative(&self.root, dir), format!("cannot list: {source}"));
+                report.fault(self.rel(dir), format!("cannot list: {source}"));
                 return Vec::new();
             }
         };
@@ -267,114 +428,284 @@ impl Store {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(source) => {
-                    report.fault(relative(&self.root, dir), format!("cannot list: {source}"));
+                    report.fault(self.rel(dir), format!("cannot list: {source}"));
                     continue;
                 }
             };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name == DS_STORE {
+                continue;
+            }
             let kind = match entry.file_type() {
                 Ok(kind) => kind,
                 Err(source) => {
-                    report.fault(
-                        relative(&self.root, &path),
-                        format!("cannot read type: {source}"),
-                    );
+                    report.fault(self.rel(&path), format!("cannot read type: {source}"));
                     continue;
                 }
             };
             if kind.is_symlink() {
-                report.fault(relative(&self.root, &path), "symbolic link refused");
+                report.fault(self.rel(&path), "symbolic link refused");
             } else if is_temp(&name) {
-                report.ignore(relative(&self.root, &path));
+                report.notice(self.rel(&path), "a temp file left by an interrupted write");
             } else {
-                found.push((path, name, kind));
+                found.push(Entry { path, name, kind });
             }
         }
-        found.sort_by(|a, b| a.1.cmp(&b.1));
+        found.sort_by(|a, b| a.name.cmp(&b.name));
         found
     }
 
-    /// Verifies a sharded directory of digest-named files, calling `check` on each digest.
-    fn verify_sharded(
-        &self,
-        dir: &Path,
-        extension: &str,
-        report: &mut StoreReport,
-        check: impl Fn(&Self, &Digest) -> Result<(), Error>,
-    ) {
-        for (shard, shard_name, kind) in self.entries(dir, report) {
-            if !kind.is_dir() || shard_name.len() != 2 {
-                report.fault(relative(&self.root, &shard), "unexpected entry");
+    /// Verifies the objects: each file is a record whose bytes hash to its name, and each readable record is kept.
+    fn verify_objects(&self, report: &mut StoreReport, walk: &mut Walk) {
+        let dir = self.root.join("objects");
+        for shard in self.entries(&dir, report) {
+            if !shard.kind.is_dir() || shard.name.len() != 2 {
+                report.fault(self.rel(&shard.path), "unexpected entry");
                 continue;
             }
-            for (file, name, kind) in self.entries(&shard, report) {
-                match digest_from_name(&name, extension) {
-                    Some(digest)
-                        if kind.is_file() && digest.to_string().starts_with(&shard_name) =>
-                    {
-                        if let Err(error) = check(self, &digest) {
-                            report.push_error(&self.root, &error);
-                        }
+            for file in self.entries(&shard.path, report) {
+                let named = digest_from_name(&file.name, "json")
+                    .filter(|digest| digest.to_string().starts_with(&shard.name));
+                let Some(digest) = named else {
+                    report.fault(self.rel(&file.path), "unexpected name");
+                    continue;
+                };
+                if !file.kind.is_file() {
+                    report.fault(self.rel(&file.path), "unexpected entry");
+                    continue;
+                }
+                match self.get_record(&digest) {
+                    Ok(record) => {
+                        walk.ids.push(record.id().clone());
+                        walk.records.insert(digest, record);
                     }
-                    _ => report.fault(relative(&self.root, &file), "unexpected name"),
+                    Err(error) => report.push_error(&self.root, &error),
                 }
             }
         }
     }
 
-    /// Verifies the network manifests, each by loading the whole network it names.
-    fn verify_networks(&self, dir: &Path, report: &mut StoreReport) {
-        for (file, name, kind) in self.entries(dir, report) {
-            match digest_from_name(&name, "json") {
-                Some(digest) if kind.is_file() => {
-                    if let Err(error) = self.load_by_digest(&digest) {
-                        report.push_error(&self.root, &error);
+    /// Verifies the logs: each file is a log whose bytes hash to its name.
+    fn verify_logs(&self, report: &mut StoreReport, walk: &mut Walk) {
+        let dir = self.root.join("logs");
+        for shard in self.entries(&dir, report) {
+            if !shard.kind.is_dir() || shard.name.len() != 2 {
+                report.fault(self.rel(&shard.path), "unexpected entry");
+                continue;
+            }
+            for file in self.entries(&shard.path, report) {
+                let named = digest_from_name(&file.name, "log")
+                    .filter(|digest| digest.to_string().starts_with(&shard.name));
+                let Some(digest) = named else {
+                    report.fault(self.rel(&file.path), "unexpected name");
+                    continue;
+                };
+                match self.get_log(&digest) {
+                    Ok(_) => {
+                        walk.logs.insert(digest);
                     }
+                    Err(error) => report.push_error(&self.root, &error),
                 }
-                _ => report.fault(relative(&self.root, &file), "unexpected name"),
             }
         }
     }
 
-    /// Verifies each revision directory: its name is a revision, it holds only HEAD, and HEAD loads.
-    fn verify_revisions(&self, dir: &Path, report: &mut StoreReport) {
-        for (revision_dir, name, kind) in self.entries(dir, report) {
-            let revision = match hypertrial_contracts::Revision::new(&name) {
-                Ok(revision) if kind.is_dir() => revision,
+    /// Audits each network manifest, collecting every error it has. Its records feed the other walks.
+    fn verify_networks(&self, report: &mut StoreReport, walk: &mut Walk) {
+        let dir = self.root.join("networks");
+        for file in self.entries(&dir, report) {
+            let Some(digest) = digest_from_name(&file.name, "json").filter(|_| file.kind.is_file())
+            else {
+                report.fault(self.rel(&file.path), "unexpected name");
+                continue;
+            };
+            let audit = self.audit_by_digest(&digest);
+            for error in &audit.errors {
+                report.push_error(&self.root, error);
+            }
+            if let Some(manifest) = audit.manifest {
+                for reference in &manifest.records {
+                    walk.referenced.insert(reference.digest);
+                    walk.ids.push(reference.id.clone());
+                }
+            }
+        }
+    }
+
+    /// Audits each revision: its name is a revision, it holds only HEAD, and the network HEAD names is at that revision.
+    fn verify_revisions(&self, report: &mut StoreReport) {
+        let dir = self.root.join("revisions");
+        for revision_dir in self.entries(&dir, report) {
+            let revision = match hypertrial_contracts::Revision::new(&revision_dir.name) {
+                Ok(revision) if revision_dir.kind.is_dir() => revision,
                 _ => {
-                    report.fault(relative(&self.root, &revision_dir), "unexpected entry");
+                    report.fault(self.rel(&revision_dir.path), "unexpected entry");
                     continue;
                 }
             };
-            for (file, child, child_kind) in self.entries(&revision_dir, report) {
-                if child != "HEAD" || !child_kind.is_file() {
-                    report.fault(relative(&self.root, &file), "unexpected entry");
+            let mut has_head = false;
+            for child in self.entries(&revision_dir.path, report) {
+                if child.name == "HEAD" && child.kind.is_file() {
+                    has_head = true;
+                } else {
+                    report.fault(self.rel(&child.path), "unexpected entry");
                 }
             }
-            if let Err(error) = self.load_network(&revision) {
-                report.push_error(&self.root, &error);
+            if !has_head {
+                report.notice(
+                    self.rel(&revision_dir.path),
+                    "the revision has no HEAD: an interrupted set_head left it",
+                );
+                continue;
+            }
+            match self.head(&revision) {
+                Err(error) => report.push_error(&self.root, &error),
+                Ok(None) => {}
+                Ok(Some(digest)) => {
+                    let audit = self.audit_by_digest(&digest);
+                    for error in &audit.errors {
+                        report.push_error(&self.root, error);
+                    }
+                    if let Some(manifest) = audit.manifest
+                        && manifest.revision != revision
+                    {
+                        report.fault(
+                            self.rel(&revision_dir.path.join("HEAD")),
+                            "HEAD names a network of another revision",
+                        );
+                    }
+                }
             }
         }
     }
+
+    /// Checks each id counter against the highest id of its kind found in objects and manifests. A counter below an
+    /// issued id could hand the same id out again, so it is a fault.
+    fn verify_counters(&self, report: &mut StoreReport, walk: &Walk, ids_present: bool) {
+        let mut highest: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for id in &walk.ids {
+            if let Some((prefix, number)) = ids::counter_of(id.as_str()) {
+                let slot = highest.entry(prefix).or_insert(0);
+                *slot = (*slot).max(number);
+            }
+        }
+        if !ids_present && self.holds_records() {
+            report.fault(
+                IDS_FILE.to_owned(),
+                "ids.json is missing from a store that holds records",
+            );
+        }
+        if highest.is_empty() {
+            return;
+        }
+        match self.read_counters() {
+            Ok(counters) => {
+                for (prefix, issued) in highest {
+                    let counter = counters.get(prefix).copied().unwrap_or(0);
+                    if counter < issued {
+                        report.fault(
+                            IDS_FILE.to_owned(),
+                            format!(
+                                "the {prefix} counter is {counter}, below the issued id {prefix}-{issued:04}"
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(error) => report.push_error(&self.root, &error),
+        }
+    }
+
+    /// Notices for the objects and logs no network names. A crash between writing an object and writing its manifest
+    /// leaves them legitimately, so they are not faults.
+    fn verify_reachability(&self, report: &mut StoreReport, walk: &Walk) {
+        for digest in walk.records.keys() {
+            if !walk.referenced.contains(digest) {
+                report.notice(
+                    self.rel(&self.sharded_path("objects", digest, "json")),
+                    "unreferenced object: no network manifest names it",
+                );
+            }
+        }
+        let mut referenced_logs = BTreeSet::new();
+        for (digest, record) in &walk.records {
+            if let (true, Record::Result(result)) = (walk.referenced.contains(digest), record) {
+                referenced_logs.insert(result.log_digest);
+            }
+        }
+        for digest in &walk.logs {
+            if !referenced_logs.contains(digest) {
+                report.notice(
+                    self.rel(&self.sharded_path("logs", digest, "log")),
+                    "unreferenced log: no referenced result names it",
+                );
+            }
+        }
+    }
+
+    /// Audits the network stored under `digest`. Used by the store's own modules.
+    fn audit_by_digest(&self, digest: &Digest) -> Audit {
+        network::audit_stored(self, digest)
+    }
 }
 
-/// Creates a directory if it is missing. A symbolic link or a file in its place is refused.
+impl StoreReport {
+    fn notice(&mut self, path: String, reason: impl Into<String>) {
+        self.notices.push(Notice {
+            path,
+            reason: reason.into(),
+        });
+    }
+}
+
+/// The directory of a target under a state directory, after the checks every open makes.
+fn target_root(state_dir: &Path, target: &str) -> Result<PathBuf, Error> {
+    validate_target(target)?;
+    let targets = state_dir.join("targets");
+    refuse_symlink(&targets)?;
+    let root = targets.join(target);
+    match fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink { path: root }),
+        Ok(meta) if meta.is_dir() => Ok(root),
+        Ok(_) => Err(corrupt(&root, "the target path is not a directory")),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Err(Error::NoStore { path: root })
+        }
+        Err(source) => Err(io_error(&root, source)),
+    }
+}
+
+/// Creates a directory if it is missing, then syncs its parent so the entry is durable. A symbolic link or a file in
+/// its place is refused.
 fn ensure_dir(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink {
             path: path.to_owned(),
         }),
         Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(Error::Corrupt {
-            path: path.to_owned(),
-            reason: "expected a directory".to_owned(),
-        }),
+        Ok(_) => Err(corrupt(path, "expected a directory")),
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path).map_err(|source| io_error(path, source))
+            fs::create_dir(path).map_err(|source| io_error(path, source))?;
+            if let Some(parent) = path.parent() {
+                fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|source| io_error(parent, source))?;
+            }
+            Ok(())
         }
         Err(source) => Err(io_error(path, source)),
     }
+}
+
+/// Refuses bytes over `limit`. Callers check before they create any directory, so a refused write leaves no trace.
+pub(super) fn check_size(bytes: &[u8], limit: u64) -> Result<(), Error> {
+    if bytes.len() as u64 > limit {
+        return Err(Error::Encode {
+            reason: format!("{} bytes, over the {limit}-byte limit", bytes.len()),
+        });
+    }
+    Ok(())
 }
 
 /// Refuses a symbolic link at `path`. A missing path is fine.
@@ -387,6 +718,18 @@ fn refuse_symlink(path: &Path) -> Result<(), Error> {
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(io_error(path, source)),
     }
+}
+
+/// The directories directly under `dir`, without following links. A missing `dir` has none.
+fn subdirectories(dir: &Path) -> Vec<PathBuf> {
+    let Ok(listing) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    listing
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// A target name is one path component: a letter or digit, then letters, digits, `_`, `.` or `-`, at most 63 bytes.
@@ -429,8 +772,16 @@ fn digest_from_name(name: &str, extension: &str) -> Option<Digest> {
     Digest::from_hex(stem).ok()
 }
 
+/// A corruption error at `path`.
+pub(super) fn corrupt(path: &Path, reason: impl Into<String>) -> Error {
+    Error::Corrupt {
+        path: path.to_owned(),
+        reason: reason.into(),
+    }
+}
+
 /// Wraps a filesystem error with the path it concerns.
-fn io_error(path: &Path, source: io::Error) -> Error {
+pub(super) fn io_error(path: &Path, source: io::Error) -> Error {
     Error::Io {
         path: path.to_owned(),
         source,

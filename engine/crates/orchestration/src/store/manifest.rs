@@ -9,14 +9,13 @@ use serde_json::{Map, Value, json};
 /// The format string every network manifest carries.
 pub const NETWORK_FORMAT: &str = "hypertrial-network/1";
 
-const NETWORK_KEYS: [&str; 7] = [
+const NETWORK_KEYS: [&str; 6] = [
     "format",
     "revision",
     "origin",
     "snapshot_digest",
     "previous",
     "records",
-    "reused_results",
 ];
 
 /// Where a network's snapshot came from. A commit names a revision; a directory change's revision is its snapshot
@@ -64,8 +63,11 @@ pub struct RecordRef {
     pub digest: Digest,
 }
 
-/// A network manifest. Its records are sorted by id and unique, and its reused results are sorted, unique and among
-/// the records. [`NetworkManifest::check`] enforces this, and the canonical bytes refuse anything that breaks it.
+/// A network manifest. Its records are sorted by id and unique. [`NetworkManifest::check`] enforces this, and the
+/// canonical bytes refuse anything that breaks it.
+///
+/// There is no reuse field. Every non-empty change re-runs every check, so a network never names results it did not
+/// run itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkManifest {
     /// The revision the network is at.
@@ -78,24 +80,13 @@ pub struct NetworkManifest {
     pub previous: Option<Previous>,
     /// The records, sorted by id.
     pub records: Vec<RecordRef>,
-    /// The results this network reuses from the previous one, sorted by id.
-    pub reused_results: Vec<RecordId>,
 }
 
 impl NetworkManifest {
-    /// Checks what the wire form cannot say: records and reused results are strictly increasing by id, and every
-    /// reused result is one of the records.
+    /// Checks what the wire form cannot say: records are strictly increasing by id.
     pub fn check(&self) -> Result<(), String> {
         if !self.records.windows(2).all(|pair| pair[0].id < pair[1].id) {
             return Err("records are not sorted by id with no id repeated".to_owned());
-        }
-        if !self.reused_results.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err("reused_results are not sorted by id with no id repeated".to_owned());
-        }
-        for id in &self.reused_results {
-            if !self.records.iter().any(|record| &record.id == id) {
-                return Err(format!("reused result {id} is not one of the records"));
-            }
         }
         Ok(())
     }
@@ -139,13 +130,6 @@ impl NetworkManifest {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let reused_results = array_field(&object, "reused_results")?
-            .iter()
-            .map(|value| match value {
-                Value::String(text) => id_of(text),
-                _ => Err("a reused result id is not a string".to_owned()),
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         let origin = NetworkOrigin::from_wire(str_field(&object, "origin")?)
             .ok_or_else(|| "origin is neither commit nor directory".to_owned())?;
         let manifest = Self {
@@ -154,7 +138,6 @@ impl NetworkManifest {
             snapshot_digest: digest_of(str_field(&object, "snapshot_digest")?)?,
             previous,
             records,
-            reused_results,
         };
         manifest.check()?;
         Ok(manifest)
@@ -174,11 +157,6 @@ impl NetworkManifest {
                 .records
                 .iter()
                 .map(|record| json!({"id": record.id.as_str(), "digest": record.digest.to_string()}))
-                .collect::<Vec<_>>(),
-            "reused_results": self
-                .reused_results
-                .iter()
-                .map(RecordId::as_str)
                 .collect::<Vec<_>>(),
         })
     }
