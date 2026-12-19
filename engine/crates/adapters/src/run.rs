@@ -5,6 +5,7 @@ use crate::error::{AdapterError, Role};
 use crate::harness::Harness;
 use crate::report::{self, RunVerdict};
 use crate::trace_file;
+use crate::tree::snapshot_digest;
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Coverage, CoverageDegree, Digest, Method,
     Provenance, RecordId, Revision, RunOutcome, Symbol,
@@ -44,8 +45,9 @@ pub struct RunInputs<'a> {
     /// A fresh nonce, 32 to 128 lowercase hexadecimal digits, that the report must carry. The caller generates it; this
     /// crate does not. It reaches the container on standard input, never in argv or the environment.
     pub nonce: &'a str,
-    /// The symbols the claim is about. Each that the body run did not enter is a gap. When empty, correspondence is
-    /// `unknown` and no gap is listed.
+    /// The symbols the claim is about. Each that the body run did not enter is a gap. The witness must enter one of them
+    /// to count as reaching the case. When empty, correspondence is `unknown`, no gap is listed, and `witness_reached`
+    /// is false.
     pub subjects: &'a [Symbol],
 }
 
@@ -56,6 +58,9 @@ pub struct CheckRun {
     pub result: CheckResult,
     /// The log, as canonical JSON bytes. Its digest is `result.log_digest`. The caller stores it with the record.
     pub log: Vec<u8>,
+    /// The digest of the snapshot tree the runs read, as [`snapshot_digest`](crate::snapshot_digest) defines it. The log
+    /// records it too.
+    pub snapshot_digest: Digest,
 }
 
 /// One finished run, with what the harness said about it.
@@ -63,14 +68,63 @@ struct RunRecord {
     role: Role,
     trace_digest: Digest,
     result: RunResult,
+    captured: Captured,
     verdict: RunVerdict,
+}
+
+/// The digests the log keeps of a run's captured bytes. They are taken over the bytes with the nonce replaced by
+/// `<nonce>`: the nonce is the only thing the harness writes that differs between runs of the same check.
+struct Captured {
+    stdout_sha256: Digest,
+    stderr_sha256: Digest,
+    log_digest: Digest,
+}
+
+/// The placeholder the nonce is replaced with in the captured bytes the log digests.
+const NONCE_PLACEHOLDER: &[u8] = b"<nonce>";
+
+fn captured(result: &RunResult, nonce: &str) -> Captured {
+    let stdout = redact(&result.stdout, nonce);
+    let stderr = redact(&result.stderr, nonce);
+    Captured {
+        stdout_sha256: Digest::of_bytes(&stdout),
+        stderr_sha256: Digest::of_bytes(&stderr),
+        log_digest: hypertrial_runner::log_digest(
+            &stdout,
+            result.stdout_truncated,
+            &stderr,
+            result.stderr_truncated,
+        ),
+    }
+}
+
+/// `bytes` with every occurrence of `nonce` replaced by the placeholder.
+fn redact(bytes: &[u8], nonce: &str) -> Vec<u8> {
+    let needle = nonce.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(needle) {
+            out.extend_from_slice(NONCE_PLACEHOLDER);
+            index += needle.len();
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    out
 }
 
 /// Runs `check` against the snapshot at `snapshot` in `image`, staging its inputs in `work`, and returns its result.
 ///
 /// `work` must be an existing directory the caller owns; the crate writes three subdirectories into it and nowhere
-/// else. The three runs use the same harness: the body first, then the failing control and the witness. A run the
-/// runner cannot finish fails the whole check with [`AdapterError::Runner`] and makes no record.
+/// else. The three runs use the same harness: the body first, then the failing control and the witness.
+///
+/// A check makes a record only when all three runs finish with a verdict, and the control's failure enters a subject.
+/// A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a run whose harness reports `error`, or
+/// a control that fails outside every subject, fails it with [`AdapterError::Incomplete`]; a snapshot that changes during
+/// the check fails it with [`AdapterError::Snapshot`]. No record is made in any case, since a check that ends in an error
+/// has not run.
 pub fn run_check(
     runner: &dyn Runner,
     harness: &dyn Harness,
@@ -93,6 +147,7 @@ pub fn run_check(
             actual,
         });
     }
+    let snapshot_tree = snapshot_digest(snapshot)?;
 
     let mut runs = Vec::with_capacity(3);
     for (role, trace) in [
@@ -107,17 +162,42 @@ pub fn run_check(
             .run(&request)
             .map_err(|error| AdapterError::Runner { role, error })?;
         let verdict = report::judge(&result, inputs.nonce, harness.pinned_sha256());
+        if verdict.outcome == RunOutcome::Error {
+            return Err(AdapterError::Incomplete {
+                role,
+                reason: verdict
+                    .reason
+                    .unwrap_or_else(|| "the harness gave no reason".to_owned()),
+            });
+        }
         runs.push(RunRecord {
             role,
             trace_digest: Digest::of_bytes(&document),
+            captured: captured(&result, inputs.nonce),
             result,
             verdict,
+        });
+    }
+
+    // The runs read the snapshot through a read-only mount, so it cannot change under them. A host-side change during the
+    // check is caught by digesting again: a changed snapshot makes no record.
+    if snapshot_digest(snapshot)? != snapshot_tree {
+        return Err(AdapterError::Snapshot {
+            detail: "the snapshot changed while the check ran".to_owned(),
         });
     }
 
     let body = &runs[0];
     let control = &runs[1];
     let witness = &runs[2];
+    if control.verdict.outcome == RunOutcome::Failed
+        && !mismatch_entered_subject(&control.verdict, inputs.subjects)
+    {
+        return Err(AdapterError::Incomplete {
+            role: Role::Control,
+            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
+        });
+    }
     let reached = body.verdict.reached.clone();
     let mut gaps: Vec<Symbol> = inputs
         .subjects
@@ -134,13 +214,21 @@ pub fn run_check(
     } else {
         Correspondence::Assumed
     };
-    let coverage = Coverage::new(CoverageDegree::Sampled, reached, gaps).map_err(|error| {
-        AdapterError::Record {
-            detail: error.to_string(),
-        }
+    let degree = if reached.is_empty() {
+        CoverageDegree::None
+    } else {
+        CoverageDegree::Sampled
+    };
+    let witness_reached = witness.verdict.outcome == RunOutcome::Passed
+        && inputs
+            .subjects
+            .iter()
+            .any(|subject| witness.verdict.reached.binary_search(subject).is_ok());
+    let coverage = Coverage::new(degree, reached, gaps).map_err(|error| AdapterError::Record {
+        detail: error.to_string(),
     })?;
 
-    let log = log_bytes(harness, inputs, &runs)?;
+    let log = log_bytes(harness, inputs, &snapshot_tree, &runs)?;
     let result = CheckResult {
         common: Common {
             id: inputs.result_id.clone(),
@@ -149,14 +237,29 @@ pub fn run_check(
         },
         outcome: body.verdict.outcome,
         control_outcome: control.verdict.outcome,
-        witness_reached: witness.verdict.outcome == RunOutcome::Passed,
+        witness_reached,
         artifact: Artifact::Source,
         method: Method::Trace,
         coverage,
         correspondence,
         log_digest: Digest::of_bytes(&log),
     };
-    Ok(CheckRun { result, log })
+    Ok(CheckRun {
+        result,
+        log,
+        snapshot_digest: snapshot_tree,
+    })
+}
+
+/// Whether a step whose expectation mismatched entered one of the subjects. A control that fails anywhere else, such as
+/// in setup, does not count: its failure says nothing about the claim.
+fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
+    verdict.steps.iter().any(|step| {
+        step.mismatched
+            && subjects
+                .iter()
+                .any(|subject| step.reached.contains(subject))
+    })
 }
 
 fn validate_nonce(nonce: &str) -> Result<(), AdapterError> {
@@ -224,11 +327,13 @@ fn request(
         .with_limits(limits))
 }
 
-/// The log: the harness and image that ran, and for each run the trace's digest, the runner's facts, the verdict and the
-/// report as the harness wrote it. Durations are left out, so the same runs give the same bytes.
+/// The log: the harness, the snapshot tree and the image that ran, and for each run the trace's digest, the runner's facts,
+/// the verdict and the report as the harness wrote it, without its nonce. Durations are left out. So two runs of the same
+/// check on the same snapshot, harness and image give the same bytes, whatever nonce they used.
 fn log_bytes(
     harness: &dyn Harness,
     inputs: &RunInputs<'_>,
+    snapshot: &Digest,
     runs: &[RunRecord],
 ) -> Result<Vec<u8>, AdapterError> {
     let entries: Vec<Value> = runs.iter().map(run_entry).collect();
@@ -238,6 +343,7 @@ fn log_bytes(
         "revision": inputs.revision.as_str(),
         "package": inputs.package,
         "harness": {"name": harness.name(), "sha256": harness.pinned_sha256()},
+        "snapshot": {"tree_sha256": snapshot.to_string()},
         "runs": entries,
     });
     serde_json_canonicalizer::to_vec(&document).map_err(|error| AdapterError::Log {
@@ -252,11 +358,11 @@ fn run_entry(run: &RunRecord) -> Value {
         "image_id": run.result.image_id,
         "runner": {
             "outcome": outcome_text(run.result.outcome),
-            "stdout_sha256": Digest::of_bytes(&run.result.stdout).to_string(),
+            "stdout_sha256": run.captured.stdout_sha256.to_string(),
             "stdout_truncated": run.result.stdout_truncated,
-            "stderr_sha256": Digest::of_bytes(&run.result.stderr).to_string(),
+            "stderr_sha256": run.captured.stderr_sha256.to_string(),
             "stderr_truncated": run.result.stderr_truncated,
-            "log_digest": run.result.log_digest.to_string(),
+            "log_digest": run.captured.log_digest.to_string(),
         },
         "outcome": run.verdict.outcome.as_str(),
         "reason": run.verdict.reason,
