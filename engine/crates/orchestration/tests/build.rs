@@ -16,7 +16,7 @@ use hypertrial_orchestration::ports::{
     NonceSource, Part, RunEnvironment, Stub, StubKind,
 };
 use hypertrial_orchestration::report::EngineReport;
-use hypertrial_orchestration::store::Store;
+use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -3064,4 +3064,279 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
     assert_eq!(value["error"], Value::Null);
     assert_eq!(value["limits"]["max_stub_runs"], Value::Null);
     assert_eq!(value["identity"], Value::Null, "a build has no identity");
+}
+
+// End to end: the build path, offline, from an empty store to the engine report.
+
+/// The scripted build with the search on, and a missing claim for the implementation that survives it.
+fn search_model() -> FakeModel {
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    model
+}
+
+/// The scripted build of two stated claims that cite different documents, so that Sources Disagree asks once.
+fn sources_fixture() -> Fixture {
+    Fixture::new(&[(
+        "CHANGELOG.md",
+        "# Changelog\n\nThe queue keeps the new item when it is full.\n",
+    )])
+}
+
+fn sources_model() -> FakeModel {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [{
+                        "path": "CHANGELOG.md",
+                        "start": 3,
+                        "end": 3,
+                        "quote": "The queue keeps the new item when it is full.",
+                    }],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree",
+            2_000,
+            json!({
+                "disagree": true,
+                "statement": "should a full queue keep or reject the new item",
+                "first": {
+                    "path": "CHANGELOG.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "The queue keeps the new item when it is full.",
+                },
+                "second": {
+                    "path": "README.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+                },
+            }),
+        ),
+    );
+    model
+}
+
+/// A model that crashes when it is asked for a call of `stage`, before the call is sent, as a process killed there would.
+struct CrashAt<'m> {
+    inner: &'m FakeModel,
+    stage: &'static str,
+}
+
+impl ModelCalls for CrashAt<'_> {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        self.inner.worst_case(request)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        assert!(
+            request.stage.as_str() != self.stage,
+            "crash at {}",
+            self.stage
+        );
+        self.inner.call(request)
+    }
+}
+
+/// The micro-dollars the run's journal charged, summed over its transfers.
+fn journal_spent(fixture: &Fixture, run: &RecordId) -> u64 {
+    fixture
+        .store
+        .run_dir(run)
+        .expect("run directory")
+        .journal_entries()
+        .expect("journal")
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Transfer { charged, .. } => charged.micro_dollars(),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn search_build(
+    fixture: &Fixture,
+    model: &dyn ModelCalls,
+    checks: &dyn CheckRunner,
+    resume: Option<&RecordId>,
+) -> Result<BuildReport, BuildError> {
+    run_searching(
+        fixture,
+        model,
+        checks,
+        &CounterNonce::default(),
+        resume,
+        Search::On { max_stub_runs: 10 },
+    )
+}
+
+#[test]
+fn end_to_end_build_matches_the_golden_report_and_is_identical_in_a_fresh_store() {
+    let first = Fixture::new(&[]);
+    let report = search_build(
+        &first,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    let bytes = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        bytes,
+        include_bytes!("fixtures/build/golden/engine_report.json").as_slice(),
+        "the golden report"
+    );
+    assert_eq!(
+        journal_spent(&first, &report.run),
+        report.model_cost.micro_dollars(),
+        "the budget is the sum of the journal's transfers"
+    );
+
+    let second = Fixture::new(&[]);
+    let again = search_build(
+        &second,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    assert_eq!(
+        EngineReport::from_build(&again)
+            .expect("report")
+            .canonical_json()
+            .expect("canonical"),
+        bytes,
+        "two fresh builds give the same bytes"
+    );
+    assert_eq!(again.network, report.network);
+    assert_verifies(first);
+    assert_verifies(second);
+}
+
+#[test]
+fn end_to_end_a_crash_inside_the_search_resumes_to_the_same_network() {
+    let uninterrupted = Fixture::new(&[]);
+    let expected = search_build(
+        &uninterrupted,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let killer = Stubs {
+        kill_at: Some(3),
+        ..Stubs::new(Some(StubKind::Empty))
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        search_build(&fixture, &search_model(), &killer, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumed = search_build(
+        &fixture,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        Some(&run),
+    )
+    .expect("resumed");
+    assert_eq!(resumed.network, expected.network, "the same network");
+    assert_eq!(resumed.gaps, expected.gaps);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
+}
+
+#[test]
+fn end_to_end_a_crash_at_the_start_of_sources_disagree_resumes_to_the_same_network() {
+    let uninterrupted = sources_fixture();
+    let expected = run_searching(
+        &uninterrupted,
+        &sources_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(
+        expected.suspected.len(),
+        3,
+        "two claims without an obligation and one disagreement"
+    );
+
+    let fixture = sources_fixture();
+    let model = sources_model();
+    let nonces = CounterNonce::default();
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_searching(
+            &fixture,
+            &CrashAt {
+                inner: &model,
+                stage: "sources-disagree",
+            },
+            &Runner::default(),
+            &nonces,
+            None,
+            Search::Off,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumed = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &nonces,
+        Some(&run),
+        Search::Off,
+    )
+    .expect("resumed");
+    assert_eq!(resumed.network, expected.network, "the same network");
+    assert_eq!(
+        resumed.suspected, expected.suspected,
+        "the same suspected items"
+    );
+    assert_verifies(fixture);
+    assert_verifies(uninterrupted);
 }
