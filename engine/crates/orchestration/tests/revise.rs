@@ -1,0 +1,1651 @@
+//! Offline tests of the check and revision loops. Each test builds a small target as directories in a temporary folder,
+//! a hand-written network at revision 1, and a scripted check runner. Nothing touches a container, a model or the network.
+
+use hypertrial_contracts::{
+    Artifact, Assumption, AssumptionRef, AssumptionStatement, Basis, Check, CheckRef, CheckResult,
+    Cites, Claim, ClaimRef, ClaimStatus, Common, Correspondence, Cost, Coverage, CoverageDegree,
+    DependsOn, Derives, Digest, Discharges, LineRange, Method, Network, Obligation, ObligationRef,
+    Provenance, Record, RecordId, RelPath, RestsOn, Revision, RunOutcome, Source, SourceRef,
+    SourceRole, Statement, Symbol, Text,
+};
+use hypertrial_orchestration::Error as StoreError;
+use hypertrial_orchestration::fake::CounterNonce;
+use hypertrial_orchestration::ports::{
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
+};
+use hypertrial_orchestration::revise::{
+    FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports, ReviseError,
+    ReviseReport, check, revise,
+};
+use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, RecordRef, Store};
+use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
+
+const TARGET: &str = "waiting-queue";
+const ENQUEUE: &str = "waiting_queue.queue.WaitingQueue.enqueue";
+const SIZE: &str = "waiting_queue.queue.WaitingQueue.size";
+const CHECK_ENQUEUE: &str = "chk-enqueue-full";
+const CHECK_SIZE: &str = "chk-size-reports";
+const CLAIM_ENQUEUE: &str = "clm-enqueue-rejects";
+const CLAIM_SIZE: &str = "clm-size-reports";
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fixtures and workspaces
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/revise")
+        .join(relative)
+}
+
+/// Copies a directory tree. Only regular files and directories are expected in the fixtures.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create directory");
+    for entry in fs::read_dir(from).expect("read fixture") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy fixture file");
+        }
+    }
+}
+
+/// A directory holding the base tree with `queue.py` replaced by the named variant. `base` keeps the base file.
+fn change_tree(root: &Path, variant: &str) -> PathBuf {
+    copy_tree(&fixture("base"), root);
+    if variant != "base" {
+        // The variant that does not parse is stored as `.py.txt`, so the repository's Python syntax check skips it.
+        let named = fixture(&format!("changes/{variant}.py"));
+        let path = if named.exists() {
+            named
+        } else {
+            fixture(&format!("changes/{variant}.py.txt"))
+        };
+        let source = fs::read(path).expect("variant");
+        fs::write(root.join("waiting_queue/queue.py"), source).expect("write variant");
+    }
+    root.to_path_buf()
+}
+
+/// One state directory with a store for the target.
+struct Workspace {
+    _dir: TempDir,
+    state: PathBuf,
+    store: Store,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        let dir = TempDir::new().expect("temp dir");
+        let state = dir.path().join("state");
+        let store = Store::create(&state, TARGET).expect("create store");
+        Self {
+            _dir: dir,
+            state,
+            store,
+        }
+    }
+
+    fn scratch(&self, name: &str) -> PathBuf {
+        self._dir.path().join(name)
+    }
+
+    fn target_dir(&self) -> PathBuf {
+        self.state.join("targets").join(TARGET)
+    }
+}
+
+/// The export of the base tree, read from the fixture.
+fn base_snapshot(ws: &Workspace) -> Snapshot {
+    Snapshot::copy_directory(&fixture("base"), &ws.scratch("base")).expect("base snapshot")
+}
+
+/// The revision of a directory snapshot: its digest.
+fn directory_revision(snapshot: &Snapshot) -> Revision {
+    Revision::new(&snapshot.digest().to_string()).expect("revision")
+}
+
+fn languages() -> [&'static dyn Language; 1] {
+    [&Python]
+}
+
+/// Every file below `dir`, sorted, so that a test can check that nothing was written.
+fn listing(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current).expect("list") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Scripted runner
+// ---------------------------------------------------------------------------------------------------------------------
+
+type Behaviour =
+    Box<dyn Fn(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>>;
+
+/// A check runner that answers from a function, and counts every run it is asked for. Unlike `FakeChecks`, it builds each
+/// outcome from the inputs it is given, so its result has the identifier and revision of the run.
+struct Scripted {
+    behaviour: Behaviour,
+    runs: AtomicUsize,
+}
+
+impl Scripted {
+    fn new(
+        behaviour: impl Fn(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>
+        + 'static,
+    ) -> Self {
+        Self {
+            behaviour: Box::new(behaviour),
+            runs: AtomicUsize::new(0),
+        }
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::Relaxed)
+    }
+}
+
+impl CheckRunner for Scripted {
+    fn environment(&self) -> RunEnvironment {
+        RunEnvironment {
+            harness_sha256: Digest::of_bytes(b"harness"),
+            image_id: "image-test".to_owned(),
+        }
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.runs.fetch_add(1, Ordering::Relaxed);
+        (self.behaviour)(snapshot, check, inputs)
+    }
+}
+
+/// The symbols each check reaches.
+fn reached_by(check: &Check) -> Vec<Symbol> {
+    let name = if check.common.id.as_str() == CHECK_ENQUEUE {
+        ENQUEUE
+    } else {
+        SIZE
+    };
+    vec![Symbol::new(name).expect("symbol")]
+}
+
+/// How a run's result is shaped: the outcome of its failing control, whether its witness reached the case, and how the
+/// result corresponds to the code.
+#[derive(Clone, Copy)]
+struct Shape {
+    control: RunOutcome,
+    witness_reached: bool,
+    correspondence: Correspondence,
+}
+
+/// The shape of the results the base network is built from: the control fails, the witness is reached, and the
+/// correspondence is tested.
+const COUNTING: Shape = Shape {
+    control: RunOutcome::Failed,
+    witness_reached: true,
+    correspondence: Correspondence::Tested,
+};
+
+/// An outcome for a run that finished, with the [`COUNTING`] shape. The log names the check, the revision and the nonce.
+fn ran(check: &Check, inputs: &CheckInputs, outcome: RunOutcome) -> CheckOutcome {
+    shaped(check, inputs, outcome, COUNTING)
+}
+
+/// An outcome for a run that finished, with the given shape.
+fn shaped(check: &Check, inputs: &CheckInputs, outcome: RunOutcome, shape: Shape) -> CheckOutcome {
+    let log = format!(
+        "{} at {} with {}\n",
+        check.common.id, inputs.revision, inputs.nonce
+    )
+    .into_bytes();
+    CheckOutcome {
+        result: CheckResult {
+            common: Common {
+                id: inputs.result_id.clone(),
+                revision: inputs.revision.clone(),
+                provenance: Provenance::Engine,
+            },
+            outcome,
+            control_outcome: shape.control,
+            witness_reached: shape.witness_reached,
+            artifact: Artifact::Source,
+            method: check.method,
+            coverage: Coverage::new(CoverageDegree::Sampled, reached_by(check), Vec::new())
+                .expect("coverage"),
+            correspondence: shape.correspondence,
+            log_digest: Digest::of_bytes(&log),
+        },
+        log,
+    }
+}
+
+/// Every check passes.
+fn all_pass() -> Scripted {
+    Scripted::new(|_, check, inputs| Ok(ran(check, inputs, RunOutcome::Passed)))
+}
+
+/// A harness that reads the snapshot. The enqueue check fails when the capacity test uses `>`, as the regression variant
+/// does. It passes otherwise, whether or not `enqueue` is defined: a missing subject is decision's to judge, not the
+/// runner's.
+fn judged_by_source() -> Scripted {
+    Scripted::new(|snapshot, check, inputs| {
+        let text = snapshot
+            .read_source("waiting_queue/queue.py", None)
+            .expect("queue.py")
+            .text;
+        if check.common.id.as_str() != CHECK_ENQUEUE {
+            return Ok(ran(check, inputs, RunOutcome::Passed));
+        }
+        let regressed = text.contains("len(self.items) > self.capacity");
+        let outcome = if regressed {
+            RunOutcome::Failed
+        } else {
+            RunOutcome::Passed
+        };
+        Ok(ran(check, inputs, outcome))
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The base network, hand-written at revision 1
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn engine(id: &str, revision: &Revision) -> Common {
+    Common {
+        id: RecordId::new(id).expect("id"),
+        revision: revision.clone(),
+        provenance: Provenance::Engine,
+    }
+}
+
+fn model(id: &str, revision: &Revision) -> Common {
+    Common {
+        id: RecordId::new(id).expect("id"),
+        revision: revision.clone(),
+        provenance: Provenance::Model {
+            model: Text::new("claude-haiku-5-5").expect("model"),
+            prompt_version: Text::new("claim-v1").expect("prompt"),
+            call: RecordId::new(&format!("call-{id}")).expect("call"),
+            cost: Cost::from_micro_dollars(1000),
+        },
+    }
+}
+
+fn id(value: &str) -> RecordId {
+    RecordId::new(value).expect("id")
+}
+
+fn statement(subject: &str, condition: &str, guarantee: &str) -> Statement {
+    Statement {
+        subject: Symbol::new(subject).expect("symbol"),
+        condition: Text::new(condition).expect("condition"),
+        guarantee: Text::new(guarantee).expect("guarantee"),
+    }
+}
+
+/// A check record from the contracts fixture, with its identifier and revision replaced. The trace is the fixture's.
+fn check_record(check_id: &str, revision: &Revision) -> Record {
+    let text = include_str!("../../contracts/tests/fixtures/waiting_queue.json");
+    let values: Vec<serde_json::Value> = serde_json::from_str(text).expect("fixture");
+    let mut value = values
+        .into_iter()
+        .find(|value| value["type"] == "check")
+        .expect("fixture check");
+    value["id"] = check_id.into();
+    value["revision"] = revision.as_str().into();
+    value["provenance"] = "engine".into();
+    Record::from_value(&value).expect("check record")
+}
+
+/// The network of the base revision, before any check has run: claims, obligations, sources, checks and edges.
+fn base_records(revision: &Revision, base: &Snapshot) -> Vec<Record> {
+    let digest = |path: &str| {
+        base.file(&RelPath::new(path).expect("path"))
+            .expect("file")
+            .digest()
+    };
+    let source = |id: &str, path: &str, start: u32, end: u32, role: SourceRole| {
+        Record::Source(Source {
+            common: engine(id, revision),
+            path: RelPath::new(path).expect("path"),
+            lines: LineRange::new(start, end).expect("lines"),
+            role,
+            content_digest: digest(path),
+        })
+    };
+    let enqueue_statement = statement(
+        ENQUEUE,
+        "the queue is full",
+        "enqueue rejects the new item and leaves the size unchanged",
+    );
+    let size_statement = statement(
+        SIZE,
+        "the queue holds items",
+        "size reports the number of items held",
+    );
+    let claim = |common: Common, subject: &str, basis: Basis, statement: Statement| {
+        Record::Claim(
+            Claim::new(
+                common,
+                Symbol::new(subject).expect("symbol"),
+                basis,
+                ClaimStatus::Observed,
+                statement,
+            )
+            .expect("claim"),
+        )
+    };
+    let obligation = |common: Common, statement: Statement| {
+        Record::Obligation(Obligation::new(common, statement))
+    };
+    vec![
+        source("src-spec", "docs/spec.md", 4, 4, SourceRole::Doc),
+        source(
+            "src-enqueue",
+            "waiting_queue/queue.py",
+            13,
+            16,
+            SourceRole::Code,
+        ),
+        source(
+            "src-size",
+            "waiting_queue/queue.py",
+            18,
+            19,
+            SourceRole::Code,
+        ),
+        Record::Assumption(Assumption::new(
+            engine("asm-single-thread", revision),
+            AssumptionStatement {
+                subject: Symbol::new(ENQUEUE).expect("symbol"),
+                condition: Text::new("callers use the queue from one thread at a time")
+                    .expect("text"),
+            },
+            Text::new("the queue is shared between concurrent callers").expect("text"),
+        )),
+        claim(
+            model(CLAIM_ENQUEUE, revision),
+            ENQUEUE,
+            Basis::Stated,
+            enqueue_statement.clone(),
+        ),
+        claim(
+            model(CLAIM_SIZE, revision),
+            SIZE,
+            Basis::Inferred,
+            size_statement.clone(),
+        ),
+        obligation(
+            model("obl-enqueue-size", revision),
+            statement(
+                ENQUEUE,
+                "the queue is full",
+                "the size after enqueue equals the size before",
+            ),
+        ),
+        obligation(
+            model("obl-size-count", revision),
+            statement(
+                SIZE,
+                "the queue holds items",
+                "size equals the length of the items",
+            ),
+        ),
+        check_record(CHECK_ENQUEUE, revision),
+        check_record(CHECK_SIZE, revision),
+        Record::Cites(Cites {
+            common: engine("cites-enqueue-spec", revision),
+            from: ClaimRef::new(id(CLAIM_ENQUEUE)),
+            to: SourceRef::new(id("src-spec")),
+        }),
+        Record::Cites(Cites {
+            common: engine("cites-enqueue-code", revision),
+            from: ClaimRef::new(id(CLAIM_ENQUEUE)),
+            to: SourceRef::new(id("src-enqueue")),
+        }),
+        Record::Cites(Cites {
+            common: engine("cites-size-code", revision),
+            from: ClaimRef::new(id(CLAIM_SIZE)),
+            to: SourceRef::new(id("src-size")),
+        }),
+        Record::RestsOn(RestsOn {
+            common: engine("rests-enqueue", revision),
+            from: ClaimRef::new(id(CLAIM_ENQUEUE)),
+            to: AssumptionRef::new(id("asm-single-thread")),
+        }),
+        Record::DependsOn(DependsOn {
+            common: engine("depends-enqueue-size", revision),
+            from: ClaimRef::new(id(CLAIM_ENQUEUE)),
+            to: ClaimRef::new(id(CLAIM_SIZE)),
+        }),
+        Record::Derives(Derives {
+            common: engine("derives-enqueue", revision),
+            from: ClaimRef::new(id(CLAIM_ENQUEUE)),
+            to: ObligationRef::new(id("obl-enqueue-size")),
+        }),
+        Record::Derives(Derives {
+            common: engine("derives-size", revision),
+            from: ClaimRef::new(id(CLAIM_SIZE)),
+            to: ObligationRef::new(id("obl-size-count")),
+        }),
+        Record::Discharges(Discharges {
+            common: engine("discharges-enqueue", revision),
+            from: CheckRef::new(id(CHECK_ENQUEUE)),
+            to: ObligationRef::new(id("obl-enqueue-size")),
+        }),
+        Record::Discharges(Discharges {
+            common: engine("discharges-size", revision),
+            from: CheckRef::new(id(CHECK_SIZE)),
+            to: ObligationRef::new(id("obl-size-count")),
+        }),
+    ]
+}
+
+/// Writes records as the network of `revision` and moves its head there. Returns the network digest.
+fn commit(store: &Store, revision: &Revision, snapshot: &Snapshot, records: &[Record]) -> Digest {
+    let mut refs: Vec<RecordRef> = records
+        .iter()
+        .map(|record| RecordRef {
+            id: record.id().clone(),
+            digest: store.put_record(record).expect("put record"),
+        })
+        .collect();
+    refs.sort_by(|a, b| a.id.cmp(&b.id));
+    let manifest = NetworkManifest {
+        revision: revision.clone(),
+        origin: NetworkOrigin::Directory,
+        snapshot_digest: snapshot.digest(),
+        previous: None,
+        records: refs,
+    };
+    let digest = store.write_network(&manifest).expect("write network");
+    store.set_head(revision, &digest).expect("set head");
+    digest
+}
+
+/// Builds revision 1: the base records committed, then the check loop run once with every check passing. Returns the
+/// revision and the snapshot it was made from.
+fn bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
+    let base = base_snapshot(ws);
+    let revision = directory_revision(&base);
+    commit(&ws.store, &revision, &base, &base_records(&revision, &base));
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let report = check(&ws.store, &revision, &base, &ports).expect("bootstrap check");
+    assert_eq!(report.check_runs, 2);
+    assert!(report.check_errors.is_empty());
+    (revision, base)
+}
+
+fn run_revise(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+) -> Result<ReviseReport, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let out = ws.scratch(&format!("out-{}", listing_key(change)));
+    revise(
+        &ws.store,
+        base_revision,
+        base,
+        ChangeSource::Directory(change),
+        &out,
+        &ports,
+    )
+}
+
+/// A name for an output directory, unique per change directory.
+fn listing_key(change: &Path) -> String {
+    change
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The network the report names, loaded from the store at the report's revision.
+fn load(ws: &Workspace, revision: &Revision) -> Network {
+    ws.store.load_network(revision).expect("load network").0
+}
+
+fn status_of(network: &Network, claim: &str) -> ClaimStatus {
+    match network.get(&id(claim)) {
+        Some(Record::Claim(claim)) => claim.status(),
+        other => panic!("{claim} is not a claim: {other:?}"),
+    }
+}
+
+fn results_of(network: &Network) -> Vec<&CheckResult> {
+    network
+        .records()
+        .filter_map(|record| match record {
+            Record::Result(result) => Some(result),
+            _ => None,
+        })
+        .collect()
+}
+
+fn evidence_targets(network: &Network) -> BTreeMap<RecordId, RecordId> {
+    network
+        .records()
+        .filter_map(|record| match record {
+            Record::Evidences(edge) => Some((edge.from.id().clone(), edge.to.id().clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn claim_ids() -> Vec<RecordId> {
+    let mut ids = vec![id(CLAIM_ENQUEUE), id(CLAIM_SIZE)];
+    ids.sort();
+    ids
+}
+
+/// Runs git in `dir` with a fixed identity, and returns its trimmed standard output.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?} failed");
+    String::from_utf8(output.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn bootstrap_corroborates_both_claims() {
+    let ws = Workspace::new();
+    let (revision, _) = bootstrap(&ws);
+    let network = load(&ws, &revision);
+    assert_eq!(
+        status_of(&network, CLAIM_ENQUEUE),
+        ClaimStatus::Corroborated
+    );
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+    assert_eq!(results_of(&network).len(), 2);
+}
+
+#[test]
+fn no_op_change_runs_nothing_and_writes_nothing() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&revision).expect("head");
+    let before = listing(&ws.target_dir());
+
+    let change = change_tree(&ws.scratch("change"), "base");
+    let runner = all_pass();
+    let report = run_revise(&ws, &revision, &base, &change, &runner).expect("no-op revise");
+
+    assert_eq!(runner.runs(), 0, "no check may run");
+    assert_eq!(report.check_runs, 0);
+    assert_eq!(report.revision, revision);
+    assert_eq!(Some(report.network), head);
+    assert_eq!(report.identity.previous, claim_ids());
+    assert_eq!(
+        report.identity.carried,
+        claim_ids(),
+        "every claim is carried"
+    );
+    assert!(report.identity.orphans.is_empty());
+    assert!(report.identity.removed.is_empty());
+    assert!(report.findings.is_empty());
+    assert_eq!(report.model_cost, Cost::from_micro_dollars(0));
+    assert_eq!(ws.store.head(&revision).expect("head"), head);
+    assert_eq!(listing(&ws.target_dir()), before, "no file was written");
+}
+
+#[test]
+fn behaviour_preserving_change_carries_every_claim_and_reissues_results() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe");
+    let new_revision = directory_revision(&changed);
+    let runner = judged_by_source();
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert_eq!(report.revision, new_revision);
+    assert_eq!(report.check_runs, 2, "every check of the base runs once");
+    assert_eq!(runner.runs(), 2);
+    assert_eq!(report.identity.previous, claim_ids());
+    assert_eq!(report.identity.carried, claim_ids());
+    assert!(report.identity.orphans.is_empty());
+    assert!(report.findings.is_empty());
+    assert!(report.check_errors.is_empty());
+    assert!(
+        !report
+            .gaps
+            .iter()
+            .any(|gap| matches!(gap, GapEntry::CheckWithoutResult { .. }))
+    );
+    let unreached: Vec<&GapEntry> = report
+        .gaps
+        .iter()
+        .filter(|gap| matches!(gap, GapEntry::UnreachedSymbol { .. }))
+        .collect();
+    assert!(
+        unreached.contains(&&GapEntry::UnreachedSymbol {
+            symbol: Symbol::new("waiting_queue.queue.QueueFull").expect("symbol"),
+        }),
+        "a symbol no check reaches is a gap"
+    );
+    assert!(
+        !unreached.iter().any(
+            |gap| matches!(gap, GapEntry::UnreachedSymbol { symbol } if symbol.as_str() == ENQUEUE)
+        ),
+        "a symbol a passing check reaches is not a gap"
+    );
+
+    let network = load(&ws, &report.revision);
+    assert_eq!(network.revision(), Some(&new_revision));
+    assert!(
+        network
+            .records()
+            .all(|record| record.common().revision == new_revision)
+    );
+    assert_eq!(
+        status_of(&network, CLAIM_ENQUEUE),
+        ClaimStatus::Corroborated
+    );
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+
+    let results = results_of(&network);
+    assert_eq!(
+        results.len(),
+        2,
+        "results are issued again at the new revision"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|result| result.common.revision == new_revision)
+    );
+    let mut checks: Vec<RecordId> = evidence_targets(&network).into_values().collect();
+    checks.sort();
+    assert_eq!(checks, vec![id(CHECK_ENQUEUE), id(CHECK_SIZE)]);
+
+    let succeeds: Vec<_> = network
+        .records()
+        .filter_map(|record| match record {
+            Record::Succeeds(edge) => Some(edge),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(succeeds.len(), 2);
+    assert!(
+        succeeds
+            .iter()
+            .all(|edge| edge.to_revision == base_revision)
+    );
+}
+
+#[test]
+fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            claim: id(CLAIM_ENQUEUE),
+            checks: vec![id(CHECK_ENQUEUE)],
+        }]
+    );
+    assert_eq!(
+        report.identity.carried,
+        claim_ids(),
+        "a claim whose check changed still carries over"
+    );
+    let network = load(&ws, &report.revision);
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+}
+
+#[test]
+fn removed_subject_is_listed_as_an_orphan_and_kept_in_the_network() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "removed");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+
+    assert_eq!(report.identity.orphans.len(), 1);
+    let orphan = &report.identity.orphans[0];
+    assert_eq!(orphan.claim, id(CLAIM_ENQUEUE));
+    assert_eq!(orphan.subject, Symbol::new(ENQUEUE).expect("symbol"));
+    assert_eq!(orphan.reasons, vec![OrphanReasonEntry::SubjectUnresolved]);
+    assert_eq!(report.identity.carried, vec![id(CLAIM_SIZE)]);
+    assert!(report.identity.removed.is_empty());
+
+    // The orphan is listed, not dropped, and it is observed although its check passed.
+    let network = load(&ws, &report.revision);
+    assert!(network.get(&id(CLAIM_ENQUEUE)).is_some());
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+}
+
+#[test]
+fn renamed_symbol_is_an_orphan_because_identity_does_not_match_by_name() {
+    // The identity limit: a rename is one removed symbol and one added symbol, and carry-over does not rematch it.
+    // This test records the current behaviour, so a later rematch must change it deliberately.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "renamed");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+
+    let orphans: Vec<_> = report
+        .identity
+        .orphans
+        .iter()
+        .map(|orphan| orphan.claim.clone())
+        .collect();
+    assert_eq!(orphans, vec![id(CLAIM_ENQUEUE)]);
+    assert_eq!(
+        report.identity.orphans[0].reasons,
+        vec![OrphanReasonEntry::SubjectUnresolved]
+    );
+    assert_eq!(report.identity.carried, vec![id(CLAIM_SIZE)]);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn errored_check_has_no_result_and_its_gap_is_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        if check.common.id.as_str() == CHECK_SIZE {
+            Err(CheckRunError {
+                reason: "the harness did not start".to_owned(),
+            })
+        } else {
+            Ok(ran(check, inputs, RunOutcome::Passed))
+        }
+    });
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(
+        report.check_runs, 2,
+        "a check that errors still counts as a run"
+    );
+    assert_eq!(report.check_errors.len(), 1);
+    assert_eq!(report.check_errors[0].check, id(CHECK_SIZE));
+    assert_eq!(report.check_errors[0].reason, "the harness did not start");
+    assert!(
+        report
+            .gaps
+            .contains(&GapEntry::CheckWithoutResult { id: id(CHECK_SIZE) })
+    );
+
+    let network = load(&ws, &report.revision);
+    let targets = evidence_targets(&network);
+    assert!(
+        !targets.values().any(|check| check == &id(CHECK_SIZE)),
+        "no result for the errored check"
+    );
+    assert_eq!(results_of(&network).len(), 1);
+
+    assert_eq!(report.identity.orphans.len(), 1);
+    assert_eq!(report.identity.orphans[0].claim, id(CLAIM_SIZE));
+    assert_eq!(
+        report.identity.orphans[0].reasons,
+        vec![OrphanReasonEntry::NotRun {
+            check: id(CHECK_SIZE),
+        }]
+    );
+    assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
+}
+
+#[test]
+fn log_digest_mismatch_is_refused_and_the_base_head_stays() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&base_revision).expect("head");
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        let mut outcome = ran(check, inputs, RunOutcome::Passed);
+        outcome.log = b"a different log\n".to_vec();
+        Ok(outcome)
+    });
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner)
+        .expect_err("a mismatched log is refused");
+    assert!(matches!(error, ReviseError::Outcome { .. }), "got {error}");
+
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+    let changed = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+    assert_eq!(
+        ws.store.head(&changed).expect("head"),
+        None,
+        "nothing was committed"
+    );
+}
+
+/// A ledger that fails one write, to simulate a crash in the middle of a run.
+struct Crashing<'a> {
+    inner: &'a Store,
+    fail_put_record_at: Option<usize>,
+    fail_set_head: bool,
+    puts: Cell<usize>,
+}
+
+impl IdSource for Crashing<'_> {
+    fn allocate(&self, kind: IdKind) -> Result<RecordId, StoreError> {
+        self.inner.allocate(kind)
+    }
+}
+
+impl Ledger for Crashing<'_> {
+    fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
+        self.inner.head(revision)
+    }
+
+    fn load_network(&self, revision: &Revision) -> Result<(Network, NetworkManifest), StoreError> {
+        self.inner.load_network(revision)
+    }
+
+    fn put_record(&self, record: &Record) -> Result<Digest, StoreError> {
+        let count = self.puts.get() + 1;
+        self.puts.set(count);
+        if self.fail_put_record_at == Some(count) {
+            return Err(injected());
+        }
+        self.inner.put_record(record)
+    }
+
+    fn put_log(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
+        self.inner.put_log(bytes)
+    }
+
+    fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, StoreError> {
+        self.inner.write_network(manifest)
+    }
+
+    fn set_head(&self, revision: &Revision, network: &Digest) -> Result<(), StoreError> {
+        if self.fail_set_head {
+            return Err(injected());
+        }
+        self.inner.set_head(revision, network)
+    }
+
+    fn successors(&self, network: &Digest) -> Result<Vec<Digest>, StoreError> {
+        self.inner.successors(network)
+    }
+}
+
+fn injected() -> StoreError {
+    StoreError::Corrupt {
+        path: PathBuf::from("injected"),
+        reason: "injected crash".to_owned(),
+    }
+}
+
+#[test]
+fn crash_before_the_head_moves_keeps_the_base_head_and_a_rerun_succeeds() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&base_revision).expect("head");
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed_revision = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = judged_by_source();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    // Fail after the manifest is written: the head is the only write left.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: None,
+        fail_set_head: true,
+        puts: Cell::new(0),
+    };
+    let out = ws.scratch("out-crash");
+    let error = revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &out,
+        &ports,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    assert_eq!(
+        ws.store.head(&base_revision).expect("head"),
+        head,
+        "the base head stays"
+    );
+    assert_eq!(ws.store.head(&changed_revision).expect("head"), None);
+
+    // A crash in the middle of the object writes is also no commit.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: Some(3),
+        fail_set_head: false,
+        puts: Cell::new(0),
+    };
+    let out = ws.scratch("out-crash-2");
+    let error = revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &out,
+        &ports,
+    )
+    .expect_err("a record write fails");
+    assert_eq!(error.to_string(), format!("store: {}", injected()));
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+    assert_eq!(ws.store.head(&changed_revision).expect("head"), None);
+
+    // The same change, run again on the real store, commits.
+    let out = ws.scratch("out-rerun");
+    let report = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &out,
+        &ports,
+    )
+    .expect("rerun");
+    assert_eq!(report.revision, changed_revision);
+    assert_eq!(
+        ws.store.head(&changed_revision).expect("head"),
+        Some(report.network)
+    );
+    let network = load(&ws, &report.revision);
+    assert_eq!(network.revision(), Some(&changed_revision));
+    assert!(
+        ws.store.verify().ok(),
+        "the store is valid after the crashes"
+    );
+}
+
+#[test]
+fn two_runs_with_the_same_inputs_give_byte_identical_networks_and_reports() {
+    let mut outputs = Vec::new();
+    for _ in 0..2 {
+        let ws = Workspace::new();
+        let (base_revision, base) = bootstrap(&ws);
+        let change = change_tree(&ws.scratch("change"), "regression");
+        let runner = judged_by_source();
+        let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+        let manifest = ws
+            .target_dir()
+            .join("networks")
+            .join(format!("{}.json", report.network));
+        let manifest_bytes = fs::read(&manifest).expect("manifest bytes");
+        let report_bytes = serde_json::to_vec(&report).expect("report json");
+        outputs.push((manifest_bytes, report_bytes));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn check_loop_refuses_a_snapshot_that_is_not_the_networks() {
+    let ws = Workspace::new();
+    let (revision, _) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let other = Snapshot::copy_directory(&change, &ws.scratch("other")).expect("other snapshot");
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let error = check(&ws.store, &revision, &other, &ports).expect_err("the snapshot differs");
+    assert!(matches!(error, ReviseError::Base { .. }), "got {error}");
+    assert_eq!(runner.runs(), 0);
+}
+
+#[test]
+fn check_loop_replaces_the_previous_results_and_keeps_one_per_check() {
+    let ws = Workspace::new();
+    let (revision, base) = bootstrap(&ws);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let report = check(&ws.store, &revision, &base, &ports).expect("second check");
+    assert_eq!(report.check_runs, 2);
+    assert_eq!(
+        report.corroborated,
+        claim_ids(),
+        "the status is judged again from observed, so both claims corroborate again"
+    );
+    let network = load(&ws, &revision);
+    assert_eq!(results_of(&network).len(), 2, "one result per check");
+    assert_eq!(
+        status_of(&network, CLAIM_ENQUEUE),
+        ClaimStatus::Corroborated
+    );
+}
+
+#[test]
+fn a_change_to_a_committed_revision_is_applied_from_a_repository() {
+    let ws = Workspace::new();
+    let repo_dir = ws.scratch("repo");
+    copy_tree(&fixture("base"), &repo_dir);
+    git(&repo_dir, &["init", "-q"]);
+    git(&repo_dir, &["add", "-A"]);
+    git(&repo_dir, &["commit", "-q", "-m", "base"]);
+    let base_hash = git(&repo_dir, &["rev-parse", "HEAD"]);
+    fs::write(
+        repo_dir.join("waiting_queue/queue.py"),
+        fs::read(fixture("changes/comment.py")).expect("variant"),
+    )
+    .expect("write variant");
+    git(&repo_dir, &["commit", "-q", "-am", "comment"]);
+    let changed_hash = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let repository = hypertrial_repository::Repository::open(&repo_dir).expect("open");
+    let base_revision = Revision::new(&base_hash).expect("revision");
+    let changed_revision = Revision::new(&changed_hash).expect("revision");
+    let base = repository
+        .export(&base_revision, &ws.scratch("base-export"))
+        .expect("export base");
+    commit(
+        &ws.store,
+        &base_revision,
+        &base,
+        &base_records(&base_revision, &base),
+    );
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &base_revision, &base, &ports).expect("base check");
+
+    let runner = judged_by_source();
+    let out = ws.scratch("commit-out");
+    let report = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Commit {
+            repository: &repository,
+            revision: &changed_hash,
+        },
+        &out,
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect("commit revise");
+    assert_eq!(report.revision, changed_revision);
+    assert_eq!(report.identity.carried, claim_ids());
+    let network = load(&ws, &changed_revision);
+    assert_eq!(network.revision(), Some(&changed_revision));
+}
+
+#[test]
+fn non_counting_outcomes_leave_the_claim_observed() {
+    let cases = [
+        (
+            "the control passed",
+            Shape {
+                control: RunOutcome::Passed,
+                ..COUNTING
+            },
+        ),
+        (
+            "the witness was not reached",
+            Shape {
+                witness_reached: false,
+                ..COUNTING
+            },
+        ),
+    ];
+    for (case, shape) in cases {
+        let ws = Workspace::new();
+        let (base_revision, base) = bootstrap(&ws);
+        let change = change_tree(&ws.scratch("change"), "comment");
+        let runner = Scripted::new(move |_, check, inputs| {
+            let outcome = if check.common.id.as_str() == CHECK_SIZE {
+                shaped(check, inputs, RunOutcome::Passed, shape)
+            } else {
+                ran(check, inputs, RunOutcome::Passed)
+            };
+            Ok(outcome)
+        });
+        let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+        assert!(report.check_errors.is_empty(), "{case}");
+        let network = load(&ws, &report.revision);
+        assert_eq!(
+            status_of(&network, CLAIM_SIZE),
+            ClaimStatus::Observed,
+            "{case}"
+        );
+        assert_eq!(
+            status_of(&network, CLAIM_ENQUEUE),
+            ClaimStatus::Corroborated,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn error_outcome_is_not_stored_and_its_reason_is_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        let outcome = if check.common.id.as_str() == CHECK_SIZE {
+            RunOutcome::Error
+        } else {
+            RunOutcome::Passed
+        };
+        Ok(ran(check, inputs, outcome))
+    });
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(report.check_runs, 2);
+    assert_eq!(report.check_errors.len(), 1);
+    assert_eq!(report.check_errors[0].check, id(CHECK_SIZE));
+    assert!(
+        report.check_errors[0]
+            .reason
+            .starts_with("the check ended in an error; its log is "),
+        "{}",
+        report.check_errors[0].reason
+    );
+    assert!(
+        report
+            .gaps
+            .contains(&GapEntry::CheckWithoutResult { id: id(CHECK_SIZE) })
+    );
+    let network = load(&ws, &report.revision);
+    assert!(
+        !evidence_targets(&network)
+            .values()
+            .any(|check| check == &id(CHECK_SIZE)),
+        "an errored run writes no result"
+    );
+    assert_eq!(results_of(&network).len(), 1);
+    assert_eq!(report.identity.orphans.len(), 1);
+    assert_eq!(
+        report.identity.orphans[0].check_errors, report.check_errors,
+        "the orphan carries the reason its check did not produce a result"
+    );
+}
+
+/// The error of a revision in which the runner's outcome for the size check is changed by `mutate`, and the head state
+/// after it. Nothing is committed at the changed revision.
+fn refusal(mutate: fn(&mut CheckOutcome)) -> ReviseError {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let changed = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+    let runner = Scripted::new(move |_, check, inputs| {
+        let mut outcome = ran(check, inputs, RunOutcome::Passed);
+        if check.common.id.as_str() == CHECK_SIZE {
+            mutate(&mut outcome);
+        }
+        Ok(outcome)
+    });
+    let head = ws.store.head(&base_revision).expect("head");
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner)
+        .expect_err("the outcome is refused");
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+    assert_eq!(ws.store.head(&changed).expect("head"), None);
+    error
+}
+
+#[test]
+fn outcome_of_another_run_is_refused_and_nothing_is_committed() {
+    let error = refusal(|outcome| outcome.result.common.id = id("res-9999"));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "check {}: the result is res-9999, not res-0004",
+            id(CHECK_SIZE)
+        )
+    );
+}
+
+#[test]
+fn outcome_with_another_method_is_refused_and_nothing_is_committed() {
+    let error = refusal(|outcome| outcome.result.method = Method::Ruling);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "check {}: the result's method is not the check's method",
+            id(CHECK_SIZE)
+        )
+    );
+}
+
+#[test]
+fn orphan_whose_check_still_passes_stays_observed_and_is_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "removed");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+
+    // Every check passes. The claim's subject does not resolve, so decision orphans it, and writes it observed.
+    assert_eq!(report.identity.orphans.len(), 1);
+    assert_eq!(report.identity.orphans[0].claim, id(CLAIM_ENQUEUE));
+    assert_eq!(
+        report.identity.orphans[0].reasons,
+        vec![OrphanReasonEntry::SubjectUnresolved]
+    );
+    let network = load(&ws, &report.revision);
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+    // The size claim's cited lines moved, so its source is missing. Decision has no hold for a missing source, so the
+    // claim is corroborated on its passing check (open decision O24).
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.reason == MissingReason::LinesMissing
+                && entry.claims == vec![id(CLAIM_SIZE)])
+    );
+    // Orphans are not lapsed: decision lists them as orphans, and `downgraded` holds only lapsed claims.
+    assert!(report.downgraded.is_empty());
+}
+
+#[test]
+fn deleted_cited_file_is_listed_and_its_claims_are_orphans_observed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "base");
+    fs::remove_file(change.join("waiting_queue/queue.py")).expect("remove the file");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass())
+        .expect("a deleted cited file does not fail the revision");
+
+    assert_eq!(report.missing_sources.len(), 2);
+    for entry in &report.missing_sources {
+        assert_eq!(entry.path, "waiting_queue/queue.py");
+        assert_eq!(entry.reason, MissingReason::FileMissing);
+    }
+    let cited: Vec<RecordId> = report
+        .missing_sources
+        .iter()
+        .flat_map(|entry| entry.claims.clone())
+        .collect();
+    assert!(cited.contains(&id(CLAIM_ENQUEUE)));
+    assert!(cited.contains(&id(CLAIM_SIZE)));
+    // The symbols are gone with the file, so both claims are orphans, observed, and not lapsed.
+    let orphans: Vec<RecordId> = report
+        .identity
+        .orphans
+        .iter()
+        .map(|orphan| orphan.claim.clone())
+        .collect();
+    assert_eq!(orphans, claim_ids());
+    let network = load(&ws, &report.revision);
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Observed);
+    assert!(report.downgraded.is_empty());
+}
+
+#[test]
+fn deleted_cited_document_is_listed_and_decision_decides_its_claim() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "base");
+    fs::remove_file(change.join("docs/spec.md")).expect("remove the document");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass())
+        .expect("a deleted cited document does not fail the revision");
+
+    assert_eq!(report.missing_sources.len(), 1);
+    assert_eq!(report.missing_sources[0].path, "docs/spec.md");
+    assert_eq!(report.missing_sources[0].reason, MissingReason::FileMissing);
+    assert_eq!(report.missing_sources[0].claims, vec![id(CLAIM_ENQUEUE)]);
+    assert!(report.identity.orphans.is_empty());
+    // Decision has no hold for a missing source. The claim's subject and checks are unchanged, so it stays corroborated
+    // (open decision O24). The loop writes what decision returns.
+    let network = load(&ws, &report.revision);
+    assert_eq!(
+        status_of(&network, CLAIM_ENQUEUE),
+        ClaimStatus::Corroborated
+    );
+    assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+    assert!(report.downgraded.is_empty());
+}
+
+#[test]
+fn cited_lines_missing_from_the_new_file_are_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "short");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass())
+        .expect("missing cited lines do not fail the revision");
+
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == "waiting_queue/queue.py"
+                && entry.reason == MissingReason::LinesMissing
+                && entry.claims.contains(&id(CLAIM_ENQUEUE)))
+    );
+    let network = load(&ws, &report.revision);
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+}
+
+#[test]
+fn parse_faults_in_the_changed_tree_are_reported() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "broken");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+
+    assert!(report.base_faults.is_empty());
+    assert!(
+        report
+            .changed_faults
+            .iter()
+            .any(|fault| fault.path == "waiting_queue/queue.py"),
+        "{:?}",
+        report.changed_faults
+    );
+}
+
+#[test]
+fn applying_the_same_change_twice_is_a_no_op_the_second_time() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let first = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-first"),
+        &ports,
+    )
+    .expect("first");
+    assert!(!first.already_applied);
+    assert_eq!(first.check_runs, 2);
+    let runs = runner.runs();
+
+    let second = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-second"),
+        &ports,
+    )
+    .expect("second");
+    assert!(second.already_applied);
+    assert_eq!(second.check_runs, 0);
+    assert_eq!(second.revision, first.revision);
+    assert_eq!(second.network, first.network);
+    assert_eq!(second.identity.carried, first.identity.carried);
+    assert_eq!(runner.runs(), runs, "no check runs the second time");
+}
+
+#[test]
+fn a_commit_with_the_base_tree_is_a_no_op() {
+    let ws = Workspace::new();
+    let repo_dir = ws.scratch("repo");
+    copy_tree(&fixture("base"), &repo_dir);
+    git(&repo_dir, &["init", "-q"]);
+    git(&repo_dir, &["add", "-A"]);
+    git(&repo_dir, &["commit", "-q", "-m", "base"]);
+    let base_hash = git(&repo_dir, &["rev-parse", "HEAD"]);
+    git(
+        &repo_dir,
+        &["commit", "-q", "--allow-empty", "-m", "same tree"],
+    );
+    let same_hash = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let repository = hypertrial_repository::Repository::open(&repo_dir).expect("open");
+    let base_revision = Revision::new(&base_hash).expect("revision");
+    let base = repository
+        .export(&base_revision, &ws.scratch("base-export"))
+        .expect("export base");
+    let head = commit(
+        &ws.store,
+        &base_revision,
+        &base,
+        &base_records(&base_revision, &base),
+    );
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let report = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Commit {
+            repository: &repository,
+            revision: &same_hash,
+        },
+        &ws.scratch("same-out"),
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect("revise");
+
+    assert!(report.already_applied);
+    assert_eq!(report.revision, base_revision);
+    assert_eq!(report.network, head);
+    assert_eq!(report.check_runs, 0);
+    assert_eq!(runner.runs(), 0);
+    assert_eq!(ws.store.head(&base_revision).expect("head"), Some(head));
+}
+
+#[test]
+fn check_refuses_a_revision_that_a_later_network_names_as_previous() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    let head = ws.store.head(&base_revision).expect("head");
+
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let error = check(
+        &ws.store,
+        &base_revision,
+        &base,
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect_err("the head of a revision with a successor is not rewritten");
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "revision {base_revision} is the previous revision of stored network {}, so its head is not rewritten",
+            report.network
+        )
+    );
+    assert_eq!(runner.runs(), 0, "no check runs");
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+}
+
+/// Closes the writer and opens the store read-only, as `hypertrial verify` does, and checks that it reports no faults.
+fn verify_read_only(ws: Workspace) {
+    let Workspace { _dir, state, store } = ws;
+    drop(store);
+    let read = Store::open_read_only(&state, TARGET).expect("open read-only");
+    let report = read.verify();
+    assert!(report.ok(), "{report:?}");
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_revise() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    verify_read_only(ws);
+}
+
+#[test]
+fn verify_reports_no_faults_after_an_already_applied_revise() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    for out in ["out-first", "out-second"] {
+        revise(
+            &ws.store,
+            &base_revision,
+            &base,
+            ChangeSource::Directory(&change),
+            &ws.scratch(out),
+            &ports,
+        )
+        .expect("revise");
+    }
+    verify_read_only(ws);
+}
+
+#[test]
+fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = all_pass();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    // A record write fails: some objects are stored, and no manifest or head is.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: Some(3),
+        fail_set_head: false,
+        puts: Cell::new(0),
+    };
+    revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-put"),
+        &ports,
+    )
+    .expect_err("a record write fails");
+    // The head write fails: the manifest is stored, and no head names it.
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: None,
+        fail_set_head: true,
+        puts: Cell::new(0),
+    };
+    revise(
+        &crashing,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-head"),
+        &ports,
+    )
+    .expect_err("the head write fails");
+    verify_read_only(ws);
+}

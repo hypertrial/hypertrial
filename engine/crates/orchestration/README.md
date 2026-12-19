@@ -10,17 +10,24 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   mints a verdict.
 - **Store** (`src/store/`). Records, logs, network manifests, heads, id counters and a journal for one target, under a
   state directory. A writer opens it exclusively. A read-only open takes a shared lock and writes nothing.
+- **Check and revision loops** (`src/revise/`). `check` runs a network's checks against its own snapshot and commits the
+  network. `revise` applies a change to a revision's snapshot, runs every check at the changed revision, carries the
+  claims over, and commits the network. Both take the store, a `CheckRunner`, a `NonceSource` and the languages as ports.
+  Every verdict, status, finding and gap comes from `hypertrial-decision` and `hypertrial-evidence`; the module arranges
+  their inputs. The steps, the held-claim rule and the symbol states are in section 3 of the spec. A change applied to
+  a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
+  refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** through the `hypertrial` binary (`engine/crates/cli`), which opens the store read-only.
 
 ## What does not exist yet
 
-- The build loop (stages S0 to S9), the check and revision loop, the budget, resume, and the report.
+- The build loop (stages S0 to S9), the budget, resume, and the report.
 - The search results (`search/`) and the rejected-output log (`rejected/`). The run directory (`runs/<run>/`) exists
   for the journal and the index, and the run manifest type exists. Nothing writes a run manifest yet.
 - The `build`, `revise`, `check` and `report` commands.
-- Any use of `hypertrial-runner` or `hypertrial-decision` in the crate itself. The runner is a test-only dependency, used
-  to show that the runner's digest is not a result's log digest.
+- Any use of `hypertrial-runner` in the crate itself. It is a test-only dependency, used to show that the runner's digest
+  is not a result's log digest. `hypertrial-decision` and `hypertrial-evidence` are used by the revise module.
 
 ## Ports
 

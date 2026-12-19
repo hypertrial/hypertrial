@@ -438,10 +438,13 @@ name = "hypertrial-orchestration"
 version = "2.0.0-alpha.0"
 dependencies = [
  "hypertrial-contracts",
+ "hypertrial-decision",
+ "hypertrial-evidence",
  "hypertrial-orchestration",
  "hypertrial-repository",
  "hypertrial-runner",
  "proptest",
+ "serde",
  "serde_json",
  "serde_json_canonicalizer",
  "tempfile",
