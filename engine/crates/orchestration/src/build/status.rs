@@ -50,6 +50,7 @@ pub(crate) fn judge(inventory: &Inventory, state: &mut State) -> Step<()> {
 pub(crate) fn commit(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<Digest> {
     // The network is validated with its final statuses before anything is stored.
     network_of(state)?;
+    let head = run.store.head(&run.revision)?;
     let mut refs = Vec::with_capacity(state.records.len());
     for record in state.records.values() {
         refs.push(RecordRef {
@@ -65,6 +66,20 @@ pub(crate) fn commit(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         records: refs,
     };
     let digest = Digest::of_bytes(&manifest.canonical_bytes()?);
+    // A head names one network. A run that makes another one refuses before it writes anything, and a run that makes the
+    // one at the head writes nothing.
+    if let Some(head) = head {
+        if head != digest {
+            return Err(Halt::Failed(BuildError::HeadMoved {
+                revision: run.revision.clone(),
+                head,
+                network: digest,
+            }));
+        }
+        if run.index.complete().is_none() {
+            return Ok(digest);
+        }
+    }
     if let Some(done) = run.index.complete() {
         // A completed run is not written again. Its network is rebuilt from its logs, and it must be the one it recorded.
         if done != digest {

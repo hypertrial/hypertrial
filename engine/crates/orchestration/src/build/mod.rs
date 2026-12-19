@@ -125,6 +125,16 @@ pub enum BuildError {
         /// What does not match, in words.
         reason: String,
     },
+    /// The revision's head names another network than this run makes. The head is not moved, and nothing of this run is
+    /// written, so a run older than the head cannot move it back.
+    HeadMoved {
+        /// The revision.
+        revision: Revision,
+        /// The network at the head.
+        head: Digest,
+        /// The network this run makes.
+        network: Digest,
+    },
     /// The scratch directory cannot be prepared.
     Scratch {
         /// The directory.
@@ -152,6 +162,14 @@ impl fmt::Display for BuildError {
             Self::Prompt(error) => write!(f, "prompt: {error:?}"),
             Self::Journal(reason) => write!(f, "journal: {reason}"),
             Self::Index { line, reason } => write!(f, "index line {line}: {reason}"),
+            Self::HeadMoved {
+                revision,
+                head,
+                network,
+            } => write!(
+                f,
+                "revision {revision} has head {head}, and this run makes {network}, so the head is not moved"
+            ),
             Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
             Self::Invariant(reason) => write!(f, "invariant: {reason}"),
         }

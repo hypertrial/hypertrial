@@ -3639,3 +3639,49 @@ fn two_stated_claims_citing_one_file_are_not_sent_to_sources_disagree() {
         "two passages of one file are not a disagreement between sources"
     );
 }
+
+#[test]
+fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_nothing() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let outage = Outage {
+        inner: &inner,
+        at: 2,
+        runs: Cell::new(0),
+    };
+    let older = run_on(
+        &fixture,
+        &happy_model(),
+        &outage,
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a stop is a report");
+    assert!(older.stopped.is_some(), "the older run stopped");
+
+    let newer = run(&fixture, &happy_model(), &Runner::default()).expect("the newer build");
+    let head = newer
+        .network
+        .clone()
+        .expect("the newer build has a network");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        Some(head.clone())
+    );
+
+    let error = run_on(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&older.run),
+    )
+    .expect_err("the older run is refused");
+    assert!(matches!(error, BuildError::HeadMoved { .. }), "got {error}");
+    assert_eq!(
+        fixture.store.head(&fixture.revision()).expect("head"),
+        Some(head),
+        "the head is not moved back"
+    );
+    assert_verifies(fixture);
+}
