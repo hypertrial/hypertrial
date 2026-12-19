@@ -5,7 +5,7 @@
 use super::journal::Ledger;
 use super::search::FORMULA;
 use super::state::{
-    DisagreeInput, HeldClaim, Rejected, SearchEntry, SearchStatus, State, Survivor,
+    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, State, Survivor, Suspected,
 };
 use super::{BuildError, Run};
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
@@ -29,6 +29,11 @@ pub struct BuildReport {
     pub checks: CheckCounts,
     /// The search for useless implementations: whether it ran, its verdicts and its survivors.
     pub search: SearchReport,
+    /// Each survivor, with the proposed claims written for it. A survivor with no accepted proposal has none.
+    pub gaps: Vec<Gap>,
+    /// Questions listed for a reader, which are never findings: stated claims that derive no obligation, and the
+    /// Sources Disagree questions the model judged.
+    pub suspected: Vec<Suspected>,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
     /// What this report does not show. The same three limits are stated in every report, because a passing check and a
@@ -77,6 +82,8 @@ pub struct ClaimCounts {
     pub observed: u64,
     /// Claims with status `corroborated`.
     pub corroborated: u64,
+    /// Claims with status `proposed`: the missing claims the search proposed.
+    pub proposed: u64,
     /// Claims whose basis is `stated`.
     pub stated: u64,
     /// Claims whose basis is `inferred`.
@@ -151,6 +158,7 @@ pub(crate) fn assemble(
     let mut claims = ClaimCounts {
         observed: 0,
         corroborated: 0,
+        proposed: 0,
         stated: 0,
         inferred: 0,
         refused: 0,
@@ -164,6 +172,7 @@ pub(crate) fn assemble(
                 match claim.status() {
                     ClaimStatus::Observed => claims.observed += 1,
                     ClaimStatus::Corroborated => claims.corroborated += 1,
+                    ClaimStatus::Proposed => claims.proposed += 1,
                     _ => {}
                 }
                 match claim.basis() {
@@ -205,6 +214,8 @@ pub(crate) fn assemble(
             uncovered,
             unchecked,
         },
+        gaps: state.gaps.clone(),
+        suspected: state.suspected.clone(),
         search: SearchReport {
             status: state.search_status,
             formula: FORMULA.to_owned(),

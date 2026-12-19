@@ -12,6 +12,7 @@ mod edges;
 mod execute;
 mod inventory;
 mod journal;
+mod missing;
 mod obligations;
 mod report;
 mod search;
@@ -326,6 +327,9 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
             search::run(run, inventory, state)
         })?;
     }
+    run.stage(prompt::missing_claim::STAGE, state, |run, state| {
+        missing::run(run, inventory, state)
+    })?;
     status::commit(run, inventory, state).map(Some)
 }
 

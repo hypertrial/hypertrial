@@ -2,8 +2,8 @@
 //! fixture built as a temporary Git repository: one package module with a bounded queue, a README, and one test file.
 
 use hypertrial_contracts::{
-    Artifact, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest, Method,
-    Provenance, Record, RecordId, Revision, RunOutcome, Text,
+    Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
+    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
@@ -2561,4 +2561,262 @@ fn a_changed_search_object_is_a_fault_in_verify() {
         "{:?}",
         verdict.faults
     );
+}
+
+/// A missing claim about `subject`, citing the README sentence the stated claim cites.
+fn missing_reply(subject: &str, guarantee: &str) -> Value {
+    json!({"claims": [{
+        "subject": subject,
+        "condition": "the queue is full",
+        "guarantee": guarantee,
+        "citations": [{
+            "path": "README.md",
+            "start": 3,
+            "end": 3,
+            "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+        }],
+        "assumptions": [],
+    }]})
+}
+
+const NOT_STORED: &str = "the item is not stored when the queue is full";
+
+#[test]
+fn a_survivor_yields_one_gap_and_one_proposed_claim() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &model,
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.gaps.len(), 1, "{:?}", report.gaps);
+    assert_eq!(
+        report.gaps[0].implementation,
+        format!("empty@{ENQUEUE_SUBJECT}")
+    );
+    assert_eq!(report.gaps[0].proposed.len(), 1);
+    assert_eq!(report.claims.proposed, 1);
+    assert_eq!(report.model_cost.to_string(), "0.041000");
+    assert_eq!(
+        report.calls.attempted, 8,
+        "seven stages' calls and the missing-claim call"
+    );
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("the network loads");
+    match network.get(&report.gaps[0].proposed[0]) {
+        Some(Record::Claim(claim)) => {
+            assert_eq!(claim.status(), ClaimStatus::Proposed);
+            assert_eq!(claim.subject().as_str(), ENQUEUE_SUBJECT);
+            assert_eq!(claim.basis(), Basis::Stated);
+        }
+        other => panic!("expected the proposed claim, got {other:?}"),
+    }
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    // The first reply names another symbol, so it is refused and repaired. The repair names the survivor's subject.
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(CLASS_SUBJECT, NOT_STORED),
+        ),
+    );
+    model.script(
+        "missing-claim",
+        ok(
+            "call-repair",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &model,
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let refused = rejected_in(&report, "missing-claim");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("not the survivor's subject"),
+        "{refused:?}"
+    );
+    assert_eq!(report.gaps.len(), 1);
+    assert_eq!(
+        report.gaps[0].proposed.len(),
+        1,
+        "the repaired claim is proposed"
+    );
+    assert_eq!(report.claims.proposed, 1);
+    assert_eq!(report.calls.attempted, 9, "the repair is a second call");
+}
+
+#[test]
+fn a_refused_missing_claim_call_stops_the_stage_and_a_resume_asks_again_to_the_same_network() {
+    let clean_fixture = Fixture::new(&[]);
+    let clean_model = happy_model();
+    clean_model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let expected = run_searching(
+        &clean_fixture,
+        &clean_model,
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let refusing = happy_model();
+    refusing.script(
+        "missing-claim",
+        Err(ModelCallError::Refused {
+            call: RecordId::new("call-run-0001-8").expect("call"),
+            charged: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let stopped = run_searching(
+        &fixture,
+        &refusing,
+        &Stubs::new(Some(StubKind::Empty)),
+        &nonces,
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("the refusal is a stop, not an error");
+    assert_eq!(
+        stopped.stopped.as_ref().map(|stop| stop.stage.as_str()),
+        Some("missing-claim")
+    );
+    assert_eq!(stopped.network, None);
+
+    let run = only_run(&fixture);
+    let resuming = happy_model();
+    resuming.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let resumed = run_searching(
+        &fixture,
+        &resuming,
+        &Stubs::new(Some(StubKind::Empty)),
+        &nonces,
+        Some(&run),
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    // A resumed call takes a new call identifier, which the proposed claim's provenance holds (open decision O28), so the
+    // digests of the two networks differ. Their records do not.
+    assert_eq!(resumed.gaps, expected.gaps);
+    assert_eq!(resumed.claims, expected.claims);
+    assert_eq!(resumed.search.object, expected.search.object);
+    assert_eq!(
+        resumed.model_cost.to_string(),
+        "0.042000",
+        "the refused attempt is charged once, and the answer once"
+    );
+}
+
+#[test]
+fn a_stated_claim_that_derives_no_obligation_is_listed_as_suspected() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok(
+            "call-obligations",
+            6_000,
+            json!({"obligations": [
+                {"claim": 2, "subject": "waiting_queue.WaitingQueue", "condition": "an item is enqueued", "guarantee": "the size is at most the capacity"},
+            ]}),
+        ),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    model.script(
+        "checks",
+        ok(
+            "call-checks",
+            5_000,
+            json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]}),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.obligations.uncovered, vec!["clm-0001".to_owned()]);
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert_eq!(report.suspected[0].claims[0].as_str(), "clm-0001");
+    assert!(report.suspected[0].reasons[0].contains("derives no obligation"));
+    assert_eq!(
+        report.claims.observed, 1,
+        "the claim without an obligation is not corroborated"
+    );
+    assert_eq!(report.claims.corroborated, 1);
 }

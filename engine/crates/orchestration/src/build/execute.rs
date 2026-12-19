@@ -446,7 +446,7 @@ pub(super) fn claim_of(state: &State, obligation: &RecordId) -> Option<Claim> {
 }
 
 /// The paths of the files a claim cites, sorted.
-fn cited_paths(state: &State, claim: &Claim) -> Vec<String> {
+pub(super) fn cited_paths(state: &State, claim: &Claim) -> Vec<String> {
     let mut paths: Vec<String> = state
         .records
         .values()

@@ -11,6 +11,7 @@ pub mod claims_inferred;
 pub mod claims_stated;
 pub mod edges;
 pub mod fidelity;
+pub mod missing_claim;
 pub mod obligations;
 
 use crate::ports::{Included, ModelRequest, Part};

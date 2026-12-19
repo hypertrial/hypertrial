@@ -192,7 +192,7 @@ pub(crate) fn write(
     candidates.sort_by_key(|candidate| candidate.key());
     candidates.dedup_by(|a, b| a.key() == b.key());
     let revision = inventory.revision.clone();
-    let mut sources = known_sources(state);
+    let mut sources = known_sources(state, &out.written);
     let mut missing: BTreeMap<SourceKey, (RelPath, LineRange, SourceRole, Digest)> =
         BTreeMap::new();
     for candidate in &candidates {
@@ -299,11 +299,12 @@ fn source_key(path: &RelPath, lines: LineRange) -> SourceKey {
     (path.as_str().to_owned(), lines.start(), lines.end())
 }
 
-/// The sources the state already holds, by file and line range.
-fn known_sources(state: &State) -> BTreeMap<SourceKey, RecordId> {
+/// The sources the state and the stage's own output already hold, by file and line range.
+fn known_sources(state: &State, written: &[Record]) -> BTreeMap<SourceKey, RecordId> {
     state
         .records
         .values()
+        .chain(written)
         .filter_map(|record| match record {
             Record::Source(source) => Some((
                 source_key(&source.path, source.lines),
