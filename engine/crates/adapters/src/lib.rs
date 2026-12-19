@@ -1,7 +1,21 @@
-//! Pinned, reviewed Python trace harness that runs structured traces and reports observations.
+//! The trace adapter of the v2 engine. It runs one structured trace check as three container runs (the body, the failing
+//! control and the witness), reads what the reviewed, pinned harness reported, and maps the three runs to one
+//! [`hypertrial_contracts::CheckResult`] and the log that backs it. No model-written code runs here: a trace is data,
+//! and the harness that interprets it is code this crate embeds and pins by digest.
+//!
+//! The crate never runs a target itself. It hands the runner a [`RunRequest`](hypertrial_runner::RunRequest) and reads
+//! the result. See the crate's `README.md` for the trace semantics, the report, the forgery defence and the threat model.
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn scaffold_builds() {}
-}
+#![warn(missing_docs)]
+
+mod error;
+mod harness;
+mod report;
+mod run;
+mod trace_file;
+
+pub use error::{AdapterError, Role};
+pub use harness::{Harness, PYTHON_SHA256, PYTHON_SOURCE, PythonHarness};
+pub use report::{ISOLATION, REPORT_KIND, REPORT_VERSION, RunVerdict};
+pub use run::{CheckRun, LOG_FORMAT, RunInputs, run_check};
+pub use trace_file::{TRACE_FORMAT, encode as encode_trace, is_package_name};
