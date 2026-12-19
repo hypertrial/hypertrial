@@ -238,13 +238,18 @@ fn outcome(check_id: &str, log: &[u8], log_digest: Digest) -> CheckOutcome {
             witness_reached: true,
             artifact: Artifact::Source,
             method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::None, Vec::new(), Vec::new())
+            coverage: Coverage::new(CoverageDegree::None, vec![subject()], Vec::new())
                 .expect("coverage"),
             correspondence: Correspondence::Unknown,
             log_digest,
         },
         log: log.to_vec(),
     }
+}
+
+/// The subject the outcomes reach and the inputs ask about.
+fn subject() -> Symbol {
+    Symbol::new("waiting_queue.WaitingQueue.enqueue").expect("symbol")
 }
 
 fn environment() -> RunEnvironment {
@@ -298,7 +303,7 @@ fn inputs_for(result_id: &str) -> CheckInputs {
         result_id: RecordId::new(result_id).expect("id"),
         revision: revision(),
         nonce: "nonce-000000".to_owned(),
-        subjects: Vec::new(),
+        subjects: vec![subject()],
     }
 }
 
@@ -408,5 +413,27 @@ fn the_store_is_an_id_source() {
     assert_eq!(
         source.allocate(IdKind::Check).expect("id").as_str(),
         "chk-0001"
+    );
+}
+
+#[test]
+fn a_passing_outcome_that_reached_none_of_the_subjects_is_refused() {
+    let log = b"canonical log bytes";
+    let mut missed = outcome("chk-0001", log, Digest::of_bytes(log));
+    missed.result.coverage =
+        Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+    let refused = missed.validate_against(&inputs_for("res-chk-0001"));
+    assert!(
+        refused.is_err_and(|mismatch| mismatch.reason.contains("none of the check's subjects")),
+        "a verdict must reach one of the subjects it is about"
+    );
+
+    let mut errored = missed;
+    errored.result.outcome = RunOutcome::Error;
+    assert!(
+        errored
+            .validate_against(&inputs_for("res-chk-0001"))
+            .is_ok(),
+        "an errored run is refused by its outcome, not by its coverage"
     );
 }

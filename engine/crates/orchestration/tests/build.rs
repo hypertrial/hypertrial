@@ -241,6 +241,10 @@ impl CheckRunner for Runner {
             Plan::WitnessMissed => (RunOutcome::Passed, RunOutcome::Failed, false),
         };
         let log = format!("log of {}\n", check.common.id).into_bytes();
+        // The run reaches the subjects it was asked about, as a real run of the check does.
+        let mut reached = inputs.subjects.clone();
+        reached.sort();
+        reached.dedup();
         let result = CheckResult {
             common: Common {
                 id: if plan == Plan::WrongId {
@@ -256,7 +260,7 @@ impl CheckRunner for Runner {
             witness_reached: witness,
             artifact: Artifact::Source,
             method: Method::Trace,
-            coverage: Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new())
+            coverage: Coverage::new(CoverageDegree::Sampled, reached, Vec::new())
                 .expect("coverage"),
             correspondence: Correspondence::Tested,
             log_digest: Digest::of_bytes(&log),
@@ -3683,5 +3687,45 @@ fn a_resumed_run_that_makes_another_network_than_the_head_is_refused_and_moves_n
         Some(head),
         "the head is not moved back"
     );
+    assert_verifies(fixture);
+}
+
+/// A runner that reaches none of the subjects it is asked about, whatever its own run reached.
+struct Blind<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for Blind<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
+    }
+}
+
+#[test]
+fn a_runner_that_reaches_none_of_the_subjects_corroborates_nothing() {
+    let fixture = Fixture::new(&[]);
+    let inner = Runner::default();
+    let report = run_on(
+        &fixture,
+        &happy_model(),
+        &Blind { inner: &inner },
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a refusal is a report");
+    assert_eq!(report.claims.corroborated, 0, "no claim is corroborated");
+    assert!(report.checks.errored > 0, "each check is refused");
     assert_verifies(fixture);
 }

@@ -185,14 +185,18 @@ impl CheckRunner for Scripted {
     }
 }
 
-/// The symbols each check reaches.
-fn reached_by(check: &Check) -> Vec<Symbol> {
+/// The symbols each check reaches: the symbol of its own subject, and the subjects it was asked about, as a real run does.
+fn reached_by(check: &Check, subjects: &[Symbol]) -> Vec<Symbol> {
     let name = if check.common.id.as_str() == CHECK_ENQUEUE {
         ENQUEUE
     } else {
         SIZE
     };
-    vec![Symbol::new(name).expect("symbol")]
+    let mut reached = vec![Symbol::new(name).expect("symbol")];
+    reached.extend(subjects.iter().cloned());
+    reached.sort();
+    reached.dedup();
+    reached
 }
 
 /// How a run's result is shaped: the outcome of its failing control, whether its witness reached the case, and how the
@@ -236,8 +240,12 @@ fn shaped(check: &Check, inputs: &CheckInputs, outcome: RunOutcome, shape: Shape
             witness_reached: shape.witness_reached,
             artifact: Artifact::Source,
             method: check.method,
-            coverage: Coverage::new(CoverageDegree::Sampled, reached_by(check), Vec::new())
-                .expect("coverage"),
+            coverage: Coverage::new(
+                CoverageDegree::Sampled,
+                reached_by(check, &inputs.subjects),
+                Vec::new(),
+            )
+            .expect("coverage"),
             correspondence: shape.correspondence,
             log_digest: Digest::of_bytes(&log),
         },
@@ -866,6 +874,36 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
         }]
     );
     assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
+}
+
+#[test]
+fn a_verdict_that_reached_none_of_its_subjects_is_refused_and_nothing_is_committed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let head = ws.store.head(&base_revision).expect("head");
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        let mut outcome = ran(check, inputs, RunOutcome::Passed);
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
+    });
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner)
+        .expect_err("a verdict about no subject is refused");
+    assert!(
+        matches!(&error, ReviseError::Outcome { reason, .. } if reason.contains("none of the check's subjects")),
+        "got {error}"
+    );
+    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
+    let changed = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+    assert_eq!(
+        ws.store.head(&changed).expect("head"),
+        None,
+        "nothing was committed"
+    );
 }
 
 #[test]

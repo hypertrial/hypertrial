@@ -7,8 +7,8 @@
 
 use crate::Error;
 use hypertrial_contracts::{
-    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision, Symbol,
-    Text,
+    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision,
+    RunOutcome, Symbol, Text,
 };
 use hypertrial_repository::{Snapshot, SourceText};
 use std::fmt;
@@ -179,8 +179,12 @@ impl CheckOutcome {
     }
 
     /// Checks that this outcome belongs to `inputs`: the result's identifier is `inputs.result_id`, its revision is
-    /// `inputs.revision`, and its log matches its digest. Orchestration calls this on every outcome it receives.
+    /// `inputs.revision`, and its log matches its digest. A passing or failing result also reached at least one of
+    /// `inputs.subjects`, since a run that reached none of the check's subjects cannot judge a claim about them. Orchestration
+    /// calls this on every outcome it receives.
     pub fn validate_against(&self, inputs: &CheckInputs) -> Result<(), OutcomeMismatch> {
+        let verdict = matches!(self.result.outcome, RunOutcome::Passed | RunOutcome::Failed);
+        let reached = self.result.coverage.reached();
         let reason = if self.result.common.id != inputs.result_id {
             format!(
                 "the result is {}, not {}",
@@ -191,6 +195,13 @@ impl CheckOutcome {
                 "the result is at revision {}, not {}",
                 self.result.common.revision, inputs.revision
             )
+        } else if verdict
+            && !inputs
+                .subjects
+                .iter()
+                .any(|subject| reached.contains(subject))
+        {
+            "the run reached none of the check's subjects".to_owned()
         } else if !self.log_matches_result() {
             "the log does not hash to the result's log_digest".to_owned()
         } else {
