@@ -4,7 +4,7 @@ mod support;
 
 use hypertrial_contracts::{ClaimStatus, Network, Record};
 use hypertrial_decision::{
-    Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_all,
+    Attempt, Corroboration, Hold, ObligationBlock, Rejection, RevisionFacts, corroborate_all,
 };
 use hypertrial_evidence::{Freshness, evidence};
 use serde_json::json;
@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use support::*;
 
 const FULL: &str = "claim-full-rejects";
+const CHECK: &str = "check-full-enqueue";
 const RESULT: &str = "result-full-enqueue-r1";
 
 fn outcome_of(
@@ -19,10 +20,16 @@ fn outcome_of(
     current: &[serde_json::Value],
     claim: &str,
 ) -> Corroboration {
+    // Every check of the claim has a counting run at the judged revision, so no claim is an orphan here.
+    let facts = RevisionFacts {
+        resolving: all_resolve(),
+        runs: runs(&[(CHECK, run_at("passed", "failed", true, REV))]),
+    };
     corroborate_all(
         &network_of(recorded),
         &network_of(current),
         &same_symbols(REV, REV),
+        &facts,
     )
     .expect("corroborated")
     .into_iter()

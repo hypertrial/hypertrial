@@ -195,18 +195,10 @@ pub fn carry_over(
                 now: run_of(&facts.runs, check),
             })
             .collect();
-        let mut reasons = Vec::new();
-        if !facts.resolving.contains(claim.subject()) {
-            reasons.push(OrphanReason::SubjectUnresolved);
-        }
-        for check in &checks {
-            match check.now {
-                CheckRun::NotRun => reasons.push(OrphanReason::NotRun(check.check.clone())),
-                CheckRun::Errored => reasons.push(OrphanReason::Errored(check.check.clone())),
-                _ => {}
-            }
-        }
-        reasons.sort();
+        let reasons = orphan_reasons(
+            facts.resolving.contains(claim.subject()),
+            checks.iter().map(|check| (&check.check, check.now)),
+        );
         let behavior_changed: Vec<RecordId> = checks
             .iter()
             .filter(|check| check.before == Verdict::Passed && check.now == CheckRun::Failed)
@@ -416,6 +408,27 @@ pub(crate) fn verdict(chains: &Chains<'_>, check: &RecordId) -> Verdict {
     }
 }
 
+/// Why a claim does not carry over, sorted: its subject does not resolve, or one of its checks has no run or an errored
+/// run. Carry-over and the status rule both judge orphans with this function, so they cannot disagree.
+pub(crate) fn orphan_reasons<'a>(
+    resolves: bool,
+    checks: impl IntoIterator<Item = (&'a RecordId, CheckRun)>,
+) -> Vec<OrphanReason> {
+    let mut reasons = Vec::new();
+    if !resolves {
+        reasons.push(OrphanReason::SubjectUnresolved);
+    }
+    for (check, now) in checks {
+        match now {
+            CheckRun::NotRun => reasons.push(OrphanReason::NotRun(check.clone())),
+            CheckRun::Errored => reasons.push(OrphanReason::Errored(check.clone())),
+            _ => {}
+        }
+    }
+    reasons.sort();
+    reasons
+}
+
 /// What the supplied run says about a check.
 pub(crate) fn run_of(runs: &BTreeMap<RecordId, CheckResult>, check: &RecordId) -> CheckRun {
     match runs.get(check) {
@@ -453,7 +466,8 @@ fn check_symbols(
     Ok(())
 }
 
-fn check_runs(
+/// Fails when a run is for a record that is not a check of `chains`, or was made at another revision than `revision`.
+pub(crate) fn check_runs(
     chains: &Chains<'_>,
     facts: &RevisionFacts,
     revision: &Revision,

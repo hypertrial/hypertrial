@@ -1,8 +1,12 @@
 //! The status rule (V2-003): a claim moves from `observed` to `corroborated` only when every obligation it derives has an
 //! accepted chain of evidence. The rules are in the crate's README.
 
+use crate::carry::{OrphanReason, RevisionFacts, check_runs, orphan_reasons, run_of};
 use crate::error::DecisionError;
-use hypertrial_contracts::{Claim, ClaimStatus, Common, Network, Record, RecordId, RunOutcome};
+use crate::index::Chains;
+use hypertrial_contracts::{
+    Claim, ClaimStatus, Common, InvalidValue, Network, Record, RecordId, RunOutcome,
+};
 use hypertrial_evidence::{Freshness, ObligationEvidence, ResultView, SymbolChanges, evidence};
 use std::collections::BTreeSet;
 
@@ -70,26 +74,84 @@ pub enum Corroboration {
     Moved(Box<Claim>),
     /// The claim stays `observed`. One hold is listed for each obligation that holds it back, sorted by obligation.
     Stays(Vec<Hold>),
+    /// The claim is an orphan of carry-over at the judged revision, so it is listed and never corroborated. The reasons
+    /// are sorted. `claim` is the claim as it is written at that revision: status `observed` when it was `corroborated`,
+    /// otherwise its status unchanged, and the rest of the record unchanged.
+    Orphaned {
+        /// Why the claim does not carry over, sorted.
+        reasons: Vec<OrphanReason>,
+        /// The claim with the status it must have at the judged revision.
+        claim: Box<Claim>,
+    },
 }
 
 /// Applies the status rule to every claim of `recorded`, judged at the revision of `current`. Outcomes are sorted by claim.
 ///
-/// No provenance is read: the rule depends on the chains and on freshness only.
+/// A claim that is an orphan of carry-over under `facts` (its subject does not resolve, or a check has no run or an
+/// errored run) is never corroborated: it is `Orphaned`. The orphan judgement is the one `carry_over` makes from the same
+/// `facts`, so a caller that passes the same facts to both gets the same orphans. The runs in `facts` are read only to
+/// judge orphans; the chains are read from the results in `recorded`.
+///
+/// No provenance is read: the rule depends on the chains, on freshness and on orphanhood only. Fails when `current` has
+/// no revision, when a run in `facts` is not a check of `recorded` or is not at the revision of `current`, or when the
+/// evidence view refuses its input.
 pub fn corroborate_all(
     recorded: &Network,
     current: &Network,
     symbols: &SymbolChanges,
+    facts: &RevisionFacts,
 ) -> Result<Vec<(RecordId, Corroboration)>, DecisionError> {
+    let revision = current.revision().ok_or(DecisionError::NoRevision)?;
     let view = evidence(recorded, current, symbols, &BTreeSet::new())?;
+    let chains = Chains::new(recorded);
+    check_runs(&chains, facts, revision)?;
     let mut outcomes = Vec::new();
     for claim_evidence in &view.claims {
         let Some(Record::Claim(claim)) = recorded.get(&claim_evidence.claim) else {
             return Err(DecisionError::UnknownRecord(claim_evidence.claim.clone()));
         };
-        let outcome = corroborate_claim(claim, claim_evidence.obligations.as_slice())?;
+        let reasons = orphan_reasons(
+            facts.resolving.contains(claim.subject()),
+            chains
+                .checks_of_claim(&claim_evidence.claim)
+                .into_iter()
+                .map(|check| (check, run_of(&facts.runs, check))),
+        );
+        let outcome = if reasons.is_empty() {
+            corroborate_claim(claim, claim_evidence.obligations.as_slice())?
+        } else {
+            Corroboration::Orphaned {
+                reasons,
+                claim: Box::new(with_status(claim, orphaned_status(claim.status()))?),
+            }
+        };
         outcomes.push((claim_evidence.claim.clone(), outcome));
     }
     Ok(outcomes)
+}
+
+/// The status an orphan is written with: an orphan is not corroborated at the new revision, so `corroborated` becomes
+/// `observed`. Any other status is kept, since the rule does not move it.
+fn orphaned_status(status: ClaimStatus) -> ClaimStatus {
+    match status {
+        ClaimStatus::Corroborated => ClaimStatus::Observed,
+        other => other,
+    }
+}
+
+/// `claim` with another status and otherwise the same content.
+fn with_status(claim: &Claim, status: ClaimStatus) -> Result<Claim, InvalidValue> {
+    Claim::new(
+        Common {
+            id: claim.common.id.clone(),
+            revision: claim.common.revision.clone(),
+            provenance: claim.common.provenance.clone(),
+        },
+        claim.subject().clone(),
+        claim.basis(),
+        status,
+        claim.statement().clone(),
+    )
 }
 
 fn corroborate_claim(
@@ -116,17 +178,7 @@ fn corroborate_claim(
     if !holds.is_empty() {
         return Ok(Corroboration::Stays(holds));
     }
-    let moved = Claim::new(
-        Common {
-            id: claim.common.id.clone(),
-            revision: claim.common.revision.clone(),
-            provenance: claim.common.provenance.clone(),
-        },
-        claim.subject().clone(),
-        claim.basis(),
-        ClaimStatus::Corroborated,
-        claim.statement().clone(),
-    )?;
+    let moved = with_status(claim, ClaimStatus::Corroborated)?;
     Ok(Corroboration::Moved(Box::new(moved)))
 }
 
