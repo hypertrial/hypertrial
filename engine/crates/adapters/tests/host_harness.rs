@@ -1098,6 +1098,29 @@ def untouched(value):
     return value + 1
 
 
+REAL = double
+
+
+def rebind(value):
+    global double
+    double = REAL
+    return double(value)
+
+
+def relabel(function):
+    def wrapper(*args, **kwargs):
+        return function(*args, **kwargs)
+
+    wrapper.__module__ = function.__module__
+    wrapper.__qualname__ = function.__qualname__
+    return wrapper
+
+
+@relabel
+def plain_decorated(value):
+    return value + 100
+
+
 def caller(value):
     return double(value=value)
 
@@ -1469,4 +1492,87 @@ fn a_stub_the_harness_refuses_gives_a_refusal_and_no_echo() {
             "a refused trace names no stub"
         );
     }
+}
+
+#[test]
+fn a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.plain_decorated",
+        "constant",
+        vec![step(
+            "core.plain_decorated",
+            serde_json::json!([3]),
+            serde_json::json!(0),
+            serde_json::json!([]),
+        )],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(
+        report["stub"],
+        serde_json::json!({"kind": "constant", "subject": "stubpkg.core.plain_decorated", "status": "applied", "calls": 1}),
+        "the decorated callable is what the stub replaces"
+    );
+}
+
+#[test]
+fn a_body_that_calls_the_stub_and_also_reaches_the_real_subject_reports_both() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![
+            step(
+                "double",
+                serde_json::json!([3]),
+                serde_json::json!(6),
+                serde_json::json!([]),
+            ),
+            step(
+                "core.double",
+                serde_json::json!([3]),
+                serde_json::json!(0),
+                serde_json::json!([]),
+            ),
+        ],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["stub"]["calls"], 1, "the stub was called once");
+    let reached: Vec<&str> = report["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        reached.contains(&"stubpkg.core.double"),
+        "the real subject ran too: {reached:?}"
+    );
+}
+
+#[test]
+fn a_body_that_rebinds_the_original_name_enters_the_real_subject_with_no_call() {
+    let (_scratch, harnessed) = stubbed(&stubbed_trace(
+        "stubpkg.core.double",
+        "constant",
+        vec![step(
+            "core.rebind",
+            serde_json::json!([3]),
+            serde_json::json!(6),
+            serde_json::json!([]),
+        )],
+    ));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(
+        report["stub"]["calls"], 0,
+        "the rebinding removed the stub before the call"
+    );
+    let reached: Vec<&str> = report["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(reached.contains(&"stubpkg.core.double"), "{reached:?}");
 }

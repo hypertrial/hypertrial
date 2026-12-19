@@ -378,10 +378,17 @@ fn stub_verdict(
         StubVerdict::NotApplicable {
             reason: body.verdict.reason.clone().unwrap_or_default(),
         }
-    } else if calls == 0 && entered {
+    } else if entered && calls == 0 {
         StubVerdict::NotApplicable {
             reason: format!(
-                "{} was entered without a call to the stub, so the body reached the real code through a copy the stub does not replace, such as a re-export",
+                "{} was entered without a call to the stub, so the body reached the real code through a copy the stub does not replace, such as a re-export or a rebinding",
+                stub.subject
+            ),
+        }
+    } else if entered {
+        StubVerdict::NotApplicable {
+            reason: format!(
+                "the body called the stub and also entered the real {} through a copy the stub does not replace, so the body's outcome mixes the two",
                 stub.subject
             ),
         }

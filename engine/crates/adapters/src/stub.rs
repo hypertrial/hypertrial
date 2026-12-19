@@ -62,10 +62,13 @@ impl StubKind {
 /// One stub: the subject it replaces and the kind that replaces it.
 ///
 /// The subject is a dotted name in the target package, such as `waiting_queue.queue.WaitingQueue.enqueue`. The harness
-/// replaces the owner's attribute of that name when it is a plain function defined in its own module, or a public plain
-/// method defined in its class body. Any other subject, such as a class, a static or class method, an inherited method,
-/// a coroutine function, a generator, a decorated function, a dunder or a name that does not exist, is not applicable:
-/// its run ends in [`StubVerdict::NotApplicable`].
+/// replaces the owner's attribute of that name when its current value is a plain synchronous function whose `__module__`
+/// and `__qualname__` place it in that owner, as a module-level function or a public method in its class body. A value
+/// that carries `__wrapped__`, as `functools.wraps` sets, is refused. A decorator that leaves no such marker and copies
+/// the name and module is indistinguishable from an undecorated function, so the decorated callable is what is replaced.
+/// Any other subject, such as a class, a static or class method, an inherited method, a coroutine function, a generator,
+/// an async generator, a dunder or a name that does not exist, is not applicable: its run ends in
+/// [`StubVerdict::NotApplicable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stub {
     /// The qualified name of the subject.
@@ -108,21 +111,22 @@ pub struct StubInputs<'a> {
 /// judge the control or the witness of a stubbed check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubVerdict {
-    /// The body passed, and the stub received at least one call.
+    /// The body passed, the stub received at least one call, and the real subject was never entered during the run.
     Survives {
         /// How many times the stub was called during the body run.
         stub_calls: u64,
     },
-    /// The body failed (an expectation mismatched, or the body raised where a value was expected), and the stub received
-    /// at least one call. A failure of the body that makes no call to the stub is not a kill: see
-    /// [`StubVerdict::NotReached`].
+    /// The body failed (an expectation mismatched, or the body raised where a value was expected), the stub received at
+    /// least one call, and the real subject was never entered during the run. A failure of the body that makes no call to
+    /// the stub is not a kill: see [`StubVerdict::NotReached`].
     Killed {
         /// How many times the stub was called during the body run.
         stub_calls: u64,
     },
     /// The stub does not apply to this check. Either the harness could not replace the subject, and no step ran; or the
-    /// stub received no call while the body entered the real subject, so the body reached the subject through a copy
-    /// that the stub does not replace. The reason says which.
+    /// body entered the real subject during the run, through a copy that the stub does not replace, a rebinding of the
+    /// name, or a body that calls the stub and also reaches the real code. A verdict that mixes the real code with the stub
+    /// is not given, whether or not the stub was called. The reason says which.
     NotApplicable {
         /// Why the stub does not apply.
         reason: String,

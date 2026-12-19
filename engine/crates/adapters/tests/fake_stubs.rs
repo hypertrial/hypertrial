@@ -9,7 +9,9 @@ use hypertrial_adapters::{
     StubKind, StubRun, StubVerdict, run_check, run_check_stubbed,
 };
 use hypertrial_contracts::{Check, Digest, Record, RecordId, Revision, RunOutcome, Symbol};
-use hypertrial_runner::{FakeRunner, ImageRef, Outcome, RunError, RunResult};
+use hypertrial_runner::{
+    FakeRunner, ImageRef, Outcome, RunError, RunRequest, RunResult, Runner, Unavailable,
+};
 use serde_json::{Value, json};
 use std::fs;
 use support::{IMAGE, NONCE, Scratch, result};
@@ -123,26 +125,26 @@ fn reply(
     Ok(result(Outcome::Exited { code: 0 }, format!("{document}\n")))
 }
 
-/// A body that passed and entered the subject, with the stub called `calls` times.
+/// A body that passed, called the stub `calls` times, and never entered the real subject.
 fn passed_body(nonce: &str, calls: u64) -> Result<RunResult, RunError> {
     reply(
         nonce,
         "passed",
         None,
-        &[SUBJECT],
-        &[("matched", &[SUBJECT])],
+        &[],
+        &[("matched", &[])],
         Some(applied(calls)),
     )
 }
 
-/// A body that failed at a step that entered the subject, with the stub called `calls` times.
+/// A body that failed, called the stub `calls` times, and never entered the real subject.
 fn failed_body(nonce: &str, calls: u64) -> Result<RunResult, RunError> {
     reply(
         nonce,
         "failed",
         None,
-        &[SUBJECT],
-        &[("mismatched", &[SUBJECT])],
+        &[],
+        &[("mismatched", &[])],
         Some(applied(calls)),
     )
 }
@@ -702,4 +704,77 @@ fn the_same_stubbed_run_gives_the_same_log_whatever_nonce_it_used() {
     .expect("runs");
     assert_eq!(first.log, second.log);
     assert_eq!(first.verdict, second.verdict);
+}
+
+#[test]
+fn a_body_that_calls_the_stub_and_also_enters_the_real_subject_is_not_applicable() {
+    let scratch = Scratch::new("stub-mixed");
+    let fake = runner(vec![reply(
+        NONCE,
+        "passed",
+        None,
+        &[SUBJECT],
+        &[("matched", &[SUBJECT])],
+        Some(applied(1)),
+    )]);
+    let run = run_stubbed(&fake, &stub(StubKind::Constant), NONCE, &scratch).expect("runs");
+    match &run.verdict {
+        StubVerdict::NotApplicable { reason } => {
+            assert!(reason.contains("also entered the real"), "{reason}");
+            assert!(reason.contains("mixes the two"), "{reason}");
+        }
+        other => panic!("expected NotApplicable for a mixed body, got {other:?}"),
+    }
+    assert_eq!(run.body, RunOutcome::Passed);
+}
+
+/// A runner that adds a file to the snapshot before it delegates the run to the fake.
+struct SnapshotWriter<'a> {
+    inner: &'a FakeRunner,
+    snapshot: std::path::PathBuf,
+}
+
+impl Runner for SnapshotWriter<'_> {
+    fn availability(&self) -> Result<(), Unavailable> {
+        self.inner.availability()
+    }
+
+    fn image_present(&self, image: &ImageRef) -> Result<bool, RunError> {
+        self.inner.image_present(image)
+    }
+
+    fn run(&self, request: &RunRequest) -> Result<RunResult, RunError> {
+        fs::write(self.snapshot.join("changed.txt"), b"during the run")
+            .expect("the snapshot is writable");
+        self.inner.run(request)
+    }
+}
+
+#[test]
+fn a_snapshot_that_changes_during_the_run_makes_no_stubbed_run() {
+    let scratch = Scratch::new("stub-snapshot-changed");
+    let fake = runner(vec![passed_body(NONCE, 1)]);
+    let writer = SnapshotWriter {
+        inner: &fake,
+        snapshot: scratch.snapshot().to_path_buf(),
+    };
+    let revision = revision();
+    let stub = stub(StubKind::Constant);
+    let inputs = StubInputs {
+        revision: &revision,
+        package: PACKAGE,
+        nonce: NONCE,
+        stub: &stub,
+    };
+    let error = run_check_stubbed(
+        &writer,
+        &PythonHarness,
+        IMAGE,
+        scratch.snapshot(),
+        scratch.work(),
+        &check(),
+        &inputs,
+    )
+    .expect_err("the snapshot changed");
+    assert!(matches!(error, AdapterError::Snapshot { .. }), "{error}");
 }

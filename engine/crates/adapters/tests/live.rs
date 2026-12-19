@@ -915,6 +915,39 @@ fn an_alias_that_bypasses_the_stub_is_not_applicable() {
 
 #[test]
 #[ignore = "needs the runner VM and the image; see the module documentation"]
+fn a_body_that_calls_the_stub_and_also_enters_the_real_subject_is_not_applicable() {
+    let runner = runner();
+    let image = image(&runner);
+    let scratch = Scratch::new("live-mixed");
+    write_alias_package(scratch.snapshot());
+    // The first step enters the real `stubalias.core.double` through the package's copy; the second calls the stub
+    // through the owner. Both are in one body, so the outcome mixes the real code with the stub.
+    let check = check_with(
+        json!([
+            returns_step("stubalias.double", &[3], json!(6)),
+            returns_step("stubalias.core.double", &[3], json!(0)),
+        ]),
+        json!([returns_step("stubalias.double", &[3], json!(7))]),
+        json!([returns_step("stubalias.double", &[3], json!(6))]),
+    );
+    let run = stubbed(
+        &runner,
+        &image,
+        scratch.snapshot(),
+        &check,
+        &stub_of(StubKind::Constant, "stubalias.core.double"),
+    );
+    match &run.verdict {
+        StubVerdict::NotApplicable { reason } => {
+            assert!(reason.contains("mixes the two"), "{reason}");
+        }
+        other => panic!("expected NotApplicable for a mixed body, got {other:?}"),
+    }
+    assert_eq!(run.body, RunOutcome::Passed);
+}
+
+#[test]
+#[ignore = "needs the runner VM and the image; see the module documentation"]
 fn a_subject_the_check_never_calls_is_not_reached_under_any_kind() {
     let runner = runner();
     let image = image(&runner);

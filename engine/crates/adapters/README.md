@@ -223,34 +223,40 @@ its receiver, and is not an argument.
 A trace passes positional arguments only, so a keyword argument reaches a stub only from code inside the package. The
 host tests' fixture function `caller` makes such a call.
 
-**Supported subjects.** The subject is a dotted name in the target package. It is replaced when it names:
+**Supported subjects.** The subject is a dotted name in the target package. The harness replaces the owner's attribute
+named by the subject when that attribute's current value is a plain synchronous function whose `__module__` and
+`__qualname__` place it in that owner:
 
-- a public function defined at the top level of its own module, `pkg.module.function`, or `pkg.function` for one defined
-  in the package's `__init__`; or
+- a module-level function, `pkg.module.function`; or
 - a public method defined as a plain function in its class body, `pkg.module.Class.method`.
 
-Each of these must be an ordinary function. A coroutine function, a generator, an async generator and a decorated
-function are refused, since a decorated function's attribute holds the decorator's result. Every other subject is **not
+A value that carries `__wrapped__`, as `functools.wraps` sets, is refused as not applicable. A decorator that leaves no
+such marker and copies `__module__` and `__qualname__` produces a function that cannot be told from an undecorated one, so
+the decorated callable is what is replaced; the host test `a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole` shows
+this. A coroutine function, a generator and an async generator are also not applicable. Every other subject is **not
 applicable**: a class; a static method, class method or property; a method the class inherits from a base class; a name
-beginning with an underscore, including `__init__` and every other dunder; a function that another module defines and
-this module re-exports; and a name that does not exist. A name that reaches a module, class or function outside the
-package makes the run an error.
+beginning with an underscore, including `__init__` and every other dunder; a function that another module defines and this
+module re-exports; and a name that does not exist. A name that reaches a module, class or function outside the package
+makes the run an error.
 
-**Verdicts.** The body runs under the stub. The verdict is decided from the stub's own call count and the body's outcome:
+**Verdicts.** The body runs under the stub. The stub counts its own calls, and the harness records the real subject as
+entered whenever real code of it runs during a step. The verdict:
 
-- `Survives { stub_calls }`: the body passed, and the stub was called at least once.
-- `Killed { stub_calls }`: the body failed, and the stub was called at least once. An expectation that does not match, and
-  an exception raised where a value was expected, both make the body fail.
-- `NotReached`: the body passed or failed, the stub was never called, and the body never entered the real subject. The
-  stub did not affect the body, so the run says nothing about the subject. A body that fails without calling the stub is
-  `NotReached`, not `Killed`.
-- `NotApplicable { reason }`: either the harness could not replace the subject, and no step ran; or the stub was never
-  called while the body entered the real subject, so the body reached it through a copy the stub does not replace. The
-  reason says which.
-- An `AdapterError` means no `StubRun` was made. It covers a body that ends in `error`, unless the harness reports the
-  stub as not applicable; a run the runner could not finish; a refused trace, which gives the harness's own reason; a
-  report that is not one well-formed report with this run's nonce, digest and stub echo; and a snapshot that changed
+- `Survives { stub_calls }`: the body passed, the stub was called at least once, and the real subject was never entered
   during the run.
+- `Killed { stub_calls }`: the body failed, the stub was called at least once, and the real subject was never entered. A
+  failed expectation, and an exception raised where a value was expected, both make the body fail.
+- `NotReached`: the body passed or failed, the stub was never called, and the real subject was never entered. The stub did
+  not affect the body, so the run says nothing about the subject. A body that fails without calling the stub is
+  `NotReached`, not `Killed`.
+- `NotApplicable { reason }`: either the harness could not replace the subject, and no step ran; or the real subject was
+  entered during the run. Entering it means the body reached the subject through a copy the stub does not replace, through
+  a rebinding of the name, or through a body that also calls the stub. Whether or not the stub was called, no verdict is
+  given that mixes the real code with the stub. The reason says which.
+- An `AdapterError` means no `StubRun` was made. It covers a body that ends in `error`, unless the harness reports the stub
+  as not applicable; a run the runner could not finish; a refused trace, which gives the harness's own reason; a report that
+  is not one well-formed report with this run's nonce, digest and stub echo; and a snapshot that changed during the run,
+  which the offline test `a_snapshot_that_changes_during_the_run_makes_no_stubbed_run` shows.
 
 **Log.** A stubbed run's log has the format `hypertrial-adapter-stub-log/1`. It holds `revision`, `package`, `stub` (its
 `kind` and `subject`), `harness` (its name and pinned digest), `snapshot.tree_sha256`, `verdict` (its `name`, `stub_calls`
@@ -272,11 +278,12 @@ is not a dotted name of at least two parts beginning with the package; and a stu
 
 **Limits of stubbed runs.**
 
-- The stub lives in the target's process, so every limit under "Threat model" applies. A hostile target can forge a
-  report, and so any verdict it produces. It can also defeat the stub without forging anything: it can keep a reference to
-  the real function, taken before the stub is installed, for example at import time, and call that instead, or it can
-  rebind the name. Neither is reproduced by a test. The stub's call count is kept in the same process, so it is only as
-  honest as the reporter.
+- The stub lives in the target's process, so every limit under "Threat model" applies. A target can keep a reference to the
+  real function, taken before the stub is installed, for example at import time, and rebind the name back to it. The real
+  code then runs with no call to the stub, and the verdict is `NotApplicable`, as the host test
+  `a_body_that_rebinds_the_original_name_enters_the_real_subject_with_no_call` shows. A target that forges the report, or
+  that disables the harness's tracer, could avoid that detection, and then a false `Survives` or `Killed` is possible. That
+  is not reproduced by a test. The stub's call count is kept in the same process, so it is only as honest as the reporter.
 - A `Survives` or `Killed` verdict from a target that is not hostile is a fact about the body under the stub. Whether it
   says anything about the check depends on the normal result, which this crate does not check.
 - Verdicts from a hostile target mean nothing. A search that uses them can hide a survivor or invent one.
@@ -425,9 +432,8 @@ discriminate); they do not catch a target that forges its results.
   in its own process.
 
 **Stubs.** A stub is installed in the same process as the target, so every mechanism above also lets a hostile target
-defeat it. A hostile target can keep a reference to the real function, taken before the stub is installed, and call it,
-or it can rebind the name, and neither is reproduced by a test. Verdicts from a hostile target are not evidence (see
-"Stubbed checks").
+defeat it. A target that rebinds the original name is caught as `NotApplicable`, as the offline suite shows. A target that
+forges the reporter can produce any verdict, and verdicts from a hostile target are not evidence (see "Stubbed checks").
 
 **Why no in-process defence is sound.** Any check that runs in the target's process can be replaced by the target. Exit
 status, descriptor closure, and the location of the facts were each a defence against one mechanism only. Each mechanism
@@ -457,7 +463,8 @@ Live-only tests (all `#[ignore]`): the isolation probes above; `a_full_queue_rej
 The stubbed-check live tests, also `#[ignore]`, use the fixture package `stubpkg`, or `stubalias` for the re-export:
 `a_strong_check_kills_every_stub_kind_on_the_fixture`; `a_weak_check_is_survived_by_the_stubs_that_return_what_it_expects`
 (the survivors are `constant` and `identity`); `a_method_subject_is_stubbed_on_its_class_and_identity_returns_its_argument_without_the_instance`;
-`an_alias_that_bypasses_the_stub_is_not_applicable`; `a_subject_the_check_never_calls_is_not_reached_under_any_kind`;
+`an_alias_that_bypasses_the_stub_is_not_applicable`; `a_body_that_calls_the_stub_and_also_enters_the_real_subject_is_not_applicable`;
+`a_subject_the_check_never_calls_is_not_reached_under_any_kind`;
 `a_subject_the_harness_cannot_replace_is_not_applicable`; `a_stub_replaces_only_its_subject_and_does_not_outlive_its_run`;
 `the_harness_refuses_an_unknown_kind_a_foreign_subject_and_an_extra_key_on_its_own`; and
 `a_raising_stub_is_matched_only_by_the_class_it_raises`.

@@ -528,8 +528,8 @@ def make_stub(kind, state, receiver):
 
 def refuse_definition(found, symbol):
     """Raises Inapplicable when a function is not one a stub can replace: a coroutine function, a generator, an async
-    generator, or a decorated function. A decorated function is refused because the attribute holds the decorator's
-    result, not a plain function, and the stub would replace that result."""
+    generator, or a value that carries `__wrapped__`, which functools.wraps sets. A decorator that leaves no such marker
+    is not detectable: its result is replaced as a whole, as an undecorated function would be."""
     if inspect.iscoroutinefunction(found) or inspect.isgeneratorfunction(found) or inspect.isasyncgenfunction(found):
         raise Inapplicable(f"{symbol} is a coroutine function, a generator or an async generator, which cannot be stubbed")
     if hasattr(found, "__wrapped__"):
