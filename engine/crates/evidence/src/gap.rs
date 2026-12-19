@@ -1,21 +1,21 @@
-//! The gap listing (V2-012): code no current trace reaches, and structural holes in the chain from claim to result.
+//! The gap listing (V2-012): code no current evidence reaches, and structural holes in the chain from claim to result.
 
 use crate::freshness::{Analysis, Freshness};
 use crate::index::targets;
 use hypertrial_contracts::{RecordId, Symbol};
 use std::collections::BTreeSet;
 
-/// One gap in the network's evidence.
+/// One gap in the network's evidence. A listing, not a finding: a gap is not a contradiction.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Gap {
-    /// A symbol of the inventory that no current result reaches.
+    /// A symbol of the inventory that no current result that counts as evidence reaches.
     UnreachedSymbol(Symbol),
     /// An obligation that no check discharges.
     ObligationWithoutCheck(RecordId),
     /// A check that no result evidences.
     CheckWithoutResult(RecordId),
-    /// A claim that derives no obligation.
+    /// A claim that derives no obligation. Such a claim cannot be checked, so nothing can make it fail.
     ClaimWithoutObligation(RecordId),
 }
 
@@ -24,7 +24,8 @@ pub(crate) fn gaps(analysis: &Analysis<'_>, inventory: &BTreeSet<Symbol>) -> Vec
     let index = &analysis.index;
     let mut reached: BTreeSet<&Symbol> = BTreeSet::new();
     for (&result, &record) in &index.results {
-        if matches!(analysis.results.get(result), Some(Freshness::Current)) {
+        let current = matches!(analysis.results.get(result), Some(Freshness::Current));
+        if current && record.counts_as_evidence() {
             reached.extend(record.coverage.reached());
         }
     }

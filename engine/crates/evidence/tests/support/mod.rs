@@ -110,3 +110,44 @@ pub fn add_dependent_chain(values: &mut Vec<Value>, suffix: &str) {
 pub fn symbols(names: &[&str]) -> BTreeSet<Symbol> {
     names.iter().map(|name| symbol(name)).collect()
 }
+
+/// The fixture's records without its results and the `evidences` edges to them. A network cannot hold results at a
+/// revision other than its own, and a result belongs to a run, so the tests that move the revision or judge a fresh run
+/// use this.
+pub fn without_results(values: &[Value]) -> Vec<Value> {
+    values
+        .iter()
+        .filter(|value| value["type"] != "result" && value["type"] != "evidences")
+        .cloned()
+        .collect()
+}
+
+/// Sets the revision of every record.
+pub fn at_revision(values: &mut [Value], revision: &str) {
+    for value in values.iter_mut() {
+        value["revision"] = json!(revision);
+    }
+}
+
+/// Applies `edit` to the record with identifier `id`.
+pub fn edit(values: &mut [Value], id: &str, edit: impl FnOnce(&mut Value)) {
+    let record = values
+        .iter_mut()
+        .find(|value| value["id"] == id)
+        .unwrap_or_else(|| panic!("no record {id}"));
+    edit(record);
+}
+
+/// Symbol changes from `from` to `to` in which the fixture's three symbols did not change.
+pub fn same_symbols(from: &str, to: &str) -> hypertrial_evidence::SymbolChanges {
+    use hypertrial_evidence::{SymbolChange, SymbolChanges};
+    let states = [ENQUEUE, DEQUEUE, WAITING_QUEUE]
+        .into_iter()
+        .map(|name| (symbol(name), SymbolChange::Same))
+        .collect();
+    SymbolChanges::new(
+        hypertrial_contracts::Revision::new(from).expect("a revision"),
+        hypertrial_contracts::Revision::new(to).expect("a revision"),
+        states,
+    )
+}

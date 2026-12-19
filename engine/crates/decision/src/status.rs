@@ -2,22 +2,18 @@
 //! accepted chain of evidence. The rules are in the crate's README.
 
 use crate::error::DecisionError;
-use crate::provenance::self_judging;
 use hypertrial_contracts::{
     Claim, ClaimStatus, Common, Network, Provenance, Record, RecordId, RunOutcome,
 };
-use hypertrial_evidence::{Changes, Freshness, ObligationEvidence, ResultView, claim_evidence};
+use hypertrial_evidence::{Freshness, ObligationEvidence, ResultView, SymbolChanges, evidence};
+use std::collections::BTreeSet;
 
 /// Why a result in a chain does not count toward its obligation, in the order the rule checks them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Rejection {
-    /// The check was written by the model that proposed the claim, or by the same prompt of that model.
-    CheckSelfJudged,
     /// The check has no result.
     NoResult,
-    /// The result was written by the model that proposed the claim, or by the same prompt of that model.
-    ResultSelfJudged,
     /// The failing control did not fail, so the check could not have failed.
     ControlNotFailed,
     /// The witness did not reach the case the check tests.
@@ -28,8 +24,8 @@ pub enum Rejection {
     Stale,
 }
 
-/// One check and result pair that was considered for an obligation, and the reason it did not count. `result` is `None`
-/// when the check was rejected before its results were read.
+/// One check and result pair considered for an obligation, and why it did not count. `result` is `None` when the check
+/// has no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
     /// The check considered.
@@ -71,42 +67,49 @@ pub enum Hold {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Corroboration {
-    /// The claim moves. The new record has the same id, subject, basis, statement and revision as the old one, status
-    /// `corroborated` and provenance `engine`.
+    /// The claim moves. The new record has the same id, subject, basis, statement and revision, status `corroborated`
+    /// and provenance `engine`.
     Moved(Box<Claim>),
-    /// The claim stays `observed`. The reasons are sorted, one for each obligation that holds it back.
+    /// The claim stays `observed`. One hold is listed for each obligation that holds it back, sorted by obligation.
     Stays(Vec<Hold>),
 }
 
-/// Applies the status rule to one claim of `network`, with what changed since the results were made.
+/// Applies the status rule to every claim of `recorded`, judged at the revision of `current`. Outcomes are sorted by claim.
 ///
-/// Fails when `claim` is not in the network or is not a claim.
-pub fn corroborate(
-    network: &Network,
-    claim: &RecordId,
-    changes: &Changes,
+/// No provenance is read: the rule depends on the chains and on freshness only.
+pub fn corroborate_all(
+    recorded: &Network,
+    current: &Network,
+    symbols: &SymbolChanges,
+) -> Result<Vec<(RecordId, Corroboration)>, DecisionError> {
+    let view = evidence(recorded, current, symbols, &BTreeSet::new())?;
+    let mut outcomes = Vec::new();
+    for claim_evidence in &view.claims {
+        let Some(Record::Claim(claim)) = recorded.get(&claim_evidence.claim) else {
+            return Err(DecisionError::UnknownRecord(claim_evidence.claim.clone()));
+        };
+        let outcome = corroborate_claim(claim, claim_evidence.obligations.as_slice())?;
+        outcomes.push((claim_evidence.claim.clone(), outcome));
+    }
+    Ok(outcomes)
+}
+
+fn corroborate_claim(
+    claim: &Claim,
+    obligations: &[ObligationEvidence],
 ) -> Result<Corroboration, DecisionError> {
-    let Some(record) = network.get(claim) else {
-        return Err(DecisionError::UnknownRecord(claim.clone()));
-    };
-    let Record::Claim(claim_record) = record else {
-        return Err(DecisionError::NotAClaim(claim.clone()));
-    };
-    if claim_record.status() != ClaimStatus::Observed {
+    if claim.status() != ClaimStatus::Observed {
         return Ok(Corroboration::Stays(vec![Hold::NotObserved(
-            claim_record.status(),
+            claim.status(),
         )]));
     }
-    let evidence = claim_evidence(network, changes, claim)?;
-    if evidence.obligations.is_empty() {
+    if obligations.is_empty() {
         return Ok(Corroboration::Stays(vec![Hold::NoObligations]));
     }
-    let proposer = &claim_record.common.provenance;
-    let holds: Vec<Hold> = evidence
-        .obligations
+    let holds: Vec<Hold> = obligations
         .iter()
         .filter_map(|obligation| {
-            obligation_block(proposer, obligation).map(|block| Hold::Obligation {
+            obligation_block(obligation).map(|block| Hold::Obligation {
                 obligation: obligation.obligation.clone(),
                 block,
             })
@@ -117,47 +120,35 @@ pub fn corroborate(
     }
     let moved = Claim::new(
         Common {
-            id: claim_record.common.id.clone(),
-            revision: claim_record.common.revision.clone(),
+            id: claim.common.id.clone(),
+            revision: claim.common.revision.clone(),
             provenance: Provenance::Engine,
         },
-        claim_record.subject().clone(),
-        claim_record.basis(),
+        claim.subject().clone(),
+        claim.basis(),
         ClaimStatus::Corroborated,
-        claim_record.statement().clone(),
+        claim.statement().clone(),
     )?;
     Ok(Corroboration::Moved(Box::new(moved)))
 }
 
 /// `None` when the obligation has an accepted chain; otherwise the reason it does not.
-fn obligation_block(
-    proposer: &Provenance,
-    obligation: &ObligationEvidence,
-) -> Option<ObligationBlock> {
+fn obligation_block(obligation: &ObligationEvidence) -> Option<ObligationBlock> {
     if obligation.checks.is_empty() {
         return Some(ObligationBlock::Unchecked);
     }
     let mut attempts = Vec::new();
     let mut accepted = false;
     for check in &obligation.checks {
-        if self_judging(proposer, &check.provenance) {
-            attempts.push(Attempt {
-                check: check.check.clone(),
-                result: None,
-                rejection: Rejection::CheckSelfJudged,
-            });
-            continue;
-        }
         if check.results.is_empty() {
             attempts.push(Attempt {
                 check: check.check.clone(),
                 result: None,
                 rejection: Rejection::NoResult,
             });
-            continue;
         }
         for result in &check.results {
-            match result_rejection(proposer, result) {
+            match result_rejection(result) {
                 None => accepted = true,
                 Some(rejection) => attempts.push(Attempt {
                     check: check.check.clone(),
@@ -174,13 +165,9 @@ fn obligation_block(
     }
 }
 
-/// `None` when the result is accepted as evidence for a claim by `proposer`; otherwise the first reason it is not.
-fn result_rejection(proposer: &Provenance, result: &ResultView) -> Option<Rejection> {
-    if self_judging(proposer, &result.provenance) {
-        Some(Rejection::ResultSelfJudged)
-    } else if !result.counts_as_evidence {
-        // `counts_as_evidence` is the control failed and the witness reached: when it is false, the control either
-        // did not fail, or it failed and the witness did not reach the case.
+/// `None` when the result is accepted as evidence; otherwise the first reason it is not.
+fn result_rejection(result: &ResultView) -> Option<Rejection> {
+    if !result.counts_as_evidence {
         if result.control_outcome == RunOutcome::Failed {
             Some(Rejection::WitnessNotReached)
         } else {

@@ -1,20 +1,20 @@
-//! The evidence view: each claim's obligations, the checks that discharge them and the results that evidence those checks,
-//! with the five dimensions on every result.
+//! The evidence view: each claim's obligations, the checks that discharge them and the results that evidence those
+//! checks, with the five dimensions on every result.
 
-use crate::freshness::{Analysis, Changes, Freshness, analyse};
+use crate::changes::SymbolChanges;
+use crate::error::EvidenceError;
+use crate::freshness::{Analysis, Freshness, analyse};
 use crate::gap::{Gap, gaps};
 use crate::index::targets;
 use hypertrial_contracts::{
     Artifact, Correspondence, Coverage, Method, Network, Provenance, RecordId, RunOutcome, Symbol,
 };
 use std::collections::BTreeSet;
-use std::fmt;
 
 /// One result, with the five evidence dimensions (V2-012) and the run's own outcome.
 ///
-/// `artifact` and `correspondence` are always present. A caller cannot take a result's coverage or outcome without them.
-/// `outcome` says whether the check passed, and `counts_as_evidence` says whether the run's control and witness make it
-/// evidence. The two are reported separately, since a passing check can still fail to count.
+/// `artifact` and `correspondence` are always present. `outcome` says whether the check passed, and `counts_as_evidence`
+/// says whether the run's control and witness make it evidence. The two are reported separately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultView {
     /// The result's identifier.
@@ -39,7 +39,7 @@ pub struct ResultView {
     pub correspondence: Correspondence,
     /// Who or what produced the result.
     pub provenance: Provenance,
-    /// Whether the result is current, and if not, why.
+    /// Whether the result is current at the revision it is judged at, and if not, why.
     pub freshness: Freshness,
 }
 
@@ -77,37 +77,25 @@ pub struct ClaimEvidence {
 pub struct Evidence {
     /// Every claim's evidence, sorted by claim identifier.
     pub claims: Vec<ClaimEvidence>,
-    /// Every result, sorted by identifier. A result that evidences no check is listed here with no checks.
+    /// Every result, sorted by identifier. A result that evidences no check is listed with no checks.
     pub results: Vec<ResultView>,
     /// The gaps, sorted.
     pub gaps: Vec<Gap>,
 }
 
-/// Why a claim's evidence could not be read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EvidenceError {
-    /// No record in the network has this identifier.
-    UnknownRecord(RecordId),
-    /// The record is not a claim.
-    NotAClaim(RecordId),
-}
-
-impl fmt::Display for EvidenceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownRecord(id) => write!(f, "no record {id} in the network"),
-            Self::NotAClaim(id) => write!(f, "record {id} is not a claim"),
-        }
-    }
-}
-
-impl std::error::Error for EvidenceError {}
-
-/// The evidence of every claim, every result and the gaps. `changes` says what changed since the results were made, and
-/// `inventory` lists every symbol of the target, so unreached code can be named.
-pub fn evidence(network: &Network, changes: &Changes, inventory: &BTreeSet<Symbol>) -> Evidence {
-    let analysis = analyse(network, changes);
+/// The evidence of `recorded`, its results judged at the revision of `current`.
+///
+/// `recorded` is the network the results were made in. `current` is the network they are judged against, so a result of
+/// an earlier revision is stale by the revision rule, and a result is also stale when a record it depends on changed
+/// between the two (computed here, see [`RecordChanges`](crate::RecordChanges)). When both are the same network, every
+/// result is current. `inventory` lists every symbol of the target, so unreached code can be named.
+pub fn evidence(
+    recorded: &Network,
+    current: &Network,
+    symbols: &SymbolChanges,
+    inventory: &BTreeSet<Symbol>,
+) -> Result<Evidence, EvidenceError> {
+    let analysis = analyse(recorded, current, symbols)?;
     let claims = analysis
         .index
         .claims
@@ -121,25 +109,26 @@ pub fn evidence(network: &Network, changes: &Changes, inventory: &BTreeSet<Symbo
         .filter_map(|result| result_view(&analysis, result))
         .collect();
     let gaps = gaps(&analysis, inventory);
-    Evidence {
+    Ok(Evidence {
         claims,
         results,
         gaps,
-    }
+    })
 }
 
-/// The evidence of one claim.
+/// The evidence of one claim of `recorded`, judged as [`evidence`] judges it.
 ///
-/// Fails when `claim` is not in the network, or names a record that is not a claim.
+/// Fails when `claim` is not in `recorded`, or names a record that is not a claim.
 pub fn claim_evidence(
-    network: &Network,
-    changes: &Changes,
+    recorded: &Network,
+    current: &Network,
+    symbols: &SymbolChanges,
     claim: &RecordId,
 ) -> Result<ClaimEvidence, EvidenceError> {
-    let analysis = analyse(network, changes);
+    let analysis = analyse(recorded, current, symbols)?;
     if analysis.index.claims.contains_key(claim) {
         Ok(claim_view(&analysis, claim))
-    } else if network.get(claim).is_some() {
+    } else if recorded.get(claim).is_some() {
         Err(EvidenceError::NotAClaim(claim.clone()))
     } else {
         Err(EvidenceError::UnknownRecord(claim.clone()))

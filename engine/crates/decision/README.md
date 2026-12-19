@@ -1,126 +1,127 @@
 # hypertrial-decision
 
-Pure decision functions for the prototype: the status rule (Observed to Corroborated, V2-003), the no-self-judging
-predicate (V2-004), the carry-over rule and claim identity, the survivors of the search for useless implementations
-(V2-007), and the finding kinds the prototype counts. The crate is pure: no I/O, clock, randomness, threads or model.
-Every function is deterministic and total: it returns a typed `DecisionError` rather than panicking, and every list it
-returns is sorted by identifier, so the output does not depend on the order of its inputs.
+Pure decision functions for the v2 prototype: the status rule (V2-003), claim identity and carry-over, the judgement of
+proposed matches for orphans, the survivors of the search for useless implementations (V2-007), and the counted findings,
+unjudged candidates and listings.
 
-Specification: `docs/v2-prototype.md` (Scope; Records; Claim identity; Verification) and `docs/v2-plan.md` (Phase 1,
-`decision`). Reference only: `src/hypertrial/decisions.py` (v1, not changed).
+The crate does no I/O and reads no clock, randomness, thread or model. Every function is deterministic, total and returns
+a typed `DecisionError` instead of panicking. Every list it returns is sorted, so its output does not depend on the order
+of its inputs. Records are the contracts crate's types and are not redefined here. The evidence view comes from
+`hypertrial-evidence`.
 
-## Rules implemented
+## What the caller supplies
 
-### Status rule: Observed to Corroborated (V2-003)
+Nothing the caller supplies is an outcome. The crate derives every verdict from result records it reads.
 
-From the brief's Scope row: "`observed` and `corroborated` only. A claim is corroborated only by a passing executable
-check. Approval is out of scope, so nothing is `approved` and nothing blocks."
+- **Networks.** A previous network and a new network, each at one revision. Changes between them are computed here by
+  `hypertrial_evidence::RecordChanges`, not supplied.
+- **Symbol changes.** `SymbolChanges` for the two revisions, with `Same`, `Changed` or `Unknown` per symbol. A symbol not
+  listed is `Unknown`, and `Unknown` is treated as changed. Symbol changes that do not name the two revisions are refused.
+- **Runs.** New runs as `CheckResult` records at the new revision, keyed by check identifier. A run that is at another
+  revision, or names a record that is not a check, is refused.
+- **Resolution.** The symbols that resolve at the new revision (`RevisionFacts::resolving`). This is a fact about the code,
+  not an outcome.
+- **Proposals.** A model's proposed match: an edge identifier, a new claim, an orphan, and runs of the orphan's checks on the
+  new subject. The `succeeds` edge record itself is written by the caller.
 
-`corroborate(network, claim, changes)` moves a claim from `observed` to `corroborated` only when:
+## Verdicts
 
-- its status is `observed`. A `proposed` claim has no result and never corroborates directly; a claim already
-  `corroborated` does not move again;
-- it derives at least one obligation. **A claim with zero obligations is not corroborated.** A claim with no
-  obligation has no check that could pass, so nothing corroborates it;
-- every obligation it derives is discharged by an accepted chain. A chain is accepted when a check discharges the
-  obligation, the check is not self-judging (below), a result evidences that check, the result is not self-judging,
-  the result counts as evidence (`counts_as_evidence`: the control failed and the witness reached the case), the
-  result's `outcome` is `passed`, and the result is `Current` (fresh, per the `evidence` crate).
+A check's **old verdict** comes from the previous network's results: `Passed` when every counting result passed,
+`Failed` when every counting result failed, `Inconclusive` otherwise (including when no result counts). A check's **new
+verdict** comes from the supplied run: `NotRun` when there is none, `Errored` when its outcome is `error`, `Inconclusive`
+when it does not count (V2-010), otherwise `Passed` or `Failed`.
 
-Only one accepted chain per obligation is needed, so a stale or failing sibling does not block a passing current chain.
+A run counts only when its control failed and its witness reached the case, as `CheckResult::counts_as_evidence` says.
 
-If the claim moves, the function returns the new claim record: the same `id`, `subject`, `basis`, `statement` and
-`revision`, status `corroborated`, provenance `engine` (the engine wrote the status, no model did), and therefore a new
-digest. Otherwise it returns the reasons, sorted by obligation:
+## Status rule (V2-003)
 
-- `Hold::NotObserved(status)`;
-- `Hold::NoObligations`;
-- `Hold::Obligation { obligation, block }`, where `block` is `Unchecked` (no check discharges it) or `Unsupported`
-  with one `Attempt` per check and result, each with the first reason it did not count, in the fixed order
-  `CheckSelfJudged`, `NoResult`, `ResultSelfJudged`, `ControlNotFailed`, `WitnessNotReached`, `NotPassed`, `Stale`.
+`corroborate_all(recorded, current, symbols)` moves a claim from `observed` to `corroborated` only when every obligation it
+derives has an accepted chain. A chain is accepted when a check discharges the obligation, a result evidences the check,
+the result counts as evidence, its outcome is `passed` and it is current. Each rejected attempt is listed with its reason.
 
-### No self-judging (V2-004)
+- A `proposed` claim never moves; a claim that derives no obligation has nothing to corroborate and stays.
+- The rule reads no provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
+  is by basis, not by who wrote the record, and second-model independence is V2-006, which is out of scope.
 
-From the brief's Scope row for V2-004: "An inferred claim raises no finding against the revision it was inferred from. A
-stated claim, taken from docs or tests, may: that is Sources Disagree."
+## Claim identity (brief, Claim identity)
 
-That row is about findings and basis, not provenance. The provenance rule below is the crate's reading of "the model
-that proposed a claim does not judge it", which the brief does not spell out. It is decided here and is a single
-function, `provenance::self_judging`, so it can be tightened:
+`carry_over(previous, current, symbols, facts)` judges every claim of the previous network:
 
-- A check or result is **self-judging** when it was written by a model and the claim was written by a model, and the two
-  name the same model call, or the same model and the same prompt version. Records the engine wrote are never
-  self-judging.
-- A self-judging check or result cannot corroborate its claim (the status rule above rejects it). Nothing else is
-  blocked by this rule.
+- **Carried**: the subject resolves, every check ran with a counting or non-counting result, and a claim with the same
+  identifier is in the new network.
+- **BehaviorChanged**: carried, and a check that passed before fails now.
+- **Orphaned**: the subject does not resolve, or a check has no run, or a check's run ended in an error. The reasons are
+  listed, the error is kept with the orphan, and a check that changed is still listed on the orphan
+  (`behavior_changed`). A changed check is still raised as BehaviorChanged when another check of the claim does not run.
+- **Removed**: absent from the new network with no orphan reason. Listed, not dropped.
 
-### Carry-over and claim identity
+A run that does not count is `Inconclusive`. It cannot raise a change and it does not orphan the claim.
 
-From the brief's Claim identity section: a claim carries over when its subject still resolves and its checks from the
-previous revision still load and run against that subject. A carried-over claim whose check passed before and fails now
-is Behavior Changed. A claim whose subject no longer resolves, or whose check no longer loads or runs, is orphaned.
+`judge_proposals(current, report, proposals)` judges proposed matches over the whole set:
 
-`carry_over(previous, facts)` takes the previous network and plain facts from the caller:
+- A proposal counts when every check of the orphan has an old verdict of pass or fail, and a counting new run gives the same
+  verdict.
+- A new claim already carried over is refused (`TakenByCarryOver`).
+- A new claim or orphan named by two proposals refuses both, with `Collision` naming the other party. The result does not
+  depend on proposal order.
+- An orphan with no checks is refused (`NoChecks`). An orphan that is not an orphan of the report is an error.
 
-- `revision`: the new revision, which must differ from the previous one;
-- `resolving`: the subjects that still resolve in the new revision;
-- `checks`: for every check of the previous network, `old_outcome` (its outcome at the previous revision) and
-  `new_outcome` (its outcome at the new revision, or `None` when it no longer loads or runs). The facts must cover
-  exactly the previous network's checks. A missing or unknown check is an error, not a guess.
+## Search for useless implementations (V2-007)
 
-Each previous claim is in exactly one class:
+`judge_search(current, runs)` judges each implementation against each claim, through the claim's obligation checks:
 
-- `Carried`: subject resolves, every check runs, and no check passed before and failed now. A claim with no checks is
-  carried when its subject resolves, since there is no check to fail. `Error` outcomes are not failures.
-- `BehaviorChanged { checks }`: carried, and at least one check passed before and failed now.
-- `Orphaned { subject_resolves, unrun_checks }`: the subject does not resolve, or a check does not run. Orphans are
-  reported, never dropped and never rematched silently.
+- `Fails`: a counting obligation check failed.
+- `Survives`: every obligation check has a counting run and passes.
+- `Inconclusive`: an obligation check has no counting run, and none fails.
+- `NoObligation`: the claim derives no obligation.
 
-Carried and Behavior Changed claims get a `succeeds` edge (`match` `same_subject`) to the previous claim, with the
-previous revision and the previous claim's digest. The edge's identifier comes from the caller, keyed by claim id,
-because identifiers are the caller's to assign. The edge's provenance is `engine`.
+**Zero-obligation claims constrain nothing (D5).** A claim with no obligation cannot make an implementation fail, so it is
+never judged `Survives` or `Fails`. It is listed as a structural gap (`Gap::ClaimWithoutObligation`). Survival is judged
+over the obligations that exist: an implementation survives when it passes every counting obligation check.
 
-A model may propose that an orphan matches a new claim. `judge_proposed_match` records a `succeeds` edge
-(`match` `proposed`, from the new claim to the orphan) only when every old check of the orphan runs on the new subject
-and its outcome there equals its old outcome, and neither is `error`. Otherwise it returns the reasons:
-`NoChecks` (an orphan with no check has nothing to show identity, so it does not count), `DidNotRun`, `Inconclusive`
-(an `error` outcome on either side), or `OutcomeDiffers`. The edge's provenance is the proposal's provenance.
+## Findings, candidates and listings
 
-### Findings
+| Output | Type | Counted in a bar? |
+| --- | --- | --- |
+| Behavior Changed | `Finding::BehaviorChanged` from `carry_findings` | Yes, as a finding |
+| Proposed missing claim (survivor) | `Finding::ProposedMissingClaim` from `survivor_findings` | Yes, as a finding |
+| Sources Disagree | `Candidate::SourcesDisagree` from `source_candidates` | No: a candidate is unjudged |
+| Orphans | `CarryoverReport::orphans()` | No: a listing |
+| Evidence gaps | `hypertrial_evidence::Evidence::gaps` | No: a listing |
 
-`Finding` has five kinds, each counted in the brief's Verification table:
+**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: that is Sources Disagree. The gate is applied to both findings. `inferred_from` is the revision of the claim's `succeeds`
+edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
+differs from the revision judged.
 
-- `BehaviorChanged` (from carry-over): the claim is carried over and its check passed before and fails now. An inferred
-  claim can raise this, because the failure is against a later revision than the one it was inferred from.
-- `Orphan` (from carry-over): every orphan is listed.
-- `Gap` (from the `evidence` crate's listing): one per symbol no current trace reaches. The structural gaps (an
-  obligation with no check, a check with no result, a claim with no obligation) are listed by `evidence` and are not
-  findings: they are not contradictions with code or documents.
-- `ProposedMissingClaim` (from the search for useless implementations): a degenerate implementation that passes every
-  obligation of a claim survives, and the claim is a proposed missing claim. See below.
-- `SourcesDisagree` (candidates only): two stated claims with the same subject and condition, whose guarantees differ,
-  and whose cited doc or test sources name different documents. Both claims must be stated, so an inferred claim never
-  raises it (V2-004). The crate proposes candidates; whether the two documents really disagree is a model judgment
-  left to Phase 2.
+**Sources Disagree candidates.** Two stated claims on the same subject that cite a document or test source each, where one
+source differs from the other. The condition text is not compared. A candidate is a pair to read, not a contradiction, and
+it is not counted.
 
-### Search for useless implementations (V2-007)
+## Verification bars (brief, Verification)
 
-`judge_search(network, runs)` takes, for each degenerate implementation and claim, the outcome of each of the claim's
-obligation checks. An implementation **survives** a claim when it passes every obligation. Failing every obligation is
-not the test: an always-reject queue rightly passes "size never exceeds capacity". A claim with no obligation is
-**not judged** (every implementation would pass vacuously). Otherwise the verdict is `Fails` and lists the obligations
-it did not pass. `ProposedMissingClaim` findings are made from the survivors.
+| Bar | Computed by |
+| --- | --- |
+| Identity: no-op carries 100% | `CarryoverReport::carried_count()` over `claims().len()` |
+| Identity: pooled 90%, every orphan listed | `carried_count()`; `orphans()` |
+| Detection | Not computed here. A seeded defect is reported as a `BehaviorChanged` or `ProposedMissingClaim` finding, and the harness counts it |
+| Recheck cost | Not computed here |
+| False findings | Count of `Finding` values from `carry_findings` and `survivor_findings` on the healthy and sound changes. Candidates and listings are excluded |
+| Gaps: survivor reported as proposed missing claim | `Finding::ProposedMissingClaim` from `survivor_findings` |
+| Gaps: each degenerate implementation per claim | `SearchOutcome` per implementation and claim |
+| Sources Disagree: a finding naming both documents | Not met as written: the bar asks for a finding, but a candidate is not a finding. See the open questions |
 
-Runs must cover exactly the claim's obligations, and a pair of implementation and claim may appear once.
+## Open questions and what the brief does not determine
 
-## Left to other crates and to orchestration
-
-- Running checks and producing `outcome`, `control_outcome` and `witness_reached`: `adapters` and `runner`.
-- The degenerate implementations themselves and their runs: `orchestration` and `adapters`.
-- Symbol resolution (`resolving`), the previous and new checks' outcomes, and the edge identifiers: `repository` and
-  `orchestration`.
-- Choosing a proposed match: a model proposes it, and `judge_proposed_match` only decides whether the proposal counts.
-- Whether a finding is correct, its triage, minimisation and review (V2-013 to V2-016): later phases.
-- Recheck cost and detection measures: counted by `orchestration` and the adjudication from the findings this crate
-  returns.
-- Writing records to disk, the revision loop and the status of the new network: `orchestration`.
+- **Gaps bar against D5.** On the 1.1.0 empty-requirement case, if the degenerate survivor is a claim with no obligation,
+  D5 means it cannot be judged `Survives`, so no proposed missing claim is raised and the bar is unreachable. The brief's
+  precondition says to replace the bar in that case. This is reported, not bent.
+- **Sources Disagree bar.** The bar requires a finding. Under this crate, a document-against-document disagreement is a
+  candidate, not a finding. Either the bar counts candidates, or the owner decides the kind.
+- **Carry-over and symbol changes.** Carry-over checks that the two symbol changes name the two revisions, and does not
+  read the change values. The brief's carry rule is resolution and runs, so a changed subject is judged by its runs.
+- **Succeeds edges.** A carried claim is one whose identifier is in the new network. Whether its `succeeds` edge is present
+  and names the previous claim is not checked here.
+- **`inferred_from`.** The brief says an inferred claim raises no finding "against the revision it was inferred from". This
+  crate takes that revision from the `succeeds` edge of a carried claim, and otherwise from the claim's own revision.
+- **Proposals and edges.** Whether a counted proposal becomes a `succeeds` record with `match` `proposed` is the caller's
+  to write; this crate returns `Counts` and does not build the record.

@@ -1,32 +1,24 @@
-//! Freshness of results, derived from the revision and what changed. Nothing is stored. The rules are in the crate's
-//! README.
+//! Freshness of results: derived from the revision and from what changed between the revision the results were made at
+//! and the current one. Nothing is stored. The rules are in the crate's README.
 
+use crate::changes::{RecordChanges, SymbolChanges};
+use crate::error::EvidenceError;
 use crate::index::{Index, targets};
 use hypertrial_contracts::{EdgeKind, Network, RecordId, Revision, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// What changed since the revision the results were made at. See the crate's README for how the caller computes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Changes {
-    /// Identifiers of records whose content changed. A change to a claim's `status` alone is not a content change, and
-    /// the caller must not list it.
-    pub records: BTreeSet<RecordId>,
-    /// Qualified symbols whose code changed.
-    pub symbols: BTreeSet<Symbol>,
-}
 
 /// Why a result is stale.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum StaleReason {
-    /// The result was made at a revision other than the network's. Records of one network share a revision, so this
-    /// guards against a result from another revision, and never fires for a result the network holds.
+    /// The result was made at a revision other than the current one.
     RevisionDiffers(Revision),
-    /// A record that a claim depends on, or the claim itself, changed.
+    /// A record the result depends on changed: its claim, its check, the obligation the check discharges, the
+    /// `derives` or `discharges` edge joining them, or a record a claim depends on.
     ChangedRecord(RecordId),
-    /// The subject of a claim, or a symbol a result reached, changed.
+    /// The subject of a claim the result is for, or a symbol the result reached, changed.
     ChangedSymbol(Symbol),
-    /// A claim that a claim depends on through `depends_on` is stale.
+    /// A claim the result's claim depends on through `depends_on` is stale.
     DependsOnStale(RecordId),
 }
 
@@ -40,23 +32,36 @@ pub enum Freshness {
     Stale(Vec<StaleReason>),
 }
 
-/// The index of a network and everything freshness needs, computed once per call.
+/// The index of a network and the freshness of each of its results.
 pub(crate) struct Analysis<'a> {
     pub(crate) index: Index<'a>,
-    /// Each result's freshness.
+    /// Each result's freshness, judged at the current revision.
     pub(crate) results: BTreeMap<&'a RecordId, Freshness>,
 }
 
-pub(crate) fn analyse<'a>(network: &'a Network, changes: &Changes) -> Analysis<'a> {
-    let index = Index::new(network);
+/// Judges the results of `recorded` at the revision of `current`.
+pub(crate) fn analyse<'a>(
+    recorded: &'a Network,
+    current: &Network,
+    symbols: &SymbolChanges,
+) -> Result<Analysis<'a>, EvidenceError> {
+    check_symbol_revisions(recorded, current, symbols)?;
+    let records = RecordChanges::between(recorded, current)?.all();
+    let index = Index::new(recorded);
+
     let own: BTreeMap<&RecordId, BTreeSet<StaleReason>> = index
         .claims
         .iter()
-        .map(|(&claim, &record)| (claim, own_reasons(&index, changes, claim, record.subject())))
+        .map(|(&claim, &record)| {
+            (
+                claim,
+                own_reasons(&index, &records, symbols, claim, record.subject()),
+            )
+        })
         .collect();
 
-    // A claim is stale when it has its own reason, or when a claim it depends on is stale. Iterate to a fixed point:
-    // each pass adds claims, and there are finitely many.
+    // A claim is stale when it has its own reason, or when a claim it depends on is stale. Each pass adds claims, and
+    // there are finitely many, so the loop ends.
     let mut stale: BTreeSet<&RecordId> = own
         .iter()
         .filter(|(_, reasons)| !reasons.is_empty())
@@ -77,7 +82,7 @@ pub(crate) fn analyse<'a>(network: &'a Network, changes: &Changes) -> Analysis<'
         }
     }
 
-    let mut claim_reasons = BTreeMap::new();
+    let mut claim_reasons: BTreeMap<&RecordId, BTreeSet<StaleReason>> = BTreeMap::new();
     for (&claim, reasons) in &own {
         let mut all = reasons.clone();
         for link in index.links.get(claim).map_or(&[][..], Vec::as_slice) {
@@ -88,16 +93,32 @@ pub(crate) fn analyse<'a>(network: &'a Network, changes: &Changes) -> Analysis<'
         claim_reasons.insert(claim, all);
     }
 
-    let revision = network.revision();
+    let current_revision = current.revision();
     let mut results = BTreeMap::new();
     for (&result_id, &result) in &index.results {
         let mut reasons = BTreeSet::new();
-        if revision.is_some_and(|current| current != &result.common.revision) {
+        if current_revision.is_some_and(|now| now != &result.common.revision) {
             reasons.insert(StaleReason::RevisionDiffers(result.common.revision.clone()));
         }
         for check in targets(&index.evidences, result_id) {
+            if records.contains(*check) {
+                reasons.insert(StaleReason::ChangedRecord((*check).clone()));
+            }
             for obligation in targets(&index.discharges, check) {
+                if records.contains(*obligation) {
+                    reasons.insert(StaleReason::ChangedRecord((*obligation).clone()));
+                }
+                if let Some(edge) = index.pair_edges.get(&(*check, *obligation))
+                    && records.contains(*edge)
+                {
+                    reasons.insert(StaleReason::ChangedRecord((*edge).clone()));
+                }
                 for claim in targets(&index.derived_by, obligation) {
+                    if let Some(edge) = index.pair_edges.get(&(*claim, *obligation))
+                        && records.contains(*edge)
+                    {
+                        reasons.insert(StaleReason::ChangedRecord((*edge).clone()));
+                    }
                     if let Some(inherited) = claim_reasons.get(claim) {
                         reasons.extend(inherited.iter().cloned());
                     }
@@ -105,7 +126,7 @@ pub(crate) fn analyse<'a>(network: &'a Network, changes: &Changes) -> Analysis<'
             }
         }
         for symbol in result.coverage.reached() {
-            if changes.symbols.contains(symbol) {
+            if symbols.is_changed(symbol) {
                 reasons.insert(StaleReason::ChangedSymbol(symbol.clone()));
             }
         }
@@ -116,30 +137,54 @@ pub(crate) fn analyse<'a>(network: &'a Network, changes: &Changes) -> Analysis<'
         };
         results.insert(result_id, freshness);
     }
+    Ok(Analysis { index, results })
+}
 
-    Analysis { index, results }
+fn check_symbol_revisions(
+    recorded: &Network,
+    current: &Network,
+    symbols: &SymbolChanges,
+) -> Result<(), EvidenceError> {
+    if let Some(revision) = recorded.revision()
+        && revision != symbols.from()
+    {
+        return Err(EvidenceError::SymbolRevisions {
+            network: revision.clone(),
+            symbols: symbols.from().clone(),
+        });
+    }
+    if let Some(revision) = current.revision()
+        && revision != symbols.to()
+    {
+        return Err(EvidenceError::SymbolRevisions {
+            network: revision.clone(),
+            symbols: symbols.to().clone(),
+        });
+    }
+    Ok(())
 }
 
 /// The reasons a claim is stale on its own, before anything it depends on is considered.
 fn own_reasons(
     index: &Index<'_>,
-    changes: &Changes,
+    records: &BTreeSet<RecordId>,
+    symbols: &SymbolChanges,
     claim: &RecordId,
     subject: &Symbol,
 ) -> BTreeSet<StaleReason> {
     let mut reasons = BTreeSet::new();
-    if changes.records.contains(claim) {
+    if records.contains(claim) {
         reasons.insert(StaleReason::ChangedRecord(claim.clone()));
     }
-    if changes.symbols.contains(subject) {
+    if symbols.is_changed(subject) {
         reasons.insert(StaleReason::ChangedSymbol(subject.clone()));
     }
     for link in index.links.get(claim).map_or(&[][..], Vec::as_slice) {
-        if changes.records.contains(link.edge) {
+        if records.contains(link.edge) {
             reasons.insert(StaleReason::ChangedRecord(link.edge.clone()));
         }
         // A `depends_on` target's own change reaches this claim through propagation, not here.
-        if link.kind != EdgeKind::DependsOn && changes.records.contains(link.to) {
+        if link.kind != EdgeKind::DependsOn && records.contains(link.to) {
             reasons.insert(StaleReason::ChangedRecord(link.to.clone()));
         }
     }

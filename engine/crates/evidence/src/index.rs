@@ -1,4 +1,5 @@
-//! Adjacency over one network, keyed by identifier. Every map is ordered, so every walk over it is deterministic.
+//! Adjacency over one network, keyed by identifier. Every target list is sorted by identifier, so every walk over the
+//! index is deterministic.
 //!
 //! Every endpoint of an edge is a record of the network, because [`Network::new`] checks them. So a lookup made from an
 //! edge always finds its record, and building the index cannot fail.
@@ -6,7 +7,7 @@
 use hypertrial_contracts::{Check, CheckResult, Claim, EdgeKind, Network, Record, RecordId};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A map from a record to the records it points at, in edge order.
+/// A map from a record to the records it points at.
 pub(crate) type Multi<'a> = BTreeMap<&'a RecordId, Vec<&'a RecordId>>;
 
 /// One outgoing `depends_on`, `rests_on` or `cites` edge of a claim.
@@ -38,6 +39,8 @@ pub(crate) struct Index<'a> {
     pub(crate) evidenced_by: Multi<'a>,
     /// Claim to its outgoing `depends_on`, `rests_on` and `cites` edges.
     pub(crate) links: BTreeMap<&'a RecordId, Vec<Link<'a>>>,
+    /// The identifier of the `derives` or `discharges` edge from one record to another.
+    pub(crate) pair_edges: BTreeMap<(&'a RecordId, &'a RecordId), &'a RecordId>,
 }
 
 impl<'a> Index<'a> {
@@ -69,10 +72,12 @@ impl<'a> Index<'a> {
                 EdgeKind::Derives => {
                     push(&mut index.derives, from, to);
                     push(&mut index.derived_by, to, from);
+                    index.pair_edges.insert((from, to), id);
                 }
                 EdgeKind::Discharges => {
                     push(&mut index.discharges, from, to);
                     push(&mut index.discharged_by, to, from);
+                    index.pair_edges.insert((from, to), id);
                 }
                 EdgeKind::Evidences => {
                     push(&mut index.evidences, from, to);
@@ -85,12 +90,11 @@ impl<'a> Index<'a> {
                         to,
                     });
                 }
-                // `succeeds` is not indexed: its `to` is a claim of an earlier revision, which is not in this network.
+                // `succeeds` is not indexed: its `to` is a claim of an earlier revision, not in this network.
                 _ => {}
             }
         }
-        // Edges are read in edge-identifier order, which is not the order of their targets. Sort every target list, so
-        // that every walk over the index visits targets in identifier order.
+        // Edges are read in edge-identifier order, which is not the order of their targets. Sort every target list.
         for map in [
             &mut index.derives,
             &mut index.derived_by,

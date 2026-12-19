@@ -1,282 +1,197 @@
-//! Finding kinds and their candidates: Behavior Changed, orphan, gap, proposed missing claim (the search for useless
-//! implementations) and the Sources Disagree candidates.
+//! Survivors, the V2-004 gate, and the Sources Disagree candidates.
 
 mod support;
 
-use hypertrial_contracts::RunOutcome;
 use hypertrial_decision::{
-    CheckFacts, Finding, FindingKind, RevisionFacts, SearchRun, SearchVerdict, carry_findings,
-    carry_over, gap_findings, judge_search, sources_disagree_candidates, survivor_findings,
+    Candidate, DecisionError, Finding, ImplementationRuns, SearchVerdict, judge_search,
+    source_candidates, survivor_findings,
 };
-use hypertrial_evidence::{Changes, evidence};
 use serde_json::json;
 use std::collections::BTreeMap;
-use support::{
-    DEQUEUE, ENQUEUE, NEW_REV, REV, WAITING_QUEUE, fixture_network, fixture_values, id,
-    model_provenance, network_of, symbols,
-};
+use support::*;
 
-const CLAIM: &str = "claim-full-rejects";
+const FULL: &str = "claim-full-rejects";
 const CHECK: &str = "check-full-enqueue";
-const OBLIGATION: &str = "obligation-size-unchanged";
 
-/// One row of the table: a name, the resolving subjects, the check's new outcome, and the findings expected.
-type FindingCase = (
-    &'static str,
-    &'static [&'static str],
-    Option<RunOutcome>,
-    Vec<Finding>,
-);
+/// The network of the new revision, which the runs of these tests are at.
+fn judged() -> hypertrial_contracts::Network {
+    network_of(&next_revision(&fixture_values()))
+}
 
-fn facts(resolving: &[&str], new_outcome: Option<RunOutcome>) -> RevisionFacts {
-    RevisionFacts {
-        revision: hypertrial_contracts::Revision::new(NEW_REV).expect("revision"),
-        resolving: resolving.iter().map(|text| support::symbol(text)).collect(),
-        checks: BTreeMap::from([(
-            id(CHECK),
-            CheckFacts {
-                old_outcome: RunOutcome::Passed,
-                new_outcome,
-            },
-        )]),
+fn implementation(name: &str, check_run: hypertrial_contracts::CheckResult) -> ImplementationRuns {
+    ImplementationRuns {
+        implementation: name.to_owned(),
+        results: runs(&[(CHECK, check_run)]),
     }
 }
 
 #[test]
-fn carry_findings_name_each_behavior_change_and_each_orphan() {
-    // (name, resolving subjects, new outcome, expected findings)
-    let table: Vec<FindingCase> = vec![
-        (
-            "a no-op change raises nothing",
-            &[ENQUEUE, WAITING_QUEUE],
-            Some(RunOutcome::Passed),
-            vec![],
-        ),
-        (
-            "a changed check is Behavior Changed",
-            &[ENQUEUE, WAITING_QUEUE],
-            Some(RunOutcome::Failed),
-            vec![Finding::BehaviorChanged {
-                claim: id(CLAIM),
-                checks: vec![id(CHECK)],
-            }],
-        ),
-        (
-            "a lost subject is an orphan",
-            &[WAITING_QUEUE],
-            Some(RunOutcome::Passed),
-            vec![Finding::Orphan {
-                claim: id(CLAIM),
-                subject_resolves: false,
-                unrun_checks: vec![],
-            }],
-        ),
-    ];
-    for (name, resolving, new_outcome, expected) in table {
-        let report = carry_over(&fixture_network(), &facts(resolving, new_outcome)).expect("facts");
-        assert_eq!(carry_findings(&report), expected, "{name}");
-    }
-}
-
-#[test]
-fn a_gap_finding_names_each_symbol_no_current_trace_reaches() {
-    let network = fixture_network();
-    let view = evidence(&network, &Changes::default(), &symbols(&[ENQUEUE, DEQUEUE]));
-    // Only the unreached symbol is a finding. The structural gap on the bounded claim is listed, not reported.
+fn an_implementation_that_passes_every_counting_check_survives_and_is_a_finding() {
+    let network = judged();
+    let outcomes =
+        judge_search(&network, &[implementation("degenerate", passing())]).expect("judged");
+    let full = outcomes
+        .iter()
+        .find(|outcome| outcome.claim == id(FULL))
+        .expect("judged");
+    assert_eq!(full.verdict, SearchVerdict::Survives);
+    let findings = survivor_findings(&network, &outcomes).expect("findings");
     assert_eq!(
-        gap_findings(&view.gaps),
-        vec![Finding::Gap {
-            symbol: support::symbol(DEQUEUE)
+        findings,
+        vec![Finding::ProposedMissingClaim {
+            claim: id(FULL),
+            implementation: "degenerate".to_owned()
         }]
+    );
+}
+
+#[test]
+fn a_run_that_does_not_count_cannot_let_an_implementation_survive() {
+    let network = judged();
+    let outcomes = judge_search(
+        &network,
+        &[implementation("unjudged", run("passed", "passed", true))],
+    )
+    .expect("judged");
+    let full = outcomes
+        .iter()
+        .find(|outcome| outcome.claim == id(FULL))
+        .expect("judged");
+    assert_eq!(full.verdict, SearchVerdict::Inconclusive);
+    assert!(
+        survivor_findings(&network, &outcomes)
+            .expect("findings")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_failing_run_fails_the_implementation_and_is_not_a_finding() {
+    let network = judged();
+    let outcomes = judge_search(&network, &[implementation("caught", failing())]).expect("judged");
+    let full = outcomes
+        .iter()
+        .find(|outcome| outcome.claim == id(FULL))
+        .expect("judged");
+    assert_eq!(full.verdict, SearchVerdict::Fails);
+    assert_eq!(full.failing, vec![id(CHECK)]);
+    assert!(
+        survivor_findings(&network, &outcomes)
+            .expect("findings")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_claim_with_no_obligation_is_not_judged_and_raises_nothing() {
+    let network = judged();
+    let outcomes =
+        judge_search(&network, &[implementation("degenerate", passing())]).expect("judged");
+    let bounded = outcomes
+        .iter()
+        .find(|outcome| outcome.claim == id("claim-size-bounded"))
+        .expect("judged");
+    assert_eq!(bounded.verdict, SearchVerdict::NoObligation);
+    let findings = survivor_findings(&network, &outcomes).expect("findings");
+    assert!(findings.iter().all(|finding| !matches!(finding, Finding::ProposedMissingClaim { claim, .. } if claim == &id("claim-size-bounded"))));
+}
+
+#[test]
+fn the_v2_004_gate_holds_back_a_survivor_of_an_inferred_claim_at_its_own_revision() {
+    // At its own revision, the claim is inferred at the revision it is judged at, so the gate holds the survivor back.
+    let mut values = without_results(&fixture_values());
+    at_revision(&mut values, REV);
+    edit(&mut values, FULL, |claim| {
+        claim["basis"] = json!("inferred")
+    });
+    let network = network_of(&values);
+    let at_rev = ImplementationRuns {
+        implementation: "degenerate".to_owned(),
+        results: runs(&[(CHECK, run_at("passed", "failed", true, REV))]),
+    };
+    let outcomes = judge_search(&network, &[at_rev]).expect("judged");
+    assert_eq!(
+        survivor_findings(&network, &outcomes).expect("findings"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn survivor_findings_do_not_depend_on_the_order_of_the_outcomes() {
+    let network = judged();
+    let runs = [
+        implementation("alpha", passing()),
+        implementation("beta", passing()),
+    ];
+    let outcomes = judge_search(&network, &runs).expect("judged");
+    let mut reversed = outcomes.clone();
+    reversed.reverse();
+    assert_eq!(
+        survivor_findings(&network, &outcomes).expect("findings"),
+        survivor_findings(&network, &reversed).expect("findings")
+    );
+    let mut swapped = runs.to_vec();
+    swapped.reverse();
+    assert_eq!(judge_search(&network, &swapped).expect("judged"), outcomes);
+}
+
+#[test]
+fn a_duplicate_implementation_name_and_an_unknown_check_are_refused() {
+    let network = judged();
+    let duplicate = judge_search(
+        &network,
+        &[
+            implementation("same", passing()),
+            implementation("same", failing()),
+        ],
     );
     assert!(
-        view.gaps.len() > 1,
-        "the structural gap is still in the listing"
+        matches!(duplicate, Err(DecisionError::DuplicateRun(_))),
+        "{duplicate:?}"
     );
-}
-
-fn runs(claim: &str, implementation: &str, outcomes: &[(&str, RunOutcome)]) -> SearchRun {
-    SearchRun {
-        implementation: implementation.to_owned(),
-        claim: id(claim),
-        obligations: outcomes
-            .iter()
-            .map(|(obligation, outcome)| (id(obligation), *outcome))
-            .collect(),
-    }
-}
-
-#[test]
-fn a_degenerate_implementation_survives_only_by_passing_every_obligation() {
-    use RunOutcome::{Failed, Passed};
-    let network = fixture_network();
-    // (implementation, its outcome on the one obligation of claim-full-rejects, verdict)
-    let table = [
-        ("empty", Passed, SearchVerdict::Survives),
-        (
-            "constant",
-            Failed,
-            SearchVerdict::Fails {
-                obligations: vec![id(OBLIGATION)],
-            },
-        ),
-        ("identity", Passed, SearchVerdict::Survives),
-        ("always-reject", Passed, SearchVerdict::Survives),
-        (
-            "always-abort",
-            Failed,
-            SearchVerdict::Fails {
-                obligations: vec![id(OBLIGATION)],
-            },
-        ),
-    ];
-    let search: Vec<SearchRun> = table
-        .iter()
-        .map(|(name, outcome, _)| runs(CLAIM, name, &[(OBLIGATION, *outcome)]))
-        .collect();
-    let judgements = judge_search(&network, &search).expect("the runs cover the obligations");
-    for (name, _, expected) in table {
-        let judgement = judgements
-            .iter()
-            .find(|judgement| judgement.implementation == name)
-            .expect("each implementation is judged");
-        assert_eq!(judgement.verdict, expected, "{name}");
-    }
-    let survivors = survivor_findings(&judgements);
-    assert_eq!(
-        survivors,
-        vec![
-            Finding::ProposedMissingClaim {
-                claim: id(CLAIM),
-                implementation: "always-reject".to_owned(),
-            },
-            Finding::ProposedMissingClaim {
-                claim: id(CLAIM),
-                implementation: "empty".to_owned(),
-            },
-            Finding::ProposedMissingClaim {
-                claim: id(CLAIM),
-                implementation: "identity".to_owned(),
-            },
-        ],
-        "the survivors, sorted by implementation"
+    let unknown = judge_search(
+        &network,
+        &[ImplementationRuns {
+            implementation: "x".to_owned(),
+            results: BTreeMap::from([(id("check-missing"), passing())]),
+        }],
+    );
+    assert!(
+        matches!(unknown, Err(DecisionError::UnknownCheck(_))),
+        "{unknown:?}"
     );
 }
 
 #[test]
-fn a_claim_with_no_obligation_is_not_judged_and_bad_runs_are_refused() {
-    let network = fixture_network();
-    let judged = judge_search(&network, &[runs("claim-size-bounded", "empty", &[])]).expect("runs");
-    assert_eq!(judged[0].verdict, SearchVerdict::NotJudged);
-
-    assert_eq!(
-        judge_search(
-            &network,
-            &[
-                runs(CLAIM, "empty", &[(OBLIGATION, RunOutcome::Passed)]),
-                runs(CLAIM, "empty", &[(OBLIGATION, RunOutcome::Failed)]),
-            ]
-        ),
-        Err(hypertrial_decision::DecisionError::DuplicateRun {
-            implementation: "empty".to_owned(),
-            claim: id(CLAIM),
-        })
-    );
-    assert_eq!(
-        judge_search(&network, &[runs(CLAIM, "empty", &[])]),
-        Err(hypertrial_decision::DecisionError::RunsDoNotMatch(id(
-            CLAIM
-        )))
-    );
-}
-
-/// The fixture with a second claim on the same subject and condition whose guarantee contradicts the first. Its basis and
-/// the source it cites are parameters, so a test can vary the case.
-fn contradictory_network(second_basis: &str, second_cites: &str) -> hypertrial_contracts::Network {
+fn two_stated_claims_citing_different_documents_are_a_candidate_and_inferred_ones_are_not() {
     let mut values = fixture_values();
-    values.push(json!({
-        "type": "source",
-        "id": "source-readme-capacity",
-        "revision": REV,
-        "provenance": "engine",
-        "path": "README.md",
-        "lines": {"start": 1, "end": 2},
-        "role": "doc",
-        "content_digest": "0".repeat(64)
-    }));
-    values.push(json!({
-        "type": "claim",
-        "id": "claim-readme-accepts",
-        "revision": REV,
-        "provenance": model_provenance("claude-haiku-5-5", "claim-v1", "call-readme"),
-        "subject": ENQUEUE,
-        "basis": second_basis,
-        "status": "observed",
-        "statement": {
-            "subject": ENQUEUE,
-            "condition": "the queue is full",
-            "guarantee": "enqueue accepts the new item"
-        },
-        "sentence": "waiting_queue.WaitingQueue.enqueue: when the queue is full, enqueue accepts the new item."
-    }));
+    let mut doc = value_of(&values, "source-spec-capacity");
+    doc["id"] = json!("source-spec-capacity-b");
+    values.push(doc);
+    let mut claim = value_of(&values, FULL);
+    claim["id"] = json!("claim-full-rejects-b");
+    values.push(claim);
     values.push(json!({
         "type": "cites",
-        "id": "edge-readme-cites",
+        "id": "edge-full-b-cites-spec",
         "revision": REV,
         "provenance": "engine",
-        "from": "claim-readme-accepts",
-        "to": second_cites
+        "from": "claim-full-rejects-b",
+        "to": "source-spec-capacity-b"
     }));
-    network_of(&values)
-}
-
-#[test]
-fn two_stated_claims_citing_different_documents_are_a_sources_disagree_candidate() {
-    let network = contradictory_network("stated", "source-readme-capacity");
+    let network = network_of(&values);
+    let candidates = source_candidates(&network);
     assert_eq!(
-        sources_disagree_candidates(&network),
-        vec![Finding::SourcesDisagree {
-            claims: (id(CLAIM), id("claim-readme-accepts")),
-            sources: (id("source-spec-capacity"), id("source-readme-capacity")),
+        candidates,
+        vec![Candidate::SourcesDisagree {
+            subject: symbol(ENQUEUE),
+            claims: (id(FULL), id("claim-full-rejects-b")),
+            sources: (id("source-spec-capacity"), id("source-spec-capacity-b")),
         }]
     );
-}
-
-#[test]
-fn a_candidate_needs_two_stated_claims_citing_two_different_documents() {
-    // (name, network, expected candidates)
-    let inferred = contradictory_network("inferred", "source-readme-capacity");
-    let same_document = contradictory_network("stated", "source-spec-capacity");
-    let fixture = fixture_network();
-    let table = [
-        ("an inferred claim never raises it", &inferred),
-        (
-            "the same document on both sides is not a disagreement",
-            &same_document,
-        ),
-        ("the fixture has no such pair", &fixture),
-    ];
-    for (name, network) in table {
-        assert_eq!(sources_disagree_candidates(network), vec![], "{name}");
-    }
-}
-
-#[test]
-fn finding_kinds_follow_their_findings() {
-    assert_eq!(
-        Finding::Gap {
-            symbol: support::symbol(DEQUEUE)
-        }
-        .kind(),
-        FindingKind::Gap
-    );
-    assert_eq!(
-        Finding::Orphan {
-            claim: id(CLAIM),
-            subject_resolves: true,
-            unrun_checks: vec![],
-        }
-        .kind(),
-        FindingKind::Orphan
-    );
+    let mut inferred = values.clone();
+    edit(&mut inferred, "claim-full-rejects-b", |claim| {
+        claim["basis"] = json!("inferred")
+    });
+    assert!(source_candidates(&network_of(&inferred)).is_empty());
 }

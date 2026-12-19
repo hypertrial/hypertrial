@@ -1,83 +1,93 @@
-//! Every decision function gives the same answer whatever order its inputs come in, and the same answer twice.
+//! Any order of the same inputs gives the same output.
 
 mod support;
 
-use hypertrial_contracts::{Network, Record, RunOutcome};
 use hypertrial_decision::{
-    CheckFacts, RevisionFacts, SearchRun, carry_over, corroborate, judge_search,
-    sources_disagree_candidates,
+    ImplementationRuns, ProposedMatch, RevisionFacts, carry_over, judge_proposals, judge_search,
+    source_candidates,
 };
-use hypertrial_evidence::Changes;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-use support::{NEW_REV, fixture_values, id, symbol};
+use support::*;
 
-/// Permutes `items` by sorting on random keys. Every order is reachable.
-fn permuted<T: Clone>(items: &[T], keys: &[u64]) -> Vec<T> {
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&index| keys.get(index).copied().unwrap_or(0));
-    order
-        .into_iter()
-        .filter_map(|index| items.get(index).cloned())
-        .collect()
-}
-
-fn network_from(values: &[serde_json::Value]) -> Network {
-    Network::new(
-        values
-            .iter()
-            .map(|value| Record::from_value(value).expect("valid record"))
-            .collect(),
-    )
-    .expect("valid network")
-}
-
-fn outcome(index: u8) -> RunOutcome {
-    [RunOutcome::Passed, RunOutcome::Failed, RunOutcome::Error][usize::from(index % 3)]
+fn shuffled<T: Clone>(mut items: Vec<T>, seed: u64) -> Vec<T> {
+    let mut state = seed | 1;
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
+    items
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
     #[test]
-    fn the_decision_outputs_do_not_depend_on_input_order(
-        keys in proptest::collection::vec(any::<u64>(), 15),
-        run_keys in proptest::collection::vec(any::<u64>(), 3),
-        old in any::<u8>(),
-        new in any::<u8>(),
-    ) {
-        let values = fixture_values();
-        let shuffled = permuted(&values, &keys);
-        let network = network_from(&values);
-        let reordered = network_from(&shuffled);
+    fn carry_proposals_and_search_do_not_depend_on_input_order(seed in any::<u64>()) {
+        let previous = fixture_values();
+        let mut current = next_revision(&previous);
+        for name in ["claim-x", "claim-y"] {
+            let mut claim = value_of(&current, "claim-size-bounded");
+            claim["id"] = serde_json::json!(name);
+            claim["status"] = serde_json::json!("proposed");
+            current.push(claim);
+        }
+        let facts = RevisionFacts { resolving: symbols(&[DEQUEUE]), runs: runs(&[("check-full-enqueue", passing())]) };
+        let base_carry = carry_over(&network_of(&previous), &network_of(&current), &same_symbols(REV, NEW_REV), &facts)
+            .expect("carried");
+        let shuffled_carry = carry_over(
+            &network_of(&shuffled(previous.clone(), seed)),
+            &network_of(&shuffled(current.clone(), seed)),
+            &same_symbols(REV, NEW_REV),
+            &facts,
+        )
+        .expect("carried");
+        prop_assert_eq!(&base_carry, &shuffled_carry);
 
-        // The status rule.
-        let changes = Changes::default();
-        let claim = id("claim-full-rejects");
-        let first = corroborate(&network, &claim, &changes).expect("the claim");
-        prop_assert_eq!(&first, &corroborate(&reordered, &claim, &changes).expect("the claim"));
-        prop_assert_eq!(&first, &corroborate(&network, &claim, &changes).expect("the claim"));
-
-        // Carry-over, with the facts in both orders of construction.
-        let facts = RevisionFacts {
-            revision: hypertrial_contracts::Revision::new(NEW_REV).expect("revision"),
-            resolving: [symbol("waiting_queue.WaitingQueue.enqueue"), symbol("waiting_queue.WaitingQueue")].into_iter().collect(),
-            checks: BTreeMap::from([(id("check-full-enqueue"), CheckFacts { old_outcome: outcome(old), new_outcome: Some(outcome(new)) })]),
-        };
-        let report = carry_over(&network, &facts).expect("facts");
-        prop_assert_eq!(&report, &carry_over(&reordered, &facts).expect("facts"));
-
-        // The search for useless implementations, with its runs in shuffled order.
-        let runs = vec![
-            SearchRun { implementation: "empty".to_owned(), claim: claim.clone(), obligations: BTreeMap::from([(id("obligation-size-unchanged"), outcome(old))]) },
-            SearchRun { implementation: "identity".to_owned(), claim: claim.clone(), obligations: BTreeMap::from([(id("obligation-size-unchanged"), outcome(new))]) },
-            SearchRun { implementation: "constant".to_owned(), claim: claim.clone(), obligations: BTreeMap::from([(id("obligation-size-unchanged"), outcome(old ^ new))]) },
+        let proposals = vec![
+            ProposedMatch { edge: id("edge-a"), new_claim: id("claim-x"), orphan: id("claim-full-rejects"), runs: runs(&[("check-full-enqueue", passing())]) },
+            ProposedMatch { edge: id("edge-b"), new_claim: id("claim-y"), orphan: id("claim-size-bounded"), runs: BTreeMap::new() },
         ];
-        let judged = judge_search(&network, &runs).expect("runs");
-        let shuffled_runs = permuted(&runs, &run_keys);
-        prop_assert_eq!(&judged, &judge_search(&network, &shuffled_runs).expect("runs"));
+        let network = network_of(&current);
+        let forward = judge_proposals(&network, &base_carry, &proposals).expect("judged");
+        let backward = judge_proposals(&network, &base_carry, &shuffled(proposals, seed)).expect("judged");
+        prop_assert_eq!(forward, backward);
 
-        // Candidate findings.
-        let candidates = sources_disagree_candidates(&network);
-        prop_assert_eq!(&candidates, &sources_disagree_candidates(&reordered));
-        prop_assert_eq!(candidates, sources_disagree_candidates(&network));
+        let impls = vec![
+            ImplementationRuns { implementation: "alpha".to_owned(), results: runs(&[("check-full-enqueue", passing())]) },
+            ImplementationRuns { implementation: "beta".to_owned(), results: runs(&[("check-full-enqueue", failing())]) },
+        ];
+        let forward = judge_search(&network, &impls).expect("judged");
+        let backward = judge_search(&network, &shuffled(impls, seed)).expect("judged");
+        prop_assert_eq!(forward, backward);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn source_candidates_do_not_depend_on_record_order(seed in any::<u64>()) {
+        let mut values = fixture_values();
+        let mut doc = value_of(&values, "source-spec-capacity");
+        doc["id"] = serde_json::json!("source-spec-capacity-b");
+        values.push(doc);
+        let mut claim = value_of(&values, "claim-full-rejects");
+        claim["id"] = serde_json::json!("claim-full-rejects-b");
+        values.push(claim);
+        values.push(serde_json::json!({
+            "type": "cites",
+            "id": "edge-full-b-cites-spec",
+            "revision": REV,
+            "provenance": "engine",
+            "from": "claim-full-rejects-b",
+            "to": "source-spec-capacity-b"
+        }));
+        let base = source_candidates(&network_of(&values));
+        prop_assert_eq!(base.len(), 1);
+        prop_assert_eq!(source_candidates(&network_of(&shuffled(values, seed))), base);
     }
 }

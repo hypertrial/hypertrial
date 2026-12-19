@@ -1,65 +1,63 @@
 # hypertrial-evidence
 
-Results with the five evidence dimensions, freshness derived from the revision and what changed, and the gap listing
-(V2-012). The crate is pure: it reads a `Network` and plain data, and returns plain data. It does no I/O and reads no
-clock, randomness, threads or model.
-
-Specification: `docs/v2-prototype.md` (Scope V2-012; Records; Verification, Gaps and the coverage measure) and
-`docs/v2-plan.md` (Phase 1, `evidence`).
+Results with the five evidence dimensions (V2-012), freshness derived from the revision and from what changed, and the gap
+listing. Pure: no I/O, no clock, no randomness, no threads, no model calls. Every list it returns is sorted.
 
 ## Inputs
 
-- **`Network`** (`hypertrial-contracts`): the records at one revision. Every claim, obligation, check, result and edge
-  of that revision is in it.
-- **`Changes`**: what changed since the revision the results were made at, as two plain sets.
-  - `records`: the ids of records whose content changed. The caller lists an id when the record's content differs from
-    the previous revision's record with that id. A change to `status` alone is not a content change, so the caller
-    must not list it: corroborating a claim must not make its own results stale.
-  - `symbols`: the qualified symbols whose code changed.
-  - The caller computes both by comparing the two revisions. The crate does not diff networks, because a diff needs
-    the previous network and this crate only needs the two sets.
-- **`inventory`**: every symbol of the target, as a sorted set. The repository crate produces it. Without it the crate
-  cannot say which code no trace reaches.
+- `recorded`: the network the results are in. The view's structure (claims, obligations, checks, results and edges) is
+  this network's.
+- `current`: the network the results are judged against. Its revision is the one freshness is judged at.
+- `symbols`: `SymbolChanges` from the recorded revision to the current one, with `Same`, `Changed` or `Unknown` per symbol.
+  A symbol that is not listed is `Unknown`, and `Unknown` is treated as changed. The revisions must match the two networks,
+  or the call fails with `SymbolRevisions`.
+- `inventory`: the symbols of the target, so code no result reaches can be named.
 
-## Rules implemented
+## Record changes (computed here)
 
-**V2-012 dimensions.** Every result view carries the five dimensions the brief requires: `artifact`, `method`,
-`coverage` (degree, reached, gaps), `correspondence` and `freshness`. It also carries the run's own `outcome`,
-`control_outcome` and `witness_reached`, and `counts_as_evidence`, which is `CheckResult::counts_as_evidence` from the
-contracts crate. The two are reported separately: a result whose check passed can still not count, and the view says
-so. Artifact and correspondence are plain fields of the view, so no view can be built without them.
+`RecordChanges::between(from, to)` lists the records that changed, were added or were removed, by digest. Two
+normalisations apply before digests are compared:
 
-**Freshness, derived and not stored.** A result is `Current` unless one of these holds, in which case it is `Stale` and
-lists every reason:
+- The revision is ignored. A new revision alone changes no record.
+- A claim's status is ignored. Corroborating a claim changes no content.
 
-1. `RevisionDiffers`: the result's revision is not the network's revision. `Network::new` already requires one revision
-   for every record in a network, so this guards against results spliced in from another revision.
-2. `ChangedRecord(id)`: a claim the result is for, or a record that claim depends on, changed. The record can be the
-   claim itself, a `depends_on` edge, a `rests_on` or `cites` edge and its target, or the edge's own id.
-3. `ChangedSymbol(symbol)`: the claim's subject changed, or a symbol the result reached changed.
-4. `DependsOnStale(claim)`: a claim the result's claim depends on through `depends_on` is stale.
+The caller does not supply changes between networks. Only symbol changes are supplied.
 
-Staleness propagates along `depends_on` only. It is a fixed point: a claim is stale when it has its own reason, or when
-a `depends_on` target is stale. `depends_on` is acyclic in a valid network, so the fixed point ends.
+## Five dimensions (V2-012, V2-010)
 
-A result is for every claim that derives an obligation the result's check discharges.
+Each `ResultView` carries Artifact, Method, Coverage (degree, reached and gaps), Correspondence and Freshness, together with
+the run's outcome, control outcome and witness. `counts_as_evidence` is true when the control failed and the witness reached
+the case (V2-010). The outcome and the count are reported separately.
 
-**Gap listing (V2-012).** The gaps are:
+## Freshness
 
-- `UnreachedSymbol(symbol)`: a symbol in the inventory that no current (fresh) result reaches in its `coverage.reached`.
-  Stale results do not count as reaching anything. Symbols listed only in some result's `gaps` are reached by nothing
-  and are listed here too.
-- `ObligationWithoutCheck(obligation)`: no check discharges it.
-- `CheckWithoutResult(check)`: no result evidences it.
-- `ClaimWithoutObligation(claim)`: the claim derives no obligation.
+A result is stale when at least one reason holds. Every reason is listed, sorted:
 
-**Ordering.** Every list is sorted: claims by id, obligations and checks in their claim's order by id, results by id, gaps
-by their derived order (variant, then identifier or symbol).
+- `RevisionDiffers(r)`: the result was made at a revision other than the current one.
+- `ChangedRecord(id)`: a record the result depends on changed. This covers the claim, the check the result evidences, the
+  obligation that check discharges, the `derives` or `discharges` edge joining them, the claim's own `depends_on`,
+  `rests_on` and `cites` edges, and the targets of its `rests_on` and `cites` edges. A changed `depends_on` target makes the
+  claim stale through `DependsOnStale`, not here (brief, Records section).
+- `ChangedSymbol(s)`: the claim's subject, or a symbol the result reached, changed or is `Unknown`.
+- `DependsOnStale(id)`: a claim the result's claim depends on through `depends_on` is stale. Staleness follows `depends_on`
+  to a fixed point.
 
-## Left to other crates
+## Gap listing (V2-012)
 
-- Computing `Changes` from two revisions, and the symbol inventory: `repository`.
-- Running checks and filling `coverage`: `adapters` and `runner`. This crate reads what a run recorded.
-- Whether a result's outcome is acceptable as corroboration, self-judging, and the status rule: `decision`.
-- Whether a gap is a finding: `decision`.
-- Deciding whether a stale result must be rerun: `orchestration`.
+`Evidence::gaps` is a listing, not a finding. It lists:
+
+- `UnreachedSymbol(s)`: a symbol of the inventory that no current result that counts as evidence reaches. A result that does
+  not count, or that is stale, reaches nothing.
+- `ObligationWithoutCheck(o)`: an obligation no check discharges.
+- `CheckWithoutResult(c)`: a check no result evidences.
+- `ClaimWithoutObligation(c)`: a claim that derives no obligation. Such a claim cannot be checked, so nothing can make it fail.
+
+## Ordering and leftovers
+
+Claims, results, gaps and every target list are sorted by identifier. The view does not depend on the order of records.
+
+Not determined by the brief, and left as stated here:
+
+- The view's structure comes from `recorded`. `current` contributes its revision, its records for changes, and the
+  symbol changes. A current network without results is valid, because results belong to runs.
+- A result of the recorded revision is listed with `RevisionDiffers` when the current revision differs. It is not dropped.
