@@ -1,9 +1,9 @@
 //! The supervised live probe: one structured-output call to a real model, through `Gateway` and the production
 //! `ClaudeProvider`, to confirm the items under "Before the first live call" in this crate's README. It spends real
-//! money and reads the API key from the macOS Keychain. It is `#[ignore]`d, so the normal test run never makes a call,
-//! and it must be run once by an operator who accepts the charge.
+//! money and reads the credential from the macOS Keychain or from the `ant` sign-in. It is `#[ignore]`d, so the normal
+//! test run never makes a call, and it must be run once by an operator who accepts the charge.
 //!
-//! Every variable below must be set and valid, or the probe panics with its reason before it reads any key:
+//! Every variable below must be set and valid, or the probe panics with its reason before it reads any credential:
 //!
 //! - `HYPERTRIAL_LIVE_PROBE=1`
 //! - `HYPERTRIAL_LIVE_PROBE_MODEL`: one of the price table's ids, such as `claude-haiku-5-5`.
@@ -13,8 +13,11 @@
 //!   not bills: a reply that reports more tokens than were reserved can spend past it (see the README's budget rule).
 //! - `HYPERTRIAL_LIVE_PROBE_LOG`: an absolute path to a transfer log that does not exist yet, in a directory that does.
 //!   The gateway creates it, and it is the only record of what was sent and charged, so keep it.
+//! - `HYPERTRIAL_LIVE_PROBE_CREDENTIALS`: `keychain` or `ant`, required, with no default. `keychain` reads the API key
+//!   from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable. `ant` runs
+//!   `ant auth print-credentials --access-token` for the owner's sign-in, and sends its token as a bearer token.
+//! - `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE`: optional, and only with `ant`. The `ant` profile to ask for.
 //!
-//! The key comes only from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable.
 //! The probe makes one attempt, so it sends one HTTP request.
 //!
 //! Run it once, from the repository's `engine/` directory:
@@ -27,8 +30,8 @@
 //! cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
 //! ```
 //!
-//! Before anything is sent, a failure of the guard, the Keychain read, opening the log, or the worst-case check panics
-//! with its reason. Only a call error prints a report: the error variant and what it was charged, and then the probe
+//! Before anything is sent, a failure of the guard, of the credential, of opening the log, or of the worst-case check
+//! panics with its reason. Only a call error prints a report: the error variant and what it was charged, and then the probe
 //! fails. A completed call prints one JSON object with the fields listed in `success_report`. Neither prints the key,
 //! the request body, the headers or the answer.
 
@@ -36,8 +39,9 @@ mod support;
 
 use hypertrial_contracts::{Cost, RecordId, Text};
 use hypertrial_model::{
-    AllowRule, CallError, ClaudeProvider, Completion, Gateway, MemorySink, Message, Part,
-    PriceTable, ProviderError, Request, RetryPolicy, Role, SecretSource, SystemStore, load_api_key,
+    AllowRule, AntProfile, CallError, ClaudeProvider, Completion, Credential, Gateway, MemorySink,
+    Message, Part, PriceTable, ProviderError, Request, RetryPolicy, Role, SecretSource,
+    SystemStore, load_api_key,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -51,6 +55,8 @@ const ENABLE: &str = "HYPERTRIAL_LIVE_PROBE";
 const MODEL: &str = "HYPERTRIAL_LIVE_PROBE_MODEL";
 const MAX_DOLLARS: &str = "HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS";
 const LOG: &str = "HYPERTRIAL_LIVE_PROBE_LOG";
+const CREDENTIALS: &str = "HYPERTRIAL_LIVE_PROBE_CREDENTIALS";
+const ANT_PROFILE: &str = "HYPERTRIAL_LIVE_PROBE_ANT_PROFILE";
 /// The output limit for the probe's one call: the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the live call answers
 /// whether that limit leaves room for an answer at the default effort. Thinking tokens count toward it.
 const PROBE_MAX_OUTPUT_TOKENS: u32 = 8192;
@@ -59,16 +65,24 @@ const MAX_CAP_MICRO_DOLLARS: u64 = 1_000_000;
 const PROMPT: &str =
     "Reply with the JSON object only. Is the Earth round? Set answer to yes or no, and set n to 7.";
 
-/// The settings the probe runs under, read before any key.
+/// Where the probe's credential comes from, as chosen by `HYPERTRIAL_LIVE_PROBE_CREDENTIALS`.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeCredentials {
+    Keychain,
+    Ant { profile: Option<String> },
+}
+
+/// The settings the probe runs under, read before any credential.
 #[derive(Debug, PartialEq, Eq)]
 struct Settings {
     model: String,
     cap: Cost,
     log: PathBuf,
+    credentials: ProbeCredentials,
 }
 
 /// Checks every probe variable, reading each through `lookup`. Returns the reason the probe must not run, which names
-/// the variable. It reads only `HYPERTRIAL_LIVE_PROBE*` names and never the key.
+/// the variable. It reads only `HYPERTRIAL_LIVE_PROBE*` names, and never a credential or `PATH`.
 fn read_settings(
     lookup: impl Fn(&str) -> Option<String>,
     prices: &PriceTable,
@@ -107,10 +121,28 @@ fn read_settings(
             "{LOG} already exists; the probe needs a new log path; nothing was sent"
         ));
     }
+    // The profile's name is checked when the sign-in is made, which is before any call. Its value is not echoed here.
+    let credentials = match lookup(CREDENTIALS).as_deref() {
+        Some("keychain") if lookup(ANT_PROFILE).is_some() => {
+            return Err(format!(
+                "{ANT_PROFILE} is set, but {CREDENTIALS} is keychain; nothing was sent"
+            ));
+        }
+        Some("keychain") => ProbeCredentials::Keychain,
+        Some("ant") => ProbeCredentials::Ant {
+            profile: lookup(ANT_PROFILE),
+        },
+        _ => {
+            return Err(format!(
+                "{CREDENTIALS} must be keychain or ant; nothing was sent"
+            ));
+        }
+    };
     Ok(Settings {
         model,
         cap: Cost::from_micro_dollars(cap),
         log,
+        credentials,
     })
 }
 
@@ -282,6 +314,7 @@ fn the_guard_refuses_each_missing_or_bad_setting_and_reads_only_probe_variables(
             (MODEL, "claude-haiku-5-5".to_owned()),
             (MAX_DOLLARS, "0.05".to_owned()),
             (LOG, absent.display().to_string()),
+            (CREDENTIALS, "keychain".to_owned()),
         ]
     };
     let run = |pairs: &[(&str, String)]| {
@@ -312,10 +345,41 @@ fn the_guard_refuses_each_missing_or_bad_setting_and_reads_only_probe_variables(
             model: "claude-haiku-5-5".to_owned(),
             cap: Cost::from_micro_dollars(50_000),
             log: absent.clone(),
+            credentials: ProbeCredentials::Keychain,
         }
     );
 
-    for missing in [ENABLE, MODEL, MAX_DOLLARS, LOG] {
+    let mut chosen_ant = good().to_vec();
+    chosen_ant[4].1 = "ant".to_owned();
+    assert_eq!(
+        run(&chosen_ant).expect("ant is a valid source").credentials,
+        ProbeCredentials::Ant { profile: None }
+    );
+    chosen_ant.push((ANT_PROFILE, "work".to_owned()));
+    assert_eq!(
+        run(&chosen_ant)
+            .expect("a profile with ant is valid")
+            .credentials,
+        ProbeCredentials::Ant {
+            profile: Some("work".to_owned())
+        }
+    );
+
+    let mut keychain_profile = good().to_vec();
+    keychain_profile.push((ANT_PROFILE, "sk-ant-fake-profile".to_owned()));
+    let reason = run(&keychain_profile).expect_err("a profile is refused with keychain");
+    assert!(reason.contains(ANT_PROFILE), "{reason}");
+    assert!(reason.contains(CREDENTIALS), "{reason}");
+    assert!(!reason.contains("sk-ant"), "{reason}");
+
+    // A value that looks like a key must not reach the message: the source is refused and its value is not echoed.
+    let mut unknown_source = good().to_vec();
+    unknown_source[4].1 = "sk-ant-fake".to_owned();
+    let reason = run(&unknown_source).expect_err("not a credential source");
+    assert!(reason.contains(CREDENTIALS), "{reason}");
+    assert!(!reason.contains("sk-ant"), "{reason}");
+
+    for missing in [ENABLE, MODEL, MAX_DOLLARS, LOG, CREDENTIALS] {
         let pairs: Vec<_> = good()
             .into_iter()
             .filter(|(key, _)| *key != missing)
@@ -559,18 +623,28 @@ fn the_error_report_names_the_variant_and_its_charge_only() {
     assert_eq!(unknown["charged_micro_dollars"], 0);
 }
 
-/// The one live call. Ignored: it spends real money and reads the Keychain. See the module documentation.
+/// The one live call. Ignored: it spends real money and reads a credential. See the module documentation.
 #[test]
-#[ignore = "spends real money and reads the Keychain: run once, supervised, with the probe variables set"]
+#[ignore = "spends real money and reads a credential: run once, supervised, with the probe variables set"]
 fn one_structured_call_to_the_live_provider() {
     let prices = PriceTable::builtin().expect("the builtin price table");
     let settings = read_settings(|name| std::env::var(name).ok(), &prices)
         .unwrap_or_else(|reason| panic!("the live probe did not start: {reason}"));
-    let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-        .unwrap_or_else(|error| panic!("the live probe did not start: {error}"));
+    // The credential is chosen only after the guard has passed. An `ant` profile is checked here, and `ant` itself runs
+    // only when the first attempt fetches its token.
+    let credential = match &settings.credentials {
+        ProbeCredentials::Keychain => Credential::ApiKey(
+            load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
+                .unwrap_or_else(|error| panic!("the live probe did not start: {error}")),
+        ),
+        ProbeCredentials::Ant { profile } => Credential::Ant(
+            AntProfile::on_path(profile.as_deref())
+                .unwrap_or_else(|error| panic!("the live probe did not start: {error}")),
+        ),
+    };
 
     let gateway = Gateway::open(
-        Box::new(ClaudeProvider::new(key)),
+        Box::new(ClaudeProvider::with_credential(credential)),
         Arc::new(prices),
         settings.cap,
         AllowRule::default(),

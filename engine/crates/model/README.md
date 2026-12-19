@@ -1,11 +1,12 @@
 # hypertrial-model
 
-The model side of the v2 engine: a provider interface, the Claude provider over the Anthropic Messages API, the API key
-from the macOS Keychain or a named environment variable, a price table with integer cost, a shared budget, a transfer
-log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
+The model side of the v2 engine: a provider interface, the Claude provider over the Anthropic Messages API, the
+credential (an API key from the macOS Keychain or a named environment variable, or the owner's `ant` sign-in), a price
+table with integer cost, a shared budget, a transfer log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
 
 The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
-File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it. Its only network access is the
+File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it, and to the `ant` lookup, which
+reads `PATH` and the mode bits of candidate files. The credential commands run as child processes. Its only network access is the
 provider's HTTPS call. The normal test run never makes that call. The tests that send a request use a loopback stub, and
 the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 
@@ -115,33 +116,90 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   2^53 are not rounded together. Non-integer `multipleOf` checks use a tolerance of 1e-9. The constraints are removed from
   the request, because the API rejects them, and checked against the reply here. Keywords are removed only where a schema
   is expected, so a property named `minimum` is kept.
-- **Endpoint.** `ClaudeProvider::new` sends only to `https://api.anthropic.com`. The constructor that sends to a loopback
-  stub, `with_loopback_base_url_for_tests`, exists only with the `loopback-test` feature. The feature trees show the
+- **Endpoint.** `ClaudeProvider::new` and `ClaudeProvider::with_credential` send only to `https://api.anthropic.com`. The
+  constructors that send to a loopback stub, `with_loopback_base_url_for_tests` and
+  `with_loopback_credential_for_tests`, exist only with the `loopback-test` feature. The feature trees show the
   following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
   `hypertrial-model`. `cargo tree -p hypertrial-cli --edges normal,dev -e features` lists `default` and `fake`, and not
   `loopback-test`. `cargo tree --workspace --edges normal,dev -e features` also lists `loopback-test` on `hypertrial-model`,
   enabled by this crate's own dev-dependency. These trees show feature sets. They do not show what a particular build
   compiles. The constructor accepts `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot host is refused.
+- **One credential header per request.** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
+  `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The `ant` token is
+  fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
+  during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
+  fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
+  300-second attempt limit plus the sign-in limit of about 32 seconds: the 30-second command limit and the 2-second reap
+  wait, plus spawn retries and poll intervals. Every scrubbing rule in the reply and error sections applies
+  to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
+  the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
+  refused.
 - **No redirects, no proxies.** Redirects are not followed, so the key is never resent elsewhere. Proxy environment
   variables (`ALL_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are not read.
-- **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` is not
-  logged. The crate installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system
-  text or the schema.
+- **Logging.** The HTTP client's debug logs print only a fixed list of non-sensitive headers, so `x-api-key` and
+  `authorization` are not logged at debug level. That is not enough by itself. At trace level, `ureq-proto` logs the raw
+  bytes the client writes and reads, in hex: the request head, which carries the credential header, and the request
+  body, which carries the prompt. No trace-level logger may be enabled in a process that holds a credential. The crate
+  installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system text or the schema.
 
 ## Secret handling
 
-- The key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
+- The API key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
   `/usr/bin/security` with the secret on its stdout, never in argv. Or it is read from an environment variable the caller
-  names. Nothing is read from a file in the repository, and no variable is read unless named. A Keychain command that
-  does not answer within 30 seconds is killed.
+  names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
+  the limits below, and it also scans for `security:` the stderr read within the grace window (see below), because a diagnostic on stderr is a failure
+  even with exit status zero.
+- Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
+  Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
+  pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
+  64 KiB is refused. Stderr is kept up to 64 KiB + 1 byte, and the rest is read and discarded so the command never blocks.
+  Stderr is never a refusal. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
+  child is killed with SIGKILL and reaped, with a wait of at most 2 seconds. A child still alive 2 seconds after the
+  kill is left unreaped. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread
+  and file descriptor, until it exits, and the crate does not claim that a grandchild is stopped. After the command
+  exits, its two outputs share one 1-second window to be read. What each reader has moved into its buffer by the end of
+  the window is used, and a failed read counts only if it was reported inside the window. A command that exits 0 with
+  its output written therefore succeeds, even if a grandchild holds the pipe open. **Grace starvation (known, not
+  fixed):** if a reader has not moved all the bytes the pipe holds by the end of the window, the result is a truncated
+  prefix, and that prefix is used. For `ant`, a truncated token of at least 20 characters is sent, and the API is expected to answer
+  401. That is `Auth`, which is not retried, so it is not reported as a sign-in error. For the Keychain, a diagnostic
+  read after the window is not seen. The spawn is retried while the program file is busy (ETXTBSY), for at most 5 spawns
+  in total.
+- The `ant` sign-in is read by running `ant auth print-credentials --access-token`, with `--profile <name>` only when a
+  profile is named. The command prints the bare access token on its stdout. Standard error is sent to null. `AntProfile::on_path` reads
+  `PATH` once and checks the mode bits of each candidate file. Entries that are relative or empty are skipped, and the
+  first `ant` that is a file with an execute bit set, in an absolute directory, is used. The current user's access is not checked, so a
+  file that cannot be run is reported as one that did not start. `AntProfile::at` takes an absolute path instead, and
+  reads neither `PATH` nor the file. If an Apache Ant `ant` appears earlier on `PATH` than the Anthropic CLI, it is the
+  one run. It exits with a status, which is reported as `AntExit`. In that case pass the Anthropic CLI's absolute path
+  with `AntProfile::at`. A profile name is 1 to 64 letters, digits, `.`, `_` or `-`, and does not start with `-`. The token is the
+  trimmed stdout. It must be at least 20 characters long and made only of letters, digits and `. _ ~ + / = -`. Empty
+  output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
+  JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
+  what `ant` prints, and no live call has confirmed it. A non-zero exit, or a signal, gives `CredentialError::AntExit`,
+  which names the status and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
+  never reads `~/.config/anthropic`.
+- A credential that cannot be read sends nothing. The attempt fails with `ProviderError::InvalidRequest` and `status`
+  `None`, which is charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
-  set the `x-api-key` header.
-- **What is cleared.** The key's text and the Keychain read's buffer are `zeroize` buffers, zeroed when dropped.
+  set the `x-api-key` header and to scrub replies and errors. `Credential` prints `ApiKey(<redacted>)` for a key. The
+  `ant` token, `AccessToken`, is handled the same way: its `Debug` prints `AccessToken(<redacted>)`, and its text is used
+  only to set the `authorization` header and to scrub replies and errors.
+- The reply check's refusal reason, `the reply contains the configured key`, is the same for either credential, so for an
+  `ant` token it still says `key`.
+- **What is cleared.** The key's and the token's text, the header value, and the output buffers of both commands are
+  `zeroize` buffers, zeroed when dropped. Each stdout buffer is allocated once at its full size, so it is not reallocated
+  as it grows. The result handed to the caller is a copy, taken after the window, and it is zeroed when dropped. The
+  shared buffer zeroes itself when the reader thread ends and its last copy is dropped. The read buffer and the carried
+  bytes of the marker check are zeroed as well. Zeroing is best effort for what is not listed here.
 - **What is not cleared.** Copies this crate does not control are not cleared. These include the caller's own `&str`
-  passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory, and
-  the copy `ureq` makes of the header value when it sends the request. Zeroing is best effort for what is listed above.
+  passed to `ApiKey::new`, the environment variable's value, the operating system's copies of a process's memory and
+  its pipe buffers, and the copy `ureq` makes of the header value when it sends the request.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
-  a stand-in program.
+  a stand-in program. The `ant` command is tested the same way, with a stand-in at an absolute path, and no test runs the
+  real `ant`. The direct-child timeout tests use a foreground `exec sleep`. The grandchild tests start a background `sleep` and
+  use 5-second limits. A drop guard kills the recorded grandchild even when an assertion fails, because the crate does not
+  kill grandchildren. The two outlives tests also record the direct child's pid and assert that it is gone after the call.
 
 ## Wiring to orchestration
 
@@ -170,6 +228,7 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
+| `Provider { error: ProviderError::InvalidRequest { status: None, .. }, attempts: 1, cost: 0 }`, a credential that could not be read, so nothing was sent | `Failed { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `invalid_request`. The CLI reports it only as "call X failed", and drops the message. That is a follow-up outside this crate. As for the `Log` row below, `ports.rs` defines `Failed` as a call that failed after it was sent, and this credential failure is recorded as `Failed` though nothing was sent. The mismatch is open. |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 
@@ -234,18 +293,24 @@ in the phase notes:
 ## Live probe
 
 `tests/live_probe.rs` holds the one supervised live call. It is an `#[ignore]` test, so `cargo test` does not run it. It
-sends one structured-output request through `Gateway`, with the production `ClaudeProvider::new`, so it reaches
-`https://api.anthropic.com`. The key comes only from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from
-an environment variable. It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's
+sends one structured-output request through `Gateway`, with the production `ClaudeProvider::with_credential`, so it reaches
+`https://api.anthropic.com`. `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` chooses the credential: `keychain` reads the key from the
+Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable, and `ant` runs
+`ant auth print-credentials --access-token` for the owner's sign-in. It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's
 retry policy allows one attempt. `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` is the gateway's cap. It bounds reservations, and a
 reply that reports more tokens than were reserved can spend past it (see the budget rule above).
 
-The probe panics with its reason, before it reads any key, unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`,
+The probe panics with its reason, before it reads any credential, unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`,
 `HYPERTRIAL_LIVE_PROBE_MODEL` (an id in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00,
-with at most six digits after the point), and `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory,
-which does not exist yet). The gateway creates the log, and it records what was sent and charged. A failure of the
-Keychain read, of opening the log, or of the worst-case check also panics with its reason, and it does so before anything
-is sent.
+with at most six digits after the point), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory,
+which does not exist yet), and `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` (`keychain` or `ant`, with no default). The gateway
+creates the log, and it records what was sent and charged. `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE` is optional. It may be set
+only with `ant`, and it must be a valid profile name. Before anything is sent, the probe panics with its reason on a failure of the Keychain read, of the log, or of the
+worst-case check, and on an `ant` that is not found on `PATH`, or a profile that is not valid. `ant` is found on `PATH`
+before the call. A sign-in that fails in the first attempt is not caught by the guard. It happens after the intent is
+written. This covers `ant` exiting non-zero, and `ant` printing output that is not a usable token. The probe then prints
+the call error JSON, with the variant `Provider (InvalidRequest)` and a charge of 0, and the test panics. `ant` runs
+only when the first attempt needs its token.
 
 The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
 that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
@@ -260,6 +325,7 @@ HYPERTRIAL_LIVE_PROBE=1 \
 HYPERTRIAL_LIVE_PROBE_MODEL=claude-haiku-5-5 \
 HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS=0.05 \
 HYPERTRIAL_LIVE_PROBE_LOG=/absolute/path/to/new-probe-log.jsonl \
+HYPERTRIAL_LIVE_PROBE_CREDENTIALS=keychain \
 cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
 ```
 
@@ -267,7 +333,7 @@ On success it prints one JSON object on stdout with these fields and no others: 
 model echoed, the stop reason, the request id, the usage, the cost, the reserved worst case for one attempt, whether the
 structured answer validated, the attempts, and the log path. The request id is `null` when the reply has no `request-id`
 header, and `invalid` when the value does not match the pattern above. On a call error it prints one object with the error
-variant and its charge, then fails. It never prints the key, the request body, the headers or the answer. Record the
+variant and its charge, then fails. It never prints the key, the token, the request body, the headers or the answer. Record the
 answers against the "Before the first live call" list.
 
 ## Models and prices
