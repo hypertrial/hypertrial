@@ -53,6 +53,11 @@ pub enum Error {
         /// The file.
         path: PathBuf,
     },
+    /// A write was asked of a store that does not hold the exclusive lock. Read-only opens never write.
+    ReadOnly {
+        /// The target directory.
+        path: PathBuf,
+    },
     /// A file exists but does not hold what its name or location says it holds.
     Corrupt {
         /// The file.
@@ -90,6 +95,9 @@ impl fmt::Display for Error {
                 "a different file already holds this name: {}",
                 path.display()
             ),
+            Self::ReadOnly { path } => {
+                write!(f, "the store is not open for writing: {}", path.display())
+            }
             Self::Corrupt { path, reason } => write!(f, "{}: {reason}", path.display()),
             Self::Encode { reason } => write!(f, "cannot encode: {reason}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
