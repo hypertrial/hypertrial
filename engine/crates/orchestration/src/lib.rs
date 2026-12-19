@@ -3,9 +3,9 @@
 //! This crate holds the ports the loops depend on ([`ports`]), the store that keeps records, logs, networks and engine
 //! reports under a state directory ([`store`]), the build, check and revision loops ([`build`], [`revise`]), the engine
 //! report of each ([`report`]), the pass-bar quantities ([`bars`]), and in-process fakes of every port behind the `fake`
-//! feature. No command line drives the loops here: the CLI crate has `verify` only. The crate never reads a clock, a random
-//! source, the network or a model directly: it reaches those only through the ports, and it never mints a verdict, which
-//! the decision crate owns.
+//! feature. This crate has no command line: the `hypertrial` binary in the CLI crate drives the loops and reads the store
+//! through it. The crate never reads a clock, a random source, the network or a model directly: it reaches those only
+//! through the ports, and it never mints a verdict, which the decision crate owns.
 //!
 //! See the crate's `README.md` for what exists and what does not, and `docs/v2-orchestration.md` for the design.
 
@@ -97,8 +97,7 @@ pub enum Error {
         /// The highest identifier of the kind the store has issued.
         issued: RecordId,
     },
-    /// The engine report of a revision cannot be read from the store: its head was made by no completed build, check or
-    /// revise, or the stored report is missing.
+    /// The revision has no report yet: it has no head, or its head is a build's whose run has not completed.
     NoReport {
         /// The revision.
         revision: Revision,

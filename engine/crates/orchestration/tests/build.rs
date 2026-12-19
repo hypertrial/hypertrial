@@ -2407,6 +2407,31 @@ fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
 }
 
 #[test]
+fn a_search_skipped_for_its_cap_reads_back_the_report_it_returned() {
+    let fixture = Fixture::new(&[]);
+    let stubs = Stubs::new(Some(StubKind::Empty));
+    let report = run_searching(
+        &fixture,
+        &happy_model(),
+        &stubs,
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 9 },
+    )
+    .expect("build");
+    assert_eq!(report.missing_claims, Some(StageStatus::Skipped));
+    let returned = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&fixture.store, &fixture.revision()).expect("stored"),
+        returned,
+        "the skipped search and its skipped missing claims read back"
+    );
+}
+
+#[test]
 fn a_search_turned_off_runs_no_stub() {
     let fixture = Fixture::new(&[]);
     let stubs = Stubs::new(Some(StubKind::Empty));
@@ -4372,7 +4397,7 @@ fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returne
 }
 
 #[test]
-fn a_build_head_whose_network_is_not_stored_has_no_stored_report() {
+fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
     let fixture = Fixture::new(&[]);
     run(&fixture, &happy_model(), &Runner::default()).expect("build");
     let network = fixture
@@ -4391,9 +4416,9 @@ fn a_build_head_whose_network_is_not_stored_has_no_stored_report() {
     assert!(
         matches!(
             stored_report(&fixture.store, &fixture.revision()),
-            Err(StoreError::NoReport { .. })
+            Err(StoreError::Missing { .. })
         ),
-        "a head whose network is not stored has no report to return"
+        "a head whose network is not stored is a store fault, not a report that is not yet there"
     );
 }
 

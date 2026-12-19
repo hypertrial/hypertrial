@@ -15,6 +15,7 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
     RunEnvironment, Stub, StubOutcome,
 };
+use hypertrial_orchestration::store::Store;
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -733,10 +734,12 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
         &Fakes::resumed_run(),
     );
     assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
-    let report = stdout_of(&checked);
-    assert_eq!(report["command"], "check");
-    assert_eq!(report["revision"], sandbox.revision.as_str());
-    assert_eq!(report["check_runs"], 2);
+    let envelope = stdout_of(&checked);
+    assert_eq!(envelope["command"], "check");
+    assert_eq!(envelope["report"]["format"], "hypertrial-engine-report/1");
+    assert_eq!(envelope["report"]["revision"], sandbox.revision.as_str());
+    assert!(envelope.get("revision").is_none(), "the report holds it");
+    assert_eq!(envelope["check_runs"], 2);
     assert!(checked.stderr.is_empty());
     assert_eq!(sandbox.verify().code, 0);
 }
@@ -785,6 +788,12 @@ fn a_no_op_revision_writes_nothing_and_reports_the_base_network() {
         "the store and the scratch are unchanged"
     );
     assert!(!sandbox.scratch().exists(), "the exports were removed");
+    // A no-op stores no report, so `report` prints the build's report, which the head the no-op did not move holds. It is
+    // not the no-op's own report, which carries the identity of the revise.
+    let stored = reported(&sandbox, &sandbox.revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert!(stdout_of(&stored)["report"]["identity"].is_null());
+    assert!(report["identity"].is_object());
 }
 
 #[test]
@@ -1181,6 +1190,679 @@ fn check_on_a_missing_store_cannot_run_and_writes_nothing() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The report command: the stored engine report of a revision, as the command that made it printed it.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The arguments of `report`, which takes no repository, package or image.
+fn report_args(sandbox: &Sandbox, revision: &str) -> Vec<String> {
+    [
+        "report",
+        "--state",
+        path(&sandbox.state),
+        "--target",
+        TARGET,
+        "--revision",
+        revision,
+    ]
+    .iter()
+    .map(|word| (*word).to_owned())
+    .collect()
+}
+
+/// `report` of `revision`, with the fake ports, which it never uses.
+fn reported(sandbox: &Sandbox, revision: &str) -> Run {
+    call(&report_args(sandbox, revision), &Fakes::default())
+}
+
+/// The bytes of a JSON value in canonical form: keys sorted and no whitespace, as the engine report is stored.
+fn canonical(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("canonical bytes")
+}
+
+#[test]
+fn report_prints_the_engine_report_that_a_build_a_check_and_a_revise_each_printed() {
+    let sandbox = Sandbox::new();
+
+    let built_run = call(&sandbox.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(built_run.code, 0, "stderr: {:?}", built_run.stderr);
+    let built_report = stdout_of(&built_run)["report"].clone();
+    let stored = reported(&sandbox, &sandbox.revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert_eq!(stdout_of(&stored)["format"], "hypertrial-cli/1");
+    assert_eq!(stdout_of(&stored)["command"], "report");
+    assert!(stored.stderr.is_empty());
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(&built_report),
+        "the build's report, read back"
+    );
+
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    let checked_report = stdout_of(&checked)["report"].clone();
+    let stored = reported(&sandbox, &sandbox.revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(&checked_report),
+        "the check's report, which the head names"
+    );
+    assert_ne!(canonical(&checked_report), canonical(&built_report));
+
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let revised = call(
+        &sandbox.args(
+            "revise",
+            &["--base", &sandbox.revision, "--change-dir", path(&defect)],
+        ),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(revised.code, 0, "stderr: {:?}", revised.stderr);
+    let revised_report = stdout_of(&revised)["report"].clone();
+    let revised_revision = revised_report["revision"].as_str().expect("revision");
+    let stored = reported(&sandbox, revised_revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(&revised_report),
+        "the revise's report"
+    );
+    let base = reported(&sandbox, &sandbox.revision);
+    assert_eq!(
+        canonical(&stdout_of(&base)["report"]),
+        canonical(&checked_report),
+        "a revise moves no head of the base"
+    );
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn report_on_a_revision_with_no_report_exits_1_and_names_the_reason_until_the_build_is_resumed() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("error: revision "),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[0].contains(&sandbox.revision),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[0].contains("has no report in the store: the revision has no head"),
+        "{:?}",
+        run.stderr
+    );
+
+    let unknown = "0".repeat(40);
+    let run = reported(&sandbox, &unknown);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&run)["report"]),
+        canonical(&stdout_of(&finished)["report"])
+    );
+}
+
+#[test]
+fn report_writes_nothing_and_creates_no_scratch_directory() {
+    let sandbox = Sandbox::new();
+    let finished = call(&sandbox.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    assert!(!sandbox.state.join("scratch").exists());
+    let before = tree(&sandbox.state);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "the state directory is unchanged, file bytes included"
+    );
+    assert!(!sandbox.state.join("scratch").exists());
+}
+
+#[test]
+fn a_tampered_stored_report_exits_5_and_prints_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    let file = tree(&sandbox.target_dir().join("reports"))
+        .into_iter()
+        .find_map(|(path, bytes)| bytes.map(|_| path))
+        .expect("a stored report");
+    fs::write(&file, b"tampered").expect("tamper");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].starts_with("error: "), "{:?}", run.stderr);
+}
+
+#[test]
+fn a_head_that_names_a_report_which_is_not_stored_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let checked = call(
+        &sandbox.args("check", &["--revision", &sandbox.revision]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    let file = tree(&sandbox.target_dir().join("reports"))
+        .into_iter()
+        .find_map(|(path, bytes)| bytes.map(|_| path))
+        .expect("a stored report");
+    fs::remove_file(&file).expect("remove");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("missing"), "{:?}", run.stderr);
+}
+
+/// The network digest a revision's head names: the first word of its HEAD file.
+fn head_network(sandbox: &Sandbox, revision: &str) -> String {
+    let head = fs::read_to_string(
+        sandbox
+            .target_dir()
+            .join("revisions")
+            .join(revision)
+            .join("HEAD"),
+    )
+    .expect("the head");
+    head.trim().split(' ').next().expect("a network").to_owned()
+}
+
+/// Appends one line to the index of the target's first run, which the built fixture has.
+fn append_index(sandbox: &Sandbox, line: &str) {
+    let index = sandbox
+        .target_dir()
+        .join("runs")
+        .join("run-0001")
+        .join("index.jsonl");
+    let mut text = fs::read_to_string(&index).expect("the index");
+    text.push_str(line);
+    text.push('\n');
+    fs::write(&index, text).expect("append");
+}
+
+#[test]
+fn a_head_whose_network_is_missing_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let network = head_network(&sandbox, &sandbox.revision);
+    fs::remove_file(
+        sandbox
+            .target_dir()
+            .join("networks")
+            .join(format!("{network}.json")),
+    )
+    .expect("remove the network");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+}
+
+#[test]
+fn a_head_that_names_the_network_of_another_revision_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    write_tree(
+        &sandbox.repo,
+        &[("notes.txt", b"a second revision\n".to_vec())],
+    );
+    git(&sandbox.repo, &["add", "-A"]);
+    git(
+        &sandbox.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"],
+    );
+    let second = git(&sandbox.repo, &["rev-parse", "HEAD"]);
+    let made = call(
+        &sandbox.args(
+            "build",
+            &[
+                "--revision",
+                &second,
+                "--model",
+                MODEL,
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                "replay",
+            ],
+        ),
+        &Fakes::complete_run(),
+    );
+    assert_eq!(made.code, 0, "stderr: {:?}", made.stderr);
+    // The first revision's head now names the second revision's network, which is stored and valid.
+    let revisions = sandbox.target_dir().join("revisions");
+    let head = fs::read(revisions.join(&second).join("HEAD")).expect("the second head");
+    fs::write(revisions.join(&sandbox.revision).join("HEAD"), head).expect("point the head");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("HEAD names a network of another revision"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_stage_log_that_does_not_parse_exits_5_and_names_its_file() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let bytes = b"not a stage log";
+    let hex = Digest::of_bytes(bytes).to_string();
+    let log = sandbox
+        .target_dir()
+        .join("logs")
+        .join(&hex[..2])
+        .join(format!("{hex}.log"));
+    fs::create_dir_all(log.parent().expect("a shard")).expect("the shard");
+    fs::write(&log, bytes).expect("the log, under its own digest");
+    append_index(
+        &sandbox,
+        &format!("{{\"kind\":\"stage\",\"stage\":\"bogus\",\"log\":\"{hex}\"}}"),
+    );
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains(&format!("{hex}.log")),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[0].contains("a stage log does not parse"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_stage_line_that_names_no_log_exits_5_and_names_the_index() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(&sandbox, "{\"kind\":\"stage\",\"stage\":\"bogus\"}");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+}
+
+/// The index file of run `run` of the target.
+fn index_of(sandbox: &Sandbox, run: &str) -> PathBuf {
+    sandbox
+        .target_dir()
+        .join("runs")
+        .join(run)
+        .join("index.jsonl")
+}
+
+/// Commits a second file to the repository and returns the commit.
+fn second_revision(sandbox: &Sandbox) -> String {
+    write_tree(
+        &sandbox.repo,
+        &[("notes.txt", b"a second revision\n".to_vec())],
+    );
+    git(&sandbox.repo, &["add", "-A"]);
+    git(
+        &sandbox.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"],
+    );
+    git(&sandbox.repo, &["rev-parse", "HEAD"])
+}
+
+/// The index lines of run `run`, with each line that `edit` changes replaced by its result. `edit` returns `None` for a
+/// line that stays as it is.
+fn edit_index(sandbox: &Sandbox, run: &str, mut edit: impl FnMut(&str) -> Option<String>) -> usize {
+    let index = index_of(sandbox, run);
+    let text = fs::read_to_string(&index).expect("the index");
+    let mut edited = 0;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match edit(line) {
+            Some(replacement) => {
+                edited += 1;
+                replacement
+            }
+            None => line.to_owned(),
+        })
+        .collect();
+    fs::write(&index, lines.join("\n") + "\n").expect("write the index");
+    edited
+}
+
+#[test]
+fn a_build_head_whose_run_has_no_complete_entry_exits_1() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let removed = edit_index(&sandbox, "run-0001", |line| {
+        line.contains("\"kind\":\"complete\"").then(String::new)
+    });
+    assert_eq!(removed, 1, "the complete entry was removed");
+    // The lines are left empty rather than dropped, so remove the empty line the edit leaves.
+    let index = index_of(&sandbox, "run-0001");
+    let text = fs::read_to_string(&index).expect("the index");
+    fs::write(
+        &index,
+        text.lines()
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .expect("write the index");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("has not completed"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_complete_entry_with_no_manifest_digest_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let edited = edit_index(&sandbox, "run-0001", |line| {
+        if !line.contains("\"kind\":\"complete\"") {
+            return None;
+        }
+        let mut entry: Value = serde_json::from_str(line).expect("a complete entry");
+        entry.as_object_mut().expect("an object").remove("manifest");
+        Some(entry.to_string())
+    });
+    assert_eq!(edited, 1);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("names no manifest digest"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_torn_complete_entry_after_the_head_moved_exits_1_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    // The crash tore the complete entry after the head moved: its last line is partial and unterminated.
+    let index = index_of(&sandbox, "run-0001");
+    let text = fs::read_to_string(&index).expect("the index");
+    let body = text.strip_suffix('\n').expect("a terminated index");
+    let (rest, last) = body.rsplit_once('\n').expect("more than one line");
+    assert!(last.contains("\"kind\":\"complete\""), "{last}");
+    fs::write(&index, format!("{rest}\n{}", &last[..last.len() / 2])).expect("the torn index");
+    let before = tree(&sandbox.state);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("has not completed"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "report writes nothing");
+}
+
+/// Forges the manifest that run-0001's complete entry names: `edit` changes it, the edited manifest is stored under its own
+/// digest, and the complete entry is rewritten to name that digest. The run's other entries are left as they are.
+fn forge_manifest(sandbox: &Sandbox, edit: impl Fn(&mut Value)) {
+    edit_index(sandbox, "run-0001", |line| {
+        if !line.contains("\"kind\":\"complete\"") {
+            return None;
+        }
+        let mut entry: Value = serde_json::from_str(line).expect("a complete entry");
+        let manifest = entry["manifest"]
+            .as_str()
+            .expect("a manifest digest")
+            .to_owned();
+        let stored = sandbox
+            .target_dir()
+            .join("logs")
+            .join(&manifest[..2])
+            .join(format!("{manifest}.log"));
+        let mut value: Value =
+            serde_json::from_slice(&fs::read(&stored).expect("the manifest")).expect("a manifest");
+        edit(&mut value);
+        let forged = serde_json::to_vec(&value).expect("canonical bytes");
+        let digest = Digest::of_bytes(&forged).to_string();
+        let file = sandbox
+            .target_dir()
+            .join("logs")
+            .join(&digest[..2])
+            .join(format!("{digest}.log"));
+        fs::create_dir_all(file.parent().expect("a shard")).expect("the shard");
+        fs::write(&file, &forged).expect("the forged manifest");
+        entry["manifest"] = json!(digest);
+        Some(entry.to_string())
+    });
+}
+
+/// `report` on the built revision exits 5 with one error line that names `reason`, and prints nothing.
+fn assert_manifest_fault(sandbox: &Sandbox, reason: &str) {
+    let run = reported(sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains(reason), "{:?}", run.stderr);
+}
+
+#[test]
+fn a_run_manifest_that_names_another_revision_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["revision"] = json!("1".repeat(40)));
+    assert_manifest_fault(&sandbox, "names another revision than the head's");
+}
+
+#[test]
+fn a_run_manifest_that_names_another_network_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["network"] = json!("2".repeat(64)));
+    assert_manifest_fault(&sandbox, "names another network than the head's");
+}
+
+#[test]
+fn a_run_manifest_that_names_another_run_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["run"] = json!("run-0002"));
+    assert_manifest_fault(&sandbox, "names another run");
+}
+
+#[test]
+fn a_stage_line_that_names_no_stage_exits_5_and_names_the_index() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(
+        &sandbox,
+        "{\"kind\":\"stage\",\"log\":\"not checked first\"}",
+    );
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("names no stage"), "{:?}", run.stderr);
+}
+
+#[test]
+fn a_run_index_line_that_is_not_an_object_exits_5_and_names_the_index() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(&sandbox, "not json at all");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("not a JSON object"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_stage_named_twice_in_the_run_index_exits_5() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let stage_line = fs::read_to_string(index_of(&sandbox, "run-0001"))
+        .expect("the index")
+        .lines()
+        .find(|line| line.contains("\"kind\":\"stage\""))
+        .expect("a stage line")
+        .to_owned();
+    append_index(&sandbox, &stage_line);
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("complete twice"), "{:?}", run.stderr);
+}
+
+/// Makes run-0001 a stopped build of a second revision, which has no head, and run-0002 a completed build of the base,
+/// which is the head. Returns the completed build.
+fn stopped_second_then_base(sandbox: &Sandbox) -> Run {
+    let second = second_revision(sandbox);
+    let stopped = call(
+        &sandbox.args(
+            "build",
+            &[
+                "--revision",
+                &second,
+                "--model",
+                MODEL,
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                "replay",
+            ],
+        ),
+        &Fakes::first_run(),
+    );
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let finished = call(&sandbox.build_args(&[]), &Fakes::complete_run());
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    finished
+}
+
+#[test]
+fn a_non_object_line_in_an_earlier_runs_index_exits_5_and_names_it() {
+    let sandbox = Sandbox::new();
+    stopped_second_then_base(&sandbox);
+    // append_index writes to run-0001, which the lookup reads before run-0002's complete entry decides.
+    append_index(&sandbox, "not json at all");
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("run-0001"), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("not a JSON object"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_torn_index_in_an_earlier_run_does_not_hide_the_report() {
+    let sandbox = Sandbox::new();
+    let finished = stopped_second_then_base(&sandbox);
+    // run-0001 is a stopped build of the second revision: it has no head, and its index is left with a torn last line.
+    let index = index_of(&sandbox, "run-0001");
+    let text = fs::read_to_string(&index).expect("the index");
+    fs::write(&index, text.trim_end_matches('\n')).expect("the torn index");
+    assert_eq!(sandbox.verify().code, 0, "a torn tail is a notice");
+
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&run)["report"]),
+        canonical(&stdout_of(&finished)["report"]),
+        "the base's report, found past the torn run"
+    );
+}
+
+#[test]
+fn report_on_no_store_or_on_a_store_held_by_a_writer_exits_1_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert!(!sandbox.state.exists(), "a report on no store creates none");
+    let malformed = reported(&sandbox, "abc");
+    assert_eq!(malformed.code, 1, "{:?}", malformed.stderr);
+    assert!(
+        malformed.stderr[0].starts_with("error: --revision \"abc\": "),
+        "{:?}",
+        malformed.stderr
+    );
+
+    built(&sandbox);
+    let writer = Store::open(&sandbox.state, TARGET).expect("a writer");
+    let before = tree(&sandbox.state);
+    let run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("open elsewhere"), "{:?}", run.stderr);
+    drop(writer);
+    assert_eq!(tree(&sandbox.state), before);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The binary: usage, the version and the refusals that happen before any port is touched.
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -1242,6 +1924,42 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
             ],
         ),
         vec!["report".to_owned()],
+        vec![
+            "report".to_owned(),
+            "--state".to_owned(),
+            path(&sandbox.state).to_owned(),
+            "--target".to_owned(),
+            TARGET.to_owned(),
+        ],
+        vec![
+            "report".to_owned(),
+            "--state".to_owned(),
+            path(&sandbox.state).to_owned(),
+            "--target".to_owned(),
+            "../escape".to_owned(),
+            "--revision".to_owned(),
+            sandbox.revision.clone(),
+        ],
+        vec![
+            "report".to_owned(),
+            "--state".to_owned(),
+            path(&sandbox.state).to_owned(),
+            "--target".to_owned(),
+            TARGET.to_owned(),
+            "--revision".to_owned(),
+            sandbox.revision.clone(),
+            "--revision".to_owned(),
+            sandbox.revision.clone(),
+        ],
+        vec![
+            "report".to_owned(),
+            "--state".to_owned(),
+            path(&sandbox.state).to_owned(),
+            "--target".to_owned(),
+            TARGET.to_owned(),
+            "--revision".to_owned(),
+            String::new(),
+        ],
         vec!["bogus".to_owned()],
     ];
     for args in cases {
@@ -1253,7 +1971,9 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
         assert_eq!(lines.len(), 1, "args {args:?}: {lines:?}");
         assert!(lines[0].starts_with("error: "), "args {args:?}: {lines:?}");
     }
-    assert!(String::from_utf8_lossy(&binary(&["report"]).stderr).contains("not built"));
+    assert!(
+        String::from_utf8_lossy(&binary(&["report"]).stderr).contains("usage: hypertrial report")
+    );
     assert!(!sandbox.state.exists());
 }
 

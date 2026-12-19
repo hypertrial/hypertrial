@@ -1,10 +1,10 @@
 //! The commands. Each one checks its arguments and the repository first, then asks the runner whether it is available, and
 //! only then touches the model's key and transfer log, the store and the scratch directory. A command that is refused
-//! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run,
-//! 2 usage, 3 a build that stopped and can be resumed, 4 the runner is unavailable, and 5 an invalid store (from `verify`
-//! only).
+//! writes nothing. Each command returns what `lib.rs` prints. The exit codes are decided here: 0 success, 1 cannot run
+//! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
+//! unavailable, and 5 a store fault the command reads: `verify` reads the whole store, and `report` the files on its path.
 
-use crate::args::{Build, Change, Check, ModelMode, Revise, Verify};
+use crate::args::{Build, Change, Check, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
 use crate::model::{LiveModels, allow_rule};
@@ -17,6 +17,7 @@ use hypertrial_model::{
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
 use hypertrial_orchestration::ports::ModelCalls;
+use hypertrial_orchestration::report::stored_report;
 use hypertrial_orchestration::revise::{self, Ports, ReviseError};
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::{
@@ -500,7 +501,8 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
     };
     let report = revise::check(&store, &revision, &snapshot, &ports)
         .map_err(|error| revise_failure(error, "check"))?;
-    let (stdout, stderr) = output::check(&report);
+    let (stdout, stderr) = output::check(&report)
+        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
         code: 0,
         stdout: Some(stdout),
@@ -508,11 +510,22 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
     })
 }
 
-/// `report` is reserved. A report read back from the store is not built.
-pub fn report_command() -> Outcome {
-    Err(usage(
-        "report is not built yet: a report read back from the store waits for the store to keep the revise findings and identity (open decision O35)",
-    ))
+/// `report`: the engine report of a revision, read from the store alone. Read-only: nothing is written, swept or created,
+/// and no runner, repository, key or model is touched. A revision with no report yet is a cannot-run error (exit 1). A
+/// fault on the files it reads is exit 5, and a file it does not read is not checked (O69).
+pub fn report_command(args: &Report) -> Outcome {
+    valid_target(&args.target)?;
+    let revision = Revision::new(&args.revision)
+        .map_err(|error| cannot_run(format!("--revision {:?}: {error}", args.revision)))?;
+    let store = Store::open_read_only(&args.state, &args.target).map_err(store_failure)?;
+    let bytes = stored_report(&store, &revision).map_err(store_failure)?;
+    let stdout = output::report(&bytes)
+        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    Ok(Finish {
+        code: 0,
+        stdout: Some(stdout),
+        stderr: Vec::new(),
+    })
 }
 
 /// `verify`: opens the store read-only and reports its faults and notices. Exit 5 when it has a fault.
@@ -531,7 +544,7 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{Failure, cannot_run, resolve, store_failure, usage, valid_target};
-    use hypertrial_contracts::RecordId;
+    use hypertrial_contracts::{RecordId, Revision};
     use hypertrial_orchestration::Error as StoreError;
     use hypertrial_orchestration::ports::IdKind;
     use std::io;
@@ -561,6 +574,10 @@ mod tests {
             assert_eq!(failure.message, text);
         }
         let cannot_run_errors = [
+            StoreError::NoReport {
+                revision: Revision::new(&"0".repeat(40)).expect("revision"),
+                reason: "the revision has no head".to_owned(),
+            },
             StoreError::NoStore { path: path.clone() },
             StoreError::Locked { path: path.clone() },
             StoreError::ReadOnly { path: path.clone() },

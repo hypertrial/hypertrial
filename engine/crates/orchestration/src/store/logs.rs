@@ -28,6 +28,11 @@ impl Store {
         Ok(digest)
     }
 
+    /// The file a log with `digest` is stored at, whether or not it exists.
+    pub(crate) fn log_path(&self, digest: &Digest) -> std::path::PathBuf {
+        self.sharded_path(LOGS, digest, "log")
+    }
+
     /// Reads log bytes. They must hash to `digest`.
     pub fn get_log(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
         let path = self.sharded_path(LOGS, digest, "log");

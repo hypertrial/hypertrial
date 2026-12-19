@@ -1,10 +1,10 @@
 //! The stdout objects and the stderr lines of each command. This is the one module that maps the loops' reports to what the
 //! CLI prints, so the object can be replaced by the engine report later without touching the commands.
 //!
-//! A build and a revision print the engine report (`hypertrial-engine-report/1`) as their `report` object, in the envelope
-//! of `format` and `command`. A revision also names what the report does not carry: whether its head already existed,
-//! how many checks ran, and the claims it lapsed. A check has no engine report, so it keeps the CLI's own fields. See
-//! `README.md`.
+//! A build, a revision and a check print the engine report (`hypertrial-engine-report/1`) as their `report` object, in the
+//! envelope of `format` and `command`. A revision and a check also name what the report does not carry: whether its head
+//! already existed, how many checks ran, and the claims it lapsed or corroborated. `report` prints the stored engine report
+//! of a revision. See `README.md`.
 
 use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
@@ -57,24 +57,30 @@ fn engine_report(report: &EngineReport) -> Result<Value, serde_json::Error> {
 }
 
 /// The stdout object of a check, and its stderr lines.
-pub fn check(report: &CheckReport) -> (Value, Vec<String>) {
+pub fn check(report: &CheckReport) -> Result<(Value, Vec<String>), serde_json::Error> {
     let faults = check_faults(report);
     let lines = fault_lines(&faults, "check");
     let object = json!({
         "format": FORMAT,
         "command": "check",
-        "revision": report.revision.as_str(),
-        "network": report.network.to_string(),
-        "spent_usd": "0.000000",
+        "report": engine_report(&EngineReport::from_check(report)?)?,
         "check_runs": report.check_runs,
         "check_errors": value(&report.check_errors),
         "corroborated": value(&report.corroborated),
         "downgraded": value(&report.downgraded),
-        "gaps": value(&report.gaps),
         "missing_sources": value(&report.missing_sources),
         "faults": faults,
     });
-    (object, lines)
+    Ok((object, lines))
+}
+
+/// The stdout object of `report`: the stored engine report, from its canonical bytes as the store returned them.
+pub fn report(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    Ok(json!({
+        "format": FORMAT,
+        "command": "report",
+        "report": serde_json::from_slice::<Value>(bytes)?,
+    }))
 }
 
 /// The stderr lines of a revision or a check: one per fault, in the same order as the stdout `faults` array.
