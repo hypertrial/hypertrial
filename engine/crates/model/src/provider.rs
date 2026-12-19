@@ -81,7 +81,8 @@ impl std::fmt::Debug for Attempt<'_> {
 /// is assumed to have cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
-    /// The request could not be encoded, or the provider rejected it (HTTP 400, 404, 413 or 422). Never retried.
+    /// The request could not be encoded, or the provider rejected it (HTTP 400, 404, 413 or 422). Never retried. It is
+    /// also what a credential that could not be read gives, before anything was sent (`status` is `None`).
     InvalidRequest {
         /// The HTTP status, when the provider answered.
         status: Option<u16>,

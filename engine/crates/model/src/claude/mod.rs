@@ -7,7 +7,7 @@
 mod endpoint;
 mod reply;
 
-use crate::credentials::ApiKey;
+use crate::credentials::{ApiKey, Credential};
 use crate::provider::{Attempt, Provider, ProviderError};
 use crate::request::{Message, Request, Role};
 use crate::response::Response;
@@ -44,17 +44,24 @@ impl std::error::Error for ConfigError {}
 
 /// The Anthropic Messages API, over HTTPS.
 pub struct ClaudeProvider {
-    key: ApiKey,
+    credential: Credential,
     endpoint: Endpoint,
     timeout: Duration,
     agent: ureq::Agent,
 }
 
 impl ClaudeProvider {
-    /// A provider for the Anthropic API at `https://api.anthropic.com`, with a 300-second limit per attempt.
+    /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `key`, with a 300-second limit per
+    /// attempt.
     pub fn new(key: ApiKey) -> Self {
+        Self::with_credential(Credential::ApiKey(key))
+    }
+
+    /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `credential`, with a 300-second limit
+    /// per attempt.
+    pub fn with_credential(credential: Credential) -> Self {
         Self::build(
-            key,
+            credential,
             Endpoint::parse(ANTHROPIC_BASE_URL).expect("the production origin parses"),
             DEFAULT_TIMEOUT,
         )
@@ -68,6 +75,15 @@ impl ClaudeProvider {
         key: ApiKey,
         base_url: &str,
     ) -> Result<Self, ConfigError> {
+        Self::with_loopback_credential_for_tests(Credential::ApiKey(key), base_url)
+    }
+
+    /// The same as `with_loopback_base_url_for_tests`, with any credential, such as the `ant` sign-in. Only tests use it.
+    #[cfg(feature = "loopback-test")]
+    pub fn with_loopback_credential_for_tests(
+        credential: Credential,
+        base_url: &str,
+    ) -> Result<Self, ConfigError> {
         let endpoint = Endpoint::parse(base_url).map_err(|_| ConfigError {
             reason: "the base URL is not an http or https origin",
         })?;
@@ -76,15 +92,15 @@ impl ClaudeProvider {
                 reason: "the test base URL must name 127.0.0.1, ::1 or localhost",
             });
         }
-        Ok(Self::build(key, endpoint, DEFAULT_TIMEOUT))
+        Ok(Self::build(credential, endpoint, DEFAULT_TIMEOUT))
     }
 
     /// The same provider with another limit per attempt. The limit covers the whole attempt, reply included.
     pub fn with_timeout(self, timeout: Duration) -> Self {
-        Self::build(self.key, self.endpoint, timeout)
+        Self::build(self.credential, self.endpoint, timeout)
     }
 
-    fn build(key: ApiKey, endpoint: Endpoint, timeout: Duration) -> Self {
+    fn build(credential: Credential, endpoint: Endpoint, timeout: Duration) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             .timeout_connect(Some(CONNECT_TIMEOUT.min(timeout)))
@@ -98,7 +114,7 @@ impl ClaudeProvider {
             .user_agent("hypertrial-model")
             .build();
         Self {
-            key,
+            credential,
             endpoint,
             timeout,
             agent: ureq::Agent::new_with_config(config),
@@ -111,7 +127,7 @@ impl fmt::Debug for ClaudeProvider {
         f.debug_struct("ClaudeProvider")
             .field("endpoint", &self.endpoint.destination())
             .field("timeout", &self.timeout)
-            .field("key", &self.key)
+            .field("credential", &self.credential)
             .finish_non_exhaustive()
     }
 }
@@ -152,17 +168,28 @@ impl Provider for ClaudeProvider {
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
         let request = attempt.request();
+        // The secret is read for this attempt, so an `ant` token that expired since the last attempt is replaced. A
+        // secret that cannot be read sends nothing, and is not retried.
+        let signed =
+            self.credential
+                .for_attempt()
+                .map_err(|error| ProviderError::InvalidRequest {
+                    status: None,
+                    message: error.to_string(),
+                })?;
+        let (header, value) = signed.header();
+        let secret = signed.text();
         let mut response = self
             .agent
             .post(&format!("{}/v1/messages", self.endpoint.origin()))
-            .header("x-api-key", self.key.expose())
+            .header(header, value.as_str())
             .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json")
             .send(attempt.body())
             .map_err(transport_error)?;
         // The status is read before the body, so a cut or oversized body keeps the status and its billing rule.
         let status = response.status().as_u16();
-        let request_id = request_id(response.headers().get("request-id"), self.key.expose());
+        let request_id = request_id(response.headers().get("request-id"), secret);
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -175,20 +202,10 @@ impl Provider for ClaudeProvider {
             .limit(MAX_REPLY_BYTES)
             .read_to_vec();
         match (status, read) {
-            (200, Ok(body)) => reply::success(
-                &body,
-                request.schema.is_some(),
-                request_id,
-                self.key.expose(),
-            ),
+            (200, Ok(body)) => reply::success(&body, request.schema.is_some(), request_id, secret),
             (200, Err(error)) => Err(body_error(error)),
-            (_, Ok(body)) => Err(reply::failure(
-                status,
-                &body,
-                retry_after,
-                self.key.expose(),
-            )),
-            (_, Err(_)) => Err(reply::failure(status, &[], retry_after, self.key.expose())),
+            (_, Ok(body)) => Err(reply::failure(status, &body, retry_after, secret)),
+            (_, Err(_)) => Err(reply::failure(status, &[], retry_after, secret)),
         }
     }
 }

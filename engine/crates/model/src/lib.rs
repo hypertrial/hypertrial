@@ -1,6 +1,6 @@
 //! Model providers for the v2 engine: the provider interface, a Claude provider over the Anthropic Messages API,
-//! credentials from the macOS Keychain or a named environment variable, a price table with integer cost, a shared
-//! budget, a transfer log, and the gateway that joins them.
+//! credentials from the macOS Keychain, a named environment variable or the `ant` sign-in, a price table with integer
+//! cost, a shared budget, a transfer log, and the gateway that joins them.
 //!
 //! Every call to a provider goes through [`Gateway`]. It is the only code that makes an [`Attempt`]. The crate does no
 //! file I/O of its own and reads no clock: the caller supplies the transfer sink, the allow rule and the timestamp.
@@ -30,8 +30,8 @@ pub use allow::{AllowError, AllowRule};
 pub use budget::{Budget, BudgetError};
 pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider, ConfigError};
 pub use credentials::{
-    ApiKey, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, SecretSource, SecretStore,
-    SystemStore, load_api_key, load_api_key_from_any,
+    AntProfile, ApiKey, Credential, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
+    SecretSource, SecretStore, SystemStore, load_api_key, load_api_key_from_any,
 };
 pub use gateway::{CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper};
 pub use pricing::{Price, PriceError, PriceTable};
