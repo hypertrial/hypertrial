@@ -81,6 +81,16 @@ impl<'a> Chains<'a> {
         chains
     }
 
+    /// The obligations a claim derives, sorted.
+    pub(crate) fn obligations(&self, claim: &RecordId) -> &[&'a RecordId] {
+        self.obligations_of.get(claim).map_or(&[], Vec::as_slice)
+    }
+
+    /// The checks that discharge an obligation, sorted.
+    pub(crate) fn checks(&self, obligation: &RecordId) -> &[&'a RecordId] {
+        self.checks_of.get(obligation).map_or(&[], Vec::as_slice)
+    }
+
     /// The checks that discharge any obligation a claim derives, sorted and without repeats.
     pub(crate) fn checks_of_claim(&self, claim: &RecordId) -> BTreeSet<&'a RecordId> {
         self.obligations_of

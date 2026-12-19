@@ -414,3 +414,36 @@ fn an_orphan_without_checks_cannot_be_matched_and_a_non_orphan_is_refused() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn two_proposals_sharing_an_edge_id_are_both_refused() {
+    let previous = fixture_values();
+    let mut current = next_revision(&previous);
+    with_proposed_claim(&mut current, "claim-proposed");
+    with_proposed_claim(&mut current, "claim-proposed-2");
+    let report = carry(&previous, &current, &[DEQUEUE], &[(CHECK, passing())]).expect("carried");
+    let first = ProposedMatch {
+        edge: id("edge-shared"),
+        new_claim: id("claim-proposed"),
+        orphan: id(FULL),
+        runs: runs(&[(CHECK, passing())]),
+    };
+    let second = ProposedMatch {
+        edge: id("edge-shared"),
+        new_claim: id("claim-proposed-2"),
+        orphan: id(BOUNDED),
+        runs: BTreeMap::new(),
+    };
+    let outcomes =
+        judge_proposals(&network_of(&current), &report, &[first, second]).expect("judged");
+    assert_eq!(outcomes.len(), 2);
+    for outcome in &outcomes {
+        let MatchJudgement::DoesNotCount(reasons) = &outcome.judgement else {
+            panic!("a shared edge does not count: {outcome:?}");
+        };
+        assert!(
+            reasons.contains(&MatchFailure::DuplicateEdge),
+            "{reasons:?}"
+        );
+    }
+}

@@ -195,3 +195,33 @@ fn two_stated_claims_citing_different_documents_are_a_candidate_and_inferred_one
     });
     assert!(source_candidates(&network_of(&inferred)).is_empty());
 }
+
+#[test]
+fn an_obligation_with_no_check_keeps_a_claim_from_surviving_even_when_its_one_check_passes() {
+    let mut values = next_revision(&fixture_values());
+    let mut obligation = value_of(&values, "obligation-size-unchanged");
+    obligation["id"] = json!("obligation-extra");
+    values.push(obligation);
+    values.push(json!({
+        "type": "derives",
+        "id": "edge-full-derives-extra",
+        "revision": NEW_REV,
+        "provenance": "engine",
+        "from": FULL,
+        "to": "obligation-extra"
+    }));
+    let network = network_of(&values);
+    let outcomes =
+        judge_search(&network, &[implementation("degenerate", passing())]).expect("judged");
+    let full = outcomes
+        .iter()
+        .find(|outcome| outcome.claim == id(FULL))
+        .expect("judged");
+    assert_eq!(full.verdict, SearchVerdict::Inconclusive);
+    assert_eq!(full.unchecked, vec![id("obligation-extra")]);
+    assert!(
+        survivor_findings(&network, &outcomes)
+            .expect("findings")
+            .is_empty()
+    );
+}

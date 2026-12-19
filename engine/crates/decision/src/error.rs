@@ -32,6 +32,8 @@ pub enum DecisionError {
     DuplicateRun(String),
     /// A record could not be built from its parts, which a valid input does not cause.
     Invalid(InvalidValue),
+    /// A record's canonical bytes could not be produced.
+    Canonical(String),
     /// The evidence view refused its input.
     Evidence(EvidenceError),
 }
@@ -54,6 +56,9 @@ impl fmt::Display for DecisionError {
                 write!(f, "two runs were supplied for {implementation}")
             }
             Self::Invalid(error) => write!(f, "a record could not be built: {error}"),
+            Self::Canonical(message) => {
+                write!(f, "canonical bytes could not be produced: {message}")
+            }
             Self::Evidence(error) => write!(f, "{error}"),
         }
     }

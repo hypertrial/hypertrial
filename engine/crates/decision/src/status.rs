@@ -2,9 +2,7 @@
 //! accepted chain of evidence. The rules are in the crate's README.
 
 use crate::error::DecisionError;
-use hypertrial_contracts::{
-    Claim, ClaimStatus, Common, Network, Provenance, Record, RecordId, RunOutcome,
-};
+use hypertrial_contracts::{Claim, ClaimStatus, Common, Network, Record, RecordId, RunOutcome};
 use hypertrial_evidence::{Freshness, ObligationEvidence, ResultView, SymbolChanges, evidence};
 use std::collections::BTreeSet;
 
@@ -67,8 +65,8 @@ pub enum Hold {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Corroboration {
-    /// The claim moves. The new record has the same id, subject, basis, statement and revision, status `corroborated`
-    /// and provenance `engine`.
+    /// The claim moves. The new record has the same id, subject, basis, statement, revision and provenance, and status
+    /// `corroborated`. Only the status moves, so the claim's results stay current.
     Moved(Box<Claim>),
     /// The claim stays `observed`. One hold is listed for each obligation that holds it back, sorted by obligation.
     Stays(Vec<Hold>),
@@ -122,7 +120,7 @@ fn corroborate_claim(
         Common {
             id: claim.common.id.clone(),
             revision: claim.common.revision.clone(),
-            provenance: Provenance::Engine,
+            provenance: claim.common.provenance.clone(),
         },
         claim.subject().clone(),
         claim.basis(),

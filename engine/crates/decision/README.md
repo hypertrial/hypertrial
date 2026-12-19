@@ -42,6 +42,8 @@ the result counts as evidence, its outcome is `passed` and it is current. Each r
 - A `proposed` claim never moves; a claim that derives no obligation has nothing to corroborate and stays.
 - The rule reads no provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
   is by basis, not by who wrote the record, and second-model independence is V2-006, which is out of scope.
+- The corroborated record keeps the claim's provenance, and only its status moves. The content is still what the model
+  wrote, so the claim's results stay current (`RecordChanges` ignores status but not provenance).
 
 ## Claim identity (brief, Claim identity)
 
@@ -62,6 +64,7 @@ A run that does not count is `Inconclusive`. It cannot raise a change and it doe
 - A proposal counts when every check of the orphan has an old verdict of pass or fail, and a counting new run gives the same
   verdict.
 - A new claim already carried over is refused (`TakenByCarryOver`).
+- Two proposals with the same edge identifier are both refused (`DuplicateEdge`), since the edge could be recorded only once.
 - A new claim or orphan named by two proposals refuses both, with `Collision` naming the other party. The result does not
   depend on proposal order.
 - An orphan with no checks is refused (`NoChecks`). An orphan that is not an orphan of the report is an error.
@@ -72,12 +75,27 @@ A run that does not count is `Inconclusive`. It cannot raise a change and it doe
 
 - `Fails`: a counting obligation check failed.
 - `Survives`: every obligation check has a counting run and passes.
-- `Inconclusive`: an obligation check has no counting run, and none fails.
+- `Inconclusive`: an obligation check has no counting run, or an obligation the claim derives has no check at all (listed
+  in `unchecked`), and none fails. A claim with an unchecked obligation never survives, even when its other checks pass.
 - `NoObligation`: the claim derives no obligation.
 
 **Zero-obligation claims constrain nothing (D5).** A claim with no obligation cannot make an implementation fail, so it is
 never judged `Survives` or `Fails`. It is listed as a structural gap (`Gap::ClaimWithoutObligation`). Survival is judged
 over the obligations that exist: an implementation survives when it passes every counting obligation check.
+
+## Succeeds edges (brief, Claim identity)
+
+`succeeds_edges(previous, report)` builds the `succeeds` record for every carried claim (`Carried` or `BehaviorChanged`):
+identifier `succeeds-{claim}`, the new revision, provenance `engine`, `to` and `from` the claim, `to_revision` the previous
+revision, `to_digest` the digest of the claim's record in the previous network, and match `same_subject`. Adding them to the
+new network gives a network that validates.
+
+`check_succeeds(current, previous, report)` checks a new network against the carry-over. It returns:
+
+- `verified`: the carried claims with exactly one `succeeds` edge, and all four fields correct.
+- `discrepancies` (sorted): `Missing` (a carried claim with no edge), `Duplicate` (more than one), `Mismatch` (a field
+  wrong: `To`, `ToRevision`, `ToDigest` or `Match`), and `UnexpectedSameSubject` (a `same_subject` edge from a claim that did
+  not carry over). Proposed edges are not checked.
 
 ## Findings, candidates and listings
 
@@ -101,8 +119,10 @@ it is not counted.
 
 | Bar | Computed by |
 | --- | --- |
-| Identity: no-op carries 100% | `CarryoverReport::carried_count()` over `claims().len()` |
-| Identity: pooled 90%, every orphan listed | `carried_count()`; `orphans()` |
+| Records: every record validates; sentences regenerate | Owned by the contracts crate (`Record::from_value`, `Network::new`). This crate does not re-verify it |
+| Controls: no check accepted without a failing control and a witness | Owned by the contracts crate (`CheckResult::counts_as_evidence`). This crate never counts a run that lacks them; it reports it as inconclusive |
+| Identity: no-op carries 100% | `SuccessCheck::verified` over `claims()` carried. `CarryoverReport::carried_count()` counts the report's own verdicts only |
+| Identity: pooled 90%, every orphan listed | `SuccessCheck::verified`; `orphans()` |
 | Detection | Not computed here. A seeded defect is reported as a `BehaviorChanged` or `ProposedMissingClaim` finding, and the harness counts it |
 | Recheck cost | Not computed here |
 | False findings | Count of `Finding` values from `carry_findings` and `survivor_findings` on the healthy and sound changes. Candidates and listings are excluded |
@@ -119,9 +139,10 @@ it is not counted.
   candidate, not a finding. Either the bar counts candidates, or the owner decides the kind.
 - **Carry-over and symbol changes.** Carry-over checks that the two symbol changes name the two revisions, and does not
   read the change values. The brief's carry rule is resolution and runs, so a changed subject is judged by its runs.
-- **Succeeds edges.** A carried claim is one whose identifier is in the new network. Whether its `succeeds` edge is present
-  and names the previous claim is not checked here.
+- **Succeeds edges.** Whether a carried claim has a correct `succeeds` edge is checked by `check_succeeds`. The brief does not
+  say whether the identity bar counts claims that carry in the report or claims that carry with a verified edge. This crate
+  makes the bar use `SuccessCheck::verified`, which is the stricter reading.
 - **`inferred_from`.** The brief says an inferred claim raises no finding "against the revision it was inferred from". This
   crate takes that revision from the `succeeds` edge of a carried claim, and otherwise from the claim's own revision.
-- **Proposals and edges.** Whether a counted proposal becomes a `succeeds` record with `match` `proposed` is the caller's
-  to write; this crate returns `Counts` and does not build the record.
+- **Proposals and edges.** A counted proposal becomes a `succeeds` record with `match` `proposed` only if the caller writes
+  it; this crate returns `Counts` and does not build that record.

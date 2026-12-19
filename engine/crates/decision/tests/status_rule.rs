@@ -2,11 +2,13 @@
 
 mod support;
 
-use hypertrial_contracts::{ClaimStatus, Provenance};
+use hypertrial_contracts::{ClaimStatus, Network, Record};
 use hypertrial_decision::{
     Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_all,
 };
+use hypertrial_evidence::{Freshness, evidence};
 use serde_json::json;
+use std::collections::BTreeSet;
 use support::*;
 
 const FULL: &str = "claim-full-rejects";
@@ -50,7 +52,10 @@ fn an_observed_claim_with_a_counting_passing_chain_moves_to_corroborated() {
         panic!("the claim moves");
     };
     assert_eq!(claim.status(), ClaimStatus::Corroborated);
-    assert_eq!(claim.common.provenance, Provenance::Engine);
+    let Some(Record::Claim(original)) = fixture_network().get(&id(FULL)).cloned() else {
+        panic!("the fixture claim");
+    };
+    assert_eq!(claim.common.provenance, original.common.provenance);
     assert_eq!(claim.common.id, id(FULL));
 }
 
@@ -154,5 +159,40 @@ fn a_proposed_claim_never_corroborates_and_a_claim_without_obligations_has_nothi
     assert_eq!(
         outcome_of(&values, &values, "claim-size-bounded"),
         Corroboration::Stays(vec![Hold::NoObligations])
+    );
+}
+
+#[test]
+fn corroborating_a_claim_keeps_its_results_current() {
+    let values = fixture_values();
+    let Corroboration::Moved(moved) = outcome_of(&values, &values, FULL) else {
+        panic!("the claim moves");
+    };
+    let recorded = fixture_network();
+    let records: Vec<Record> = recorded
+        .records()
+        .map(|record| {
+            if record.id() == &id(FULL) {
+                Record::Claim((*moved).clone())
+            } else {
+                record.clone()
+            }
+        })
+        .collect();
+    let corroborated = Network::new(records).expect("the corroborated network is valid");
+    let view = evidence(
+        &recorded,
+        &corroborated,
+        &same_symbols(REV, REV),
+        &BTreeSet::new(),
+    )
+    .expect("evidence");
+    assert!(!view.results.is_empty());
+    assert!(
+        view.results
+            .iter()
+            .all(|result| result.freshness == Freshness::Current),
+        "{:?}",
+        view.results
     );
 }

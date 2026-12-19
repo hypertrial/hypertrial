@@ -22,9 +22,11 @@ pub struct ImplementationRuns {
 pub enum SearchVerdict {
     /// A counting obligation check failed, so the claim catches the implementation.
     Fails,
-    /// Some obligation check has no counting run, and none fails.
+    /// Not judged to survive, and not caught: some obligation check has no counting run, or some obligation the claim
+    /// derives has no check at all (listed in `unchecked`).
     Inconclusive,
-    /// Every obligation check of the claim has a counting run and passes. An implementation survives a claim only then.
+    /// Every obligation check of the claim has a counting run and passes, and every obligation has a check. An
+    /// implementation survives a claim only then.
     Survives,
     /// The claim derives no obligation. A claim with no obligation cannot make an implementation fail, so it is not
     /// judged. It is listed as a gap.
@@ -42,6 +44,9 @@ pub struct SearchOutcome {
     pub verdict: SearchVerdict,
     /// The checks that failed, sorted. Non-empty only for `Fails`.
     pub failing: Vec<RecordId>,
+    /// The obligations the claim derives that no check discharges, sorted. Non-empty only when the verdict is
+    /// `Inconclusive` because of them.
+    pub unchecked: Vec<RecordId>,
 }
 
 /// Judges every implementation against every claim of `current`. Outcomes are sorted by implementation, then claim.
@@ -75,33 +80,40 @@ pub fn judge_search(
     let mut outcomes = Vec::new();
     for (name, run) in by_name {
         for &claim in chains.claims.keys() {
-            let checks = chains.checks_of_claim(claim);
-            let (verdict, failing) = if checks.is_empty() {
-                (SearchVerdict::NoObligation, Vec::new())
+            let obligations = chains.obligations(claim);
+            let mut failing = Vec::new();
+            let mut unchecked = Vec::new();
+            let mut inconclusive = false;
+            let verdict = if obligations.is_empty() {
+                SearchVerdict::NoObligation
             } else {
-                let mut failing = Vec::new();
-                let mut inconclusive = false;
-                for check in checks {
+                unchecked.extend(
+                    obligations
+                        .iter()
+                        .filter(|obligation| chains.checks(obligation).is_empty())
+                        .map(|obligation| (*obligation).clone()),
+                );
+                for check in chains.checks_of_claim(claim) {
                     match run_of(&run.results, check) {
                         CheckRun::Passed => {}
                         CheckRun::Failed => failing.push(check.clone()),
                         _ => inconclusive = true,
                     }
                 }
-                let verdict = if !failing.is_empty() {
+                if !failing.is_empty() {
                     SearchVerdict::Fails
-                } else if inconclusive {
+                } else if inconclusive || !unchecked.is_empty() {
                     SearchVerdict::Inconclusive
                 } else {
                     SearchVerdict::Survives
-                };
-                (verdict, failing)
+                }
             };
             outcomes.push(SearchOutcome {
                 implementation: name.to_owned(),
                 claim: claim.clone(),
                 verdict,
                 failing,
+                unchecked,
             });
         }
     }

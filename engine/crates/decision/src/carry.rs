@@ -100,6 +100,7 @@ pub struct ClaimCarry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarryoverReport {
     revision: Revision,
+    previous: Option<Revision>,
     claims: Vec<ClaimCarry>,
 }
 
@@ -107,6 +108,11 @@ impl CarryoverReport {
     /// The new revision the claims were judged at.
     pub fn revision(&self) -> &Revision {
         &self.revision
+    }
+
+    /// The revision of the previous network, or `None` when it had no revision (no records).
+    pub fn previous_revision(&self) -> Option<&Revision> {
+        self.previous.as_ref()
     }
 
     /// Every claim of the previous network, sorted by identifier.
@@ -119,7 +125,9 @@ impl CarryoverReport {
         self.claims.iter().find(|claim| &claim.claim == id)
     }
 
-    /// The number of claims that carry over, including those `BehaviorChanged`.
+    /// The number of claims that carry over, including those `BehaviorChanged`. This counts the report's own verdicts. The
+    /// identity bar counts [`SuccessCheck::verified`](crate::SuccessCheck::verified) instead, which also needs each carried
+    /// claim's `succeeds` edge to be in the new network and correct.
     pub fn carried_count(&self) -> usize {
         self.claims
             .iter()
@@ -227,7 +235,11 @@ pub fn carry_over(
             behavior_changed,
         });
     }
-    Ok(CarryoverReport { revision, claims })
+    Ok(CarryoverReport {
+        revision,
+        previous: previous.revision().cloned(),
+        claims,
+    })
 }
 
 /// A model's proposal that an orphan matches a new claim (the identity rule of the brief). The orphan's checks are re-run
@@ -252,6 +264,8 @@ pub enum MatchFailure {
     TakenByCarryOver,
     /// Another proposal names the same new claim or the same orphan. The other party is named.
     Collision(RecordId),
+    /// Another proposal has the same edge identifier, so the two cannot both be recorded.
+    DuplicateEdge,
     /// The orphan has no checks, so there is nothing to compare.
     NoChecks,
     /// A check was not judged: its old verdict was not pass or fail, or its new run did not count.
@@ -317,10 +331,15 @@ pub fn judge_proposals(
     }
 
     let mut outcomes = Vec::new();
-    for proposal in proposals {
+    for (index, proposal) in proposals.iter().enumerate() {
         let mut failures = Vec::new();
-        for other in proposals.iter().filter(|other| other.edge != proposal.edge) {
-            if other.new_claim == proposal.new_claim {
+        for (other_index, other) in proposals.iter().enumerate() {
+            if other_index == index {
+                continue;
+            }
+            if other.edge == proposal.edge {
+                failures.push(MatchFailure::DuplicateEdge);
+            } else if other.new_claim == proposal.new_claim {
                 failures.push(MatchFailure::Collision(other.orphan.clone()));
             } else if other.orphan == proposal.orphan {
                 failures.push(MatchFailure::Collision(other.new_claim.clone()));
