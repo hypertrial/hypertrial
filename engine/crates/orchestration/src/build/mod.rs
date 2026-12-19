@@ -262,6 +262,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             stage: "inventory".to_owned(),
             item: path.to_string(),
             reason: format!("skipped, because it is not UTF-8 text: {reason}"),
+            record: None,
         });
     }
     let outcome = pipeline(&mut run, &inventory, &mut state);

@@ -227,11 +227,13 @@ impl Run<'_> {
                         }
                     }
                     Err(reason) => {
+                        let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
                         refusals.push(format!("{item}: {reason}"));
                         out.rejected.push(Rejected {
                             stage: stage.to_owned(),
                             item,
                             reason,
+                            record: Some(record.to_string()),
                         });
                     }
                 }
@@ -243,6 +245,40 @@ impl Run<'_> {
         }
         Ok(items)
     }
+
+    /// Stores the record of one refused item under `rejected/`, and returns its digest. The record holds the stage, the item,
+    /// the reason cut to `MAX_REASON_BYTES`, and the digest of the whole reply. It holds no request, no call key and no
+    /// credential, and its bytes depend only on the reply, so a resumed refusal writes the same record.
+    fn refusal_record(&self, stage: &str, item: &str, reason: &str, reply: &Value) -> Step<Digest> {
+        let reply_bytes = serde_json_canonicalizer::to_vec(reply)
+            .map_err(|error| BuildError::Invariant(error.to_string()))?;
+        let bytes = serde_json_canonicalizer::to_vec(&json!({
+            "format": REJECTED_FORMAT,
+            "stage": stage,
+            "item": item,
+            "reason": bounded(reason, MAX_REASON_BYTES),
+            "reply": Digest::of_bytes(&reply_bytes).to_string(),
+        }))
+        .map_err(|error| BuildError::Invariant(error.to_string()))?;
+        Ok(self.store.put_rejected(&bytes)?)
+    }
+}
+
+/// The format name of a rejected-output record.
+const REJECTED_FORMAT: &str = "hypertrial-rejected/1";
+/// The longest reason a rejected-output record holds, in bytes. A longer reason is cut at a character boundary.
+const MAX_REASON_BYTES: usize = 512;
+
+/// The longest prefix of `text` of at most `limit` bytes that ends at a character boundary.
+fn bounded(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// A refused or failed call names the call it was made under. A different name is an engine fault.

@@ -15,6 +15,10 @@ pub struct Rejected {
     pub item: String,
     /// Why it was refused.
     pub reason: String,
+    /// The digest, in hex, of the rejected-output record that the refusal wrote under `rejected/`. A refusal the call layer
+    /// did not make has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
 }
 
 /// Reads one record identifier from its text, so that the stage logs round-trip.

@@ -2924,3 +2924,88 @@ fn two_stated_claims_citing_different_documents_are_judged_as_sources_disagree()
     assert_eq!(report.calls.failed, 0);
     assert_verifies(fixture);
 }
+
+#[test]
+fn a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    model.script(
+        "missing-claim",
+        ok(
+            "call-missing",
+            4_000,
+            missing_reply(CLASS_SUBJECT, NOT_STORED),
+        ),
+    );
+    model.script(
+        "missing-claim",
+        ok(
+            "call-repair",
+            4_000,
+            missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Stubs::new(Some(StubKind::Empty)),
+        &CounterNonce::default(),
+        None,
+        Search::On { max_stub_runs: 10 },
+    )
+    .expect("build");
+
+    let refused: Vec<_> = report
+        .rejected
+        .iter()
+        .filter(|item| item.stage == "missing-claim")
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", report.rejected);
+    let hex = refused[0]
+        .record
+        .clone()
+        .expect("the refusal names its record");
+    let path = fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("rejected")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"));
+    let bytes = fs::read(&path).expect("the record is stored under rejected/");
+    let value: Value = serde_json::from_slice(&bytes).expect("the record is JSON");
+    assert_eq!(value["format"], "hypertrial-rejected/1");
+    assert_eq!(value["stage"], "missing-claim");
+    assert_eq!(value["item"], refused[0].item);
+    assert_eq!(value["reason"], refused[0].reason);
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["format", "item", "reason", "reply", "stage"]);
+    assert_eq!(
+        value["reply"].as_str().map(str::len),
+        Some(64),
+        "a digest of the reply"
+    );
+    let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+    assert!(!text.contains("call-"), "the record names no call: {text}");
+
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    assert!(open_read_only_after_release(&state).verify().ok());
+    fs::write(&path, b"{\"format\":\"forged\"}").expect("tamper");
+    let verdict = open_read_only_after_release(&state).verify();
+    assert!(!verdict.ok(), "a changed rejected record is a fault");
+    assert!(
+        verdict
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains("rejected/")),
+        "{:?}",
+        verdict.faults
+    );
+}

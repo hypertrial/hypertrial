@@ -46,6 +46,7 @@ pub(crate) fn derive(run: &mut Run<'_>, state: &State) -> Step<StageOut> {
                 stage: prompt::edges::STAGE.to_owned(),
                 item: format!("{} -> {}", edge.from, edge.to),
                 reason: "the edge would close a dependency cycle".to_owned(),
+                record: None,
             });
             continue;
         }

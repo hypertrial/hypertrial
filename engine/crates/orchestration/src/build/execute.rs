@@ -328,6 +328,7 @@ fn refused(check: &RecordId, counter: &str, reason: String) -> Delta {
         stage: STAGE.to_owned(),
         item: check.to_string(),
         reason,
+        record: None,
     });
     Delta {
         out,
