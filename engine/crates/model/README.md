@@ -83,7 +83,12 @@ provider's HTTPS call, which tests never make.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
-  panics the parser.
+  panics the parser. A content block of type `thinking` or `redacted_thinking` is accepted and skipped: it does not
+  contribute to `Response::text`, and nothing from it is stored. The key check and the strict parse still cover the whole
+  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. Any other block
+  type that is not `text` is refused as malformed. A reply with no `text` block, such as one with only thinking blocks, is
+  refused as malformed, and its usage is charged when it reads, as for any malformed reply. A structured request needs an
+  answer, so the empty reply is not a success.
 - **Strict JSON.** Every provider reply body, every structured answer, every transfer-log line and the price table is read
   by one strict parser (`src/strict.rs`), and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
   escapes are decoded, so `"a"` and `"\u0061"` are one key. A parser that keeps the last of two keys would read the same
@@ -199,7 +204,15 @@ in the phase notes:
    the chosen model, and the reply's JSON matches the schema.
 2. The request-id response header name (`request-id`) is the one the API sends, and the value is within the pattern
    above. Otherwise the id is recorded as `invalid`.
-3. Extended thinking is off by default for the chosen models, and no thinking field is sent.
+3. Thinking behaves as the API documentation describes, and the parser skips its blocks. The documentation says that the
+   three models run adaptive thinking by default, that Opus 5.5 and Sonnet 5.5 cannot turn it off, that the default
+   display is `omitted` (so a `thinking` block has an empty `thinking` text and a `signature`, and a
+   `redacted_thinking` block may appear), and that thinking tokens are billed as output tokens and count toward
+   `max_tokens`. Confirm on the reply: the block types and fields; whether the thinking tokens are in
+   `usage.output_tokens`, and so in the cost; and whether 8,192 output tokens (the orchestration adapter's limit,
+   `MAX_OUTPUT_TOKENS` in `engine/crates/orchestration/src/prompt/mod.rs`) leaves room for the answer at the default
+   effort. No `thinking` or effort field is sent, so the model's default applies. The probe's 4,096-token limit does not
+   answer the last question.
 4. Each model id (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`) is accepted, and the reply's `model` field
    echoes the id requested. If the API returns a dated id for an alias, list that id under `accepted_model_ids` for the
    model in the price table. Until the live call confirms it, the list is empty, and an echo other than the requested id
@@ -210,6 +223,41 @@ in the phase notes:
 7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
    list above, and `zero_status_confirmed` is set for a model only after this is confirmed. Until then, every such status
    is charged the worst case.
+
+## Live probe
+
+`tests/live_probe.rs` holds the one supervised live call. It is an `#[ignore]` test, so `cargo test` does not run it. It
+sends one structured-output request through `Gateway`, with the production `ClaudeProvider::new`, so it reaches
+`https://api.anthropic.com`. The key comes only from the Keychain item `org.hypertrial.anthropic` / `api-key`, never from
+an environment variable. It spends real money. The gateway reserves each attempt's worst case from the cap, so retries
+count against it.
+
+It panics before it reads any key unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`, `HYPERTRIAL_LIVE_PROBE_MODEL`
+(an id in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00, with at most six digits after
+the point), and `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path that does not exist yet). The gateway creates the log, and it
+records what was sent and charged.
+
+The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
+that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
+limit is 4,096 tokens, chosen because the answer is two fields and a smaller limit keeps the reserved worst case small.
+Thinking tokens count toward this limit, and whether 4,096 leaves room for them at the default effort is not known until
+the probe runs. The orchestration prompt sets 8,192 for its calls, and the probe does not test that limit.
+
+Run it once, from `engine/`:
+
+```text
+HYPERTRIAL_LIVE_PROBE=1 \
+HYPERTRIAL_LIVE_PROBE_MODEL=claude-haiku-5-5 \
+HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS=0.05 \
+HYPERTRIAL_LIVE_PROBE_LOG=/absolute/path/to/new-probe-log.jsonl \
+cargo test -p hypertrial-model --test live_probe -- --ignored --nocapture
+```
+
+On success it prints one JSON object on stdout: the model requested and the model echoed, the stop reason, the request id
+as recorded (`null` when the reply has no `request-id` header, `invalid` when the value does not match the pattern above),
+the usage, the cost, the reserved worst case for one attempt, whether the structured answer validated, the attempts, and
+the log path. On an error it prints the error variant and its charge, then fails. It never prints the key, the request
+body, the headers or the answer. Record the answers against the "Before the first live call" list.
 
 ## Models and prices
 

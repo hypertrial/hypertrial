@@ -77,6 +77,9 @@ pub(super) fn success(
             block.get("text").and_then(Value::as_str),
         ) {
             (Some("text"), Some(piece)) => text.push_str(piece),
+            // Thinking is skipped: it never reaches the text, and its contents are not parsed or stored. The key and
+            // strict-parse rules above already applied to the whole body, thinking included.
+            (Some("thinking" | "redacted_thinking"), _) => {}
             _ => return Err(fail("the message has a content block that is not text")),
         }
     }
@@ -650,6 +653,130 @@ mod strict_tests {
                 }
             ),
             "{error:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+    use serde_json::json;
+
+    const KEY: &str = "sk-ant-api03-FAKE-TEST-KEY-0123456789";
+    const MODEL: &str = "claude-haiku-5-5";
+    const USAGE: &str = r#"{"input_tokens":3,"output_tokens":1}"#;
+
+    /// A 200 reply whose `content` array holds `blocks`, the raw JSON of its elements.
+    fn reply(blocks: &str) -> Vec<u8> {
+        format!(
+            r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{blocks}],"stop_reason":"end_turn","usage":{USAGE}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn billed() -> Option<Usage> {
+        Some(Usage {
+            input_tokens: 3,
+            output_tokens: 1,
+            ..Usage::default()
+        })
+    }
+
+    #[test]
+    fn an_empty_thinking_block_before_the_text_is_skipped() {
+        let body = reply(
+            r#"{"type":"thinking","thinking":"","signature":"sig_1"},{"type":"text","text":"{\"answer\":\"yes\",\"n\":3}"}"#,
+        );
+        let response = success(&body, true, None, KEY).expect("the thinking block is skipped");
+        assert_eq!(response.text, r#"{"answer":"yes","n":3}"#);
+        assert_eq!(response.json, Some(json!({"answer": "yes", "n": 3})));
+    }
+
+    #[test]
+    fn text_around_thinking_blocks_is_joined_in_order() {
+        let body = reply(
+            r#"{"type":"thinking","thinking":"first","signature":"s1"},{"type":"text","text":"a"},{"type":"thinking","thinking":"second","signature":"s2"},{"type":"text","text":"b"}"#,
+        );
+        let response = success(&body, false, None, KEY).expect("parses");
+        assert_eq!(response.text, "ab");
+    }
+
+    #[test]
+    fn a_redacted_thinking_block_is_skipped_and_its_data_is_not_kept() {
+        let body = reply(
+            r#"{"type":"redacted_thinking","data":"opaque-data"},{"type":"text","text":"hi"}"#,
+        );
+        let response = success(&body, false, None, KEY).expect("the redacted block is skipped");
+        assert_eq!(response.text, "hi");
+        assert!(!response.text.contains("opaque-data"));
+    }
+
+    #[test]
+    fn a_thinking_block_holding_the_key_refuses_the_reply() {
+        // The key is written with a JSON escape, so the raw bytes do not contain it but the decoded string does.
+        let escaped = format!("\\u0073{}", &KEY[1..]);
+        let body = reply(&format!(
+            r#"{{"type":"thinking","thinking":"{escaped}","signature":"s"}},{{"type":"text","text":"hi"}}"#
+        ));
+        assert!(!String::from_utf8_lossy(&body).contains(KEY));
+        let refused = success(&body, false, None, KEY).expect_err("refused");
+        assert_eq!(
+            refused,
+            ProviderError::Malformed {
+                reason: "the reply contains the configured key",
+                usage: billed(),
+                model: None,
+            }
+        );
+        assert!(!format!("{refused:?} {refused}").contains(KEY));
+    }
+
+    #[test]
+    fn a_duplicate_key_inside_a_thinking_block_is_still_malformed() {
+        let body = reply(
+            r#"{"type":"thinking","thinking":"a","thinking":"b","signature":"s"},{"type":"text","text":"hi"}"#,
+        );
+        let refused = success(&body, false, None, KEY).expect_err("refused");
+        assert_eq!(
+            refused,
+            ProviderError::Malformed {
+                reason: "the reply repeats an object key",
+                usage: None,
+                model: None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_tool_use_block_is_still_refused() {
+        let body = reply(
+            r#"{"type":"tool_use","id":"toolu_1","name":"read","input":{}},{"type":"text","text":"hi"}"#,
+        );
+        let refused = success(&body, false, None, KEY).expect_err("refused");
+        assert_eq!(
+            refused,
+            ProviderError::Malformed {
+                reason: "the message has a content block that is not text",
+                usage: billed(),
+                model: Some(MODEL.to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_reply_with_only_thinking_blocks_is_malformed_and_keeps_its_usage() {
+        // A structured request needs an answer, so a reply with no text block is refused, and its usage is charged.
+        let body = reply(
+            r#"{"type":"thinking","thinking":"","signature":"s"},{"type":"redacted_thinking","data":"d"}"#,
+        );
+        let refused = success(&body, true, None, KEY).expect_err("refused");
+        assert_eq!(
+            refused,
+            ProviderError::Malformed {
+                reason: "the message has no text",
+                usage: billed(),
+                model: Some(MODEL.to_owned()),
+            }
         );
     }
 }
