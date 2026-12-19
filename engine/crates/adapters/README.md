@@ -205,7 +205,7 @@ a `StubRun` is never a `CheckResult`.
 **Mechanism.** A stubbed trace is the normal trace document with one more key, `"replace": {"symbol": <subject>, "with":
 <kind>}`. The executor imports the package under the real code, then sets only the owner's attribute named by the subject
 to the stub. A lookup of that name in the target's process then sees the stub: a caller that looks the name up, and for a
-method, every instance of its class and of any subclass that inherits it. A copy of the function held under another name, such as a re-export in the
+method, every instance of its class. A copy of the function held under another name, such as a re-export in the
 package's `__init__`, keeps the real code. The stub lives in the executor's process, so the next run imports the target
 afresh and sees the real code.
 
@@ -231,8 +231,10 @@ named by the subject when that attribute's current value is a plain synchronous 
 - a public method defined as a plain function in its class body, `pkg.module.Class.method`.
 
 A value that carries `__wrapped__`, as `functools.wraps` sets, is refused as not applicable. A decorator that leaves no
-such marker and copies `__module__` and `__qualname__` produces a function that cannot be told from an undecorated one, so
-the decorated callable is what is replaced; the host test `a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole` shows
+such marker has one of two results. If the function it returns keeps its own `__module__` or `__qualname__`, as a plain
+wrapper defined inside the decorator does, that function is not placed in the owner and the subject is not applicable. If
+the decorator also copies `__module__` and `__qualname__`, the harness cannot tell the result from an undecorated function,
+so the decorated callable is what is replaced; the host test `a_decorator_that_leaves_no_marker_is_stubbed_as_a_whole` shows
 this. A coroutine function, a generator and an async generator are also not applicable. Every other subject is **not
 applicable**: a class; a static method, class method or property; a method the class inherits from a base class; a name
 beginning with an underscore, including `__init__` and every other dunder; a function that another module defines and this
