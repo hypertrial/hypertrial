@@ -1,15 +1,19 @@
 //! The commands end to end, through the library's `execute_with`, with fake ports: a scripted model, and a check runner that
 //! runs the fixture's guard instead of a container. The fixture is a target committed to a temporary Git repository.
-//! Nothing here reaches a model provider, the Keychain, Docker or the network.
+//! Nothing here reaches the Keychain, Docker or the network. The live `ant` tests send their calls through the `test-seam`
+//! feature to a loopback stub on 127.0.0.1 only, or to a port with no listener. No test here reaches api.anthropic.com or
+//! runs the real `ant`.
 //!
 //! The usage and exit-code cases at the end run the real binary, which takes the production ports. They never reach the
 //! runner or the model, because they are refused while the arguments are checked.
 
-use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with};
+use hypertrial_cli::args::{Credentials, ModelMode};
+use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with, live_port_for_tests};
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, Provenance, RecordId, RunOutcome, Text,
 };
+use hypertrial_model::{AntProfile, ClaudeProvider, Credential};
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
@@ -22,9 +26,15 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// The tests of this file run one at a time. A store's lock is an open file, and a child process (such as the `git` a
@@ -89,6 +99,24 @@ struct Fakes {
     weak_check: bool,
     /// The stub call (counted from 1) at which the runner becomes unavailable during the search, and stays so.
     stub_outage_at: Option<usize>,
+    /// Where the `ant` sign-in is found at preflight. Only a live build with `--credentials ant` looks.
+    ant: Ant,
+    /// The loopback stub a live `ant` call is sent to. `None` is a port nothing listens on, which no test reaches, since
+    /// the calls that use it are refused before a request is made.
+    stub_url: Option<String>,
+}
+
+/// The address of nothing: a loopback port with no listener. A live `ant` call in a test is sent here unless a test names a
+/// stub, so the production endpoint is never reached.
+const NOTHING_LISTENS: &str = "http://127.0.0.1:9";
+
+/// Where the test's `ant` is. `At` is a stand-in at an absolute path. `Missing` is a `PATH` with no `ant` on it, which the
+/// production lookup refuses the same way. No test puts the real `ant` on the path.
+#[derive(Clone, Default)]
+enum Ant {
+    #[default]
+    Missing,
+    At(PathBuf),
 }
 
 impl Fakes {
@@ -218,8 +246,40 @@ impl Environment for Fakes {
         }
     }
 
-    fn models(&self, _setup: &ModelSetup<'_>) -> Result<Box<dyn ModelCalls>, String> {
-        Ok(Box::new(self.model()))
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+        if setup.mode != ModelMode::Live || setup.credentials != Some(Credentials::Ant) {
+            return Ok(None);
+        }
+        match &self.ant {
+            Ant::Missing => Err(
+                "the ant sign-in cannot be used: the ant program was not found on PATH".to_owned(),
+            ),
+            Ant::At(program) => AntProfile::at(program.clone(), setup.ant_profile)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn models(
+        &self,
+        setup: &ModelSetup<'_>,
+        sign_in: Option<AntProfile>,
+    ) -> Result<Box<dyn ModelCalls>, String> {
+        match sign_in {
+            // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
+            // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
+            Some(profile) => {
+                let url = self.stub_url.as_deref().unwrap_or(NOTHING_LISTENS);
+                let provider = ClaudeProvider::with_loopback_credential_for_tests(
+                    Credential::Ant(profile),
+                    url,
+                )
+                .map_err(|error| format!("the loopback stub: {error}"))?;
+                live_port_for_tests(setup, Box::new(provider))
+            }
+            // A keychain key is never read here: the scripted model answers.
+            None => Ok(Box::new(self.model())),
+        }
     }
 
     fn checks(
@@ -1108,19 +1168,24 @@ fn a_live_build_refuses_to_start_a_store_over_an_earlier_transfer_log_and_writes
     fs::create_dir_all(log.parent().expect("parent")).expect("dir");
     fs::write(&log, b"").expect("log");
     let before = tree(&sandbox.state);
+    let ant = stand_in_ant(&sandbox.root, 0);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        ..Fakes::first_run()
+    };
 
-    let run = call(
-        &sandbox.build_args_in_mode("live", &[]),
-        &Fakes::first_run(),
-    );
+    // Both credentials pass the preflight, and the log refuses the build after it.
+    for credentials in [["--credentials", "keychain"], ["--credentials", "ant"]] {
+        let run = call(&sandbox.build_args_in_mode("live", &credentials), &env);
 
-    assert_eq!(run.code, 1, "{:?}", run.stderr);
-    assert!(run.stdout.is_none());
-    assert_eq!(
-        tree(&sandbox.state),
-        before,
-        "no store is created over the log"
-    );
+        assert_eq!(run.code, 1, "{credentials:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none());
+        assert_eq!(
+            tree(&sandbox.state),
+            before,
+            "no store is created over the log"
+        );
+    }
 }
 
 #[test]
@@ -1863,6 +1928,484 @@ fn report_on_no_store_or_on_a_store_held_by_a_writer_exits_1_and_writes_nothing(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The credentials of a live build: the flags, the preflight of `ant`, and the sign-in at the first call.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A stand-in `ant` at an absolute path in `dir`, whose body is `lines` after the shebang. Each run appends its arguments as
+/// one line to `runs.txt` in `dir`. It is a shell script, never the real `ant`.
+fn write_stand_in(dir: &Path, lines: &str) -> PathBuf {
+    let program = dir.join("ant-stand-in");
+    let runs = dir.join("runs.txt");
+    let script = format!(
+        "#!/bin/sh\necho \"run $*\" >> '{}'\n{lines}",
+        runs.display()
+    );
+    fs::write(&program, script).expect("stand-in");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+    program
+}
+
+/// A stand-in `ant` that prints nothing and exits with `status`, so the sign-in cannot be read.
+fn stand_in_ant(dir: &Path, status: u8) -> PathBuf {
+    write_stand_in(dir, &format!("exit {status}\n"))
+}
+
+/// A stand-in `ant` that prints `token` and exits 0, as a signed-in `ant` does.
+fn stand_in_token(dir: &Path, token: &str) -> PathBuf {
+    write_stand_in(dir, &format!("echo {token}\nexit 0\n"))
+}
+
+/// A loopback stand-in for the Messages API. The first requests get the statuses in `first`, in order: a 429 gets a rate-limit
+/// body and a zero `retry-after`. Every later request gets `reply` in the Messages shape, with 200. The stub records the
+/// `authorization` header of each request it answers. It binds 127.0.0.1 only.
+struct StubAnthropic {
+    url: String,
+    authorizations: Arc<Mutex<Vec<String>>>,
+    halt: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StubAnthropic {
+    fn start(reply: &Value, first: &[u16]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let body = json!({
+            "id": "msg_stub",
+            "type": "message",
+            "model": MODEL,
+            "content": [{"type": "text", "text": reply.to_string()}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        })
+        .to_string();
+        let mut plan: Vec<(u16, String)> = first
+            .iter()
+            .map(|&status| (status, RATE_LIMITED.to_owned()))
+            .collect();
+        let authorizations = Arc::new(Mutex::new(Vec::new()));
+        let halt = Arc::new(AtomicBool::new(false));
+        let (seen, stop) = (Arc::clone(&authorizations), Arc::clone(&halt));
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (status, answer) = if plan.is_empty() {
+                            (200, body.clone())
+                        } else {
+                            plan.remove(0)
+                        };
+                        serve(stream, status, &answer, &seen);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url,
+            authorizations,
+            halt,
+            thread: Some(thread),
+        }
+    }
+
+    /// The `authorization` header of each request the stub answered, in order.
+    fn authorizations(&self) -> Vec<String> {
+        self.authorizations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for StubAnthropic {
+    fn drop(&mut self) {
+        self.halt.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The body of a rate-limit reply: the provider's error shape.
+const RATE_LIMITED: &str =
+    r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+
+/// Answers one request on `stream` with `status` and `body`, after recording its `authorization` header.
+fn serve(mut stream: TcpStream, status: u16, body: &str, seen: &Mutex<Vec<String>>) {
+    stream.set_nonblocking(false).expect("blocking");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let head_end = loop {
+        if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+    let length = header(&head, "content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    while bytes.len() < head_end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+        }
+    }
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(header(&head, "authorization").unwrap_or_default());
+    let (reason, retry_after) = match status {
+        429 => ("Too Many Requests", "retry-after: 0\r\n"),
+        _ => ("OK", ""),
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+/// The value of header `name` in `head`, matched without case.
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// The argument lines the stand-in has recorded, one per run.
+fn stand_in_runs(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_credential_flags_are_usage_errors_outside_their_combinations() {
+    let sandbox = Sandbox::new();
+    let cases: [(&str, &[&str]); 9] = [
+        // A live build names its credential.
+        ("live", &[]),
+        ("live", &["--ant-profile", "console"]),
+        ("live", &["--credentials"]),
+        ("live", &["--credentials", "password"]),
+        // A profile is for `ant` only, and a name must not be empty.
+        (
+            "live",
+            &["--credentials", "keychain", "--ant-profile", "console"],
+        ),
+        ("live", &["--credentials", "ant", "--ant-profile", ""]),
+        // A credential is for live mode only, by default or in replay.
+        ("replay", &["--credentials", "ant"]),
+        ("replay", &["--credentials", "keychain"]),
+        ("replay", &["--ant-profile", "console"]),
+    ];
+    for (mode, extra) in cases {
+        let run = call(&sandbox.build_args_in_mode(mode, extra), &Fakes::default());
+        assert_eq!(run.code, 2, "{mode} {extra:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none(), "{mode} {extra:?}");
+        assert_eq!(run.stderr.len(), 1, "{mode} {extra:?}");
+        assert!(run.stderr[0].starts_with("error: "), "{mode} {extra:?}");
+    }
+    let default_mode = call(
+        &sandbox.build_args(&["--credentials", "ant"]),
+        &Fakes::default(),
+    );
+    assert_eq!(default_mode.code, 2, "{:?}", default_mode.stderr);
+    assert!(!sandbox.state.exists(), "a usage error creates nothing");
+}
+
+#[test]
+fn a_missing_ant_or_an_invalid_profile_is_exit_1_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let ant = stand_in_ant(&sandbox.root, 0);
+    let cases = [
+        (Fakes::default(), vec!["--credentials", "ant"]),
+        (
+            Fakes {
+                ant: Ant::At(ant.clone()),
+                ..Fakes::default()
+            },
+            vec!["--credentials", "ant", "--ant-profile", "-console"],
+        ),
+        (
+            Fakes {
+                ant: Ant::At(ant),
+                ..Fakes::default()
+            },
+            vec!["--credentials", "ant", "--ant-profile", "my console"],
+        ),
+    ];
+    for (env, extra) in cases {
+        let run = call(&sandbox.build_args_in_mode("live", &extra), &env);
+        assert_eq!(run.code, 1, "{extra:?}: {:?}", run.stderr);
+        assert!(run.stdout.is_none(), "{extra:?}");
+        assert_eq!(run.stderr.len(), 1, "{extra:?}");
+        assert!(
+            run.stderr[0].starts_with("error: the ant sign-in cannot be used: "),
+            "{extra:?}: {:?}",
+            run.stderr
+        );
+    }
+    assert!(
+        !sandbox.state.exists(),
+        "nothing is created before the sign-in is found"
+    );
+    assert!(stand_in_runs(&sandbox.root).is_empty(), "ant never ran");
+}
+
+#[test]
+fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_ant(&sandbox.root, 1);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("stopped claims-stated: ")
+            && run.stderr[0].ends_with(
+                "; resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
+            ),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[1].starts_with("hint: could not read the ant sign-in: run `ant auth login`")
+            && run.stderr[1].ends_with(
+                "then resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
+            ),
+        "{:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "claims-stated");
+    assert_eq!(report["error"]["spent"], "0.000000", "nothing was charged");
+    assert_eq!(
+        stand_in_runs(&sandbox.root),
+        ["run auth print-credentials --access-token --profile console"],
+        "the sign-in ran once, at the call, for the named profile"
+    );
+    assert!(
+        stub.authorizations().is_empty(),
+        "no request reached the stub"
+    );
+}
+
+/// The token the stand-in prints in the success test. It is fake, and it has the shape the model crate accepts.
+const TOKEN: &str = "stub-ant-token-0123456789abcdef";
+
+#[test]
+fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_accepted() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    // The stub answers every call with the stated claim. The first three calls ask for a `claims` reply, which that reply
+    // satisfies. The fourth call, obligations, asks for an `obligations` reply. The stub's reply lacks that key, so the
+    // gateway's reply-schema check rejects it and the call fails. So the build stops at obligations, and the sign-in
+    // worked for every call before it.
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(
+        run.stderr.len(),
+        1,
+        "no sign-in hint, since the sign-in worked: {:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "obligations", "{report}");
+    assert!(
+        report["error"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("call ")),
+        "{report}"
+    );
+    assert_ne!(
+        report["error"]["spent"], "0.000000",
+        "the stub's calls were charged"
+    );
+    let authorizations = stub.authorizations();
+    assert!(!authorizations.is_empty(), "the stub saw the calls");
+    assert!(
+        authorizations
+            .iter()
+            .all(|value| value == &format!("Bearer {TOKEN}")),
+        "{authorizations:?}"
+    );
+    assert!(
+        stand_in_runs(&sandbox.root)
+            .iter()
+            .all(|line| line == "run auth print-credentials --access-token --profile console"),
+        "{:?}",
+        stand_in_runs(&sandbox.root)
+    );
+}
+
+#[test]
+fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_sent() {
+    let sandbox = Sandbox::new();
+    // The first attempt is answered with a rate limit, so it was sent. The retry is the second attempt, and its sign-in fails.
+    let stub = StubAnthropic::start(&stated_reply(), &[429]);
+    // The first run of the stand-in prints the token. Its second run, the retry's, exits without one.
+    let runs = sandbox.root.join("runs.txt");
+    let ant = write_stand_in(
+        &sandbox.root,
+        &format!(
+            "if [ \"$(wc -l < '{}' | tr -d ' ')\" -gt 1 ]; then exit 1; fi\necho {TOKEN}\nexit 0\n",
+            runs.display()
+        ),
+    );
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("stopped claims-stated: ")
+            && run.stderr[0]
+                .ends_with("; resume with --resume run-0001 --model-mode live --credentials ant"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[1].starts_with("hint: could not read the ant sign-in"),
+        "{:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "claims-stated");
+    // The rate-limited attempt was answered, so the gateway charges it the worst case until the price table confirms that
+    // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge.
+    assert_eq!(report["error"]["spent"], "0.005508", "{report}");
+    assert_eq!(
+        stub.authorizations(),
+        [format!("Bearer {TOKEN}")],
+        "only the first attempt was sent; the retry was refused before its request"
+    );
+    assert_eq!(
+        stand_in_runs(&sandbox.root).len(),
+        2,
+        "the sign-in ran for each attempt"
+    );
+}
+
+#[test]
+fn a_live_build_that_loses_the_runner_names_the_flags_its_resume_must_give() {
+    let sandbox = Sandbox::new();
+    let down = Fakes {
+        outage_at: Some(2),
+        ..Fakes::complete_run()
+    };
+
+    let stopped = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &down,
+    );
+
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    assert!(stopped.stdout.is_none(), "no report on stdout");
+    assert_eq!(stopped.stderr.len(), 1, "{:?}", stopped.stderr);
+    assert!(
+        stopped.stderr[0].starts_with("error: runner unavailable: the fixture runner is down")
+            && stopped.stderr[0].ends_with(
+                "; resume with --resume run-0001 --model-mode live --credentials keychain"
+            ),
+        "{:?}",
+        stopped.stderr
+    );
+}
+
+#[test]
+fn a_runner_that_is_down_is_exit_4_before_the_ant_sign_in_is_looked_up() {
+    let sandbox = Sandbox::new();
+    let env = Fakes {
+        gate: Some("the Docker CLI is not installed".to_owned()),
+        ant: Ant::Missing,
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "ant"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 4, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(
+        run.stderr,
+        vec!["error: runner unavailable: the Docker CLI is not installed".to_owned()]
+    );
+    assert!(!sandbox.state.exists(), "nothing is created at the gate");
+}
+
+#[test]
+fn a_live_keychain_build_stop_names_the_flags_a_resume_must_give_again() {
+    let sandbox = Sandbox::new();
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &Fakes::first_run(),
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0]
+            .ends_with("; resume with --resume run-0001 --model-mode live --credentials keychain"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The binary: usage, the version and the refusals that happen before any port is touched.
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -1978,9 +2521,11 @@ fn usage_errors_exit_two_with_nothing_on_stdout() {
 }
 
 #[test]
-fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_read_or_written() {
+fn a_live_build_refuses_a_missing_or_zero_budget_model_or_credential_before_anything_is_read_or_written()
+ {
     let sandbox = Sandbox::new();
-    let base = sandbox.build_args(&[]);
+    // A live build with every required piece, so that removing exactly one piece is the only fault in each case.
+    let base = sandbox.build_args_in_mode("live", &["--credentials", "keychain"]);
     let without = |flag: &str| {
         let mut words = base.clone();
         let at = words.iter().position(|word| word == flag).expect("flag");
@@ -1993,13 +2538,26 @@ fn a_live_build_refuses_a_missing_or_zero_budget_or_model_before_anything_is_rea
         .position(|word| word == "--max-dollars")
         .expect("flag");
     zero[at + 1] = "0".to_owned();
-    let cases = [without("--max-dollars"), zero, without("--model")];
-    for mut args in cases {
-        args.extend(["--model-mode".to_owned(), "live".to_owned()]);
+    let cases = [
+        (
+            without("--max-dollars"),
+            "error: --max-dollars is required;",
+        ),
+        (zero, "error: --max-dollars must be above zero;"),
+        (without("--model"), "error: --model is required;"),
+        (
+            without("--credentials"),
+            "error: --model-mode live needs --credentials keychain or ant;",
+        ),
+    ];
+    for (args, expected) in cases {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = binary(&borrowed);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = stderr_lines(&output);
+        assert_eq!(stderr.len(), 1, "{args:?}: {stderr:?}");
+        assert!(stderr[0].starts_with(expected), "{args:?}: {stderr:?}");
     }
     assert!(
         !sandbox.state.exists(),

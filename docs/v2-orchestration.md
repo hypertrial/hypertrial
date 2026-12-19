@@ -593,7 +593,8 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 ```
 hypertrial version
 hypertrial build  --repo P --revision SHA --package N --state S --target N --image ID --model M --max-dollars N
-                  [--model-mode live|replay] [--resume RUN] [--no-search | --max-stub-runs N]
+                  [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile NAME]
+                  [--resume RUN] [--no-search | --max-stub-runs N]
 hypertrial revise --repo P --package N --image ID --state S --target N --base REV (--change-dir D | --change-commit SHA)
 hypertrial check  --repo P --package N --image ID --state S --target N --revision REV
 hypertrial report --state S --target N --revision REV
@@ -602,6 +603,14 @@ hypertrial verify --state S --target N
 
 `orchestration::report::stored_report(&store, &revision)` returns a revision's engine report as canonical JSON, read from the
 store alone and read-only, for the `report` command (O35, O60, O69).
+
+**Credentials of a live build.** `--model-mode live` needs `--credentials keychain|ant`, and the other modes refuse it (exit 2).
+`keychain` reads the API key from the Keychain item. `ant` finds the `ant` program on `PATH` once, at preflight, after the runner gate, and runs
+`ant auth print-credentials --access-token` before each attempt, with `--profile NAME` when `--ant-profile` is given. That flag is
+valid only with `ant`, and an empty value is exit 2. A missing `ant`, or a profile name that is not valid, is exit 1 before anything is written. A call whose
+sign-in cannot be read does not send its last attempt: the build stops with exit 3, prints the stop line and a `hint:` line to run `ant auth login`, then resume with the same credential flags. Earlier attempts of that call may have been sent and charged. A run does not
+store the model mode or the credential, and a resume does not check them: `--resume` must give `--model-mode live --credentials ...`
+again, with `--ant-profile` if one was named.
 
 Built now: `--version --json`, `version`, `build`, `revise`, `check`, `verify` and `report`. `--no-search` skips S7 and S8 and nothing else: Sources
 Disagree (S9) runs. The run's first line records the search setting, so a resume with another setting is refused (O48, O52). `verify` reports the run directories' faults and
@@ -617,17 +626,18 @@ line exits 5.
   `report.limits`. `check` prints `report` and, beside it, `check_runs`, `check_errors`, `corroborated`, `downgraded`,
   `missing_sources` and `faults` (O70). `report` prints `{"format":"hypertrial-cli/1","command":"report","report":<the stored
   engine report>}` on exit 0 (O69).
-- **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 0, `revise` and `check` print fault lines and `verify` prints notice lines. Exit 5 from `verify`: fault and notice lines;
+- **Stderr.** On exit 1 and 2, exactly one line, `error: <message>`. On exit 3, one stop line, `stopped <stage>: <reason>; resume with --resume <run>`, followed for a live build by `--model-mode live --credentials keychain|ant`, and `--ant-profile NAME` when one was named. When the last attempt of the failed call could not read its `ant` sign-in, a `hint:` line follows the stop line; it is not an `error:` line. On exit 4 after a live build has started, `error: runner unavailable: <reason>; resume with --resume <run>` with the same live flags. On exit 0, `revise` and `check` print fault lines and `verify` prints notice lines. Exit 5 from `verify`: fault and notice lines;
   other commands: one error line. The lines are `<level> <stage> <message>`. The level is `fault` or `notice`, the stage is the command's name (`verify`, `revise` or `check`), and the message is `<path>: <reason>`,
   or the reason alone when the problem concerns the target as a whole. Faults come first. The same findings appear in the
   JSON arrays.
 - **Exit codes (decided, O67).** 0: success, and `verify` on a valid store. 1: cannot run: no store for the target, a store
-  held open elsewhere, an I/O, key, log, repository or encoding error, a `--resume` run that does not exist, or a build over a
+  held open elsewhere, an I/O, key, `ant` sign-in (an `ant` not found, or a profile not valid, at preflight), log, repository or encoding error, a `--resume` run that does not exist, or a build over a
   head it may not replace, including a build over an existing head, or a resume under another harness or image
   (`ResumeEnvironment`, which is not a usage error), a resume of a run that records no environment (`LegacyRun`), or a `report`
-  of a revision with no report yet (`NoReport`: no head, or a head whose build has not completed, O69), or a non-empty `--revision` that is not 40 or 64 lowercase hexadecimal digits (as `build` and `check` give it). 2: usage, a refused target name, an empty `--revision` (a missing value, for every command), a `--change-dir` that
+  of a revision with no report yet (`NoReport`: no head, or a head whose build has not completed, O69), or a non-empty `--revision` that is not 40 or 64 lowercase hexadecimal digits (as `build` and `check` give it). 2: usage, a refused target name, a credential flag outside its
+  combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `ant`, or an empty `--ant-profile`), an empty `--revision` (a missing value, for every command), a `--change-dir` that
   overlaps the state, `--grow`, or a `--resume` of another revision, package or search setting. 3: a model-side
-  resumable stop: a budget stop, or a refused or failed call. 4: the check runner is unavailable, a resumable stop. 5: the store
+  resumable stop: a budget stop, or a refused or failed call (a call whose `ant` sign-in cannot be read is a failed call, with a hint). 4: the check runner is unavailable, a resumable stop. 5: the store
   is invalid, for every command. `report` exits 1 for no report yet and for an I/O or encode error, which cannot run. It exits 5 for a corrupt, missing or mismatched file on the path it reads: a head that names a network that is missing or of another revision, a head whose stored report is missing, a head with no report that a check or a revise made, a record or log a build's report needs that is missing, a run manifest that names another revision, network or run, the complete entry that names the head's network with no manifest digest, and a stage log or run manifest that does not parse or does not hold what the report needs. For a head that a build made (one with no stored report), `report` reads each run's index in run order, in full, up to and including the run whose complete entry names the head's network (all runs if none does); a fault in any run it reads is exit 5, such as a line that is not a JSON object, even in an unrelated earlier run. In that run, a stage named twice and a stage line that names no stage or no log are exit 5 too. A head that a check or a revise made reads no run's files: only its HEAD, its network (with the records and logs it names) and its report file, so none of the index checks apply to it. A torn last line is skipped, as `verify` skips it. So a store that `verify` passes can still be refused by `report`. It does not read the journals or the unreferenced files, so `verify`'s other faults do not reach it. The first design listed 1 as a general error; this decision replaces that list. The CLI's exit
   table (`engine/crates/cli/README.md`) gives the same codes and what each stream carries.
 - **Read-only.** `verify` opens the store with `Store::open_read_only`, so it never writes, sweeps or creates a file.
@@ -724,6 +734,7 @@ owner to accept or change.
 | D5 | Cost is the model crate's, with no orchestration estimate. Concrete journal entries. `validate_against` is required. | Adopted (section 5). The estimate request was rejected. | Journal tests and `an_outcome_is_refused...`. |
 | D6 | Bars restated verbatim. | Adopted (section 4). | Compare with the brief's table. |
 | D7 | CLI stdout, stderr and exit codes. | Adopted (section 7). | `tests/verify.rs`. |
+| D8 | Live credential flags: `--credentials keychain\|ant`, required with `--model-mode live` and refused otherwise, and `--ant-profile` only with `ant`. The name follows `--model-mode`, a choice flag, and the model crate's `Credential`. The `ant` program is found at preflight, before any write. A call that cannot read its sign-in stops the build with a hint. Nothing further is sent, and the failed attempt is charged nothing; earlier attempts of the call keep their charge. | Adopted (section 7). Owner to confirm the flag name. | `a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_and_sends_nothing`, `the_credential_flags_are_usage_errors_outside_their_combinations`. |
 | F1 | The store lives in `orchestration::store`. | Yes (decision 1). | None. |
 | F2 | A directory change's revision is its snapshot digest. | Yes (decision 2). | None. |
 | F3 | Per-target counter identifiers. | Yes (decision 3, as extended by D3). | Covered by D3. |

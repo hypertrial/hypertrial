@@ -15,14 +15,16 @@ zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-# Enables the loopback test constructor for this crate's own tests. `cargo tree -p hypertrial-cli --edges normal,dev -e features`
-# shows no loopback-test on hypertrial-model; `cargo tree --workspace --edges normal,dev -e features` shows it, from this line.
+# Enables the loopback test constructor for this crate's own tests. hypertrial-cli's dev-dependency enables it too. Never in a
+# normal build: `cargo tree -p hypertrial-cli --edges normal -e features` shows no loopback-test on hypertrial-model, and
+# `cargo tree --workspace --edges normal,dev -e features` shows it only through these dev-dependencies.
 hypertrial-model = { path = ".", features = ["loopback-test", "fake"] }
 
 [features]
 # A scripted provider for other crates' tests. It goes through Gateway like any provider.
 fake = []
-# A constructor that sends the key to a loopback stub. Enabled only by this crate's self dev-dependency.
+# A constructor that sends the key to a loopback stub. Enabled only by dev-dependencies: this crate's own, and
+# hypertrial-cli's. Never by a normal build.
 loopback-test = []
 
 [lints]

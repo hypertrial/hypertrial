@@ -26,11 +26,21 @@ pub fn build(report: &BuildReport) -> Result<Value, serde_json::Error> {
     }))
 }
 
-/// The stderr line that names a stopped build and the run to resume it with.
-pub fn build_stop_line(stopped: &Stopped, run: &RecordId) -> String {
+/// The stderr line that names a stopped build and the run to resume it with. `resume_flags` are the flags a resume must
+/// give again, because the run does not store them. `commands.rs` builds them.
+pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) -> String {
     format!(
-        "stopped {}: {}; resume with --resume {run}",
+        "stopped {}: {}; resume with --resume {run}{resume_flags}",
         stopped.stage, stopped.reason
+    )
+}
+
+/// The stderr line after a live build stopped because a call could not read its `ant` sign-in on its last attempt. That
+/// attempt was not sent. The line is fixed apart from the run and the profile, so the operator always sees what to check and run.
+pub fn sign_in_hint(run: &RecordId, profile: Option<&str>) -> String {
+    let profile = profile.map_or_else(String::new, |name| format!(" --ant-profile {name}"));
+    format!(
+        "hint: could not read the ant sign-in: run `ant auth login`, and check that `ant auth print-credentials --access-token` prints a token (an `ant` earlier on PATH that is not the Anthropic CLI also fails here); then resume with --resume {run} --model-mode live --credentials ant{profile}"
     )
 }
 
