@@ -62,7 +62,14 @@ fn copy_tree(from: &Path, to: &Path) {
 fn change_tree(root: &Path, variant: &str) -> PathBuf {
     copy_tree(&fixture("base"), root);
     if variant != "base" {
-        let source = fs::read(fixture(&format!("changes/{variant}.py"))).expect("variant");
+        // The variant that does not parse is stored as `.py.txt`, so the repository's Python syntax check skips it.
+        let named = fixture(&format!("changes/{variant}.py"));
+        let path = if named.exists() {
+            named
+        } else {
+            fixture(&format!("changes/{variant}.py.txt"))
+        };
+        let source = fs::read(path).expect("variant");
         fs::write(root.join("waiting_queue/queue.py"), source).expect("write variant");
     }
     root.to_path_buf()

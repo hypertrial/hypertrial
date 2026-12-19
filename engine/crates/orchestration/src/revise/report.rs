@@ -75,7 +75,8 @@ pub struct MissingSourceEntry {
     pub path: String,
     /// Why it could not be carried.
     pub reason: MissingReason,
-    /// The claims that cite it, sorted. Each is held observed and is never corroborated.
+    /// The claims that cite it, sorted. They are judged like any other claim and can still be corroborated on their
+    /// checks: `decision` has no hold for a missing source (an open decision in `docs/v2-orchestration.md`).
     pub claims: Vec<RecordId>,
 }
 
@@ -119,7 +120,9 @@ pub enum OrphanReasonEntry {
         /// The check.
         check: RecordId,
     },
-    /// A check of the claim ran and its run ended in an error.
+    /// A check of the claim ran and its run ended in an error. The loop never produces this today: a run that
+    /// errors writes no result and reaches `decision` as a check that did not run, so the reason reported is `NotRun`,
+    /// with the error listed under `check_errors`.
     Errored {
         /// The check.
         check: RecordId,
@@ -130,7 +133,8 @@ pub enum OrphanReasonEntry {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingEntry {
-    /// A claim that carries over has checks that passed before and fail now.
+    /// A claim has checks that passed before and fail now. `decision` raises this for a carried claim and also for an
+    /// orphan whose changed check fails.
     BehaviorChanged {
         /// The claim.
         claim: RecordId,
