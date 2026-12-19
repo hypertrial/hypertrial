@@ -15,12 +15,21 @@ Nothing the caller supplies is an outcome. The crate derives every verdict from 
 
 - **Networks.** A previous network and a new network, each at one revision. Changes between them are computed here by
   `hypertrial_evidence::RecordChanges`, not supplied.
-- **Symbol changes.** `SymbolChanges` for the two revisions, with `Same`, `Changed` or `Unknown` per symbol. A symbol not
-  listed is `Unknown`, and `Unknown` is treated as changed. Symbol changes that do not name the two revisions are refused.
+- **Symbol changes.** `SymbolChanges` with `Same`, `Changed` or `Unknown` per symbol. A symbol not listed is `Unknown`, and
+  `Unknown` is treated as changed. So a caller must list every symbol that a claim's subject or a result reaches, as `Same`
+  or `Changed`, or every such claim reads as stale. The revisions each function takes are fixed, and a mismatch is refused:
+  - `carry_over(previous, current, symbols, facts)`: `symbols` goes from the revision of `previous` to that of `current`.
+  - `corroborate_all(previous, recorded, current, symbols, facts)`: `symbols` goes from the revision of `recorded` to that of
+    `current`, since freshness is judged from it. Its identity reads no symbol change values.
+  - `corroborate_built(recorded, current, resolving)`: takes no symbol changes. Nothing changed in a fresh build, so every
+    symbol the two networks name is `Same`, derived here.
 - **Runs.** New runs as `CheckResult` records at the new revision, keyed by check identifier. A run that is at another
-  revision, or names a record that is not a check, is refused.
+  revision, or names a record that is not a check of the previous network (`UnknownCheck`), is refused.
 - **Resolution.** The symbols that resolve at the new revision (`RevisionFacts::resolving`). This is a fact about the code,
   not an outcome.
+- **Revision pair.** `RevisionFacts::new(from, to, resolving, runs)` names the revisions it is about. `carry_over` and
+  `corroborate_all` refuse facts whose `from` is not the previous network's revision or whose `to` is not the new network's
+  (`RevisionPair`).
 - **Proposals.** A model's proposed match: an edge identifier, a new claim, an orphan, and runs of the orphan's checks on the
   new subject. The `succeeds` edge record itself is written by the caller.
 
@@ -35,15 +44,68 @@ A run counts only when its control failed and its witness reached the case, as `
 
 ## Status rule (V2-003)
 
-`corroborate_all(recorded, current, symbols)` moves a claim from `observed` to `corroborated` only when every obligation it
-derives has an accepted chain. A chain is accepted when a check discharges the obligation, a result evidences the check,
-the result counts as evidence, its outcome is `passed` and it is current. Each rejected attempt is listed with its reason.
+Two entry points apply one rule. Each takes the revisions it is about, and refuses inputs that do not match them:
 
-- A `proposed` claim never moves; a claim that derives no obligation has nothing to corroborate and stays.
-- The rule reads no provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
+| Function | Networks | Facts | Refused when |
+| --- | --- | --- | --- |
+| `corroborate_built(recorded, current, resolving)` | a fresh build: `recorded` and `current` are at one revision | none, no carry-over | `recorded` is at another revision (`NotOneRevision`) |
+| `corroborate_all(previous, recorded, current, symbols, facts)` | a change: `previous` is at `facts.from`, `current` at `facts.to`, and `recorded` holds the claims and results judged (normally `current`) | `RevisionFacts` | `previous` is at `current`'s revision (`SameRevision`), or the facts name other revisions (`RevisionPair`) |
+
+A claim is **corroborated** at the judged revision only when all of these hold. Otherwise it is held, and every hold is listed:
+
+1. Every obligation it derives has an accepted chain there: a check discharges the obligation, a result evidences the check,
+   the result counts as evidence, its outcome is `passed`, and it is current (freshness `Current`). Holds: `Obligation`, or
+   `NoObligations`. A check with no result is an attempt with `NoResult`.
+2. No check that discharges one of its obligations has failed there, by a counting run in the facts or a counting, current,
+   failed result. Hold: `CheckFailed`. A passing chain through another check does not outweigh it. **Decided by the build,
+   for the owner.** The brief's V2-003 row (`docs/v2-prototype.md`, line 37) says a claim is corroborated only by a passing
+   executable check, and the Claim identity section (line 97) says a carried-over claim whose check passed before and fails
+   now is Behavior Changed. It does not say what a claim with one failing and one passing check is.
+3. Its subject resolves at the judged revision. Hold: `SubjectUnresolved`. A claim of the previous network whose subject does
+   not resolve is an orphan instead. **Decided by the build, for the owner** for a claim that is new in the change, a claim
+   in a fresh build, and a carried claim whose subject was renamed, since the brief does not say whether such a claim may
+   be corroborated.
+
+Outcomes:
+
+- `Moved`: corroborated at the judged revision. An `observed` claim moves to it. A `corroborated` claim that still qualifies
+  is returned here too.
+- `Stays`: an `observed` claim held back, with its holds. A `proposed` claim is returned as `Stays(NotObserved(proposed))`
+  and never moves.
+- `Lapsed`: a `corroborated` claim that no longer qualifies. Written `observed`, with its holds. A claim is judged again at
+  each revision and is not kept. Freshness is derived from the revision of each result (`docs/v2-prototype.md`, the Records
+  section, line 83), and a result at another revision is stale. A result is also stale when its check, its obligation, or
+  the edges joining them changed (the staleness bullet, line 89). **Decided by the build, for the owner:** the evidence crate also
+  makes a result stale when the claim's subject, or a symbol the result reaches, is changed or unknown for the judged pair
+  (`ChangedSymbol`). The brief's staleness bullet does not name symbols. So a corroborated claim lapses when its subject or a
+  reached symbol is changed or unknown, and the same holds through a `depends_on` edge: a claim whose own symbols are
+  `Same` still lapses when a claim it depends on has a changed or unknown subject. It moves only when every such symbol
+  is `Same`, its subject resolves, and its checks pass. A `corroborated` claim with no
+  obligation lapses too.
+- `Orphaned`: a claim of the previous network that `carry_over` orphans under the same `previous` and `facts`. It is never
+  corroborated, and its chains are not judged. The reasons are sorted. Written `observed` when it was `corroborated`, and
+  otherwise with its status unchanged, so a `proposed` orphan stays `proposed`. **Decided by the build, for the owner:** the
+  brief's V2-003 vocabulary is `observed` and `corroborated` only, and an orphan's identity does not hold at the new
+  revision, so it cannot stay `corroborated`. The brief does not say which status an orphan takes, so `observed` is the
+  conservative reading. The status is otherwise kept, so a `proposed` orphan stays `proposed`. The brief gives `proposed` to a
+  model's survivors (V2-007) and to a model's proposed match.
+
+Revisions of returned claims. `Moved`, `Lapsed` and `Orphaned` claims carry the judged revision (the revision of `current`).
+In a change where `recorded` is the new network that is already the case. A claim held over from a previous-revision
+`recorded` is written at the judged revision, so it can be put into the new network. This is tested: the returned claims
+validate in a network at `current`.
+
+Other rules:
+
+- A claim absent from `current` gets no outcome. `carry_over` still lists it (`Orphaned` if an orphan reason holds, otherwise
+  `Removed`).
+- `recorded` holds the results judged. A run in the facts must agree with the result `recorded` holds for its check at the
+  judged revision (same outcome, control outcome and witness), or the call is refused (`RunDisagrees`). `carry_over` refuses
+  the same disagreement against `current`, the new network. A run with no such result is not compared.
+- The rule does not gate on provenance. A model may write its own claim and checks and still corroborate. The brief's V2-004 gate
   is by basis, not by who wrote the record, and second-model independence is V2-006, which is out of scope.
-- The corroborated record keeps the claim's provenance, and only its status moves. The content is still what the model
-  wrote, so the claim's results stay current (`RecordChanges` ignores status but not provenance).
+- A corroborated record keeps the claim's provenance, and only its revision and status change. The content is still what the
+  model wrote, so the claim's results stay current (`RecordChanges` ignores status but not provenance).
 
 ## Claim identity (brief, Claim identity)
 
@@ -54,10 +116,17 @@ the result counts as evidence, its outcome is `passed` and it is current. Each r
 - **BehaviorChanged**: carried, and a check that passed before fails now.
 - **Orphaned**: the subject does not resolve, or a check has no run, or a check's run ended in an error. The reasons are
   listed, the error is kept with the orphan, and a check that changed is still listed on the orphan
-  (`behavior_changed`). A changed check is still raised as BehaviorChanged when another check of the claim does not run.
+  (`behavior_changed`), also when another check of the claim does not run. Such a claim is `Orphaned`, not `BehaviorChanged`.
 - **Removed**: absent from the new network with no orphan reason. Listed, not dropped.
 
 A run that does not count is `Inconclusive`. It cannot raise a change and it does not orphan the claim.
+
+The orphan reasons are computed by one function (`judge_identity`), which `carry_over` and `corroborate_all` both call with
+the same previous network and facts. For every claim present in the new network, the two functions give the same orphanhood
+and the same reasons. Holds are separate from orphanhood: identity reads the previous subject, while the status rule holds a
+claim on the subject of the record it judges. So a claim re-subjected to a symbol that does not resolve is carried over and
+held `SubjectUnresolved`, not orphaned. A claim absent from the new network is reported by `carry_over` only. `carry_over` also refuses a run
+that disagrees with the result the new network records for its check (`RunDisagrees`).
 
 `judge_proposals(current, report, proposals)` judges proposed matches over the whole set:
 
@@ -107,7 +176,7 @@ new network gives a network that validates.
 | Orphans | `CarryoverReport::orphans()` | No: a listing |
 | Evidence gaps | `hypertrial_evidence::Evidence::gaps` | No: a listing |
 
-**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: that is Sources Disagree. The gate is applied to both findings. `inferred_from` is the revision of the claim's `succeeds`
+**The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: the gate does not suppress its Behavior Changed or proposed-missing-claim finding. (The brief's V2-004 calls a disagreement between stated sources Sources Disagree; this crate lists those only as the unjudged candidates below, never as a finding.) The gate is applied to both findings. `inferred_from` is the `to_revision` of the claim's `succeeds`
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
 differs from the revision judged.
 
@@ -146,3 +215,23 @@ it is not counted.
   crate takes that revision from the `succeeds` edge of a carried claim, and otherwise from the claim's own revision.
 - **Proposals and edges.** A counted proposal becomes a `succeeds` record with `match` `proposed` only if the caller writes
   it; this crate returns `Counts` and does not build that record.
+- **Corroborated orphan.** The rule above (orphan written `observed`) is decided by the build, for the owner. The brief does
+  not say which status an orphan takes.
+- **Corroborated claims that lapse.** A claim that was `corroborated` and no longer qualifies is written `observed`, as
+  above. The brief's V2-003 wording supports this reading, but it does not say what the owner wants recorded for a lapse.
+  Decided by the build, for the owner.
+- **Run for a check the new network dropped.** `carry_over` judges a check the new network no longer has by its supplied run,
+  and a passing run keeps the claim carried. Whether such a run should count is open.
+- **Identity uses the previous subject.** `carry_over` reads a claim's subject from the previous network, and the status rule
+  holds on the subject of the record it judges. A re-subjected claim can therefore be carried and held. Open: whether a
+  carried claim may change its subject.
+- **Behavior Changed on an orphan.** `carry_findings` raises a finding for any claim with a changed check, which includes
+  an orphan whose changed check is still listed (`behavior_changed`), as the Claim identity section above says. The brief
+  defines Behavior Changed for a carried-over claim. Kept as documented; for the owner.
+- **Build decisions for the owner, not in the brief.** (i) A claim already `corroborated` is judged again on both paths. It
+  stays corroborated only with a passing, current chain and no failed check. Otherwise it lapses to `observed`, including when
+  no result exists at all. On the change path an orphan reason takes precedence over a lapse: a corroborated claim that
+  `carry_over` orphans, for any orphan reason, is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
+  (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no `CheckFailed` hold, so a claim
+  can still corroborate on another check's counting chain. When it is the claim's only result, the obligation stays
+  unsatisfied and is listed as an obligation hold.

@@ -4,7 +4,7 @@ mod support;
 
 use hypertrial_contracts::{ClaimStatus, Network, Record};
 use hypertrial_decision::{
-    Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_all,
+    Attempt, Corroboration, Hold, ObligationBlock, Rejection, corroborate_built,
 };
 use hypertrial_evidence::{Freshness, evidence};
 use serde_json::json;
@@ -19,16 +19,12 @@ fn outcome_of(
     current: &[serde_json::Value],
     claim: &str,
 ) -> Corroboration {
-    corroborate_all(
-        &network_of(recorded),
-        &network_of(current),
-        &same_symbols(REV, REV),
-    )
-    .expect("corroborated")
-    .into_iter()
-    .find(|(name, _)| name == &id(claim))
-    .expect("the claim is judged")
-    .1
+    corroborate_built(&network_of(recorded), &network_of(current), &all_resolve())
+        .expect("corroborated")
+        .into_iter()
+        .find(|(name, _)| name == &id(claim))
+        .expect("the claim is judged")
+        .1
 }
 
 fn block_of(outcome: &Corroboration) -> Vec<Attempt> {

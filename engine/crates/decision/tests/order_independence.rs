@@ -35,7 +35,12 @@ proptest! {
             claim["status"] = serde_json::json!("proposed");
             current.push(claim);
         }
-        let facts = RevisionFacts { resolving: symbols(&[DEQUEUE]), runs: runs(&[("check-full-enqueue", passing())]) };
+        let facts = RevisionFacts::new(
+            revision(REV),
+            revision(NEW_REV),
+            symbols(&[DEQUEUE]),
+            runs(&[("check-full-enqueue", passing())]),
+        );
         let base_carry = carry_over(&network_of(&previous), &network_of(&current), &same_symbols(REV, NEW_REV), &facts)
             .expect("carried");
         let shuffled_carry = carry_over(
