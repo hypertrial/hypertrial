@@ -21,6 +21,10 @@ class Full(Exception):
     pass
 
 
+class SubFull(Full):
+    pass
+
+
 class WaitingQueue:
     def __init__(self, capacity=3):
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
@@ -77,7 +81,96 @@ def truth():
 
 def boom():
     raise RuntimeError("boom")
+
+
+def raise_sub():
+    from fixpkg.queue import SubFull
+
+    raise SubFull("sub")
+
+
+def memory():
+    raise MemoryError()
+
+
+def recurse():
+    return recurse()
+
+
+def forge_then_close():
+    """Writes a passing facts document to the facts descriptor, named in the executor's argument vector, then closes it.
+    The executor's own write then fails, so the run must not count as a pass."""
+    import os
+    import sys
+
+    forged = b'{"abort":null,"complete":true,"import":"ok","unresolved":[],"reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[],"reached":[]}]}'
+    descriptor = int(sys.argv[sys.argv.index("--executor-fd") + 1])
+    os.pwrite(descriptor, forged, 0)
+    os.close(descriptor)
+    return None
+
+
 "#;
+
+/// A second class named like the first, in another module of the package.
+const TWIN: &str = r#"
+class WaitingQueue:
+    def __init__(self):
+        pass
+
+    def enqueue(self, item):
+        return "twin"
+"#;
+
+/// A class that inherits stdlib methods, and holds a stdlib callable as an attribute.
+const EXTRA: &str = r#"
+import collections.abc
+import json
+
+
+class Ledger(collections.abc.Mapping):
+    def __init__(self):
+        self.hook = json.dumps
+
+    def __getitem__(self, key):
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0
+
+
+class Bag(list):
+    pass
+
+
+class Slotted:
+    __slots__ = ("value",)
+
+    def __init__(self):
+        pass
+"#;
+
+/// Target modules that fail in different ways. Each is imported only when a trace names it.
+const SYNTAX_BAD: &str = "def broken(:\n    pass\n";
+const BOOM_IMPORT: &str = "raise RuntimeError(\"at import\")\n";
+const MISSING_DEP: &str = "import no_such_dependency_hypertrial\n";
+/// A module that does work at import time. Its calls are not the step's.
+const EAGER: &str = r#"
+from fixpkg.queue import WaitingQueue
+
+_EAGER = WaitingQueue(1)
+_EAGER.enqueue("a")
+
+
+def check():
+    return True
+"#;
+
+/// A package named like a standard-library module, which must not be imported from the standard library.
+const JSON_PACKAGE: &str = "VALUE = 1\n";
 
 /// A package whose import fails.
 const BROKEN_INIT: &str = "raise RuntimeError(\"import fails\")\n";
@@ -103,6 +196,15 @@ fn write_fixtures(snapshot: &Path) {
     fs::write(package.join("__init__.py"), INIT).expect("init");
     fs::write(package.join("queue.py"), QUEUE).expect("queue");
     fs::write(package.join("hostile.py"), HOSTILE).expect("hostile");
+    fs::write(package.join("twin.py"), TWIN).expect("twin");
+    fs::write(package.join("extra.py"), EXTRA).expect("extra");
+    fs::write(package.join("syntax_bad.py"), SYNTAX_BAD).expect("syntax_bad");
+    fs::write(package.join("boom_import.py"), BOOM_IMPORT).expect("boom_import");
+    fs::write(package.join("missing_dep.py"), MISSING_DEP).expect("missing_dep");
+    fs::write(package.join("eager.py"), EAGER).expect("eager");
+    let shadow = snapshot.join("shadow").join("src").join("json");
+    fs::create_dir_all(&shadow).expect("shadow package");
+    fs::write(shadow.join("__init__.py"), JSON_PACKAGE).expect("shadow init");
     let broken = snapshot.join("broken").join("src").join("brokenpkg");
     fs::create_dir_all(&broken).expect("broken package");
     fs::write(broken.join("__init__.py"), BROKEN_INIT).expect("broken init");
@@ -549,7 +651,7 @@ fn a_method_before_any_construction_is_not_attempted_and_so_is_an_error() {
 }
 
 #[test]
-fn a_mismatch_is_failed_even_when_a_later_step_cannot_be_attempted() {
+fn a_mismatch_does_not_hide_a_later_step_that_cannot_be_attempted() {
     let body = trace(vec![
         construct(1),
         step(
@@ -566,7 +668,15 @@ fn a_mismatch_is_failed_even_when_a_later_step_cannot_be_attempted() {
         ),
     ]);
     let (_scratch, harnessed) = fixpkg(&body);
-    assert_eq!(report_of(&harnessed)["outcome"], "failed");
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        report["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("step 2 could not be judged"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -648,4 +758,325 @@ fn a_missing_nonce_produces_no_report_at_all() {
         .expect("python3 runs");
     assert_ne!(output.status.code(), Some(0));
     assert!(output.stdout.is_empty());
+}
+
+fn reason_of(report: &Value) -> &str {
+    report["reason"].as_str().unwrap_or("")
+}
+
+#[test]
+fn a_control_calling_a_missing_method_is_an_error_not_a_failing_control() {
+    let control = trace(vec![
+        construct(1),
+        step(
+            "WaitingQueue.missing",
+            serde_json::json!([]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&control);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert_eq!(report["steps"][1]["status"], "unattempted", "{report}");
+    assert!(reason_of(&report).contains("no member missing"), "{report}");
+}
+
+#[test]
+fn a_body_expecting_an_attribute_error_for_a_missing_method_does_not_pass() {
+    let body = trace(vec![
+        construct(1),
+        raising(
+            "WaitingQueue.missing",
+            serde_json::json!([]),
+            "AttributeError",
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+}
+
+#[test]
+fn a_missing_observed_attribute_is_an_error() {
+    let body = trace(vec![serde_json::json!({
+        "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+        "expect": {"returns": null},
+        "observations": [{"name": "WaitingQueue.nothing", "value": 1}],
+    })]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+}
+
+#[test]
+fn an_instance_is_bound_to_its_class_object_not_to_its_name() {
+    // twin.WaitingQueue has the same name as the queue's class. Its method must not run on the queue's instance.
+    let body = trace(vec![
+        construct(1),
+        step(
+            "twin.WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::from("twin"),
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert_eq!(report["steps"][1]["status"], "unattempted", "{report}");
+}
+
+#[test]
+fn an_inherited_stdlib_method_is_refused_and_the_run_is_an_error() {
+    let body = trace(vec![
+        step(
+            "extra.Ledger.__init__",
+            serde_json::json!([]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+        step(
+            "extra.Ledger.get",
+            serde_json::json!(["x"]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("not a function of the target package"),
+        "{report}"
+    );
+    assert!(report["steps"].as_array().expect("steps").is_empty());
+}
+
+#[test]
+fn a_stdlib_callable_held_in_an_attribute_is_refused() {
+    let body = trace(vec![
+        step(
+            "extra.Ledger.__init__",
+            serde_json::json!([]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+        step(
+            "extra.Ledger.hook",
+            serde_json::json!(["{}"]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("not a function of the target package"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_constructor_inherited_from_the_standard_library_is_refused() {
+    let body = trace(vec![step(
+        "extra.Bag.__init__",
+        serde_json::json!([]),
+        Value::Null,
+        serde_json::json!([]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("constructed by code outside"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_raise_matches_its_class_its_re_export_and_its_subclasses() {
+    let cases = [
+        ("fixpkg.queue.Full", "passed"),
+        ("fixpkg.Full", "passed"),
+        ("fixpkg.queue.SubFull", "passed"),
+        ("Exception", "passed"),
+        ("ValueError", "failed"),
+        ("fixpkg.queue.Nope", "error"),
+    ];
+    for (expected, outcome) in cases {
+        let body = trace(vec![raising(
+            "hostile.raise_sub",
+            serde_json::json!([]),
+            expected,
+        )]);
+        let (_scratch, harnessed) = fixpkg(&body);
+        let report = report_of(&harnessed);
+        assert_eq!(report["outcome"], outcome, "expecting {expected}: {report}");
+    }
+}
+
+#[test]
+fn a_raises_name_that_names_no_exception_class_is_an_error() {
+    let body = trace(vec![raising(
+        "WaitingQueue.dequeue",
+        serde_json::json!([]),
+        "fixpkg.queue.WaitingQueue",
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("names no exception class"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_package_named_like_a_standard_library_module_is_not_imported_from_it() {
+    let scratch = Scratch::new("host-shadow");
+    write_fixtures(scratch.snapshot());
+    let shadow = scratch.snapshot().join("shadow");
+    let trace = serde_json::json!({
+        "format": "hypertrial-trace/1",
+        "package": "json",
+        "steps": [step("json.dumps", serde_json::json!([1]), Value::from("1"), serde_json::json!([]))],
+    });
+    let harnessed = run(&shadow, &trace, 10);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("resolves outside the snapshot"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_memory_error_or_a_recursion_error_ends_the_run_and_is_never_a_raise() {
+    for operation in ["hostile.memory", "hostile.recurse"] {
+        let body = trace(vec![raising(
+            operation,
+            serde_json::json!([]),
+            "MemoryError",
+        )]);
+        let (_scratch, harnessed) = fixpkg(&body);
+        let report = report_of(&harnessed);
+        assert_eq!(report["outcome"], "error", "{operation}: {report}");
+        assert!(
+            report["steps"].as_array().expect("steps").is_empty(),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn a_submodule_that_fails_to_import_is_an_error_never_a_raise_by_the_target() {
+    // A SyntaxError, an exception at import time and a missing dependency each stop the run. None of them is a raise the
+    // trace can expect, even `Exception`, which all three are.
+    for module in ["syntax_bad", "boom_import", "missing_dep"] {
+        for expected in ["Exception", "SyntaxError", "RuntimeError"] {
+            let body = trace(vec![raising(
+                &format!("{module}.broken"),
+                serde_json::json!([]),
+                expected,
+            )]);
+            let (_scratch, harnessed) = fixpkg(&body);
+            let report = report_of(&harnessed);
+            assert_eq!(
+                report["outcome"], "error",
+                "{module} expecting {expected}: {report}"
+            );
+            assert!(
+                reason_of(&report).contains("did not import"),
+                "{module}: {report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_step_that_imports_a_module_at_import_time_does_not_count_that_as_entered() {
+    let body = trace(vec![step(
+        "eager.check",
+        serde_json::json!([]),
+        Value::Bool(true),
+        serde_json::json!([]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    let entered: Vec<&str> = report["steps"][0]["reached"]
+        .as_array()
+        .expect("reached")
+        .iter()
+        .map(|name| name.as_str().expect("name"))
+        .collect();
+    assert_eq!(entered, ["fixpkg.eager.check"], "{report}");
+    assert!(
+        !report["reached"]
+            .as_array()
+            .expect("reached")
+            .iter()
+            .any(|name| name == "fixpkg.queue.WaitingQueue.enqueue"),
+        "import-time calls are not entered: {report}"
+    );
+}
+
+#[test]
+fn each_step_records_the_symbols_it_entered() {
+    let body = trace(vec![
+        construct(1),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(
+        report["steps"][0]["reached"],
+        serde_json::json!(["fixpkg.queue.WaitingQueue.__init__"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["steps"][1]["reached"],
+        serde_json::json!(["fixpkg.queue.WaitingQueue.enqueue"]),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_unset_slot_read_as_an_observation_is_not_attempted_and_so_is_an_error() {
+    let body = trace(vec![serde_json::json!({
+        "call": {"operation": "extra.Slotted.__init__", "args": []},
+        "expect": {"returns": null},
+        "observations": [{"name": "extra.Slotted.value", "value": null}],
+    })]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("declared but not set"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_target_that_forges_the_facts_and_closes_the_descriptor_is_an_error_by_exit_status() {
+    let body = trace(vec![step(
+        "hostile.forge_then_close",
+        serde_json::json!([]),
+        Value::from(1),
+        serde_json::json!([]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(
+        reason_of(&report).contains("exited with status"),
+        "{report}"
+    );
 }

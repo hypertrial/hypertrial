@@ -13,9 +13,11 @@ mod harness;
 mod report;
 mod run;
 mod trace_file;
+mod tree;
 
 pub use error::{AdapterError, Role};
 pub use harness::{Harness, PYTHON_SHA256, PYTHON_SOURCE, PythonHarness};
 pub use report::{ISOLATION, REPORT_KIND, REPORT_VERSION, RunVerdict};
 pub use run::{CheckRun, LOG_FORMAT, RunInputs, run_check};
 pub use trace_file::{TRACE_FORMAT, encode as encode_trace, is_package_name};
+pub use tree::snapshot_digest;
