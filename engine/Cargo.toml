@@ -33,3 +33,5 @@ serde_json = { version = "1.0", features = ["raw_value"] }
 serde_json_canonicalizer = "=0.4.1"
 sha2 = "0.11"
 proptest = "1"
+hypertrial-contracts = { path = "crates/contracts" }
+hypertrial-evidence = { path = "crates/evidence" }
