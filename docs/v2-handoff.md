@@ -1,6 +1,6 @@
 # Hypertrial v2 handoff: end of the first orchestration session
 
-Written 2026-12-19 by the agent that orchestrated Phase 1 up to this point, for the agent that takes over. It records state that the other documents do not: what is merged, what is left of Phase 1, what was not checked, and which decisions wait for the owner. It is a snapshot. When it disagrees with the code or with a later document, they are right.
+Written 2026-12-19 by the agent that orchestrated Phase 1 up to this point, and revised 2026-12-20 for `aa72550`, for the agent that takes over. It records state that the other documents do not: what is merged, what is left of Phase 1, what was not checked, and which decisions wait for the owner. It is a snapshot. When it disagrees with the code or with a later document, they are right.
 
 Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../PROJECT_AGENT.md), [the plan](v2-plan.md), [the Phase 1 brief](v2-prototype.md), [the orchestration design](v2-orchestration.md) with its Open decisions table, then the README of each crate under `engine/crates/` (`publication` has none).
 
@@ -15,7 +15,7 @@ These come from [the plan](v2-plan.md) and from the owner's instructions during 
 
 - **Merging.** The orchestrator merges its own pull requests that touch only `engine/`, `ui/` or `docs/`, once accepted: an independent code review with every must-fix closed, a verifier's acceptance of the exact tip commit after `main` is merged in, and a passing hosted check. Merge as soon as that holds. Do not stack accepted pull requests. Report each merge in one or two lines.
 - **Waits for the owner.** Anything touching v1 (`src/hypertrial`, `duke/`, their tests), CI configuration, `tests/test_lean_ci.py`, `AGENTS.md` or `PROJECT_AGENT.md`; anything in another repository; tags; anything that spends model credit.
-- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). The dollar cap bounds reservations: a call whose worst case exceeds what remains is refused before it is sent, but a reply that reports more usage than was reserved can spend past it. The owner's cap for Phase 1 is $60; later phases have none yet. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
+- **Spend.** One supervised live call has been made, on 2026-12-19, through the `ant` sign-in, at a cost of $0.0014 (see [the Phase 1 brief](v2-prototype.md#phase-1-cap-model-and-live-call)). The dollar cap bounds spent plus reserved: a call whose worst case exceeds what remains is refused before it is sent, but a reply that reports more usage than was reserved can spend past it. The owner's cap for Phase 1 is $60; later phases have none yet. For Phase 1 the owner was asked once, with an estimate, for the cap and for one supervised live call.
 - **Parallel work.** Up to eight agents. Each writer has its own worktree and its own directories. Two agents never write the same files.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`). One agent at a time uses it. Do not stop or reconfigure it, pull or build images, or remove containers, volumes or images an agent did not create. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds the evaluator's sealed material.
@@ -93,7 +93,7 @@ Phase 2's brief is drafted in [`v2-phase-2.md`](v2-phase-2.md) and not yet accep
 None blocks work. The full list with reasons is the Open decisions table in [the orchestration design](v2-orchestration.md) and the decisions sections of the briefs. The ones most likely to be changed:
 
 - `--max-dollars` caps the cumulative spend recorded for a target, not one invocation.
-- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. `build --resume` exits 1 on a non-JSON index line (a known follow-up).
+- Exit codes: 3 for a model-side stop that can be resumed, 4 for an unavailable runner, 5 for a command that reads a fault in the store, as `verify` reports it. A complete (newline-terminated) non-JSON index line makes `build --resume` exit 1; a torn last line exits 5 (a known follow-up).
 - A build over an existing head is refused.
 - Stub runs execute only the check's body. A stub verdict is read from its call count, the body's outcome and whether the real subject ran, and counts only with its check's normal result.
 - The strict readings of two bars: a search verdict that was not evaluated fails the Gaps bar, and Sources Disagree must name exactly the two documents.
