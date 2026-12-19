@@ -2,9 +2,13 @@
 //! object of `search/`, and a refused model item is an object of `rejected/`. Both are written once, read back only when
 //! their name matches their bytes, and checked by `verify` like logs. A file over its limit is refused before it is read.
 
+use super::manifest::parse_canonical;
 use super::objects::check_name;
-use super::{MAX_REJECTED_BYTES, MAX_SEARCH_BYTES, Store, check_size, digest_from_name};
+use super::{
+    MAX_REJECTED_BYTES, MAX_REPORT_BYTES, MAX_SEARCH_BYTES, Store, check_size, digest_from_name,
+};
 use crate::Error;
+use crate::report::FORMAT;
 use hypertrial_contracts::Digest;
 use std::fs;
 
@@ -12,7 +16,9 @@ use std::fs;
 const SEARCH: &str = "search";
 /// The directory of rejected-output records, below the target.
 const REJECTED: &str = "rejected";
-/// The extension of both kinds of object.
+/// The directory of engine reports, below the target: one per network a check or a revise committed.
+const REPORTS: &str = "reports";
+/// The extension of every object here.
 const EXTENSION: &str = "json";
 
 impl Store {
@@ -36,6 +42,30 @@ impl Store {
     /// Reads a rejected-output record. Its bytes must hash to `digest`.
     pub fn get_rejected(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
         self.get_blob(REJECTED, digest, MAX_REJECTED_BYTES)
+    }
+
+    /// Stores the engine report of a network that a check or a revise committed. It is named by that network's digest, not
+    /// by its own bytes, and `verify` checks that the bytes name the same network and that the network is stored. Storing
+    /// the same bytes again writes nothing, and different bytes under the name are a conflict. Requires the exclusive lock.
+    pub fn put_report(&self, network: &Digest, bytes: &[u8]) -> Result<(), Error> {
+        check_size(bytes, MAX_REPORT_BYTES)?;
+        let hex = network.to_string();
+        self.ensure_dirs(&[REPORTS, &hex[..2]])?;
+        self.write_once(
+            &self.sharded_path(REPORTS, network, EXTENSION),
+            bytes,
+            MAX_REPORT_BYTES,
+        )
+    }
+
+    /// The stored engine report of `network`, or `None` when none was stored. Reading checks nothing; `verify` does.
+    pub fn get_report(&self, network: &Digest) -> Result<Option<Vec<u8>>, Error> {
+        let path = self.sharded_path(REPORTS, network, EXTENSION);
+        match self.read_capped(&path, MAX_REPORT_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Error::Missing { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn put_blob(&self, directory: &str, bytes: &[u8], limit: u64) -> Result<Digest, Error> {
@@ -84,5 +114,56 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// Checks each engine report: its name is the digest of a stored network, its bytes are canonical JSON of the engine
+    /// report format whose `network` is that digest, and the network is stored.
+    pub(super) fn verify_reports(&self, report: &mut super::StoreReport) {
+        let root = self.root().join(REPORTS);
+        if fs::symlink_metadata(&root).is_err() {
+            return;
+        }
+        for shard in self.entries(&root, report) {
+            if !shard.kind.is_dir() || shard.name.len() != 2 {
+                report.fault(self.rel(&shard.path), "unexpected entry");
+                continue;
+            }
+            for file in self.entries(&shard.path, report) {
+                let named = digest_from_name(&file.name, EXTENSION)
+                    .filter(|digest| digest.to_string().starts_with(&shard.name));
+                let Some(network) = named.filter(|_| file.kind.is_file()) else {
+                    report.fault(self.rel(&file.path), "unexpected name or entry");
+                    continue;
+                };
+                match self.get_report(&network) {
+                    Err(error) => report.push_error(self.root(), &error),
+                    Ok(None) => {}
+                    Ok(Some(bytes)) => {
+                        if let Err(reason) = check_report(&bytes, &network) {
+                            report.fault(self.rel(&file.path), reason);
+                        }
+                        if !self.network_path(&network).is_file() {
+                            report.fault(
+                                self.rel(&file.path),
+                                "the network this report belongs to is not stored",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Checks the bytes of an engine report against the network they are stored under.
+fn check_report(bytes: &[u8], network: &Digest) -> Result<(), String> {
+    let object = parse_canonical(bytes, "an engine report")?;
+    match object.get("format").and_then(serde_json::Value::as_str) {
+        Some(FORMAT) => {}
+        _ => return Err(format!("the format is not {FORMAT}")),
+    }
+    match object.get("network").and_then(serde_json::Value::as_str) {
+        Some(named) if named == network.to_string() => Ok(()),
+        _ => Err("the report names another network than the one it is stored under".to_owned()),
     }
 }

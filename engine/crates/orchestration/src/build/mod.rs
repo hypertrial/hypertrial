@@ -19,6 +19,7 @@ mod report;
 mod search;
 mod state;
 mod status;
+pub(crate) mod stored;
 
 pub use report::{
     BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, SearchReport, Stopped,

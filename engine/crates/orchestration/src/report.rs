@@ -2,8 +2,10 @@
 //! `docs/v2-orchestration.md` lists. It is made from the report the loop returned, so a loop and its report agree by
 //! construction. A report made from a store is not built: revise findings and identity are not stored (open decision O35).
 
+use crate::Error;
 use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
-use crate::revise::{FindingEntry, Identity, ReviseReport};
+use crate::revise::{CheckReport, FindingEntry, Identity, ReviseReport};
+use crate::store::Store;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
 use serde::Serialize;
 use serde_json::Value;
@@ -94,11 +96,61 @@ impl EngineReport {
         })
     }
 
+    /// The report of a check. A check makes no model call and finds nothing, so its cost is zero and it has no findings.
+    pub fn from_check(report: &CheckReport) -> Result<Self, serde_json::Error> {
+        Ok(Self {
+            format: FORMAT,
+            run: None,
+            revision: report.revision.clone(),
+            network: Some(report.network),
+            spent_usd: Cost::from_micro_dollars(0),
+            findings: Vec::new(),
+            suspected: Vec::new(),
+            identity: None,
+            search: None,
+            missing_claims: None,
+            sources_disagree: None,
+            gaps: entries(&report.gaps)?,
+            error: None,
+            limits: LIMITS,
+        })
+    }
+
     /// The canonical JSON of the report: sorted keys, no insignificant whitespace, so two equal reports have the same bytes.
     pub fn canonical_json(&self) -> Result<Vec<u8>, serde_json::Error> {
         serde_json_canonicalizer::to_vec(self)
             .map_err(|error| serde_json::Error::io(std::io::Error::other(error.to_string())))
     }
+}
+
+/// The engine report of `revision`, read from the store alone, as canonical JSON. Read-only: nothing is written.
+///
+/// The head of the revision decides where the report comes from. A head that a completed build made is reported from that
+/// run: its manifest and the logs of its stages, which hold every field of the engine report of the build. A head that a
+/// check or a revise committed has the report that loop returned, stored under the network's digest. A head that neither
+/// made has no report, and [`Error::NoReport`] says so.
+///
+/// The engine report carries the run, revision, network, spend, findings, suspected items, identity (revise only), the
+/// search (build only), the two stage statuses, gaps, error and limits. Every one of these is read back. The build's
+/// own report fields outside the engine report (claim and check counts, refused items, held claims, call counts) are not
+/// part of the engine report and are not stored, so they are not returned.
+pub fn stored_report(store: &Store, revision: &Revision) -> Result<Vec<u8>, Error> {
+    let head = store.head(revision)?.ok_or_else(|| Error::NoReport {
+        revision: revision.clone(),
+        reason: "the revision has no head".to_owned(),
+    })?;
+    let report = match store.run_manifest_of(&head)? {
+        Some(manifest) => crate::build::stored::engine_report(store, &manifest)?,
+        None => {
+            return store.get_report(&head)?.ok_or_else(|| Error::NoReport {
+                revision: revision.clone(),
+                reason: "its head was made by no completed build, check or revise".to_owned(),
+            });
+        }
+    };
+    report.canonical_json().map_err(|source| Error::Encode {
+        reason: source.to_string(),
+    })
 }
 
 /// The entries of a list as JSON values, in order.

@@ -55,6 +55,7 @@ pub use report::{
 };
 
 use crate::ports::{CheckRunner, NonceSource};
+use crate::report::EngineReport;
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use hypertrial_contracts::{
     Check, CheckResult, Claim, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
@@ -128,7 +129,7 @@ pub fn check(
     let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
     let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;
-    let digest = commit(
+    commit(
         ledger,
         records,
         revision,
@@ -136,17 +137,22 @@ pub fn check(
         manifest.snapshot_digest,
         manifest.previous,
         Head::Replace,
-    )?;
-    Ok(CheckReport {
-        revision: revision.clone(),
-        network: digest,
-        check_runs: round.check_runs,
-        check_errors: round.errors,
-        corroborated: applied.moved,
-        downgraded: applied.lapsed,
-        gaps,
-        missing_sources: missing_entries(missing),
-    })
+        |network| {
+            let report = CheckReport {
+                revision: revision.clone(),
+                network: *network,
+                check_runs: round.check_runs,
+                check_errors: round.errors,
+                corroborated: applied.moved,
+                downgraded: applied.lapsed,
+                gaps,
+                missing_sources: missing_entries(missing),
+            };
+            let bytes =
+                EngineReport::from_check(&report).and_then(|engine| engine.canonical_json());
+            Ok((report, report_bytes(bytes)?))
+        },
+    )
 }
 
 /// The revision loop: applies `change` to `base`, the snapshot of `base_revision`, and commits the network at the changed
@@ -298,36 +304,42 @@ pub fn revise(
     let checks = checks_of(&restamped);
     let round = checks::run_all(ledger, &changed.changed, &revision, &checks, ports)?;
     let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
-    let network = commit(
+    let origin = origin_of(&changed.changed)?;
+    commit(
         ledger,
         assembled.records,
         &revision,
-        origin_of(&changed.changed)?,
+        origin,
         changed.changed.digest(),
         Some(from_base),
         Head::Fresh,
-    )?;
-    Ok(ReviseReport {
-        base: base_revision.clone(),
-        revision,
-        network,
-        identity: Identity {
-            previous,
-            carried: assembled.carried,
-            orphans: assembled.orphans,
-            removed: assembled.removed,
+        |network| {
+            let report = ReviseReport {
+                base: base_revision.clone(),
+                revision: revision.clone(),
+                network: *network,
+                identity: Identity {
+                    previous,
+                    carried: assembled.carried,
+                    orphans: assembled.orphans,
+                    removed: assembled.removed,
+                },
+                findings: assembled.findings,
+                gaps: assembled.gaps,
+                check_runs: round.check_runs,
+                check_errors: round.errors,
+                model_cost: Cost::from_micro_dollars(0),
+                already_applied: false,
+                missing_sources: missing_entries(missing),
+                downgraded: assembled.downgraded,
+                base_faults,
+                changed_faults,
+            };
+            let bytes =
+                EngineReport::from_revise(&report).and_then(|engine| engine.canonical_json());
+            Ok((report, report_bytes(bytes)?))
         },
-        findings: assembled.findings,
-        gaps: assembled.gaps,
-        check_runs: round.check_runs,
-        check_errors: round.errors,
-        model_cost: Cost::from_micro_dollars(0),
-        already_applied: false,
-        missing_sources: missing_entries(missing),
-        downgraded: assembled.downgraded,
-        base_faults,
-        changed_faults,
-    })
+    )
 }
 
 /// The base network and the change to the new revision, as the judgement needs them.
@@ -759,7 +771,7 @@ enum Head {
 /// Stores the records and the manifest that names them, then moves the head of `revision` to it. Every record is stored
 /// before the manifest, and the manifest before the head. With [`Head::Fresh`], a head that exists when the commit starts
 /// is refused before anything is written.
-fn commit(
+fn commit<R>(
     ledger: &dyn Ledger,
     records: Vec<Record>,
     revision: &Revision,
@@ -767,7 +779,8 @@ fn commit(
     snapshot_digest: Digest,
     previous: Option<Previous>,
     head: Head,
-) -> Result<Digest, ReviseError> {
+    report: impl FnOnce(&Digest) -> Result<(R, Vec<u8>), ReviseError>,
+) -> Result<R, ReviseError> {
     if head == Head::Fresh && ledger.head(revision)?.is_some() {
         return Err(ReviseError::Base {
             reason: format!("revision {revision} already has a head; it is not replaced"),
@@ -790,8 +803,16 @@ fn commit(
         records: refs,
     };
     let digest = ledger.write_network(&manifest)?;
+    // The report is stored before the head moves, so a head never names a network with no report.
+    let (value, bytes) = report(&digest)?;
+    ledger.put_report(&digest, &bytes)?;
     ledger.set_head(revision, &digest)?;
-    Ok(digest)
+    Ok(value)
+}
+
+/// The canonical bytes of an engine report, or the error that a report which does not serialise gives.
+fn report_bytes(bytes: Result<Vec<u8>, serde_json::Error>) -> Result<Vec<u8>, ReviseError> {
+    bytes.map_err(|source| ReviseError::Internal(format!("the engine report: {source}")))
 }
 
 /// The network of `records`, checked by the contracts rules.

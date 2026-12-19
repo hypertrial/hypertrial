@@ -20,7 +20,7 @@ pub mod validate;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 
-use hypertrial_contracts::RecordId;
+use hypertrial_contracts::{RecordId, Revision};
 use ports::IdKind;
 use std::fmt;
 use std::io;
@@ -94,6 +94,14 @@ pub enum Error {
         /// The highest identifier of the kind the store has issued.
         issued: RecordId,
     },
+    /// The engine report of a revision cannot be read from the store: its head was made by no completed build, check or
+    /// revise, or the stored report is missing.
+    NoReport {
+        /// The revision.
+        revision: Revision,
+        /// Why no report was found.
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -127,6 +135,12 @@ impl fmt::Display for Error {
                 "the {} counter is {counter}, below the issued id {issued}: opening for writing could hand it out again",
                 kind.prefix()
             ),
+            Self::NoReport { revision, reason } => {
+                write!(
+                    f,
+                    "revision {revision} has no report in the store: {reason}"
+                )
+            }
         }
     }
 }

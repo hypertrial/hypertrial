@@ -17,7 +17,7 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
     NonceSource, Part, RunEnvironment, Stub, StubKind, StubOutcome,
 };
-use hypertrial_orchestration::report::EngineReport;
+use hypertrial_orchestration::report::{EngineReport, stored_report};
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -1762,6 +1762,21 @@ fn open_read_only_after_release(state: &Path) -> Store {
                 thread::sleep(Duration::from_millis(10));
             }
             Err(error) => panic!("the store opens read only: {error:?}"),
+        }
+    }
+}
+
+/// Opens the store for writing once the previous writer has released the lock, retrying as `open_read_only_after_release`
+/// does for the same reason.
+fn writer_after_release(state: &Path) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Store::open(state, TARGET) {
+            Ok(store) => return store,
+            Err(StoreError::Locked { .. }) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("the store opens for writing: {error:?}"),
         }
     }
 }
@@ -4286,7 +4301,7 @@ fn a_crash_before_the_complete_entry_resumes_to_a_complete_run_with_its_manifest
     drop(fixture.store);
     let verified = open_read_only_after_release(&fixture.state).verify();
     assert!(verified.faults.is_empty(), "{verified:?}");
-    fixture.store = Store::open(&fixture.state, TARGET).expect("the writer reopens");
+    fixture.store = writer_after_release(&fixture.state);
     let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
         .expect("the resume completes");
     assert_eq!(resumed.network, first.network);
@@ -4319,4 +4334,36 @@ fn a_stopped_build_writes_no_manifest() {
         "{lines:?}"
     );
     assert_verifies(fixture);
+}
+
+#[test]
+fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returned() {
+    let searching = Fixture::new(&[]);
+    let report = search_build(
+        &searching,
+        &search_model(),
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    let returned = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    let stored = stored_report(&searching.store, &searching.revision()).expect("stored");
+    assert_eq!(stored, returned, "the search is on");
+
+    let plain = Fixture::new(&[]);
+    let report = run(&plain, &happy_model(), &Runner::default()).expect("build");
+    let returned = EngineReport::from_build(&report)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&plain.store, &plain.revision()).expect("stored"),
+        returned,
+        "the search is off"
+    );
+    assert_verifies(plain);
+    assert_verifies(searching);
 }

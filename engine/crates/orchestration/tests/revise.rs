@@ -13,7 +13,7 @@ use hypertrial_orchestration::fake::CounterNonce;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
 };
-use hypertrial_orchestration::report::EngineReport;
+use hypertrial_orchestration::report::{EngineReport, stored_report};
 use hypertrial_orchestration::revise::{
     CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports,
     ReviseError, ReviseReport, check, revise,
@@ -967,6 +967,10 @@ impl Ledger for Crashing<'_> {
 
     fn put_log(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
         self.inner.put_log(bytes)
+    }
+
+    fn put_report(&self, network: &Digest, bytes: &[u8]) -> Result<(), StoreError> {
+        self.inner.put_report(network, bytes)
     }
 
     fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, StoreError> {
@@ -1957,5 +1961,84 @@ fn an_unavailable_runner_at_a_later_check_during_revise_leaves_only_unreferenced
     assert_eq!(
         ws.store.head(&new_revision).expect("head"),
         Some(rerun.network)
+    );
+}
+
+#[test]
+fn the_stored_report_of_a_check_and_of_a_revise_is_the_report_each_returned() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    // The check replaces the head of the base revision, and its stored report is the one it returned.
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let checked = check(&ws.store, &base_revision, &base, &ports).expect("check");
+    let returned = EngineReport::from_check(&checked)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&ws.store, &base_revision).expect("stored"),
+        returned
+    );
+
+    // The revise commits a new revision, and its stored report is the one it returned.
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let returned = EngineReport::from_revise(&revised)
+        .expect("report")
+        .canonical_json()
+        .expect("canonical");
+    assert_eq!(
+        stored_report(&ws.store, &revised.revision).expect("stored"),
+        returned
+    );
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+#[test]
+fn a_revision_with_no_head_or_no_report_has_no_stored_report() {
+    let ws = Workspace::new();
+    let revision = Revision::new(&"a".repeat(40)).expect("revision");
+    assert!(matches!(
+        stored_report(&ws.store, &revision),
+        Err(StoreError::NoReport { .. })
+    ));
+}
+
+#[test]
+fn a_stored_report_that_names_another_network_is_a_fault() {
+    let ws = Workspace::new();
+    let (base_revision, _) = bootstrap(&ws);
+    let network = ws
+        .store
+        .head(&base_revision)
+        .expect("head")
+        .expect("a head");
+    let hex = network.to_string();
+    let path = ws
+        .target_dir()
+        .join("reports")
+        .join(&hex[..2])
+        .join(format!("{hex}.json"));
+    let other = format!(
+        "{{\"format\":\"hypertrial-engine-report/1\",\"network\":\"{}\"}}",
+        "0".repeat(64)
+    );
+    fs::write(&path, other).expect("report overwritten");
+    let report = ws.store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("another network")),
+        "{report:?}"
     );
 }

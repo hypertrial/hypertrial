@@ -184,7 +184,7 @@ impl Store {
         }
     }
 
-    fn network_path(&self, digest: &Digest) -> PathBuf {
+    pub(super) fn network_path(&self, digest: &Digest) -> PathBuf {
         self.root().join(NETWORKS).join(format!("{digest}.json"))
     }
 

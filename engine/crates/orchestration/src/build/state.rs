@@ -118,7 +118,7 @@ pub struct Suspected {
 
 /// What a stage that depends on the search did in this build. The search (S7) and the missing claims (S8) are `ran`, `off`
 /// (`--no-search`) or `skipped` (the cap). Sources Disagree (S9) does not depend on the search, so it is `ran` or absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageStatus {
     /// The stage ran.
@@ -130,7 +130,7 @@ pub enum StageStatus {
 }
 
 /// Whether the search ran, and why not when it did not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SearchStatus {
     /// The search was turned off by the input.

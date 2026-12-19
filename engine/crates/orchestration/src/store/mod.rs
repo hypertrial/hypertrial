@@ -58,6 +58,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most bytes of one record object the store reads or writes.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+/// The most bytes of one engine report the store reads or writes.
+pub const MAX_REPORT_BYTES: u64 = 16 * 1024 * 1024;
 /// The most bytes of one log the store reads or writes.
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -82,7 +84,7 @@ pub const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_INDEX_LINE_BYTES: u64 = 1024 * 1024;
 
 /// The directories a target holds, besides `ids.json` and `.lock`.
-const DIRECTORIES: [&str; 7] = [
+const DIRECTORIES: [&str; 8] = [
     "objects",
     "logs",
     "networks",
@@ -90,6 +92,7 @@ const DIRECTORIES: [&str; 7] = [
     "runs",
     "search",
     "rejected",
+    "reports",
 ];
 const LOCK_FILE: &str = ".lock";
 const IDS_FILE: &str = "ids.json";
@@ -232,6 +235,7 @@ impl Store {
         self.verify_objects(&mut report, &mut walk);
         self.verify_logs(&mut report, &mut walk);
         self.verify_blobs(&mut report);
+        self.verify_reports(&mut report);
         self.verify_networks(&mut report, &mut walk);
         self.verify_revisions(&mut report);
         self.verify_runs(&mut report, &mut walk);
