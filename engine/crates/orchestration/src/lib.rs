@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod ports;
+pub mod revise;
 pub mod store;
 
 #[cfg(any(test, feature = "fake"))]

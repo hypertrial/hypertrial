@@ -1,0 +1,783 @@
+//! The check and revision loops of the v2 engine, for one target and without model calls.
+//!
+//! - [`check`] runs every check of one network against a snapshot of its own revision, judges its claims with the
+//!   status rule (`corroborate_built`), and commits the network at that revision in place of the old one. It refuses a
+//!   revision that a stored network names as its previous.
+//! - [`revise`] applies a change to the base revision's snapshot, re-stamps the base network at the changed revision, runs
+//!   every check there, carries the claims over, judges them with the status rule (`corroborate_all`), and commits the
+//!   network. A change whose snapshot digest equals the base's runs nothing and writes nothing. A change whose revision
+//!   already has a head from the same base runs nothing either: its report is recomputed from the stored results, and it is
+//!   marked `already_applied`. A head is never replaced by `revise`.
+//!
+//! Every verdict, status, orphan, finding and gap comes from the `decision` and `evidence` crates. This module arranges
+//! their inputs and writes the records they return, as they return them. Every check runs through the [`CheckRunner`]
+//! port, and every identifier comes from the store's allocator.
+//!
+//! # What decides a status
+//!
+//! Decision's `corroborate_all` and `corroborate_built` return one outcome per claim, and the loop writes it:
+//!
+//! - `Moved`: corroborated at the judged revision.
+//! - `Stays`: not corroborated and left as it was (an `observed` claim held back, or a `proposed` one).
+//! - `Lapsed`: a corroborated claim that no longer qualifies, written `observed`. The report lists these as `downgraded`.
+//! - `Orphaned`: an orphan of carry-over, written `observed` (or with its status unchanged when it was `proposed`). It is
+//!   listed in `identity.orphans` with its reasons, and it is never corroborated.
+//!
+//! The holds a claim can have are decision's: a failed check, an unresolved subject, an obligation without an accepted
+//! chain, or no obligation. Decision has no hold for a cited source that is missing. Such a claim is judged on its checks
+//! like any other, and `missing_sources` lists it so the owner can see it (open decision O24).
+//!
+//! # Symbols
+//!
+//! The change from the base to the new revision is given to `carry_over`, as decision's contract names it: the symbol
+//! states go from the base revision to the new one. The status rule judges the new network against itself, so
+//! `corroborate_all` and the gaps get the states from the new revision to itself. A symbol there is `Same` when it
+//! resolves and `Changed` when it does not. See the `symbols` module docs for why `Unknown` is safe.
+//!
+//! # Commit
+//!
+//! A run commits in the order the store gives: records and logs, then the manifest, then the head. A run that fails before
+//! the head moves leaves the base head in force. [`revise`] refuses to write a head that exists already. [`check`] refuses
+//! a head that a stored network names as its previous.
+
+mod checks;
+mod error;
+mod ledger;
+mod report;
+mod restamp;
+mod symbols;
+
+pub use error::ReviseError;
+pub use ledger::Ledger;
+pub use report::{
+    CheckError, CheckReport, FaultEntry, FindingEntry, GapEntry, Identity, MissingReason,
+    MissingSourceEntry, OrphanEntry, OrphanReasonEntry, ReviseReport,
+};
+
+use crate::ports::{CheckRunner, NonceSource};
+use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
+use hypertrial_contracts::{
+    Check, CheckResult, Claim, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
+};
+use hypertrial_decision::{
+    CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings, carry_over,
+    check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
+};
+use hypertrial_evidence::{Gap, SymbolChanges, evidence};
+use hypertrial_repository::{
+    ChangeSource, FileFault, Language, Origin, RepositoryError, Snapshot, SymbolIndex, apply_change,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The ports a loop uses besides the store.
+pub struct Ports<'a> {
+    /// Runs checks.
+    pub runner: &'a dyn CheckRunner,
+    /// Gives each check run its nonce.
+    pub nonces: &'a dyn NonceSource,
+    /// The languages of the target, which index its code.
+    pub languages: &'a [&'a dyn Language],
+}
+
+/// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
+/// rule, and commits a new network at `revision` in place of the old one. The previous run's results are replaced. The
+/// manifest keeps the previous network and origin of the old one.
+///
+/// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from, and with
+/// [`ReviseError::Superseded`] when a stored network names this network as its previous: rewriting the head would change
+/// the network that one was built from. Nothing is written in either case.
+pub fn check(
+    ledger: &dyn Ledger,
+    revision: &Revision,
+    snapshot: &Snapshot,
+    ports: &Ports<'_>,
+) -> Result<CheckReport, ReviseError> {
+    let (network, manifest) = ledger.load_network(revision)?;
+    let head = ledger.head(revision)?.ok_or_else(|| ReviseError::Base {
+        reason: format!("revision {revision} has no head"),
+    })?;
+    if snapshot.digest() != manifest.snapshot_digest {
+        return Err(ReviseError::Base {
+            reason: format!("the snapshot is not the one revision {revision} was made from"),
+        });
+    }
+    if let Some(successor) = ledger.successors(&head)?.into_iter().next() {
+        return Err(ReviseError::Superseded {
+            revision: revision.clone(),
+            successor,
+        });
+    }
+    let index = SymbolIndex::build(snapshot, ports.languages)?;
+    let inventory = symbols::inventory(&index);
+    let network_records: Vec<Record> = network.records().cloned().collect();
+    let missing = missing_sources(&network_records, snapshot);
+    let missing_ids = missing_ids(&missing);
+    let mut records = Vec::new();
+    for record in &network_records {
+        if !is_per_run(record) {
+            records.push(restamp::restamp(record, revision, snapshot, &missing_ids)?);
+        }
+    }
+    let checks = checks_of(&records);
+    let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
+    records.extend(round.records);
+    let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
+    let judged = network_of(&records)?;
+    let outcomes = corroborate_built(&judged, &judged, &resolving)?;
+    let (records, applied) = apply(records, outcomes)?;
+    let universe = symbols::universe(&records, &inventory);
+    let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;
+    let digest = commit(
+        ledger,
+        records,
+        revision,
+        manifest.origin,
+        manifest.snapshot_digest,
+        manifest.previous,
+        Head::Replace,
+    )?;
+    Ok(CheckReport {
+        revision: revision.clone(),
+        network: digest,
+        check_runs: round.check_runs,
+        check_errors: round.errors,
+        corroborated: applied.moved,
+        downgraded: applied.lapsed,
+        gaps,
+        missing_sources: missing_entries(missing),
+    })
+}
+
+/// The revision loop: applies `change` to `base`, the snapshot of `base_revision`, and commits the network at the changed
+/// revision. `out` must be an empty directory for the changed tree.
+///
+/// - When the changed snapshot has the same digest as the base, nothing is written, no check runs and no model is called.
+///   The report then names the base revision and network, and carries every claim.
+/// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
+///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
+///   stored network, the loop refuses with [`ReviseError::Internal`] (the stored network was changed after it was made).
+/// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
+///   status rule judges them. Orphans are kept in the network and listed.
+///
+/// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, or an
+/// internal invariant fails. A cited file that is gone does not fail the revision.
+pub fn revise(
+    ledger: &dyn Ledger,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: ChangeSource<'_>,
+    out: &Path,
+    ports: &Ports<'_>,
+) -> Result<ReviseReport, ReviseError> {
+    let (base_network, base_manifest) = ledger.load_network(base_revision)?;
+    let base_digest = ledger
+        .head(base_revision)?
+        .ok_or_else(|| ReviseError::Base {
+            reason: format!("revision {base_revision} has no head"),
+        })?;
+    if base.digest() != base_manifest.snapshot_digest {
+        return Err(ReviseError::Base {
+            reason: format!("the snapshot is not the one revision {base_revision} was made from"),
+        });
+    }
+    let changed = apply_change(base, change, out, ports.languages)?;
+    let base_faults = fault_entries(changed.base_faults.iter());
+    let changed_faults = fault_entries(changed.changed_faults.iter());
+    let base_index = SymbolIndex::build(base, ports.languages)?;
+    let base_inventory = symbols::inventory(&base_index);
+    let base_records: Vec<Record> = base_network.records().cloned().collect();
+    let previous = claim_ids(&base_records);
+
+    if changed.changed.digest() == base.digest() {
+        let universe = symbols::universe(&base_records, &base_inventory);
+        let gaps = gaps_of(
+            &base_records,
+            base_revision,
+            &universe,
+            &base_inventory,
+            &base_index,
+        )?;
+        let missing = missing_sources(&base_records, &changed.changed);
+        return Ok(ReviseReport {
+            base: base_revision.clone(),
+            revision: base_revision.clone(),
+            network: base_digest,
+            identity: Identity {
+                previous: previous.clone(),
+                carried: previous,
+                orphans: Vec::new(),
+                removed: Vec::new(),
+            },
+            findings: Vec::new(),
+            gaps,
+            check_runs: 0,
+            check_errors: Vec::new(),
+            model_cost: Cost::from_micro_dollars(0),
+            already_applied: true,
+            missing_sources: missing_entries(missing),
+            downgraded: Vec::new(),
+            base_faults,
+            changed_faults,
+        });
+    }
+
+    let revision = revision_of(&changed.changed)?;
+    if &revision == base_revision {
+        return Err(ReviseError::SameRevision(revision));
+    }
+    let index = SymbolIndex::build(&changed.changed, ports.languages)?;
+    let inventory = symbols::inventory(&index);
+    let all_symbols: BTreeSet<Symbol> = base_inventory.union(&inventory).cloned().collect();
+    let symbol_changes = symbols::between(
+        base_revision,
+        &revision,
+        &changed.symbols,
+        &all_symbols,
+        &index,
+    );
+    let from_base = Previous {
+        revision: base_revision.clone(),
+        network: base_digest,
+    };
+    let missing = missing_sources(&base_records, &changed.changed);
+    let missing_ids = missing_ids(&missing);
+    let restamped = restamp_base(&base_records, &revision, &changed.changed, &missing_ids)?;
+    let change_view = Transition {
+        base_network: &base_network,
+        from: base_revision,
+        to: &revision,
+        symbol_changes: &symbol_changes,
+        index: &index,
+        inventory: &inventory,
+    };
+
+    if let Some(existing) = ledger.head(&revision)? {
+        let (stored, stored_manifest) = ledger.load_network(&revision)?;
+        if stored_manifest.previous.as_ref() != Some(&from_base)
+            || stored_manifest.snapshot_digest != changed.changed.digest()
+        {
+            return Err(ReviseError::Base {
+                reason: format!("revision {revision} is already committed from another base"),
+            });
+        }
+        let per_run: Vec<Record> = stored
+            .records()
+            .filter(|record| is_per_run(record))
+            .cloned()
+            .collect();
+        let assembled = assemble(&change_view, restamped, per_run, &[])?;
+        if network_of(&assembled.records)? != stored {
+            return Err(ReviseError::Internal(format!(
+                "the stored network of revision {revision} is not the one this change makes; it was changed after it was made"
+            )));
+        }
+        return Ok(ReviseReport {
+            base: base_revision.clone(),
+            revision,
+            network: existing,
+            identity: Identity {
+                previous,
+                carried: assembled.carried,
+                orphans: assembled.orphans,
+                removed: assembled.removed,
+            },
+            findings: assembled.findings,
+            gaps: assembled.gaps,
+            check_runs: 0,
+            check_errors: Vec::new(),
+            model_cost: Cost::from_micro_dollars(0),
+            already_applied: true,
+            missing_sources: missing_entries(missing),
+            downgraded: assembled.downgraded,
+            base_faults,
+            changed_faults,
+        });
+    }
+
+    let checks = checks_of(&restamped);
+    let round = checks::run_all(ledger, &changed.changed, &revision, &checks, ports)?;
+    let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
+    let network = commit(
+        ledger,
+        assembled.records,
+        &revision,
+        origin_of(&changed.changed)?,
+        changed.changed.digest(),
+        Some(from_base),
+        Head::Fresh,
+    )?;
+    Ok(ReviseReport {
+        base: base_revision.clone(),
+        revision,
+        network,
+        identity: Identity {
+            previous,
+            carried: assembled.carried,
+            orphans: assembled.orphans,
+            removed: assembled.removed,
+        },
+        findings: assembled.findings,
+        gaps: assembled.gaps,
+        check_runs: round.check_runs,
+        check_errors: round.errors,
+        model_cost: Cost::from_micro_dollars(0),
+        already_applied: false,
+        missing_sources: missing_entries(missing),
+        downgraded: assembled.downgraded,
+        base_faults,
+        changed_faults,
+    })
+}
+
+/// The base network and the change to the new revision, as the judgement needs them.
+struct Transition<'a> {
+    /// The network the change starts from.
+    base_network: &'a Network,
+    /// The base revision.
+    from: &'a Revision,
+    /// The new revision.
+    to: &'a Revision,
+    /// The symbol states from `from` to `to`, as `carry_over` takes them.
+    symbol_changes: &'a SymbolChanges,
+    /// The symbol index of the new snapshot.
+    index: &'a SymbolIndex,
+    /// The inventory of the new snapshot.
+    inventory: &'a BTreeSet<Symbol>,
+}
+
+/// The result of one judgement at the new revision.
+struct Assembled {
+    /// The records of the new network, with the `succeeds` edges that carry the claims over.
+    records: Vec<Record>,
+    /// The claims that carried over with a correct `succeeds` edge, sorted.
+    carried: Vec<RecordId>,
+    /// The counted findings, from decision.
+    findings: Vec<FindingEntry>,
+    /// The orphans, sorted by claim, with the status decision gave them.
+    orphans: Vec<OrphanEntry>,
+    /// The claims absent from the new network with no orphan reason, sorted.
+    removed: Vec<RecordId>,
+    /// The claims the status rule lapsed, sorted.
+    downgraded: Vec<RecordId>,
+    /// The gaps of the new network's evidence.
+    gaps: Vec<GapEntry>,
+}
+
+/// Judges the change: carries the claims of the base network over, builds the `succeeds` edges, and applies decision's
+/// status rule to the new network. `restamped` holds the base's records at the new revision, without their results and
+/// succeeds edges. `per_run` holds the results and `evidences` edges of the new revision's checks: the fresh ones, or the
+/// stored ones when the revision is already applied. `errors` are the checks that did not produce a result.
+fn assemble(
+    change: &Transition<'_>,
+    mut records: Vec<Record>,
+    per_run: Vec<Record>,
+    errors: &[CheckError],
+) -> Result<Assembled, ReviseError> {
+    records.extend(per_run);
+    let base_records: Vec<Record> = change.base_network.records().cloned().collect();
+    let runs = runs_of(&records);
+    let resolving = symbols::resolving(
+        change.index,
+        claim_subjects(&base_records)
+            .iter()
+            .chain(claim_subjects(&records).iter()),
+    );
+    let facts = RevisionFacts::new(change.from.clone(), change.to.clone(), resolving, runs);
+    let candidate = network_of(&records)?;
+    let carry = carry_over(
+        change.base_network,
+        &candidate,
+        change.symbol_changes,
+        &facts,
+    )?;
+    records.extend(succeeds_edges(change.base_network, &carry)?);
+    let linked = network_of(&records)?;
+    let success = check_succeeds(&linked, change.base_network, &carry)?;
+    if !success.discrepancies.is_empty() {
+        return Err(ReviseError::Internal(format!(
+            "the succeeds edges do not match the carry-over: {:?}",
+            success.discrepancies
+        )));
+    }
+    let universe = symbols::universe(&records, change.inventory);
+    let same = symbols::same_at(change.to, universe.clone(), change.index);
+    let outcomes = corroborate_all(change.base_network, &linked, &linked, &same, &facts)?;
+    let (records, applied) = apply(records, outcomes)?;
+    let gaps = gaps_of(
+        &records,
+        change.to,
+        &universe,
+        change.inventory,
+        change.index,
+    )?;
+
+    let findings = carry_findings(&carry)
+        .into_iter()
+        .map(|finding| match finding {
+            Finding::BehaviorChanged { claim, checks } => {
+                Ok(FindingEntry::BehaviorChanged { claim, checks })
+            }
+            _ => Err(ReviseError::Internal(
+                "a finding kind this loop does not know".to_owned(),
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut orphans = Vec::new();
+    let mut removed = Vec::new();
+    for claim in carry.claims() {
+        match &claim.class {
+            CarryClass::Orphaned(reasons) => orphans.push(OrphanEntry {
+                claim: claim.claim.clone(),
+                subject: claim.subject.clone(),
+                reasons: reasons
+                    .iter()
+                    .map(orphan_reason)
+                    .collect::<Result<_, _>>()?,
+                behavior_changed: claim.behavior_changed.clone(),
+                check_errors: errors
+                    .iter()
+                    .filter(|error| names_check(reasons, &error.check))
+                    .cloned()
+                    .collect(),
+            }),
+            CarryClass::Removed => removed.push(claim.claim.clone()),
+            _ => {}
+        }
+    }
+    Ok(Assembled {
+        records,
+        carried: success.verified,
+        findings,
+        orphans,
+        removed,
+        downgraded: applied.lapsed,
+        gaps,
+    })
+}
+
+/// The claims whose outcome was counted, and the lapsed ones. Both are sorted, as decision sorts its outcomes.
+struct Applied {
+    /// The claims corroborated at the judged revision.
+    moved: Vec<RecordId>,
+    /// The claims lapsed at the judged revision.
+    lapsed: Vec<RecordId>,
+}
+
+/// Writes each claim's outcome into `records`: a `Moved`, `Lapsed` or `Orphaned` claim is replaced by the claim decision
+/// returned, and a `Stays` claim is left as it was. Fails on an outcome kind this loop does not know.
+fn apply(
+    mut records: Vec<Record>,
+    outcomes: Vec<(RecordId, Corroboration)>,
+) -> Result<(Vec<Record>, Applied), ReviseError> {
+    let mut replaced: BTreeMap<RecordId, Claim> = BTreeMap::new();
+    let mut applied = Applied {
+        moved: Vec::new(),
+        lapsed: Vec::new(),
+    };
+    for (id, outcome) in outcomes {
+        match outcome {
+            Corroboration::Moved(claim) => {
+                applied.moved.push(id.clone());
+                replaced.insert(id, *claim);
+            }
+            Corroboration::Stays(_) => {}
+            Corroboration::Lapsed { claim, .. } => {
+                applied.lapsed.push(id.clone());
+                replaced.insert(id, *claim);
+            }
+            Corroboration::Orphaned { claim, .. } => {
+                replaced.insert(id, *claim);
+            }
+            _ => {
+                return Err(ReviseError::Internal(
+                    "a corroboration outcome this loop does not know".to_owned(),
+                ));
+            }
+        }
+    }
+    for record in records.iter_mut() {
+        if let Record::Claim(claim) = record
+            && let Some(next) = replaced.remove(&claim.common.id)
+        {
+            *record = Record::Claim(next);
+        }
+    }
+    Ok((records, applied))
+}
+
+/// Whether a record belongs to one run of the checks: a result, or the edge that joins it to its check. Each run writes
+/// these again, so they are never re-stamped.
+fn is_per_run(record: &Record) -> bool {
+    matches!(record, Record::Result(_) | Record::Evidences(_))
+}
+
+/// The base records at `revision`: every record but the results, their edges and the succeeds edges, which the judgement
+/// builds again.
+fn restamp_base(
+    base_records: &[Record],
+    revision: &Revision,
+    snapshot: &Snapshot,
+    missing: &BTreeSet<RecordId>,
+) -> Result<Vec<Record>, ReviseError> {
+    let mut records = Vec::new();
+    for record in base_records {
+        if !is_per_run(record) && !matches!(record, Record::Succeeds(_)) {
+            records.push(restamp::restamp(record, revision, snapshot, missing)?);
+        }
+    }
+    Ok(records)
+}
+
+/// The result of each check, read from the `evidences` edges of a network's records. A check with no edge has no result.
+fn runs_of(records: &[Record]) -> BTreeMap<RecordId, CheckResult> {
+    let results: BTreeMap<&RecordId, &CheckResult> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Result(result) => Some((&result.common.id, result)),
+            _ => None,
+        })
+        .collect();
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Evidences(edge) => results
+                .get(edge.from.id())
+                .map(|result| (edge.to.id().clone(), (**result).clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The checks of `records`, sorted by identifier.
+fn checks_of(records: &[Record]) -> Vec<Check> {
+    let mut checks: Vec<Check> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Check(check) => Some(check.clone()),
+            _ => None,
+        })
+        .collect();
+    checks.sort_by(|a, b| a.common.id.cmp(&b.common.id));
+    checks
+}
+
+/// The identifiers of the claims of `records`, sorted.
+fn claim_ids(records: &[Record]) -> Vec<RecordId> {
+    let mut ids: Vec<RecordId> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Claim(claim) => Some(claim.common.id.clone()),
+            _ => None,
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The subjects of the claims of `records`, sorted and without repeats.
+fn claim_subjects(records: &[Record]) -> Vec<Symbol> {
+    let subjects: BTreeSet<Symbol> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Claim(claim) => Some(claim.subject().clone()),
+            _ => None,
+        })
+        .collect();
+    subjects.into_iter().collect()
+}
+
+/// The sources of `records` whose file is not in `snapshot`, or whose cited lines are not in it. Each is returned with its
+/// identifier, and the claims that cite it are named in its entry, sorted by path.
+fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, MissingSourceEntry)> {
+    let mut found = Vec::new();
+    for record in records {
+        let Record::Source(source) = record else {
+            continue;
+        };
+        let path = source.path.to_string();
+        let reason = if snapshot.file(&source.path).is_none() {
+            MissingReason::FileMissing
+        } else {
+            match snapshot.read_source(&path, Some(source.lines)) {
+                Ok(_) => continue,
+                Err(RepositoryError::LinesOutOfRange { .. }) => MissingReason::LinesMissing,
+                Err(_) => MissingReason::Unreadable,
+            }
+        };
+        let mut claims: Vec<RecordId> = records
+            .iter()
+            .filter_map(|other| match other {
+                Record::Cites(edge) if edge.to.id() == &source.common.id => {
+                    Some(edge.from.id().clone())
+                }
+                _ => None,
+            })
+            .collect();
+        claims.sort();
+        found.push((
+            source.common.id.clone(),
+            MissingSourceEntry {
+                path,
+                reason,
+                claims,
+            },
+        ));
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+fn missing_ids(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
+    missing.iter().map(|(id, _)| id.clone()).collect()
+}
+
+fn missing_entries(missing: Vec<(RecordId, MissingSourceEntry)>) -> Vec<MissingSourceEntry> {
+    missing.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The fault entries of `faults`, sorted.
+fn fault_entries<'a>(faults: impl Iterator<Item = &'a FileFault>) -> Vec<FaultEntry> {
+    let mut entries: Vec<FaultEntry> = faults
+        .map(|fault| FaultEntry {
+            path: fault.path.to_string(),
+            line: fault.line,
+            message: fault.message.clone(),
+        })
+        .collect();
+    entries.sort();
+    entries.dedup();
+    entries
+}
+
+/// Whether an orphan reason names `check` as not run or errored.
+fn names_check(reasons: &[OrphanReason], check: &RecordId) -> bool {
+    reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            OrphanReason::NotRun(id) | OrphanReason::Errored(id) if id == check
+        )
+    })
+}
+
+/// The gaps of the evidence of `records`, judged at `revision` against `index`. `inventory` is the symbols of the code the
+/// gaps are measured against.
+fn gaps_of(
+    records: &[Record],
+    revision: &Revision,
+    universe: &BTreeSet<Symbol>,
+    inventory: &BTreeSet<Symbol>,
+    index: &SymbolIndex,
+) -> Result<Vec<GapEntry>, ReviseError> {
+    let network = network_of(records)?;
+    let symbols = symbols::same_at(revision, universe.clone(), index);
+    let view = evidence(&network, &network, &symbols, inventory)?;
+    view.gaps.iter().map(gap_entry).collect()
+}
+
+fn gap_entry(gap: &Gap) -> Result<GapEntry, ReviseError> {
+    Ok(match gap {
+        Gap::UnreachedSymbol(symbol) => GapEntry::UnreachedSymbol {
+            symbol: symbol.clone(),
+        },
+        Gap::ObligationWithoutCheck(id) => GapEntry::ObligationWithoutCheck { id: id.clone() },
+        Gap::CheckWithoutResult(id) => GapEntry::CheckWithoutResult { id: id.clone() },
+        Gap::ClaimWithoutObligation(id) => GapEntry::ClaimWithoutObligation { id: id.clone() },
+        _ => {
+            return Err(ReviseError::Internal(
+                "a gap kind this loop does not know".to_owned(),
+            ));
+        }
+    })
+}
+
+fn orphan_reason(reason: &OrphanReason) -> Result<OrphanReasonEntry, ReviseError> {
+    Ok(match reason {
+        OrphanReason::SubjectUnresolved => OrphanReasonEntry::SubjectUnresolved,
+        OrphanReason::NotRun(check) => OrphanReasonEntry::NotRun {
+            check: check.clone(),
+        },
+        OrphanReason::Errored(check) => OrphanReasonEntry::Errored {
+            check: check.clone(),
+        },
+        _ => {
+            return Err(ReviseError::Internal(
+                "an orphan reason this loop does not know".to_owned(),
+            ));
+        }
+    })
+}
+
+/// Whether [`commit`] may replace the head of its revision. [`check`] replaces its own head. [`revise`] never does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Head {
+    /// The head of the revision may already exist and is replaced.
+    Replace,
+    /// The head of the revision must not exist yet.
+    Fresh,
+}
+
+/// Stores the records and the manifest that names them, then moves the head of `revision` to it. Every record is stored
+/// before the manifest, and the manifest before the head. With [`Head::Fresh`], a head that exists when the commit starts
+/// is refused before anything is written.
+fn commit(
+    ledger: &dyn Ledger,
+    records: Vec<Record>,
+    revision: &Revision,
+    origin: NetworkOrigin,
+    snapshot_digest: Digest,
+    previous: Option<Previous>,
+    head: Head,
+) -> Result<Digest, ReviseError> {
+    if head == Head::Fresh && ledger.head(revision)?.is_some() {
+        return Err(ReviseError::Base {
+            reason: format!("revision {revision} already has a head; it is not replaced"),
+        });
+    }
+    let mut refs = Vec::with_capacity(records.len());
+    for record in &records {
+        let digest = ledger.put_record(record)?;
+        refs.push(RecordRef {
+            id: record.id().clone(),
+            digest,
+        });
+    }
+    refs.sort_by(|a, b| a.id.cmp(&b.id));
+    let manifest = NetworkManifest {
+        revision: revision.clone(),
+        origin,
+        snapshot_digest,
+        previous,
+        records: refs,
+    };
+    let digest = ledger.write_network(&manifest)?;
+    ledger.set_head(revision, &digest)?;
+    Ok(digest)
+}
+
+/// The network of `records`, checked by the contracts rules.
+fn network_of(records: &[Record]) -> Result<Network, ReviseError> {
+    Network::new(records.to_vec()).map_err(|error| ReviseError::Contracts(error.to_string()))
+}
+
+/// The revision a snapshot is at: its commit, or for a directory, its snapshot digest.
+fn revision_of(snapshot: &Snapshot) -> Result<Revision, ReviseError> {
+    match snapshot.origin() {
+        Origin::Commit(revision) => Ok(revision.clone()),
+        Origin::Directory => Revision::new(&snapshot.digest().to_string())
+            .map_err(|error| ReviseError::Contracts(error.to_string())),
+        _ => Err(ReviseError::Internal(
+            "a snapshot origin this loop does not know".to_owned(),
+        )),
+    }
+}
+
+fn origin_of(snapshot: &Snapshot) -> Result<NetworkOrigin, ReviseError> {
+    match snapshot.origin() {
+        Origin::Commit(_) => Ok(NetworkOrigin::Commit),
+        Origin::Directory => Ok(NetworkOrigin::Directory),
+        _ => Err(ReviseError::Internal(
+            "a snapshot origin this loop does not know".to_owned(),
+        )),
+    }
+}
