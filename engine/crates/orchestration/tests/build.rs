@@ -4142,3 +4142,181 @@ fn the_build_report_states_the_engine_limits_and_no_other() {
     assert_eq!(report.limits, engine);
     assert_verifies(fixture);
 }
+
+/// The path of a log in the fixture's store.
+fn log_path(fixture: &Fixture, digest: &Digest) -> PathBuf {
+    let hex = digest.to_string();
+    fixture
+        .state
+        .join("targets")
+        .join(TARGET)
+        .join("logs")
+        .join(&hex[..2])
+        .join(format!("{hex}.log"))
+}
+
+/// The index lines of the fixture's one run, and the path of the index.
+fn index_of(fixture: &Fixture) -> (PathBuf, Vec<String>) {
+    let path = run_journal(fixture, &only_run(fixture)).with_file_name("index.jsonl");
+    let text = fs::read_to_string(&path).expect("index");
+    (path, text.lines().map(str::to_owned).collect())
+}
+
+/// Writes the index lines back, each on its own line.
+fn write_index(path: &Path, lines: &[String]) {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    fs::write(path, text).expect("index written");
+}
+
+#[test]
+fn a_completed_build_writes_a_run_manifest_that_verifies() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let network = report.network.expect("network");
+    let manifest = fixture
+        .store
+        .run_manifest_of(&network)
+        .expect("read")
+        .expect("the completed run has a manifest");
+    assert_eq!(manifest.run, report.run);
+    assert_eq!(manifest.revision, fixture.revision());
+    assert_eq!(manifest.network, network);
+    assert_eq!(manifest.spent, report.model_cost);
+    assert_eq!(manifest.calls.attempted, report.calls.attempted);
+    assert_eq!(manifest.calls.billed, report.calls.billed);
+    assert_eq!(manifest.calls.failed, report.calls.failed);
+    assert_eq!(manifest.package.as_str(), PACKAGE);
+    assert_eq!(manifest.search, "off");
+    assert_eq!(manifest.status["missing_claims"], json!("off"));
+    assert_eq!(manifest.status["sources_disagree"], json!("ran"));
+    assert_eq!(manifest.models.len(), 1);
+    assert_eq!(manifest.models[0].as_str(), "claude-haiku-5-5");
+    assert_eq!(
+        manifest.harness_sha256,
+        Digest::of_bytes(b"harness"),
+        "the harness of the port's environment"
+    );
+    let report_faults = fixture.store.verify().faults;
+    assert!(report_faults.is_empty(), "{report_faults:?}");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_completed_run_whose_manifest_is_removed_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (_, lines) = index_of(&fixture);
+    let complete: Value = serde_json::from_str(lines.last().expect("a last line")).expect("json");
+    let manifest = complete["manifest"].as_str().expect("manifest").to_owned();
+    fs::remove_file(log_path(
+        &fixture,
+        &Digest::from_hex(&manifest).expect("hex"),
+    ))
+    .expect("manifest removed");
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path.contains(&manifest)),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn a_completed_entry_with_no_manifest_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (path, mut lines) = index_of(&fixture);
+    let mut complete: Value = serde_json::from_str(&lines.pop().expect("line")).expect("json");
+    complete.as_object_mut().expect("object").remove("manifest");
+    lines.push(complete.to_string());
+    write_index(&path, &lines);
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified.faults.iter().any(|fault| fault.reason
+            == "a completed run has no run manifest, or its digest is not a digest"),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn a_manifest_whose_spend_is_not_the_journal_sum_is_a_fault() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let network = report.network.expect("network");
+    let mut manifest = fixture
+        .store
+        .run_manifest_of(&network)
+        .expect("read")
+        .expect("manifest");
+    manifest.spent = Cost::from_micro_dollars(1);
+    let stored = fixture.store.put_run_manifest(&manifest).expect("stored");
+    let (path, mut lines) = index_of(&fixture);
+    let mut complete: Value = serde_json::from_str(&lines.pop().expect("line")).expect("json");
+    complete["manifest"] = json!(stored.to_string());
+    lines.push(complete.to_string());
+    write_index(&path, &lines);
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason.contains("not the sum of the run's journal")),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn a_crash_before_the_complete_entry_resumes_to_a_complete_run_with_its_manifest() {
+    let mut fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let run_id = first.run.clone();
+    // The crash: the manifest is stored and the complete entry is not appended.
+    let (path, mut lines) = index_of(&fixture);
+    lines.pop();
+    write_index(&path, &lines);
+    drop(fixture.store);
+    let verified = open_read_only_after_release(&fixture.state).verify();
+    assert!(verified.faults.is_empty(), "{verified:?}");
+    fixture.store = Store::open(&fixture.state, TARGET).expect("the writer reopens");
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume completes");
+    assert_eq!(resumed.network, first.network);
+    assert!(
+        fixture
+            .store
+            .run_manifest_of(&first.network.expect("network"))
+            .expect("read")
+            .is_some(),
+        "the resumed run has its manifest"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_stopped_build_writes_no_manifest() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(0),
+        }),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("a budget stop is a report");
+    assert!(report.stopped.is_some());
+    let (_, lines) = index_of(&fixture);
+    assert!(
+        !lines.iter().any(|line| line.contains("\"complete\"")),
+        "{lines:?}"
+    );
+    assert_verifies(fixture);
+}

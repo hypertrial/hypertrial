@@ -1,18 +1,19 @@
 //! Runs: the run manifest, and the run directory `runs/<run>/` that holds a run's journal and index.
 //!
-//! The run manifest is written once per run, as canonical JSON, and its fields are the design's: the engine commit, the
-//! harness and image, the models, the price table, the cap and the mode.
+//! The run manifest is written once per completed run, as canonical JSON in a log. The run's `complete` entry in its index
+//! names the log's digest, and the manifest is stored before that entry is appended, so a completed run always has one.
 //!
 //! A run directory holds two files, and the store checks only those. `journal.jsonl` is the run's model calls, read
-//! with the strict journal reader. `index.jsonl` is opaque JSON-lines text that the build loop writes, one reply or
-//! stage record per line, and the store checks its lines only for size and shape. Any other file or directory in a run
-//! directory is a notice, not a fault. Both files are only ever appended to, so a torn last line is repaired by the next
-//! append, which says so in a notice.
+//! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
+//! check record per line. The store checks its lines for size and shape, reads the logs they name, and reads its
+//! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
+//! fault. Both files are only ever appended to, so a torn last line is repaired by the next append, which says so in a
+//! notice.
 
-use super::ids::run_number;
+use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};
 use super::manifest::{
-    array_field, canonical, cost_of, digest_of, expect_keys, parse_canonical, revision_of,
+    array_field, canonical, cost_of, digest_of, expect_keys, id_of, parse_canonical, revision_of,
     str_field, text_of,
 };
 use super::{
@@ -21,7 +22,7 @@ use super::{
 };
 use crate::Error;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision, Text};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -37,84 +38,94 @@ const JOURNAL_FILE: &str = "journal.jsonl";
 /// The index of a run directory.
 const INDEX_FILE: &str = "index.jsonl";
 
-const RUN_KEYS: [&str; 9] = [
+const RUN_KEYS: [&str; 14] = [
     "format",
-    "engine_commit",
+    "run",
+    "revision",
+    "package",
+    "build",
+    "snapshot",
+    "network",
     "harness_sha256",
     "image_id",
     "models",
-    "price_table",
-    "price_effective",
-    "cap",
-    "mode",
+    "spent",
+    "calls",
+    "search",
+    "status",
 ];
 
-/// Whether a run may call models.
+/// The call counts of a run, as its journal gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunMode {
-    /// Models are called.
-    Live,
-    /// Only recorded replies are used. A miss is an error.
-    Replay,
+pub struct RunCalls {
+    /// The calls begun, each with an intent in the journal.
+    pub attempted: u64,
+    /// The calls with a positive cost.
+    pub billed: u64,
+    /// The calls whose transfer was refused or failed. A call not sent is not counted.
+    pub failed: u64,
 }
 
-impl RunMode {
-    fn wire(self) -> &'static str {
-        match self {
-            Self::Live => "live",
-            Self::Replay => "replay",
-        }
-    }
-
-    fn from_wire(text: &str) -> Option<Self> {
-        match text {
-            "live" => Some(Self::Live),
-            "replay" => Some(Self::Replay),
-            _ => None,
-        }
-    }
-}
-
-/// The facts a run was made with.
+/// The facts of a completed run. The manifest is written as a log under `logs/` before the run's `complete` entry is
+/// appended, and the entry names its digest, so a completed run always has one (see [`Store::verify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunManifest {
-    /// The engine commit that ran.
-    pub engine_commit: Revision,
-    /// The SHA-256 of the pinned harness source.
+    /// The run. It is the run directory's name.
+    pub run: RecordId,
+    /// The revision the run built.
+    pub revision: Revision,
+    /// The package the run built.
+    pub package: Text,
+    /// The digest of the build key, which the run's index names.
+    pub build: Digest,
+    /// The digest of the snapshot the revision exported to.
+    pub snapshot: Digest,
+    /// The network the run completed with.
+    pub network: Digest,
+    /// The digest of the pinned harness the checks ran under.
     pub harness_sha256: Digest,
-    /// The identifier of the container image.
+    /// The identifier of the container image the checks ran in.
     pub image_id: String,
-    /// The models the run may call, by identifier.
+    /// The models the run's calls named, sorted, without repeats.
     pub models: Vec<Text>,
-    /// The digest of the price table in force.
-    pub price_table: Digest,
-    /// The date the price table took effect, as `YYYY-MM-DD`.
-    pub price_effective: String,
-    /// The spend cap of the run.
-    pub cap: Cost,
-    /// Live or replay.
-    pub mode: RunMode,
+    /// The total spend: each call's charge, or its worst case when it was interrupted.
+    pub spent: Cost,
+    /// The call counts.
+    pub calls: RunCalls,
+    /// The search setting the run started with: `off`, or `on:<cap>`.
+    pub search: String,
+    /// The statuses of the stages the search decides, as a JSON object. The store checks its shape only.
+    pub status: Value,
 }
 
 impl RunManifest {
-    /// The canonical bytes. Refuses an empty image identifier or a malformed date.
+    /// The canonical bytes. Refuses a manifest that [`RunManifest::from_bytes`] would refuse.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, crate::Error> {
         self.check()
             .map_err(|reason| crate::Error::Encode { reason })?;
         let models: Vec<&str> = self.models.iter().map(Text::as_str).collect();
-        let cap = serde_json::to_value(self.cap).map_err(|source| crate::Error::Encode {
+        let spent = serde_json::to_value(self.spent).map_err(|source| crate::Error::Encode {
             reason: source.to_string(),
         })?;
         let value = json!({
             "format": RUN_FORMAT,
-            "engine_commit": self.engine_commit.as_str(),
+            "run": self.run.as_str(),
+            "revision": self.revision.as_str(),
+            "package": self.package.as_str(),
+            "build": self.build.to_string(),
+            "snapshot": self.snapshot.to_string(),
+            "network": self.network.to_string(),
             "harness_sha256": self.harness_sha256.to_string(),
             "image_id": self.image_id,
             "models": models,
-            "price_table": self.price_table.to_string(),
-            "price_effective": self.price_effective,
-            "cap": cap,
-            "mode": self.mode.wire(),
+            "spent": spent,
+            "calls": {
+                "attempted": self.calls.attempted,
+                "billed": self.calls.billed,
+                "failed": self.calls.failed,
+            },
+            "search": self.search,
+            "status": self.status,
         });
         canonical(&value).map_err(|reason| crate::Error::Encode { reason })
     }
@@ -133,44 +144,80 @@ impl RunManifest {
                 _ => Err("a model is not a string".to_owned()),
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let cap_text = match object.get("cap") {
-            Some(Value::String(text)) => text.as_str(),
-            _ => return Err("cap is not a string".to_owned()),
+        let spent = match object.get("spent") {
+            Some(Value::String(text)) => cost_of(text)?,
+            _ => return Err("spent is not a string".to_owned()),
         };
-        let mode = RunMode::from_wire(str_field(&object, "mode")?)
-            .ok_or_else(|| "mode is neither live nor replay".to_owned())?;
+        let calls = match object.get("calls") {
+            Some(Value::Object(calls)) => calls,
+            _ => return Err("calls is not an object".to_owned()),
+        };
+        expect_keys(calls, &["attempted", "billed", "failed"])?;
+        let status = match object.get("status") {
+            Some(status @ Value::Object(_)) => status.clone(),
+            _ => return Err("status is not an object".to_owned()),
+        };
         let manifest = Self {
-            engine_commit: revision_of(str_field(&object, "engine_commit")?)?,
+            run: id_of(str_field(&object, "run")?)?,
+            revision: revision_of(str_field(&object, "revision")?)?,
+            package: text_of(str_field(&object, "package")?)?,
+            build: digest_of(str_field(&object, "build")?)?,
+            snapshot: digest_of(str_field(&object, "snapshot")?)?,
+            network: digest_of(str_field(&object, "network")?)?,
             harness_sha256: digest_of(str_field(&object, "harness_sha256")?)?,
             image_id: str_field(&object, "image_id")?.to_owned(),
             models,
-            price_table: digest_of(str_field(&object, "price_table")?)?,
-            price_effective: str_field(&object, "price_effective")?.to_owned(),
-            cap: cost_of(cap_text)?,
-            mode,
+            spent,
+            calls: RunCalls {
+                attempted: count_field(calls, "attempted")?,
+                billed: count_field(calls, "billed")?,
+                failed: count_field(calls, "failed")?,
+            },
+            search: str_field(&object, "search")?.to_owned(),
+            status,
         };
         manifest.check()?;
         Ok(manifest)
     }
 
+    /// The rules a manifest holds to, beyond its shape: a run identifier the allocator could issue, a non-empty image,
+    /// sorted models, a search setting of `off` or `on:<digits>`, and a status object.
     fn check(&self) -> Result<(), String> {
+        if run_id(self.run.as_str()).is_none() {
+            return Err("run is not a run identifier".to_owned());
+        }
         if self.image_id.is_empty() {
             return Err("image_id is empty".to_owned());
         }
-        let date = self.price_effective.as_bytes();
-        let shaped = date.len() == 10
-            && date[4] == b'-'
-            && date[7] == b'-'
-            && [0, 1, 2, 3, 5, 6, 8, 9]
-                .iter()
-                .all(|&i| date[i].is_ascii_digit());
-        if !shaped {
-            return Err("price_effective is not YYYY-MM-DD".to_owned());
+        let names: Vec<&str> = self.models.iter().map(Text::as_str).collect();
+        if names.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("models are not sorted and without repeats".to_owned());
+        }
+        let search_ok = self.search == "off"
+            || self
+                .search
+                .strip_prefix("on:")
+                .is_some_and(|cap| !cap.is_empty() && cap.bytes().all(|b| b.is_ascii_digit()));
+        if !search_ok {
+            return Err(format!(
+                "search {:?} is neither off nor on:<cap>",
+                self.search
+            ));
+        }
+        if !self.status.is_object() {
+            return Err("status is not an object".to_owned());
         }
         Ok(())
     }
 }
 
+/// A count field of an object.
+fn count_field(object: &Map<String, Value>, key: &str) -> Result<u64, String> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{key} is not a count"))
+}
 /// The directory of one run, `runs/<run>/`, bound to the store that holds it.
 ///
 /// Reads check the path for symbolic links. Writes need the store's exclusive lock, and they create the run directory
@@ -330,14 +377,14 @@ impl Store {
                 report.fault(self.rel(&run.path), "unexpected entry");
                 continue;
             };
-            walk.ids.push(id);
+            walk.ids.push(id.clone());
             for child in self.entries(&run.path, report) {
                 match child.name.as_str() {
                     JOURNAL_FILE | INDEX_FILE if !child.kind.is_file() => {
                         report.fault(self.rel(&child.path), "not a regular file");
                     }
                     JOURNAL_FILE => self.verify_journal(&child.path, report),
-                    INDEX_FILE => self.verify_index(&child.path, report),
+                    INDEX_FILE => self.verify_index(&id, &run.path, report, walk),
                     _ => report.notice(
                         self.rel(&child.path),
                         "not a file the store checks in a run directory; left in place",
@@ -358,18 +405,166 @@ impl Store {
         }
     }
 
-    fn verify_index(&self, path: &Path, report: &mut StoreReport) {
-        match self.read_capped(path, MAX_INDEX_BYTES) {
-            Err(error) => report.push_error(self.root(), &error),
-            Ok(bytes) => match parse_index(&bytes) {
-                Err(reason) => report.fault(self.rel(path), reason),
-                Ok((_, true)) => report.notice(
-                    self.rel(path),
-                    "a torn last line: the next append removes it",
-                ),
-                Ok((_, false)) => {}
-            },
+    /// Verifies a run's index: its size and line shape, the logs its lines name, and its `complete` entry, if any.
+    fn verify_index(&self, run: &RecordId, dir: &Path, report: &mut StoreReport, walk: &mut Walk) {
+        let path = dir.join(INDEX_FILE);
+        let bytes = match self.read_capped(&path, MAX_INDEX_BYTES) {
+            Err(error) => return report.push_error(self.root(), &error),
+            Ok(bytes) => bytes,
+        };
+        match parse_index(&bytes) {
+            Err(reason) => report.fault(self.rel(&path), reason),
+            Ok((lines, torn)) => {
+                if torn {
+                    report.notice(
+                        self.rel(&path),
+                        "a torn last line: the next append removes it",
+                    );
+                }
+                self.verify_references(run, dir, &lines, report, walk);
+            }
         }
+    }
+
+    /// Reads the lines of an index that the store interprets: the logs of replies, stages and checks are referenced, and
+    /// the `complete` entry names the run manifest, which must be stored, be a manifest of this run and network, and
+    /// agree with the journal's spend. A line the store does not interpret is left alone.
+    fn verify_references(
+        &self,
+        run: &RecordId,
+        dir: &Path,
+        lines: &[String],
+        report: &mut StoreReport,
+        walk: &mut Walk,
+    ) {
+        let path = dir.join(INDEX_FILE);
+        let mut complete: Option<Map<String, Value>> = None;
+        for line in lines {
+            let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            match entry.get("kind").and_then(Value::as_str) {
+                Some("reply" | "stage" | "check") => {
+                    if let Some(log) = digest_entry(&entry, "log") {
+                        walk.index_logs.insert(log);
+                    }
+                }
+                Some("complete") => complete = Some(entry),
+                _ => {}
+            }
+        }
+        let Some(entry) = complete else {
+            return;
+        };
+        let Some(manifest) = digest_entry(&entry, "manifest") else {
+            return report.fault(
+                self.rel(&path),
+                "a completed run has no run manifest, or its digest is not a digest",
+            );
+        };
+        walk.index_logs.insert(manifest);
+        let named_network = entry.get("network").and_then(Value::as_str);
+        let bytes = match self.get_log(&manifest) {
+            Err(error) => return report.push_error(&self.root, &error),
+            Ok(bytes) => bytes,
+        };
+        let stored = match RunManifest::from_bytes(&bytes) {
+            Ok(stored) => stored,
+            Err(reason) => {
+                return report.fault(
+                    self.rel(&self.sharded_path("logs", &manifest, "log")),
+                    format!("the run manifest: {reason}"),
+                );
+            }
+        };
+        let log = self.rel(&self.sharded_path("logs", &manifest, "log"));
+        if &stored.run != run {
+            report.fault(log.clone(), "the run manifest names another run");
+        }
+        if named_network != Some(stored.network.to_string().as_str()) {
+            report.fault(
+                log.clone(),
+                "the run manifest names another network than the run's complete entry",
+            );
+        }
+        if let Ok(contents) = Journal::new(self.root(), dir.join(JOURNAL_FILE)).read()
+            && journal_spent(&contents.entries) != stored.spent.micro_dollars()
+        {
+            report.fault(
+                log,
+                "the spent of the run manifest is not the sum of the run's journal",
+            );
+        }
+    }
+}
+
+/// The digest in a JSON object's field, when the field is a digest.
+fn digest_entry(entry: &Map<String, Value>, key: &str) -> Option<Digest> {
+    Digest::from_hex(entry.get(key)?.as_str()?).ok()
+}
+
+/// What a run spent, in micro-dollars, as its ledger counts it: each transfer's charge, and the worst case of each intent
+/// that has no transfer, because that call was interrupted.
+pub(super) fn journal_spent(entries: &[JournalEntry]) -> u64 {
+    let settled: BTreeSet<&RecordId> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Transfer { call, .. } => Some(call),
+            JournalEntry::Intent { .. } => None,
+        })
+        .collect();
+    entries
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Transfer { charged, .. } => charged.micro_dollars(),
+            JournalEntry::Intent {
+                call, worst_case, ..
+            } if !settled.contains(call) => worst_case.micro_dollars(),
+            JournalEntry::Intent { .. } => 0,
+        })
+        .sum()
+}
+
+impl Store {
+    /// Writes a run's manifest as a log and returns its digest. The run's `complete` entry names that digest, and it is
+    /// appended after this write, so a completed run always has its manifest.
+    pub fn put_run_manifest(&self, manifest: &RunManifest) -> Result<Digest, Error> {
+        self.put_log(&manifest.canonical_bytes()?)
+    }
+
+    /// The manifest of the completed run that made `network`, or `None` when no completed run did. Reads the run
+    /// directories and writes nothing.
+    pub fn run_manifest_of(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
+        let dir = self.root().join(RUNS);
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        for entry in listing(&dir)? {
+            let Some(id) = run_id(&entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            let run = self.run_dir(&id)?;
+            for line in run.index_lines()? {
+                let Ok(Value::Object(complete)) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if complete.get("kind").and_then(Value::as_str) != Some("complete")
+                    || complete.get("network").and_then(Value::as_str)
+                        != Some(network.to_string().as_str())
+                {
+                    continue;
+                }
+                let Some(manifest) = digest_entry(&complete, "manifest") else {
+                    continue;
+                };
+                let bytes = self.get_log(&manifest)?;
+                let path = self.sharded_path("logs", &manifest, "log");
+                return RunManifest::from_bytes(&bytes)
+                    .map(Some)
+                    .map_err(|reason| corrupt(&path, reason));
+            }
+        }
+        Ok(None)
     }
 }
 

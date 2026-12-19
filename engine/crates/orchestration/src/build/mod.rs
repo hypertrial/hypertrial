@@ -31,9 +31,9 @@ pub use state::{
 use crate::Error as StoreError;
 use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
 use crate::prompt::{self, PromptError};
-use crate::store::{RunDir, Store};
+use crate::store::{JournalEntry, RunCalls, RunDir, RunManifest, Store};
 use hypertrial_contracts::{
-    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol,
+    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol, Text,
 };
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
@@ -42,6 +42,7 @@ use inventory::Inventory;
 use journal::{Index, Ledger, stage_from_json, stage_to_json};
 use serde_json::json;
 use state::{StageOut, State};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -253,6 +254,55 @@ fn search_setting(search: Search) -> String {
     }
 }
 
+/// The manifest of a run that completed with `network`: what it was made with, what it spent, and the statuses its
+/// search-dependent stages reached. The models are the ones its journal names.
+fn manifest_of(
+    run: &Run<'_>,
+    key: &str,
+    package: &Symbol,
+    inventory: &Inventory,
+    state: &State,
+    ledger: &Ledger,
+    network: Digest,
+) -> Result<RunManifest, BuildError> {
+    let environment = run.checks.environment();
+    let mut models = BTreeSet::new();
+    for entry in run.dir.journal_entries().map_err(BuildError::Store)? {
+        if let JournalEntry::Transfer { model, .. } = entry {
+            models.insert(model);
+        }
+    }
+    let status = json!({
+        "search": serde_json::to_value(state.search_status).map_err(serde_error)?,
+        "missing_claims": serde_json::to_value(state.missing_status).map_err(serde_error)?,
+        "sources_disagree": serde_json::to_value(state.disagree_status).map_err(serde_error)?,
+    });
+    Ok(RunManifest {
+        run: run.dir.id().clone(),
+        revision: run.revision.clone(),
+        package: Text::new(package.as_str())
+            .map_err(|error| BuildError::Invariant(error.to_string()))?,
+        build: Digest::from_hex(key).map_err(|error| BuildError::Invariant(error.to_string()))?,
+        snapshot: inventory.snapshot.digest(),
+        network,
+        harness_sha256: environment.harness_sha256,
+        image_id: environment.image_id,
+        models: models.into_iter().collect(),
+        spent: ledger.spent,
+        calls: RunCalls {
+            attempted: ledger.attempted,
+            billed: ledger.billed,
+            failed: ledger.failed,
+        },
+        search: search_setting(run.search),
+        status,
+    })
+}
+
+fn serde_error(error: serde_json::Error) -> BuildError {
+    BuildError::Invariant(error.to_string())
+}
+
 /// Refuses a build of a revision that has a head, unless it is a resume that can finish at that head. A resume of a run
 /// marked complete at the head finishes as it did. A resume of a run that is not marked complete finishes only when its
 /// last stage (Sources Disagree) is logged: the replay then makes no call, and `commit` checks that its network is the
@@ -349,11 +399,22 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     match outcome {
         Ok(network) => {
             // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
+            // The manifest is stored before the entry that names it, so a completed run always has one.
             if let (None, Some(digest)) = (run.index.complete(), network) {
+                let manifest =
+                    manifest_of(&run, &key, &package, &inventory, &state, &ledger, digest)?;
+                let stored = input
+                    .store
+                    .put_run_manifest(&manifest)
+                    .map_err(BuildError::Store)?;
                 run.index
                     .append(
                         &run.dir,
-                        &json!({"kind": "complete", "network": digest.to_string()}),
+                        &json!({
+                            "kind": "complete",
+                            "network": digest.to_string(),
+                            "manifest": stored.to_string(),
+                        }),
                     )
                     .map_err(into_error)?;
             }

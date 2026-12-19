@@ -44,7 +44,7 @@ mod run;
 pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};
-pub use run::{RUN_FORMAT, RunDir, RunManifest, RunMode};
+pub use run::{RUN_FORMAT, RunCalls, RunDir, RunManifest};
 
 use crate::Error;
 use hypertrial_contracts::{Digest, Record, RecordId};
@@ -128,6 +128,8 @@ struct Walk {
     records: BTreeMap<Digest, Record>,
     logs: BTreeSet<Digest>,
     referenced: BTreeSet<Digest>,
+    /// The logs that a run's index names: replies, stages, checks and the run manifest.
+    index_logs: BTreeSet<Digest>,
     ids: Vec<RecordId>,
 }
 
@@ -659,7 +661,7 @@ impl Store {
                 );
             }
         }
-        let mut referenced_logs = BTreeSet::new();
+        let mut referenced_logs = walk.index_logs.clone();
         for (digest, record) in &walk.records {
             if let (true, Record::Result(result)) = (walk.referenced.contains(digest), record) {
                 referenced_logs.insert(result.log_digest);
