@@ -165,9 +165,10 @@ With no network, no Docker and no key, these run:
 
 These need Docker, so without it they exit 4 at the gate:
 
-- `build`, `revise` and `check`, once their arguments are accepted. An error in the arguments themselves
-  (exit 2) and an unknown `--resume` (exit 1) return before the gate. A resume whose search setting differs from the
-  run's (exit 2) is found after the gate, because it needs the run's record. Every other `build` needs the runner, including a replay build, because the runner is
+- `build`, `revise` and `check`, once their arguments are accepted. What the argument parser
+  rejects (an unknown or repeated flag, a missing or malformed value; exit 2) and an unknown `--resume` (exit 1) return
+  before the gate. Other problems are found after it: a resume whose search setting differs from the run's (exit 2)
+  needs the run's record, and `--image` is examined only when a check runs. Every other `build` needs the runner, including a replay build, because the runner is
   checked before anything is written. Checks run in the runner, so a replay build finishes only from replies already in the
   store, with its checks run in Docker.
 
