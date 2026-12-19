@@ -5,8 +5,8 @@ mod support;
 
 use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::{
-    AllowRule, CallError, ClaudeProvider, Completion, Gateway, MemorySink, Outcome, PriceTable,
-    Provider, ProviderError, RetryPolicy, Usage,
+    AllowRule, CallError, ClaudeProvider, Completion, Gateway, LogEvent, MemorySink, Outcome,
+    PriceTable, Provider, ProviderError, RetryPolicy, Usage,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -404,6 +404,86 @@ fn malformed_replies_are_errors_and_never_successes() {
         );
         assert_eq!(attempts, 1, "a malformed reply is not retried: {body}");
     }
+}
+
+/// The reservation the first intent of a sink recorded.
+fn reserved(sink: &MemorySink) -> Cost {
+    sink.events()
+        .iter()
+        .find_map(|event| match event {
+            LogEvent::Intent(intent) => Some(intent.reserved),
+            _ => None,
+        })
+        .expect("the call wrote an intent")
+}
+
+#[test]
+fn a_reply_that_repeats_a_key_is_refused_and_charged_as_the_strict_rule_allows() {
+    // A repeated key in the reply itself: its usage is not read, so the attempt is charged its worst case.
+    let top = r#"{"id":"m","id":"m2","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{"answer":true}"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":5}}"#;
+    let stub = Stub::start(vec![Reply::json(200, top)]);
+    let (top_level, _, sink) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(top_level.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply repeats an object key",
+            usage: None,
+            model: None,
+        }
+    );
+    assert_eq!(attempts, 1, "a refused reply is not retried");
+    assert_eq!(sink.entries()[0].cost, reserved(&sink));
+
+    // A repeated key in the structured answer: the reply's usage is read, so the attempt is charged that usage, the same
+    // as a valid answer with that usage.
+    let valid_stub = Stub::start(vec![haiku_answer(r#"{"answer":true}"#, 5, 5)]);
+    let (valid, _, _) = gateway(&valid_stub.base_url);
+    let valid_cost = valid
+        .call(&request())
+        .expect("a valid answer completes")
+        .cost;
+
+    let repeated_stub = Stub::start(vec![haiku_answer(
+        r#"{"answer":true,"answer":false}"#,
+        5,
+        5,
+    )]);
+    let (repeated, _, sink) = gateway(&repeated_stub.base_url);
+    let (error, attempts, _) = expect_provider_error(repeated.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the structured answer repeats an object key",
+            usage: Some(Usage {
+                input_tokens: 5,
+                output_tokens: 5,
+                ..Usage::default()
+            }),
+            model: Some("claude-haiku-5-5".to_owned()),
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(sink.entries()[0].cost, valid_cost);
+}
+
+#[test]
+fn a_structured_answer_nested_past_the_bound_is_malformed() {
+    let deep = format!("{}0{}", "[".repeat(65), "]".repeat(65));
+    let stub = Stub::start(vec![haiku_answer(&deep, 5, 5)]);
+    let (gateway, _, _) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(
+            error,
+            ProviderError::Malformed {
+                reason: "the structured answer nests too deeply",
+                usage: Some(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

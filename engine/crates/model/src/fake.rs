@@ -6,6 +6,7 @@
 use crate::provider::{Attempt, Provider, ProviderError};
 use crate::request::Request;
 use crate::response::{Response, StopReason, Usage};
+use crate::strict;
 use hypertrial_contracts::Digest;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -109,8 +110,8 @@ impl Provider for FakeProvider {
                 let structured = attempt.request().schema.is_some();
                 let json = if structured {
                     Some(
-                        serde_json::from_str(&text).map_err(|_| ProviderError::Malformed {
-                            reason: "the structured answer is not JSON",
+                        strict::parse_str(&text).map_err(|flaw| ProviderError::Malformed {
+                            reason: strict::answer_reason(flaw),
                             usage: Some(usage),
                             model: None,
                         })?,
@@ -253,6 +254,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn a_structured_answer_that_repeats_a_key_is_refused_as_production_refuses_it() {
+        let fake = FakeProvider::new("fake");
+        fake.push(Step::Answer {
+            text: r#"{"answer":true,"answer":false}"#.to_owned(),
+            usage: Usage {
+                input_tokens: 2,
+                output_tokens: 2,
+                ..Usage::default()
+            },
+        });
+        let (gateway, _, _) = gateway(fake);
+        let result = gateway.call(&request(Some(serde_json::json!({"type": "object"}))));
+        assert!(
+            matches!(
+                result,
+                Err(CallError::Provider {
+                    error: ProviderError::Malformed {
+                        reason: "the structured answer repeats an object key",
+                        usage: Some(_),
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]

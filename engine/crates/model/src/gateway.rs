@@ -432,6 +432,22 @@ impl Gateway {
         Arc::clone(&self.budget)
     }
 
+    /// The most one attempt at `request` may reserve, computed without sending, logging, claiming the call id or reserving
+    /// budget. It runs the checks [`Gateway::call`] runs before its reservation, in the same order, through the same code,
+    /// so it refuses what `call` refuses with the same error, and otherwise gives the amount `call` reserves for each
+    /// attempt. It does not check the budget, the call id or the log: a caller compares the result with
+    /// [`Gateway::budget`] itself, and a call id already used is refused only by `call`.
+    ///
+    /// The refusals it can return are [`CallError::InvalidRequest`], [`CallError::NotAllowed`],
+    /// [`CallError::UnknownModel`], [`CallError::Pricing`] and a [`CallError::Provider`] with `attempts` of 0 when the
+    /// request cannot be encoded.
+    pub fn worst_case(&self, request: &Request) -> Result<Cost, CallError> {
+        match self.plan(request) {
+            Ok(plan) => Ok(Cost::from_micro_dollars(plan.worst)),
+            Err(refusal) => Err(refusal.error),
+        }
+    }
+
     /// Sends `request`, or refuses it. A call id may be used once per log. Every refusal writes one outcome entry with
     /// attempt 0. Each attempt writes an intent, which is synced before the send, and an outcome after it. The budget is
     /// reserved before the first attempt and settled after the last. A failed log write makes every later call refuse.
@@ -442,77 +458,34 @@ impl Gateway {
         if !self.claim(&request.call_id) {
             return Err(CallError::DuplicateCallId(request.call_id.clone()));
         }
-        if let Err(invalid) = request.validate() {
-            let base = Base::new(
-                request,
-                self.provider.name(),
-                &self.provider.destination(),
-                &[],
-            );
-            self.record(
-                LogEvent::Outcome(base.entry(
-                    0,
-                    Duration::ZERO,
-                    Outcome::Refused(RefusalReason::InvalidRequest),
-                    Cost::from_micro_dollars(0),
-                )),
-                0,
-            )?;
-            return Err(CallError::InvalidRequest(invalid));
-        }
-        let body = match self.provider.encode(request) {
-            Ok(body) => body,
-            Err(error) => {
+        let plan = match self.plan(request) {
+            Ok(plan) => plan,
+            Err(refusal) => {
                 let base = Base::new(
                     request,
                     self.provider.name(),
                     &self.provider.destination(),
-                    &[],
+                    &refusal.body,
                 );
                 self.record(
                     LogEvent::Outcome(base.entry(
                         0,
                         Duration::ZERO,
-                        Outcome::Failed(FailureClass::InvalidRequest),
+                        refusal.outcome,
                         Cost::from_micro_dollars(0),
                     )),
                     0,
                 )?;
-                return Err(CallError::Provider {
-                    error,
-                    attempts: 0,
-                    waits: Vec::new(),
-                    cost: Cost::from_micro_dollars(0),
-                });
+                return Err(refusal.error);
             }
         };
         let base = Base::new(
             request,
             self.provider.name(),
             &self.provider.destination(),
-            &body,
+            &plan.body,
         );
-        if let Err(refused) = self.allow.check(&request.inclusions()) {
-            self.refuse(&base, RefusalReason::NotAllowed)?;
-            return Err(CallError::NotAllowed(refused));
-        }
-        let price = match self.prices.price(request.model.as_str()) {
-            Ok(price) => price,
-            Err(_) => {
-                self.refuse(&base, RefusalReason::UnknownModel)?;
-                return Err(CallError::UnknownModel(request.model.to_string()));
-            }
-        };
-        let input_bound = base.request_bytes.saturating_add(TOKEN_MARGIN);
-        let max_output = u64::from(request.max_output_tokens);
-        let worst = match price.worst_case(input_bound, max_output) {
-            Ok(worst) => worst.micro_dollars(),
-            Err(error) => {
-                self.refuse(&base, RefusalReason::Unpriceable)?;
-                return Err(CallError::Pricing(error));
-            }
-        };
-        let reservation = match self.budget.reserve(worst) {
+        let reservation = match self.budget.reserve(plan.worst) {
             Ok(reservation) => reservation,
             Err(error) => {
                 self.record(
@@ -529,28 +502,80 @@ impl Gateway {
         };
         let call = Call {
             request,
-            body: &body,
+            body: &plan.body,
             base,
-            price,
-            input_bound,
-            max_output,
-            worst,
+            price: plan.price,
+            input_bound: plan.input_bound,
+            max_output: plan.max_output,
+            worst: plan.worst,
             time_limit: self.provider.time_limit(),
         };
         self.attempts(&call, reservation)
     }
 
-    /// Refuses a call before any send, with a logged outcome.
-    fn refuse(&self, base: &Base, reason: RefusalReason) -> Result<(), CallError> {
-        self.record(
-            LogEvent::Outcome(base.entry(
-                0,
-                Duration::ZERO,
-                Outcome::Refused(reason),
-                Cost::from_micro_dollars(0),
-            )),
-            0,
-        )
+    /// The checks that come before any send, and the worst case they price. [`Gateway::call`] and
+    /// [`Gateway::worst_case`] both use this, so the amount `worst_case` reports is the amount `call` reserves. It logs,
+    /// claims and reserves nothing.
+    fn plan(&self, request: &Request) -> Result<Plan<'_>, Box<Refusal>> {
+        if let Err(invalid) = request.validate() {
+            return Err(Box::new(Refusal {
+                error: CallError::InvalidRequest(invalid),
+                outcome: Outcome::Refused(RefusalReason::InvalidRequest),
+                body: Vec::new(),
+            }));
+        }
+        let body = match self.provider.encode(request) {
+            Ok(body) => body,
+            Err(error) => {
+                return Err(Box::new(Refusal {
+                    error: CallError::Provider {
+                        error,
+                        attempts: 0,
+                        waits: Vec::new(),
+                        cost: Cost::from_micro_dollars(0),
+                    },
+                    outcome: Outcome::Failed(FailureClass::InvalidRequest),
+                    body: Vec::new(),
+                }));
+            }
+        };
+        if let Err(refused) = self.allow.check(&request.inclusions()) {
+            return Err(Box::new(Refusal {
+                error: CallError::NotAllowed(refused),
+                outcome: Outcome::Refused(RefusalReason::NotAllowed),
+                body,
+            }));
+        }
+        let price = match self.prices.price(request.model.as_str()) {
+            Ok(price) => price,
+            Err(_) => {
+                return Err(Box::new(Refusal {
+                    error: CallError::UnknownModel(request.model.to_string()),
+                    outcome: Outcome::Refused(RefusalReason::UnknownModel),
+                    body,
+                }));
+            }
+        };
+        let request_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        let input_bound = request_bytes.saturating_add(TOKEN_MARGIN);
+        let max_output = u64::from(request.max_output_tokens);
+        let worst = match price.worst_case(input_bound, max_output) {
+            Ok(worst) => worst.micro_dollars(),
+            Err(error) => {
+                return Err(Box::new(Refusal {
+                    error: CallError::Pricing(error),
+                    outcome: Outcome::Refused(RefusalReason::Unpriceable),
+                    body,
+                }));
+            }
+        };
+        Ok(Plan {
+            body,
+            price,
+            input_bound,
+            max_output,
+            worst,
+        })
     }
 
     fn ensure_writable(&self) -> Result<(), CallError> {
@@ -875,6 +900,24 @@ enum Checked {
     Rejected(ProviderError, u64),
     /// The failed reply reported more tokens than the bound allowed. It costs this much, and the budget is exhausted.
     OverBound(ProviderError, u64),
+}
+
+/// A request that may not be sent, found before any send. `call` logs it with `outcome`, and `worst_case` returns only
+/// `error`.
+struct Refusal {
+    error: CallError,
+    outcome: Outcome,
+    /// The encoded body, when the request encoded. Empty otherwise.
+    body: Vec<u8>,
+}
+
+/// A request that may be sent: its encoded body, its price, and the bounds it was reserved on.
+struct Plan<'a> {
+    body: Vec<u8>,
+    price: &'a Price,
+    input_bound: u64,
+    max_output: u64,
+    worst: u64,
 }
 
 /// One call in progress: its request, its priced bounds, and what it is allowed to cost.

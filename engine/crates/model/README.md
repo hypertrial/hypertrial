@@ -26,6 +26,9 @@ provider's HTTPS call, which tests never make.
 - Each call checks the allow rule, prices the call, reserves the worst case from the budget, writes an intent and syncs
   it before each attempt, makes attempts under a `RetryPolicy`, settles the budget, and writes an outcome after each
   attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
+- `Gateway::worst_case` runs the checks `call` runs before its reservation, through the same code, and returns the amount
+  `call` would reserve for one attempt of the request. It refuses what `call` refuses, with the same error. It sends
+  nothing, logs nothing, claims no call id and reserves no budget. It does not check the budget itself.
 - `spend_so_far` reads a log's events and returns the spend they record. `read_log` reads a JSON-lines log strictly.
 - `Completion::provenance` gives the `hypertrial_contracts::Provenance` for records the call wrote. `total_cost` sums
   several records and counts each call once.
@@ -76,6 +79,18 @@ provider's HTTPS call, which tests never make.
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
   panics the parser.
+- **Strict JSON.** Every provider reply body and every structured answer is read by one strict parser (`src/strict.rs`),
+  and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
+  escapes are decoded, so `"a"` and `"\u0061"` are one key. A parser that keeps the last of two keys would read the same
+  bytes two ways. Nesting is bounded at 64 levels of arrays and objects, and the outermost one is level 1. A refused reply
+  is malformed. Its usage is charged when the usage is readable under the same strict parse, and otherwise the attempt is
+  charged its worst case. A refused structured answer is charged the reply's usage, because the reply itself was read. Free
+  text is not parsed, so its keys are not checked. The status of an error body decides its class, as before. The strict
+  parse decides only whether the provider's message is read from the body, and when it is not, the raw body text, scrubbed,
+  is used.
+- **The answer's text.** `Response::text` is the answer as the provider sent it, after JSON string decoding. For a
+  structured request it has passed the key check and the strict parse, and `Response::json` is the parse of it. A caller
+  may parse `text` again with its own rules, and digest it with `hypertrial_contracts::Digest::of_bytes`.
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
@@ -111,6 +126,38 @@ provider's HTTPS call, which tests never make.
   the copy `ureq` makes of the header value when it sends the request. Zeroing is best effort for what is listed above.
 - Tests use a fake key and never call the real Keychain. The Keychain command is tested in the crate's unit tests through
   a stand-in program.
+
+## Wiring to orchestration
+
+The orchestration crate's `ModelCalls` port is implemented by an adapter in the CLI crate, which this crate does not
+contain. The adapter maps the port to this crate as follows.
+
+- **Call id.** `ModelRequest::call` is the gateway's call id. The adapter sets `Request::call_id` to it. A reused id is
+  refused as `CallError::DuplicateCallId`, and the reply echoes the id as `Completion::call_id`.
+- **Request.** The adapter builds one `Request` from a `ModelRequest`, with one function, so the request it prices with
+  `worst_case` is the request it later sends with `call`.
+- **`ModelCalls::worst_case`** calls `Gateway::worst_case(&request)`. It returns the cost when the request is allowed, and
+  it returns `ModelCallError::BudgetStop { spent }` when the cost is more than `gateway.budget().remaining()`, with `spent`
+  from `gateway.budget().spent()`. A refusal from `Gateway::worst_case` is nothing sent. The adapter returns it as
+  `ModelCallError::Refused { call, charged: Cost::from_micro_dollars(0) }`.
+- **`ModelCalls::call`** calls `Gateway::call(&request)`. On `Ok(completion)`, it returns a `ModelReply` with
+  `value` set to `completion.response.json` (present for a structured request), `call` set to `completion.call_id`,
+  `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
+  set to `completion.cost`.
+- **Each `CallError`** becomes one `ModelCallError`. The charge is the amount the error carries, which is the sum over
+  every billed attempt of the call.
+
+| `CallError` | `ModelCallError` | `charged` |
+| --- | --- | --- |
+| `OverBudget(_)` | `BudgetStop { spent }`, with `spent` from `gateway.budget().spent()` | none, nothing was sent |
+| `InvalidRequest(_)`, `NotAllowed(_)`, `DuplicateCallId(_)`, `UnknownModel(_)`, `Pricing(_)` | `Refused { call, charged }` | `0`, nothing was sent |
+| `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost` |
+| `Provider { cost, .. }`, for any other `ProviderError` | `Failed { call, charged: cost }` | `cost`, which is `0` when the request did not encode |
+| `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
+| `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
+
+`call` in `ModelReply` and in each error is the id the adapter was given. The adapter does not write the orchestration
+journal. That is the orchestration crate's job, and the gateway's transfer log is a separate record.
 
 ## Limits
 
