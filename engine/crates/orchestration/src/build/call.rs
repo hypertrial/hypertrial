@@ -1,0 +1,291 @@
+//! Model calls. A call is answered from the index when the same request completed before. Otherwise its intent is
+//! journaled, the port is called, and the reply is validated item by item. A reply with refused items gets one repair
+//! retry, which names the refusals. A call that is refused or fails stops the stage: nothing of the stage is journaled as
+//! complete, and a resumed build runs the stage again under new call identifiers.
+
+use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfer};
+use super::state::{Rejected, StageOut};
+use super::{BuildError, Halt, Run, Step};
+use crate::ports::{ModelCallError, ModelRequest, Part};
+use crate::prompt::Prompt;
+use crate::store::{JournalEntry, TransferOutcome};
+use hypertrial_contracts::{Cost, Digest, RecordId, Text};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// An item the stage keeps. Two items with the same key are one, so a repair that repeats an item adds nothing.
+pub(crate) trait Keyed {
+    /// The key that identifies the item within its stage.
+    fn key(&self) -> String;
+}
+
+/// The items of a reply, each with a label such as `claims[2]` and whether it is accepted. An `Err` for the whole reply
+/// means its shape is wrong, and no item of it is read.
+pub(crate) type Checked<T> = Result<Vec<(String, Result<T, String>)>, String>;
+
+/// A validator of a reply: the items it checks, with the call that answered.
+pub(crate) type Validate<'v, T> = dyn Fn(&Value, &CallInfo) -> Checked<T> + 'v;
+
+impl Run<'_> {
+    /// The identifier of the next call of the run, `call-<run>-<n>`. Calls are numbered in the order they begin, so `n`
+    /// is the number of intents the journal holds, plus one.
+    pub(crate) fn next_call(&self) -> Step<RecordId> {
+        let next = self.ledger()?.next;
+        RecordId::new(&format!("call-{}-{next}", self.dir.id()))
+            .map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))
+    }
+
+    /// Makes one call, or replays it. A completed call is replayed from the index at no charge. Any other call is
+    /// journaled before it is made. A call that does not reply stops the stage with [`Halt::Stop`].
+    ///
+    /// The request must carry the next call identifier, as [`Run::next_call`] gives it. A call that is not sent, because
+    /// the port prices it past the budget or stops it before the send, is journaled as `not_sent` with no charge.
+    pub(crate) fn ask(&mut self, stage: &'static str, request: &ModelRequest) -> Step<Reply> {
+        let key = request_key(request)?;
+        if let Some((call, log)) = self.index.reply(&key) {
+            let reply = reply_from_payload(&self.store.get_log(&log)?)?;
+            if reply.info.call != call {
+                return Err(Halt::Failed(BuildError::Journal(format!(
+                    "request {key} is indexed under call {call} but its reply names {}",
+                    reply.info.call
+                ))));
+            }
+            self.replayed += 1;
+            return Ok(reply);
+        }
+        let call = self.next_call()?;
+        if request.call != call {
+            return Err(Halt::Failed(BuildError::Invariant(format!(
+                "the request names call {} but the next call is {call}",
+                request.call
+            ))));
+        }
+        let worst_case = match self.models.worst_case(request) {
+            Ok(worst_case) => worst_case,
+            Err(error) => {
+                // Nothing is sent, so the intent carries no worst case and the call is closed with no charge.
+                self.dir.append_journal(&JournalEntry::Intent {
+                    call: call.clone(),
+                    stage: text(stage)?,
+                    worst_case: Cost::from_micro_dollars(0),
+                })?;
+                let reason = match error {
+                    ModelCallError::BudgetStop { .. } => {
+                        "the budget stopped a call before it was sent"
+                    }
+                    _ => "a call was refused before it was sent",
+                };
+                return self.not_sent(&call, stage, reason);
+            }
+        };
+        self.dir.append_journal(&JournalEntry::Intent {
+            call: call.clone(),
+            stage: text(stage)?,
+            worst_case,
+        })?;
+        match self.models.call(request) {
+            Ok(reply) => {
+                if reply.call != call {
+                    self.settle(
+                        &call,
+                        stage,
+                        reply.model.as_str(),
+                        TransferOutcome::Replied,
+                        reply.cost,
+                    )?;
+                    return Err(Halt::Failed(BuildError::Invariant(format!(
+                        "the model answered as {} for call {call}",
+                        reply.call
+                    ))));
+                }
+                let info = CallInfo {
+                    call: call.clone(),
+                    model: reply.model.clone(),
+                    cost: reply.cost,
+                    prompt_version: request.prompt_version.clone(),
+                };
+                let payload = serde_json_canonicalizer::to_vec(&reply_payload(&reply.value, &info))
+                    .map_err(|error| BuildError::Invariant(error.to_string()))?;
+                let log = self.store.put_log(&payload)?;
+                self.index.append(
+                    &self.dir,
+                    &json!({
+                        "kind": "reply",
+                        "key": key,
+                        "call": call.as_str(),
+                        "log": log.to_string(),
+                    }),
+                )?;
+                self.settle(
+                    &call,
+                    stage,
+                    reply.model.as_str(),
+                    TransferOutcome::Replied,
+                    reply.cost,
+                )?;
+                Ok(Reply {
+                    value: reply.value,
+                    info,
+                })
+            }
+            Err(ModelCallError::BudgetStop { .. }) => {
+                self.not_sent(&call, stage, "the budget stopped a call before it was sent")
+            }
+            Err(ModelCallError::Refused {
+                call: echoed,
+                charged,
+            }) => {
+                self.settle(&call, stage, "unknown", TransferOutcome::Refused, charged)?;
+                check_echo(&call, &echoed)?;
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!("call {call} was refused by the model"),
+                })
+            }
+            Err(ModelCallError::Failed {
+                call: echoed,
+                charged,
+            }) => {
+                self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
+                check_echo(&call, &echoed)?;
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!("call {call} failed"),
+                })
+            }
+        }
+    }
+
+    /// Closes a call that was not sent: its transfer is `not_sent` with no charge, and the stage stops.
+    fn not_sent(&self, call: &RecordId, stage: &'static str, reason: &str) -> Step<Reply> {
+        self.settle(
+            call,
+            stage,
+            "none",
+            TransferOutcome::NotSent,
+            Cost::from_micro_dollars(0),
+        )?;
+        Err(Halt::Stop {
+            stage,
+            reason: reason.to_owned(),
+        })
+    }
+
+    /// Writes the transfer that ends a call.
+    fn settle(
+        &self,
+        call: &RecordId,
+        stage: &str,
+        model: &str,
+        outcome: TransferOutcome,
+        charged: Cost,
+    ) -> Step<()> {
+        let entry = transfer(call, stage, model, outcome, charged)?;
+        self.dir.append_journal(&entry)?;
+        Ok(())
+    }
+
+    /// Runs a prompt through the model and returns the accepted items. Refused items are listed in `out`. When some were
+    /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept. Items refused
+    /// inside a well-formed reply are listed and the rest proceeds. A reply refused as a whole after the repair, or a call
+    /// that does not reply, stops the stage.
+    pub(crate) fn gather<T: Keyed>(
+        &mut self,
+        stage: &'static str,
+        prompt: &Prompt,
+        out: &mut StageOut,
+        validate: &Validate<'_, T>,
+    ) -> Step<Vec<T>> {
+        let mut items: Vec<T> = Vec::new();
+        let mut keys: BTreeSet<String> = BTreeSet::new();
+        let mut request = prompt.request(self.next_call()?)?;
+        let mut sent: Vec<String> = Vec::new();
+        for attempt in 0..2 {
+            sent.push(request_key(&request)?);
+            let reply = self.ask(stage, &request)?;
+            let checked = match validate(&reply.value, &reply.info) {
+                Ok(checked) => checked,
+                // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused call.
+                // Its replies are voided, so a resume asks the stage again under new call identifiers.
+                Err(shape) if attempt == 1 => {
+                    for key in &sent {
+                        self.index.void(&self.dir, key)?;
+                    }
+                    return Err(Halt::Stop {
+                        stage,
+                        reason: format!("the repaired reply is still malformed: {shape}"),
+                    });
+                }
+                Err(shape) => vec![("reply".to_owned(), Err(shape))],
+            };
+            let mut refusals = Vec::new();
+            for (item, result) in checked {
+                match result {
+                    Ok(value) => {
+                        if keys.insert(value.key()) {
+                            items.push(value);
+                        }
+                    }
+                    Err(reason) => {
+                        refusals.push(format!("{item}: {reason}"));
+                        out.rejected.push(Rejected {
+                            stage: stage.to_owned(),
+                            item,
+                            reason,
+                        });
+                    }
+                }
+            }
+            if refusals.is_empty() || attempt == 1 {
+                break;
+            }
+            request = prompt.repair_request(&refusals, self.next_call()?)?;
+        }
+        Ok(items)
+    }
+}
+
+/// A refused or failed call names the call it was made under. A different name is an engine fault.
+fn check_echo(call: &RecordId, echoed: &RecordId) -> Step<()> {
+    if echoed == call {
+        return Ok(());
+    }
+    Err(Halt::Failed(BuildError::Invariant(format!(
+        "the model reported call {echoed} for call {call}"
+    ))))
+}
+
+fn text(value: &str) -> Step<Text> {
+    Text::new(value).map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))
+}
+
+/// The key of a request: its stage, prompt version, the digests of what it sends, and its schema. The same request
+/// always has the same key, so a completed call is found again on resume. The call identifier is not part of it.
+fn request_key(request: &ModelRequest) -> Step<String> {
+    let parts: Vec<Value> = request.parts.iter().map(part_key).collect();
+    let value = json!({
+        "stage": request.stage.as_str(),
+        "prompt_version": request.prompt_version.as_str(),
+        "parts": parts,
+        "schema": request.schema,
+        "max_output_tokens": request.max_output_tokens,
+    });
+    let bytes = serde_json_canonicalizer::to_vec(&value)
+        .map_err(|error| Halt::Failed(BuildError::Record(error.to_string())))?;
+    Ok(Digest::of_bytes(&bytes).to_string())
+}
+
+fn part_key(part: &Part) -> Value {
+    match part {
+        Part::Instruction(text) => json!({"instruction": text}),
+        Part::Included(included) => json!({
+            "path": included.path().as_str(),
+            "lines": match included.lines() {
+                Some(range) => json!([range.start(), range.end()]),
+                None => Value::Null,
+            },
+            "sha256": included.digest().to_string(),
+        }),
+        Part::Record { id, json } => json!({"record": id.as_str(), "json": json}),
+    }
+}

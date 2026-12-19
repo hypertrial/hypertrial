@@ -1,0 +1,356 @@
+//! The build loop, revision 1: stages S0 to S6 of `docs/v2-orchestration.md`. It pins and exports a revision, inventories
+//! its files, derives claims, edges, obligations and checks from the model, executes the checks, and writes the network.
+//!
+//! The model is called through the [`ModelCalls`] port, and every check runs through [`CheckRunner`]. Each stage's
+//! output is journaled when the stage completes, so a build that stops at a budget can be resumed by naming its run:
+//! completed calls are replayed from the index without a charge, and completed stages are restored without being run again.
+
+mod call;
+mod checks;
+mod claims;
+mod edges;
+mod execute;
+mod inventory;
+mod journal;
+mod obligations;
+mod report;
+mod state;
+mod status;
+
+pub use report::{BuildReport, CallCounts, CheckCounts, ClaimCounts, ObligationCounts, Stopped};
+pub use state::{DisagreeInput, HeldClaim, Rejected};
+
+use crate::Error as StoreError;
+use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
+use crate::prompt::{self, PromptError};
+use crate::store::{RunDir, Store};
+use hypertrial_contracts::{
+    Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol,
+};
+use hypertrial_decision::DecisionError;
+use hypertrial_evidence::EvidenceError;
+use hypertrial_repository::RepositoryError;
+use inventory::Inventory;
+use journal::{Index, Ledger, stage_from_json, stage_to_json};
+use serde_json::json;
+use state::{StageOut, State};
+use std::fmt;
+use std::path::Path;
+
+/// Everything a build is given. The build reads nothing else: no clock, no environment, no network.
+pub struct BuildInput<'a> {
+    /// The top level of the target's Git work tree. It is never written.
+    pub repo: &'a Path,
+    /// The commit to build, as a full hash.
+    pub revision: &'a str,
+    /// The package under test: a directory of the target, such as `waiting_queue`.
+    pub package: &'a str,
+    /// A directory where the build exports the revision. Its `<revision>` subdirectory is replaced on each build.
+    pub scratch: &'a Path,
+    /// The store of the target.
+    pub store: &'a Store,
+    /// The state directory the store lives in.
+    pub state: &'a Path,
+    /// The target's name, as the store was created with it.
+    pub target: &'a str,
+    /// The run to resume, from an earlier build of this revision and package. `None` starts a new run. A resumed run
+    /// keeps its completed calls, stages and checks, and an interrupted call is charged its worst case. A run that
+    /// completed is not run or written again. The CLI is to expose this as `--resume RUN`; no build command exists yet.
+    pub resume: Option<&'a RecordId>,
+    /// The model port.
+    pub models: &'a dyn ModelCalls,
+    /// The check port.
+    pub checks: &'a dyn CheckRunner,
+    /// The nonce source. Each check run takes one.
+    pub nonces: &'a dyn NonceSource,
+}
+
+/// The build did not finish, and nothing it did not write is in the store. A budget stop is not an error: it is reported
+/// in [`BuildReport::stopped`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BuildError {
+    /// The input is not a build the engine can run, such as a package name with dots.
+    Input(String),
+    /// The repository refused the revision or the export.
+    Repository(RepositoryError),
+    /// The target has an entry the snapshot cannot represent, such as a symbolic link or a submodule. Phase 1 refuses
+    /// such a target, anywhere in its tree.
+    UnsupportedEntry {
+        /// The path of the entry in the tree.
+        path: String,
+        /// What the entry is, in words.
+        kind: String,
+    },
+    /// The store refused a read or a write.
+    Store(StoreError),
+    /// A record the build made did not validate. This is an engine fault, not a model fault.
+    Record(String),
+    /// The decision rules refused the network.
+    Decision(DecisionError),
+    /// The evidence rules refused the network.
+    Evidence(EvidenceError),
+    /// A prompt could not be built.
+    Prompt(PromptError),
+    /// The journal holds an entry the build cannot read.
+    Journal(String),
+    /// The scratch directory cannot be prepared.
+    Scratch {
+        /// The directory.
+        path: std::path::PathBuf,
+        /// The filesystem error.
+        source: std::io::Error,
+    },
+    /// An invariant of the build failed. This is an engine fault.
+    Invariant(String),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(reason) => write!(f, "build input refused: {reason}"),
+            Self::Repository(error) => write!(f, "repository: {error}"),
+            Self::UnsupportedEntry { path, kind } => write!(
+                f,
+                "the target has {kind} at {path}: a target with a symbolic link or a submodule is refused"
+            ),
+            Self::Store(error) => write!(f, "store: {error}"),
+            Self::Record(reason) => write!(f, "a record did not validate: {reason}"),
+            Self::Decision(error) => write!(f, "decision: {error}"),
+            Self::Evidence(error) => write!(f, "evidence: {error}"),
+            Self::Prompt(error) => write!(f, "prompt: {error:?}"),
+            Self::Journal(reason) => write!(f, "journal: {reason}"),
+            Self::Scratch { path, source } => write!(f, "scratch {}: {source}", path.display()),
+            Self::Invariant(reason) => write!(f, "invariant: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Why a stage stopped the run: a call that did not reply, or an error. Internal: a stop becomes a report.
+#[derive(Debug)]
+pub(crate) enum Halt {
+    /// The run stopped in a stage, which is not journaled as complete. A resumed build runs the stage again.
+    Stop {
+        /// The stage that was running.
+        stage: &'static str,
+        /// Why: the budget, or a call that did not reply.
+        reason: String,
+    },
+    /// The build failed.
+    Failed(BuildError),
+}
+
+/// A stage's result: the value, or the reason it stopped.
+pub(crate) type Step<T> = Result<T, Halt>;
+
+macro_rules! halt_from {
+    ($($source:ty => $variant:expr),* $(,)?) => {
+        $(impl From<$source> for Halt {
+            fn from(error: $source) -> Self {
+                Self::Failed(($variant)(error))
+            }
+        })*
+    };
+}
+
+halt_from! {
+    BuildError => |error| error,
+    StoreError => BuildError::Store,
+    RepositoryError => BuildError::Repository,
+    PromptError => BuildError::Prompt,
+    DecisionError => BuildError::Decision,
+    EvidenceError => BuildError::Evidence,
+    NetworkError => |error: NetworkError| BuildError::Record(error.to_string()),
+    RecordError => |error: RecordError| BuildError::Record(error.to_string()),
+    InvalidValue => |error: InvalidValue| BuildError::Record(error.to_string()),
+    serde_json::Error => |error: serde_json::Error| BuildError::Record(error.to_string()),
+}
+
+/// The context of one build: the ports, the journals, the store and the revision.
+pub(crate) struct Run<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) models: &'a dyn ModelCalls,
+    pub(crate) checks: &'a dyn CheckRunner,
+    pub(crate) nonces: &'a dyn NonceSource,
+    pub(crate) revision: Revision,
+    /// The run's directory, which holds its journal and its index. Its calls are `call-<run>-<n>`.
+    pub(crate) dir: RunDir<'a>,
+    pub(crate) index: Index,
+    /// Calls answered from the index in this invocation.
+    pub(crate) replayed: u64,
+}
+
+/// Runs the build and returns its report. A budget stop returns a report with `stopped` set; everything written before
+/// the stop is in the store, and running the same build again resumes it.
+pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
+    let package = package_name(input.package)?;
+    let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
+    let key = build_key(&inventory.revision, &package)?;
+    let run_id = match input.resume {
+        Some(run) => run.clone(),
+        None => input
+            .store
+            .allocate_id(IdKind::Run)
+            .map_err(BuildError::Store)?,
+    };
+    let dir = input.store.run_dir(&run_id).map_err(BuildError::Store)?;
+    let mut index = Index::open(&dir).map_err(into_error)?;
+    if input.resume.is_some() {
+        if index.build() != Some((&run_id, key.as_str())) {
+            return Err(BuildError::Input(format!(
+                "run {run_id} is not a run of this revision and package"
+            )));
+        }
+    } else {
+        index
+            .append(
+                &dir,
+                &json!({"kind": "run", "run": run_id.as_str(), "build": key}),
+            )
+            .map_err(into_error)?;
+    }
+    let mut run = Run {
+        store: input.store,
+        models: input.models,
+        checks: input.checks,
+        nonces: input.nonces,
+        revision: inventory.revision.clone(),
+        dir,
+        index,
+        replayed: 0,
+    };
+    let mut state = State::default();
+    for (path, reason) in &inventory.skipped {
+        state.rejected.push(Rejected {
+            stage: "inventory".to_owned(),
+            item: path.to_string(),
+            reason: format!("skipped, because it is not UTF-8 text: {reason}"),
+        });
+    }
+    let outcome = pipeline(&mut run, &inventory, &mut state);
+    let ledger = run.ledger().map_err(into_error)?;
+    match outcome {
+        Ok(network) => {
+            // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
+            if let (None, Some(digest)) = (run.index.complete(), network) {
+                run.index
+                    .append(
+                        &run.dir,
+                        &json!({"kind": "complete", "network": digest.to_string()}),
+                    )
+                    .map_err(into_error)?;
+            }
+            report::assemble(&run, &state, &ledger, network, None)
+        }
+        Err(Halt::Stop { stage, reason }) => {
+            let stopped = Stopped {
+                stage: stage.to_owned(),
+                spent: ledger.spent,
+                reason,
+            };
+            report::assemble(&run, &state, &ledger, None, Some(stopped))
+        }
+        Err(Halt::Failed(error)) => Err(error),
+    }
+}
+
+/// The stages in order. S5 and S6 make no model call and are never journaled, so a stop cannot fall in them.
+fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step<Option<Digest>> {
+    run.stage(prompt::claims_stated::STAGE, state, |run, state| {
+        claims::stated(run, inventory, state)
+    })?;
+    run.stage(prompt::claims_inferred::STAGE, state, |run, state| {
+        claims::inferred(run, inventory, state)
+    })?;
+    run.stage(prompt::edges::STAGE, state, |run, state| {
+        edges::derive(run, state)
+    })?;
+    run.stage(prompt::obligations::STAGE, state, |run, state| {
+        obligations::derive(run, inventory, state)
+    })?;
+    run.stage(prompt::fidelity::STAGE, state, |run, state| {
+        obligations::judge(run, inventory, state)
+    })?;
+    run.stage(prompt::checks::STAGE, state, |run, state| {
+        checks::propose(run, inventory, state)
+    })?;
+    execute::run(run, inventory, state)?;
+    status::finish(run, inventory, state).map(Some)
+}
+
+impl<'a> Run<'a> {
+    /// Runs one stage. A completed stage is restored from its log in the index; otherwise `work` runs, and its output is
+    /// logged and indexed before its records are stored.
+    pub(crate) fn stage(
+        &mut self,
+        name: &'static str,
+        state: &mut State,
+        work: impl FnOnce(&mut Run<'a>, &State) -> Step<StageOut>,
+    ) -> Step<()> {
+        let out = match self.index.stage(name) {
+            Some(log) => stage_from_json(&self.store.get_log(&log)?)?,
+            None => {
+                let out = work(self, state)?;
+                let payload = serde_json_canonicalizer::to_vec(&stage_to_json(name, &out)?)
+                    .map_err(|error| BuildError::Invariant(error.to_string()))?;
+                let log = self.store.put_log(&payload)?;
+                self.index.append(
+                    &self.dir,
+                    &json!({"kind": "stage", "stage": name, "log": log.to_string()}),
+                )?;
+                out
+            }
+        };
+        self.put_records(&out.written)?;
+        state.absorb(out)?;
+        Ok(())
+    }
+
+    /// The ledger of the run's calls, as its journal holds them now.
+    pub(crate) fn ledger(&self) -> Step<Ledger> {
+        Ledger::read(&self.dir.journal_entries()?)
+    }
+
+    /// Stores records. Storing a record again writes nothing, so a restored stage may store its records again.
+    pub(crate) fn put_records(&self, records: &[hypertrial_contracts::Record]) -> Step<()> {
+        for record in records {
+            self.store.put_record(record)?;
+        }
+        Ok(())
+    }
+}
+
+/// The package name: one dot-free symbol, so that qualified names of the package are unambiguous.
+fn package_name(name: &str) -> Result<Symbol, BuildError> {
+    let symbol = Symbol::new(name)
+        .map_err(|error| BuildError::Input(format!("package {name:?}: {error}")))?;
+    if name.contains('.') {
+        return Err(BuildError::Input(format!(
+            "package {name:?} has a dot in it"
+        )));
+    }
+    Ok(symbol)
+}
+
+/// The key of this build. The index of a run names the key it was started for, so a resume with another key is refused.
+fn build_key(revision: &Revision, package: &Symbol) -> Result<String, BuildError> {
+    let value = json!({
+        "format": "hypertrial-build/1",
+        "revision": revision.as_str(),
+        "package": package.as_str(),
+    });
+    let bytes = serde_json_canonicalizer::to_vec(&value)
+        .map_err(|error| BuildError::Invariant(error.to_string()))?;
+    Ok(Digest::of_bytes(&bytes).to_string())
+}
+
+fn into_error(halt: Halt) -> BuildError {
+    match halt {
+        Halt::Failed(error) => error,
+        Halt::Stop { stage, reason } => {
+            BuildError::Invariant(format!("{stage} stopped before the build began: {reason}"))
+        }
+    }
+}

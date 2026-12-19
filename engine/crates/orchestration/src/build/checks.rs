@@ -1,0 +1,197 @@
+//! Stage S4: checks. For each obligation of a code file's claims, the model proposes one check: a body, a failing control and
+//! a witness, each a trace. A check is parsed by the contracts crate and checked against the symbol index. Checks are held,
+//! not written, until the execute stage (S5) runs them.
+
+use super::call::{Checked, Keyed};
+use super::claims::{common, model};
+use super::inventory::Inventory;
+use super::journal::CallInfo;
+use super::state::{Rejected, StageOut, State};
+use super::{Run, Step};
+use crate::ports::IdKind;
+use crate::prompt::checks as prompt_checks;
+use crate::validate::traces::{check_rules, parse_check};
+use crate::validate::{array, exact_keys, integer};
+use hypertrial_contracts::{
+    Check, CheckRef, Discharges, Obligation, ObligationRef, Record, RecordId, Symbol,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+/// A check the model proposed, parsed and checked, with its obligation, and not yet numbered.
+#[derive(Debug, Clone)]
+pub(crate) struct Proposal {
+    obligation: RecordId,
+    check: Check,
+    info: CallInfo,
+}
+
+impl Keyed for Proposal {
+    /// The obligation and the three traces. The provenance is left out, so a check the model repeats in a repair is the
+    /// same item, and it is not a second check.
+    fn key(&self) -> String {
+        format!(
+            "{}\u{1f}{:?}\u{1f}{:?}\u{1f}{:?}",
+            self.obligation, self.check.body, self.check.failing_control, self.check.witness
+        )
+    }
+}
+
+/// Stage S4. One call per code file that defines the subject of a written obligation.
+pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+    let mut out = StageOut::default();
+    let subjects = subjects_of_obligations(state);
+    let mut proposals = Vec::new();
+    for file in inventory.code_files() {
+        let owned: Vec<&Obligation> = state
+            .records
+            .values()
+            .filter_map(|record| match record {
+                Record::Obligation(obligation) => Some(obligation),
+                _ => None,
+            })
+            .filter(|obligation| {
+                subjects
+                    .get(&obligation.common.id)
+                    .and_then(|subject| inventory.file_of(subject))
+                    .as_ref()
+                    == Some(&file)
+            })
+            .collect();
+        if owned.is_empty() {
+            continue;
+        }
+        let records: Vec<Record> = owned
+            .iter()
+            .map(|obligation| Record::Obligation((*obligation).clone()))
+            .collect();
+        let numbered: Vec<(RecordId, Symbol)> = owned
+            .iter()
+            .map(|obligation| {
+                (
+                    obligation.common.id.clone(),
+                    obligation.statement().subject.clone(),
+                )
+            })
+            .collect();
+        let prompt =
+            prompt_checks::prompt(&inventory.snapshot, &file, &records, &inventory.package)?;
+        proposals.extend(
+            run.gather(prompt_checks::STAGE, &prompt, &mut out, &|value, info| {
+                validate_reply(inventory, &numbered, value, info)
+            })?,
+        );
+    }
+    proposals.sort_by_key(|proposal| proposal.key());
+    proposals.dedup_by(|a, b| a.key() == b.key());
+    // Exactly one check per obligation. The first in key order is kept, and each other is refused and listed.
+    let mut tested: BTreeSet<RecordId> = BTreeSet::new();
+    let mut kept = Vec::new();
+    for proposal in proposals {
+        if tested.insert(proposal.obligation.clone()) {
+            kept.push(proposal);
+        } else {
+            out.rejected.push(Rejected {
+                stage: prompt_checks::STAGE.to_owned(),
+                item: format!("obligation {}", proposal.obligation),
+                reason: "a second check for this obligation, which is refused".to_owned(),
+            });
+            out.count("checks.refused_extra", 1);
+        }
+    }
+    let revision = run.revision.clone();
+    for proposal in kept {
+        let id = run.store.allocate_id(IdKind::Check)?;
+        let provenance = model(&proposal.info);
+        let mut check = proposal.check;
+        check.common.id = id.clone();
+        let edge = Discharges {
+            common: common(
+                RecordId::new(&format!("discharges-{id}-{}", proposal.obligation))?,
+                &revision,
+                provenance,
+            ),
+            from: CheckRef::new(id),
+            to: ObligationRef::new(proposal.obligation),
+        };
+        out.held.push(Record::Check(check));
+        out.held.push(Record::Discharges(edge));
+    }
+    Ok(out)
+}
+
+/// The subject of each obligation in the state, by obligation identifier. An obligation's subject is its claim's.
+fn subjects_of_obligations(state: &State) -> BTreeMap<RecordId, Symbol> {
+    state
+        .records
+        .values()
+        .filter_map(|record| match record {
+            Record::Obligation(obligation) => Some((
+                obligation.common.id.clone(),
+                obligation.statement().subject.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The shape of a check reply: one check per numbered obligation it names.
+fn validate_reply(
+    inventory: &Inventory,
+    numbered: &[(RecordId, Symbol)],
+    value: &Value,
+    info: &CallInfo,
+) -> Checked<Proposal> {
+    let object = value.as_object().ok_or("the reply is not a JSON object")?;
+    exact_keys(object, &["checks"], "the reply")?;
+    let checks = array(object, "checks")?;
+    Ok(checks
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                format!("checks[{index}]"),
+                check_item(inventory, numbered, item, info),
+            )
+        })
+        .collect())
+}
+
+fn check_item(
+    inventory: &Inventory,
+    numbered: &[(RecordId, Symbol)],
+    value: &Value,
+    info: &CallInfo,
+) -> Result<Proposal, String> {
+    let object = value.as_object().ok_or("the check is not an object")?;
+    exact_keys(
+        object,
+        &["obligation", "body", "failing_control", "witness"],
+        "the check",
+    )?;
+    let number = integer(object, "obligation")?;
+    let (obligation, subject) = usize::try_from(number)
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .and_then(|index| numbered.get(index))
+        .ok_or_else(|| format!("obligation {number} is not in the list"))?;
+    let trace = |name: &str| -> Result<&Value, String> {
+        object
+            .get(name)
+            .ok_or_else(|| format!("the check lacks `{name}`"))
+    };
+    let check = parse_check(
+        &inventory.revision,
+        &model(info),
+        trace("body")?,
+        trace("failing_control")?,
+        trace("witness")?,
+    )?;
+    check_rules(&inventory.index, &inventory.package, subject, &check)?;
+    Ok(Proposal {
+        obligation: obligation.clone(),
+        check,
+        info: info.clone(),
+    })
+}
