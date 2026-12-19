@@ -1,0 +1,121 @@
+//! The language interface. A language names the files it reads, and turns the text of one file into the definitions
+//! and bindings it makes. The index and the change code know nothing else about a language, so a language is added by
+//! one implementation of [`Language`].
+
+use hypertrial_contracts::{LineRange, RelPath, Symbol};
+
+/// What a symbol names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum SymbolKind {
+    /// A module: a file, or a package's `__init__.py`. Its range is the whole file.
+    Module,
+    /// A class.
+    Class,
+    /// A function, including one nested in another function.
+    Function,
+    /// A function defined directly in a class body.
+    Method,
+}
+
+/// One definition of a symbol in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// The qualified name, such as `waiting_queue.queue.WaitingQueue.enqueue`.
+    pub symbol: Symbol,
+    /// What the symbol names.
+    pub kind: SymbolKind,
+    /// Whether the definition is `async`.
+    pub asynchronous: bool,
+    /// The file that defines it.
+    pub path: RelPath,
+    /// The lines the definition spans, decorators included, 1-based and inclusive. A definition built from several
+    /// parts (a property's getter and setter, or overloads with their implementation) spans all of them.
+    pub lines: LineRange,
+}
+
+/// How a statement binds a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BindingRole {
+    /// A `def`, `class` or module, which binds its name to the definition.
+    Definition,
+    /// An import that binds the name to `target`, such as a re-export.
+    Import {
+        /// The symbol the import binds the name to.
+        target: Symbol,
+    },
+    /// An assignment, which binds the name to a value that is not a definition.
+    Assignment,
+}
+
+/// One binding of a qualified name, in the order the file makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The qualified name bound.
+    pub symbol: Symbol,
+    /// How it is bound.
+    pub role: BindingRole,
+    /// The file that binds it.
+    pub path: RelPath,
+    /// The line of the binding, 1-based.
+    pub line: u32,
+    /// Whether the binding sits inside a branch or loop (`if`, `try`, `with`, `for`, `while`, `match`) rather than
+    /// running whenever its block does.
+    pub conditional: bool,
+}
+
+/// A place in a file the language could not read. A file with a fault is not compared by symbol in a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFault {
+    /// The file.
+    pub path: RelPath,
+    /// The line of the fault, when there is one.
+    pub line: Option<u32>,
+    /// What went wrong.
+    pub message: String,
+}
+
+/// One token of a file, for comparing bodies without their comments and layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    /// The line the token starts on, 1-based.
+    pub line: u32,
+    /// How deeply the token is nested in blocks: the number of open indented blocks before it.
+    pub depth: u32,
+    /// The token's kind and text, in a stable form.
+    pub text: String,
+}
+
+/// What a language reads from one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// The module the file defines, when its path names one. Set even when the file faults.
+    pub module: Option<Symbol>,
+    /// The definitions in the file, in source order.
+    pub definitions: Vec<Definition>,
+    /// The bindings the file makes at runtime, in source order.
+    pub bindings: Vec<Binding>,
+    /// Places the language could not read. A fault does not stop the other definitions from being listed.
+    pub faults: Vec<FileFault>,
+}
+
+/// A source language that the repository crate can index.
+///
+/// Implementations must be deterministic: the same text gives the same scan, in the same order. They must not run
+/// the code they read, and must finish within bounded stack and time on hostile input, since an abort cannot be
+/// caught.
+pub trait Language {
+    /// A short fixed name for the language, such as `python`.
+    fn name(&self) -> &'static str;
+
+    /// Whether a file of the snapshot, by its path, is read by this language.
+    fn recognizes(&self, path: &RelPath) -> bool;
+
+    /// Reads the text of one file that [`Language::recognizes`] accepted.
+    fn scan(&self, path: &RelPath, text: &str) -> Scan;
+
+    /// The tokens of the file that count for a change: no comments, no blank lines, and no layout that carries no
+    /// meaning. A file the language cannot tokenise yields the tokens before the failure.
+    fn significant_tokens(&self, text: &str) -> Vec<Token>;
+}

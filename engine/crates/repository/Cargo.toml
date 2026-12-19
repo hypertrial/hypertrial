@@ -5,5 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+hypertrial-contracts.workspace = true
+rustpython-parser.workspace = true
+rustpython-ast.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
