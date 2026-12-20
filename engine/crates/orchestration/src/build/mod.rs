@@ -312,7 +312,7 @@ fn search_setting(search: Search) -> String {
 }
 
 /// The manifest of a run that completed with `network`: what it was made with, what it spent, and the statuses its
-/// search-dependent stages reached. The models are the ones its journal names.
+/// search-dependent stages reached. It records the models that answered its calls.
 fn manifest_of(
     run: &Run<'_>,
     key: &str,

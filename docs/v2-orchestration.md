@@ -548,7 +548,8 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 - The transfer sink is the journal of section 1: an append-only JSON-lines file in the run directory, synced on each
   write. Its entries are `Intent { call, stage, worst_case }` before a call and `Transfer { call, stage, model, outcome,
   charged }` after it, where `outcome` is `replied`, `refused`, `failed` or `not_sent`. `not_sent` is a budget stop, a
-  refusal before any send, or a call whose `ant` sign-in could not be read before the send, and its charge is zero. The JSON form has one `kind` field per entry kind.
+  refusal before any send, or a call whose only attempt could not read its `ant` sign-in, and its charge is zero. After an
+  earlier attempt that was sent, a call whose sign-in could not be read is `failed`, charged for that attempt. The JSON form has one `kind` field per entry kind.
 - **Pairing.** A journal's entries pair by call. A call has at most one intent, and each intent comes before its
   transfer. A transfer with no intent before it, a second intent for a call, and a second transfer for a call are each a
   fault, and the journal refuses to write them. An intent with no transfer is valid: it is a call that was interrupted,
@@ -575,7 +576,8 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
   under new call identifiers. A reply in the index is replayed at no charge, and a completed stage is restored from the index
   without being run again. A completed check is restored from its log, and a check that began is run again under the
   identifiers it began with (section 2). A refused or failed call stops its stage (section 2). A budget stop, or a call the
-  port refuses before the send, or a call whose `ant` sign-in could not be read before the send, is `not_sent` with no charge.
+  port refuses before the send, or a call whose only attempt could not read its `ant` sign-in, is `not_sent` with no charge.
+  After an earlier attempt that was sent, a call whose sign-in could not be read is `failed`, charged for that attempt.
 
 ## 6. Determinism
 

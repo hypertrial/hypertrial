@@ -192,7 +192,7 @@ run, which the search records as an error.
   `the API rejected the key (status N)` for a keychain key, with no hint. The stop stays exit 3.
 - A run does not store the model mode or the credential, and a resume does not check them. `--resume` must give
   `--model-mode live --credentials keychain|ant` again, with `--ant-profile` if one was named. The stop line and the hint
-  name them. The run's manifest records the models its calls named, and a resume does not check `--model` against them.
+  name them. The run's manifest records the models that answered its calls, and a resume does not check `--model` against them.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
   the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.

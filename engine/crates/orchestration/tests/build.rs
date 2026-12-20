@@ -1837,6 +1837,41 @@ fn a_build_stopped_on_a_call_not_sent_resumes_by_asking_again_under_a_new_call_i
 }
 
 #[test]
+fn a_refusal_before_a_successful_reply_leaves_the_manifest_naming_only_the_model_that_answered() {
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script(
+        "claims-stated",
+        Err(ModelCallError::Refused {
+            call: RecordId::new("call-run-0001-1").expect("call id"),
+            charged: Cost::from_micro_dollars(10_000),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a refusal is a report");
+    assert!(stopped.stopped.is_some());
+
+    let second = happy_model();
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    let manifest = fixture
+        .store
+        .run_manifest_of(&resumed.network.expect("network"))
+        .expect("read")
+        .expect("the completed run has a manifest");
+    assert_eq!(
+        manifest
+            .models
+            .iter()
+            .map(|model| model.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-haiku-5-5"],
+        "the refused transfer is journaled as `unknown`, which names no model"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
 fn a_duplicate_call_identifier_in_the_journal_is_an_error() {
     let fixture = Fixture::new(&[]);
     let first = FakeModel::new();
