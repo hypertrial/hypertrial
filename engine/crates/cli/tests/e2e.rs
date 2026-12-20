@@ -113,6 +113,8 @@ struct Fakes {
     secrets: Option<Arc<FakeStore>>,
     /// Whether the target's store existed when the keychain key was read, so a test can see that the read came first.
     store_existed_at_read: Arc<Mutex<Option<bool>>>,
+    /// The scratch directory each command handed to `checks`, so a test can see the paths the check runner is given.
+    scratches: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 /// A fake API key of the shape the model crate accepts. No test reads a real key.
@@ -226,6 +228,14 @@ impl Fakes {
         }
     }
 
+    /// The scratch directories that commands handed to `checks`, in order.
+    fn scratches(&self) -> Vec<PathBuf> {
+        self.scratches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn model(&self) -> FakeModel {
         let model = FakeModel::new();
         for step in &self.script {
@@ -325,8 +335,21 @@ impl Environment for Fakes {
         &self,
         _image: &str,
         _package: &str,
-        _scratch: &Path,
+        scratch: &Path,
     ) -> Result<Box<dyn CheckRunner>, String> {
+        self.scratches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(scratch.to_path_buf());
+        // The check runner refuses a relative inputs path, and its work directory is built from the scratch, so the seam
+        // refuses a relative work directory the same way.
+        let work = scratch.join("work");
+        if !work.is_absolute() {
+            return Err(format!(
+                "the checks work directory {} must be absolute",
+                work.display()
+            ));
+        }
         Ok(Box::new(FixtureChecks {
             fail: self.fail_checks,
             non_counting: self.non_counting,
@@ -652,6 +675,34 @@ impl Sandbox {
 
 fn path(path: &Path) -> &str {
     path.to_str().expect("utf-8 path")
+}
+
+/// Makes `dir` the working directory until it is dropped, so a test can pass a relative path. A test holds a `Sandbox`
+/// while it does this, so no other test of this file that uses the working directory runs meanwhile.
+struct WorkingDir(PathBuf);
+
+impl WorkingDir {
+    fn enter(dir: &Path) -> Self {
+        let before = std::env::current_dir().expect("the working directory");
+        std::env::set_current_dir(dir).expect("the directory to enter");
+        Self(before)
+    }
+}
+
+impl Drop for WorkingDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+/// Replaces the value that follows `flag` in `words`.
+fn replace_value(words: &mut [String], flag: &str, value: &str) {
+    let at = words
+        .iter()
+        .position(|word| word == flag)
+        .expect("the flag is given")
+        + 1;
+    words[at] = value.to_owned();
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -3494,4 +3545,44 @@ fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_keeps_the_ledger_wit
         stdout_of(&untorn)["report"]["spent_usd"]
     );
     assert!(micro_dollars(&report["spent_usd"]) <= 1_000_000, "{report}");
+}
+
+#[test]
+fn a_relative_state_gives_the_checks_absolute_paths_and_the_store_an_absolute_state_gives() {
+    let sandbox = Sandbox::new();
+    // The relative state `state` is the sandbox's own state directory, once the working directory is the sandbox.
+    let _working_dir = WorkingDir::enter(&sandbox.root);
+    let here = std::env::current_dir().expect("the working directory");
+
+    let mut build = sandbox.build_args(&[]);
+    replace_value(&mut build, "--state", "state");
+    let building = Fakes::complete_run();
+    let finished = call(&build, &building);
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    assert_eq!(
+        building.scratches(),
+        vec![here.join("state").join("scratch").join(TARGET)],
+        "the build hands the checks an absolute scratch"
+    );
+    assert!(
+        sandbox.target_dir().is_dir(),
+        "the store is where an absolute state puts it"
+    );
+
+    let mut check = sandbox.args("check", &["--revision", &sandbox.revision]);
+    replace_value(&mut check, "--state", "state");
+    let checking = Fakes::default();
+    let checked = call(&check, &checking);
+    assert_eq!(checked.code, 0, "stderr: {:?}", checked.stderr);
+    assert_eq!(
+        checking.scratches(),
+        vec![here.join("state").join("scratch").join(TARGET)],
+        "the check hands the checks an absolute scratch"
+    );
+
+    assert_eq!(
+        sandbox.verify().code,
+        0,
+        "the store verifies at its absolute path"
+    );
 }

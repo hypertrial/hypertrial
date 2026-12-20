@@ -66,6 +66,7 @@ Every command reads its arguments and the repository first (target name, revisio
 the runner whether it is available. Only after that does a live build look up its credential (the Keychain key, or the
 `ant` program on `PATH`), and then it touches the transfer log, the store or the scratch directory. A command refused before the runner gate leaves the store unchanged; a later refusal can leave journaled calls.
 `report` has no repository and no runner gate. It checks the target and the revision, then opens the store read-only.
+The `--state` of `build`, `revise` and `check` is made absolute once, at argument handling, before any model call (`std::path::absolute`, which resolves no links), so every path derived from it (scratch, work, store, transfer log) is absolute.
 
 A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
 head. The refusal comes before a run is allocated, so nothing is written.

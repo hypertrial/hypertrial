@@ -190,7 +190,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 repo: flags.path("--repo")?,
                 package: flags.text("--package")?,
                 image: flags.text("--image")?,
-                state: flags.path("--state")?,
+                state: flags.absolute("--state")?,
                 target: flags.text("--target")?,
                 revision: flags.text("--revision")?,
             }))
@@ -307,7 +307,7 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
         repo: flags.path("--repo")?,
         revision: flags.text("--revision")?,
         package: flags.text("--package")?,
-        state: flags.path("--state")?,
+        state: flags.absolute("--state")?,
         target: flags.text("--target")?,
         image: flags.text("--image")?,
         model: flags.text("--model")?,
@@ -358,7 +358,7 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
         repo: flags.path("--repo")?,
         package: flags.text("--package")?,
         image: flags.text("--image")?,
-        state: flags.path("--state")?,
+        state: flags.absolute("--state")?,
         target: flags.text("--target")?,
         base: flags.text("--base")?,
         change,
@@ -429,6 +429,14 @@ impl Flags {
 
     fn path(&self, name: &str) -> Result<PathBuf, String> {
         self.text(name).map(PathBuf::from)
+    }
+
+    /// A path the runner reaches, made absolute once, here. `std::path::absolute` joins a relative path onto the working
+    /// directory and resolves no link, so an absolute path names the same files as before.
+    fn absolute(&self, name: &str) -> Result<PathBuf, String> {
+        let text = self.text(name)?;
+        std::path::absolute(&text)
+            .map_err(|error| format!("{name} {text}: {error}; {}", self.usage))
     }
 
     fn switch(&self, name: &str) -> bool {
@@ -863,6 +871,90 @@ mod tests {
                 "abc"
             ]))
             .is_err()
+        );
+    }
+
+    /// The state directory that a command which reaches the runner parses to.
+    fn parsed_state(command: Result<Command, String>) -> PathBuf {
+        match command.expect("the arguments parse") {
+            Command::Build(build) => build.state,
+            Command::Revise(revise) => revise.state,
+            Command::Check(check) => check.state,
+            other => panic!("not a command that reaches the runner: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_relative_state_is_made_absolute_by_each_command_that_reaches_the_runner() {
+        let state = std::path::absolute("relative-state").expect("the working directory");
+        assert!(state.is_absolute());
+        let build = [
+            "build",
+            "--repo",
+            "/r",
+            "--revision",
+            "abc",
+            "--package",
+            "p",
+            "--state",
+            "relative-state",
+            "--target",
+            "t",
+            "--image",
+            "i",
+            "--model",
+            "m",
+            "--max-dollars",
+            "1",
+        ];
+        let revise = [
+            "revise",
+            "--repo",
+            "/r",
+            "--package",
+            "p",
+            "--image",
+            "i",
+            "--state",
+            "relative-state",
+            "--target",
+            "t",
+            "--base",
+            "abc",
+            "--change-commit",
+            "def",
+        ];
+        let check = [
+            "check",
+            "--repo",
+            "/r",
+            "--package",
+            "p",
+            "--image",
+            "i",
+            "--state",
+            "relative-state",
+            "--target",
+            "t",
+            "--revision",
+            "abc",
+        ];
+        assert_eq!(parsed_state(parse(&args(&build))), state);
+        assert_eq!(parsed_state(parse(&args(&revise))), state);
+        assert_eq!(parsed_state(parse(&args(&check))), state);
+        // A verify reaches no runner, so its state is kept as given.
+        assert_eq!(
+            parse(&args(&[
+                "verify",
+                "--state",
+                "relative-state",
+                "--target",
+                "t"
+            ])),
+            Ok(Command::Verify(Verify {
+                state: PathBuf::from("relative-state"),
+                target: "t".to_owned(),
+            }))
         );
     }
 
