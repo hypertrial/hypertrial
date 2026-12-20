@@ -210,6 +210,85 @@ fn still_named(path: &Path, identity: (u64, u64)) -> bool {
     }
 }
 
+#[cfg(feature = "fake")]
+thread_local! {
+    static SYNCED_DIRECTORIES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The directories this thread has synced since the last call, in order. Only with the `fake` feature, for tests: it
+/// lets a test see that a sync was made, without a crash.
+#[cfg(feature = "fake")]
+pub fn take_synced_directories() -> Vec<PathBuf> {
+    SYNCED_DIRECTORIES.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
+}
+
+/// Asks the operating system to store the entries of the directory `path`, so an entry created in it survives a crash.
+/// The empty path is the current directory. A failure is returned, and the caller must not treat the entry as durable.
+pub fn sync_dir(path: &Path) -> std::io::Result<()> {
+    let dir = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(feature = "fake")]
+    SYNCED_DIRECTORIES.with(|synced| synced.borrow_mut().push(dir.to_path_buf()));
+    Ok(())
+}
+
+/// Creates the directory `path`, and each missing directory above it, and syncs the parent of each one it creates, so
+/// every new entry is synced before the call returns. A path that exists is left as it is, and it is not synced, but it
+/// must be a directory, following links: a file, a dangling link or a link to a file fails with
+/// [`std::io::ErrorKind::NotADirectory`]. A directory that another creator makes first is accepted, and its parent is
+/// synced like one this call creates. An error is not durable: a directory created before it may not have its entry
+/// synced, so the caller must not treat the path as durable.
+pub fn create_dir_durably(path: &Path) -> std::io::Result<()> {
+    // A path that exists is checked at its leaf only. Metadata follows links, so a link to a directory passes.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(not_a_directory(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(not_a_directory(path))
+            }
+            Err(error) => Err(error),
+        };
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.as_os_str().is_empty() {
+        match std::fs::symlink_metadata(current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current);
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                current = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            // Another creator made it since the check, or it is named through `..`, as in `x/..` after `x` was created.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+        sync_dir(dir.parent().unwrap_or(Path::new("")))?;
+    }
+    Ok(())
+}
+
+fn not_a_directory(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotADirectory,
+        format!("{} is not a directory", path.display()),
+    )
+}
+
 /// The log file as the gateway holds it. Every write and every sync first checks that the path still names the locked
 /// file, so a log moved or replaced while the gateway runs fails the write, and the gateway refuses later calls.
 struct LockedLog {
@@ -287,14 +366,17 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// A gateway over the transfer log at `path`, created when it does not exist. The file is locked for the life of the
-    /// gateway: another open of the same log, in this process or another, is refused with [`OpenError::Locked`] and makes
-    /// no call. The path must name the locked file: a symbolic link, or a path that names another file once the lock is
-    /// taken, is refused with [`OpenError::Replaced`]. Every write checks the path again, and a log that has been moved or
-    /// replaced stops the gateway before anything is sent. The log is read with the strict reader. The budget starts with
-    /// the spend it records, its call ids are refused, and every event is appended to the same file. An exhausted log
-    /// leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap given here applies until the first
-    /// override in the log.
+    /// A gateway over the transfer log at `path`, created when it does not exist. The directory that holds the log must
+    /// already exist, and `open` does not create it. Before this returns, the open syncs that directory, so the entry
+    /// of a log it created is synced. The open does not sync the directories above that one: the caller syncs them
+    /// before it opens the log, as the CLI does with [`create_dir_durably`] and `sync_dir`. The file is locked for the
+    /// life of the gateway: another open of the same log, in this process or another, is refused with
+    /// [`OpenError::Locked`] and makes no call. The path must name the locked file: a symbolic link, or a path that
+    /// names another file once the lock is taken, is refused with [`OpenError::Replaced`]. Every write checks the path
+    /// again, and a log that has been moved or replaced stops the gateway before anything is sent. The log is read with
+    /// the strict reader. The budget starts with the spend it records, its call ids are refused, and every event is
+    /// appended to the same file. An exhausted log leaves the gateway exhausted until [`Gateway::override_cap`] is
+    /// called. The cap given here applies until the first override in the log.
     pub fn open(
         provider: Box<dyn Provider>,
         prices: Arc<PriceTable>,
@@ -328,6 +410,10 @@ impl Gateway {
         if !still_named(path, identity) {
             return Err(OpenError::Replaced);
         }
+        // Every open syncs the directory, not only one that created the log: a sync that failed after the file was
+        // created is then retried by the next open, which a "created" check would not do.
+        sync_dir(path.parent().unwrap_or(Path::new("")))
+            .map_err(|error| OpenError::Ledger(LedgerError::directory_unsynced(error.kind())))?;
         let mut text = String::new();
         std::io::Read::read_to_string(&mut &file, &mut text)
             .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
