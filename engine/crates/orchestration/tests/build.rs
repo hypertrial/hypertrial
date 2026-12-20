@@ -455,16 +455,31 @@ fn capacity_witness() -> Value {
     ])
 }
 
-/// The checks of the two obligations the happy fixture keeps: the enqueue guard, and the capacity.
-fn checks_reply() -> Value {
-    json!({"checks": [
-        check_item(1, enqueue_body(), enqueue_control(), enqueue_witness()),
-        check_item(2, capacity_body(), capacity_control(), capacity_witness()),
-    ]})
+/// The check of the capacity obligation: the first `checks` call of the happy fixture. A file's obligations are asked by
+/// subject, and `waiting_queue.WaitingQueue` sorts before `waiting_queue.WaitingQueue.enqueue`, so it is asked first.
+fn capacity_reply() -> Value {
+    json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]})
+}
+
+/// The check of the enqueue guard: the second `checks` call of the happy fixture.
+fn enqueue_reply() -> Value {
+    json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
+}
+
+/// The happy fixture's checks replies, one per call, in the order the calls are asked.
+fn happy_checks() -> Vec<Value> {
+    vec![capacity_reply(), enqueue_reply()]
+}
+
+/// Scripts one `checks` reply for each call, in order, at 5,000 micro-dollars each.
+fn script_checks(model: &FakeModel, replies: &[Value]) {
+    for reply in replies {
+        model.script("checks", ok("call-checks", 5_000, reply.clone()));
+    }
 }
 
 /// The model's replies for the whole happy path, except the stated stage. Each stage's reply has a call identifier and a
-/// cost in micro-dollars: the total is 37,000 micro-dollars over seven calls.
+/// cost in micro-dollars: the total is 42,000 micro-dollars over eight calls.
 fn happy_rest(model: &FakeModel) {
     model.script(
         "claims-inferred",
@@ -491,7 +506,7 @@ fn happy_rest(model: &FakeModel) {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    model.script("checks", ok("call-checks", 5_000, checks_reply()));
+    script_checks(model, &happy_checks());
 }
 
 /// The complete scripted happy path.
@@ -660,9 +675,9 @@ fn happy_path_writes_a_valid_network_with_the_expected_counts() {
     assert_eq!(report.checks.errored, 0);
     assert!(report.rejected.is_empty(), "{:?}", report.rejected);
     assert!(report.sources_disagree_inputs.is_empty());
-    assert_eq!(report.model_cost.to_string(), "0.037000");
-    assert_eq!(report.calls.attempted, 7);
-    assert_eq!(report.calls.billed, 7);
+    assert_eq!(report.model_cost.to_string(), "0.042000");
+    assert_eq!(report.calls.attempted, 8);
+    assert_eq!(report.calls.billed, 8);
     assert_eq!(report.calls.failed, 0);
 
     let (network, manifest) = fixture
@@ -886,7 +901,7 @@ fn an_edge_that_closes_a_cycle_is_dropped_in_identifier_order() {
         "fidelity",
         ok("call-f2", 3_000, fidelity_reply(&["part_of_claim"], true)),
     );
-    model.script("checks", ok("call-checks", 5_000, checks_reply()));
+    script_checks(&model, &happy_checks());
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "edges");
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -986,16 +1001,10 @@ fn a_body_identical_to_its_control_is_refused() {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    let same = check_item(1, enqueue_body(), enqueue_body(), enqueue_witness());
-    let good = check_item(2, capacity_body(), capacity_control(), capacity_witness());
-    model.script(
-        "checks",
-        ok("call-checks", 5_000, json!({"checks": [same, good]})),
-    );
-    model.script(
-        "checks",
-        ok("call-repair", 5_000, json!({"checks": [good]})),
-    );
+    let same =
+        json!({"checks": [check_item(1, enqueue_body(), enqueue_body(), enqueue_witness())]});
+    script_checks(&model, &[capacity_reply(), same]);
+    model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -1003,7 +1012,10 @@ fn a_body_identical_to_its_control_is_refused() {
         refused[0].contains("the body is the same trace as its failing control"),
         "{refused:?}"
     );
-    assert_eq!(report.checks.accepted, 1);
+    assert_eq!(
+        report.checks.accepted, 2,
+        "the repaired enqueue check and the capacity check"
+    );
 }
 
 #[test]
@@ -1041,16 +1053,8 @@ fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
     let mut bad_body = enqueue_body();
     bad_body["steps"][0]["call"]["args"][0] = json!({"kind": "integer", "value": "007"});
     let bad = check_item(1, bad_body, enqueue_control(), enqueue_witness());
-    let good = check_item(2, capacity_body(), capacity_control(), capacity_witness());
-    model.script(
-        "checks",
-        ok("call-checks", 5_000, json!({"checks": [bad, good]})),
-    );
-    let fixed = check_item(1, enqueue_body(), enqueue_control(), enqueue_witness());
-    model.script(
-        "checks",
-        ok("call-repair", 5_000, json!({"checks": [fixed]})),
-    );
+    script_checks(&model, &[capacity_reply(), json!({"checks": [bad]})]);
+    model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
     assert_eq!(refused.len(), 1, "{refused:?}");
@@ -1068,7 +1072,10 @@ fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
         .iter()
         .filter(|request| request.stage.as_str() == "checks")
         .count();
-    assert_eq!(checks_requests, 2, "the repair is a second checks call");
+    assert_eq!(
+        checks_requests, 3,
+        "one call for each group, and the repair of the enqueue group is a third call"
+    );
 }
 
 #[test]
@@ -1108,15 +1115,8 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
         json!([]),
     )]);
     let bad = check_item(1, enqueue_body(), enqueue_control(), outside);
-    let good = check_item(2, capacity_body(), capacity_control(), capacity_witness());
-    model.script(
-        "checks",
-        ok("call-checks", 5_000, json!({"checks": [bad, good]})),
-    );
-    model.script(
-        "checks",
-        ok("call-repair", 5_000, json!({"checks": [good]})),
-    );
+    script_checks(&model, &[capacity_reply(), json!({"checks": [bad]})]);
+    model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
     assert!(
@@ -1125,11 +1125,14 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
             .any(|reason| reason.contains("not a definition of the package")),
         "{refused:?}"
     );
-    assert_eq!(report.checks.accepted, 1);
+    assert_eq!(
+        report.checks.accepted, 2,
+        "the capacity check and the repaired enqueue check"
+    );
 }
 
-/// The fixture's happy model with the checks reply replaced.
-fn model_with_checks(checks: Value) -> FakeModel {
+/// The fixture's happy model with the checks replies replaced, one per call.
+fn model_with_checks(checks: &[Value]) -> FakeModel {
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
     model.script(
@@ -1157,14 +1160,14 @@ fn model_with_checks(checks: Value) -> FakeModel {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    model.script("checks", ok("call-checks", 5_000, checks));
+    script_checks(&model, checks);
     model
 }
 
 #[test]
 fn a_check_whose_control_passes_is_not_written() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::ControlPasses)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(report.checks.refused_control, 1);
@@ -1178,7 +1181,7 @@ fn a_check_whose_control_passes_is_not_written() {
 #[test]
 fn a_check_whose_witness_does_not_reach_the_case_is_not_written() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::WitnessMissed)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(report.checks.refused_witness, 1);
@@ -1188,7 +1191,7 @@ fn a_check_whose_witness_does_not_reach_the_case_is_not_written() {
 #[test]
 fn a_check_that_errors_leaves_nothing_written_and_is_listed() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::Error), (CAPACITY_STEPS, Plan::Error)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(report.checks.errored, 2);
@@ -1211,7 +1214,7 @@ fn a_check_that_errors_leaves_nothing_written_and_is_listed() {
 #[test]
 fn a_failing_body_on_an_inferred_claim_is_not_written_and_is_listed() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(CAPACITY_STEPS, Plan::FailBody)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(report.checks.refused_inferred_failing, 1);
@@ -1223,7 +1226,7 @@ fn a_failing_body_on_an_inferred_claim_is_not_written_and_is_listed() {
 #[test]
 fn a_failing_body_on_a_stated_claim_is_kept_and_listed_for_sources_disagree() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::FailBody)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(
@@ -1280,11 +1283,11 @@ fn a_budget_stop_is_a_clean_report_and_the_build_resumes_without_repeating_a_cal
     assert_eq!(resumed.claims.inferred, 1);
     assert_eq!(
         resumed.model_cost.to_string(),
-        "0.037000",
+        "0.042000",
         "each call is charged once"
     );
     assert_eq!(
-        resumed.calls.attempted, 8,
+        resumed.calls.attempted, 9,
         "the interrupted call and the re-issued one are both begun"
     );
 }
@@ -1340,15 +1343,15 @@ fn a_resumed_build_has_the_same_counts_and_cost_as_an_uninterrupted_one() {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    second.script("checks", ok("call-checks", 5_000, checks_reply()));
+    script_checks(&second, &happy_checks());
     let resumed =
         run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
 
     assert_eq!(resumed.stopped, None);
     assert_eq!(
         second.requests().len(),
-        2,
-        "the completed fidelity call is replayed, the rest are asked"
+        3,
+        "the completed fidelity call is replayed; the other fidelity call and the two checks calls are asked"
     );
     assert_eq!(resumed.calls.replayed, 1);
     assert_eq!(
@@ -1665,7 +1668,7 @@ fn a_refused_call_stops_the_stage_and_a_resume_asks_again() {
     );
     assert_eq!(
         resumed.model_cost.to_string(),
-        "0.038000",
+        "0.043000",
         "the refused call is still charged once"
     );
 }
@@ -1736,7 +1739,7 @@ fn a_malformed_reply_refused_twice_stops_the_stage_and_a_resume_asks_again() {
 #[test]
 fn a_check_whose_outcome_names_another_result_is_errored_and_nothing_is_written_for_it() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::WrongId)]);
     let report = run(&fixture, &model, &runner).expect("build");
     assert_eq!(report.checks.errored, 1);
@@ -1751,9 +1754,8 @@ fn a_check_whose_outcome_names_another_result_is_errored_and_nothing_is_written_
 #[test]
 fn unchecked_obligations_and_uncovered_claims_are_listed() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(
-        json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]}),
-    );
+    // The capacity obligation's call answers nothing, so its claim's obligation is unchecked.
+    let model = model_with_checks(&[json!({"checks": []}), enqueue_reply()]);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     assert!(report.network.is_some());
     assert_eq!(
@@ -2211,7 +2213,7 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/4",
+            "checks/5",
             "1b14f310a365d177feb278649994f4a860fe43037988dd1f59e152c375698cd3",
         ),
     ),
@@ -2630,7 +2632,7 @@ fn the_search_judges_each_kind_against_its_subject_and_raises_the_stated_survivo
 
     assert_eq!(
         report.model_cost.to_string(),
-        "0.037000",
+        "0.042000",
         "the search costs no model spend"
     );
     assert_eq!(
@@ -2710,7 +2712,7 @@ fn a_search_over_its_cap_is_skipped_and_says_how_many_runs_it_would_make() {
     assert!(report.search.outcomes.is_empty());
     assert!(report.gaps.is_empty(), "a skipped search raises no gap");
     assert_eq!(report.search.object, None);
-    assert_eq!(report.model_cost.to_string(), "0.037000");
+    assert_eq!(report.model_cost.to_string(), "0.042000");
 }
 
 #[test]
@@ -2980,10 +2982,10 @@ fn a_survivor_yields_one_gap_and_one_proposed_claim() {
     );
     assert_eq!(report.gaps[0].proposed.len(), 1);
     assert_eq!(report.claims.proposed, 1);
-    assert_eq!(report.model_cost.to_string(), "0.041000");
+    assert_eq!(report.model_cost.to_string(), "0.046000");
     assert_eq!(
-        report.calls.attempted, 8,
-        "seven stages' calls and the missing-claim call"
+        report.calls.attempted, 9,
+        "the stages' calls, two of them checks calls, and the missing-claim call"
     );
     let (network, _) = fixture
         .store
@@ -3049,7 +3051,7 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
         report.claims.refused, 1,
         "the refused missing claim is counted"
     );
-    assert_eq!(report.calls.attempted, 9, "the repair is a second call");
+    assert_eq!(report.calls.attempted, 10, "the repair is a second call");
 }
 
 #[test]
@@ -3126,7 +3128,7 @@ fn a_refused_missing_claim_call_stops_the_stage_and_a_resume_asks_again_to_the_s
     assert_eq!(resumed.search.object, expected.search.object);
     assert_eq!(
         resumed.model_cost.to_string(),
-        "0.042000",
+        "0.047000",
         "the refused attempt is charged once, and the answer once"
     );
 }
@@ -3433,7 +3435,7 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
         ]
     );
     assert_eq!(value["format"], "hypertrial-engine-report/1");
-    assert_eq!(value["spent_usd"], "0.037000");
+    assert_eq!(value["spent_usd"], "0.042000");
     assert_eq!(value["error"], Value::Null);
     assert_eq!(
         value["limits"].as_array().map(Vec::len),
@@ -4430,7 +4432,7 @@ fn remove_first_line(fixture: &Fixture, run: &RecordId, kind: &str) -> usize {
 #[test]
 fn a_forged_errored_line_without_its_begun_entry_is_refused_with_its_line() {
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(checks_reply());
+    let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::Error), (CAPACITY_STEPS, Plan::Error)]);
     let first = run(&fixture, &model, &runner).expect("build");
     assert_eq!(first.checks.errored, 2);
@@ -5261,9 +5263,10 @@ fn a_torn_intent_at_the_journal_tail_is_removed_by_the_resume_and_costs_nothing(
     let run_id = stopped_build(&fixture);
     let journal = run_journal(&fixture, &run_id);
     let mut bytes = fs::read(&journal).expect("journal");
-    // The crash tore an intent before its call was sent: nothing was sent, so nothing is charged for it.
+    // The crash tore an intent before its call was sent: nothing was sent, so nothing is charged for it. Its call identifier
+    // is one the run never issues, since the run now makes more calls than it did.
     bytes.extend_from_slice(
-        br#"{"kind":"intent","call":"call-run-0001-9","stage":"claims-inferred","worst_case":"#,
+        br#"{"kind":"intent","call":"call-run-0001-99","stage":"claims-inferred","worst_case":"#,
     );
     fs::write(&journal, &bytes).expect("the torn intent");
 
@@ -5279,7 +5282,7 @@ fn a_torn_intent_at_the_journal_tail_is_removed_by_the_resume_and_costs_nothing(
     );
     let entries = journal_of(&fixture, &run_id);
     assert!(
-        !entries.iter().any(|entry| matches!(entry, JournalEntry::Intent { call, .. } if call.as_str() == "call-run-0001-9")),
+        !entries.iter().any(|entry| matches!(entry, JournalEntry::Intent { call, .. } if call.as_str() == "call-run-0001-99")),
         "the torn intent is not an entry"
     );
     assert_eq!(
@@ -5656,4 +5659,394 @@ fn a_torn_first_line_over_journal_entries_is_a_store_fault_on_resume_and_in_veri
         "{:?}",
         verified.faults
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The checks stage in groups (O73). The fixture is the build fixture's one code file, with 35 obligations over its six
+// subjects. The model answers the obligation, fidelity and check stages from the records each request carries, so the
+// subjects and the numbers come from the build.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The six subjects of the 35-obligation fixture, in the order the checks stage asks them, with the obligations each has.
+const SUBJECTS: [(&str, usize); 6] = [
+    ("waiting_queue.QueueFull", 8),
+    ("waiting_queue.WaitingQueue", 7),
+    ("waiting_queue.WaitingQueue.__init__", 6),
+    ("waiting_queue.WaitingQueue.dequeue", 4),
+    ("waiting_queue.WaitingQueue.enqueue", 4),
+    ("waiting_queue.WaitingQueue.size", 6),
+];
+
+/// The obligations each checks call carries: each subject's 8, 7, 6, 4, 4 and 6 split into groups of at most five.
+const EXPECTED_SIZES: [usize; 10] = [5, 3, 5, 2, 5, 1, 4, 4, 5, 1];
+
+/// A model for the 35-obligation fixture. Its claims-stated, claims-inferred and edges stages are scripted on `inner`. Its
+/// obligation, fidelity and checks stages are answered here. It records every checks request as the obligations it carries
+/// (identifier and subject, in the order the prompt numbers them), and the stage of every request it answers.
+struct Reading<'m> {
+    inner: &'m FakeModel,
+    /// The checks request (counted from 1, repairs included) that the budget stops before it is sent, or none.
+    stop_at: Option<usize>,
+    /// The checks request (counted from 1) whose reply refuses its first item, or none. A repair is answered in full.
+    refuse_at: Option<usize>,
+    checks_requests: Cell<usize>,
+    stages: RefCell<Vec<String>>,
+    asked: RefCell<Vec<Vec<(RecordId, String)>>>,
+}
+
+impl<'m> Reading<'m> {
+    fn new(inner: &'m FakeModel) -> Self {
+        Self {
+            inner,
+            stop_at: None,
+            refuse_at: None,
+            checks_requests: Cell::new(0),
+            stages: RefCell::new(Vec::new()),
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl ModelCalls for Reading<'_> {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        self.inner.worst_case(request)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        let stage = request.stage.as_str();
+        if !matches!(stage, "obligations" | "fidelity" | "checks") {
+            return self.inner.call(request);
+        }
+        self.stages.borrow_mut().push(stage.to_owned());
+        let value = match stage {
+            "obligations" => obligations_answer(request),
+            "fidelity" => fidelity_answer(request),
+            _ => {
+                let number = self.checks_requests.get() + 1;
+                self.checks_requests.set(number);
+                self.asked.borrow_mut().push(obligations_of(request));
+                if self.stop_at == Some(number) {
+                    return Err(ModelCallError::BudgetStop {
+                        spent: Cost::from_micro_dollars(0),
+                    });
+                }
+                let refuse = self.refuse_at == Some(number) && !is_repair(request);
+                checks_answer(request, refuse)
+            }
+        };
+        Ok(ModelReply {
+            value,
+            call: request.call.clone(),
+            model: Text::new("claude-haiku-5-5").expect("model"),
+            cost: Cost::from_micro_dollars(1_000),
+        })
+    }
+}
+
+/// The records a request carries, as JSON values, in the order it sends them.
+fn records_of(request: &ModelRequest) -> Vec<Value> {
+    request
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Record { json, .. } => Some(serde_json::from_str(json).expect("a record's JSON")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a request is a repair, which names the refusals of the reply before it.
+fn is_repair(request: &ModelRequest) -> bool {
+    request.parts.iter().any(|part| {
+        matches!(part, Part::Instruction(text) if text.starts_with("Your previous reply was refused"))
+    })
+}
+
+/// The obligations a checks request carries: identifier and subject, in the order its prompt numbers them.
+fn obligations_of(request: &ModelRequest) -> Vec<(RecordId, String)> {
+    request
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Record { id, json } => {
+                let record: Value = serde_json::from_str(json).expect("a record's JSON");
+                let subject = record["statement"]["subject"].as_str().expect("a subject");
+                Some((id.clone(), subject.to_owned()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The obligations of one subject of the 35-obligation fixture.
+fn obligations_in(subject: &str) -> usize {
+    SUBJECTS
+        .iter()
+        .find(|(name, _)| *name == subject)
+        .map(|(_, count)| *count)
+        .expect("a subject of the fixture")
+}
+
+/// The obligations for the claims a request carries, each claim numbered from 1 in the order given.
+fn obligations_answer(request: &ModelRequest) -> Value {
+    let mut items = Vec::new();
+    for (index, claim) in records_of(request).iter().enumerate() {
+        let subject = claim["subject"].as_str().expect("a subject");
+        for number in 0..obligations_in(subject) {
+            items.push(json!({
+                "claim": index + 1,
+                "subject": subject,
+                "condition": format!("call {number} is made"),
+                "guarantee": format!("part {number} of {subject} holds"),
+            }));
+        }
+    }
+    json!({"obligations": items})
+}
+
+/// A fidelity judgement: the first record is the claim, and each later record is one of its obligations, judged part of it.
+fn fidelity_answer(request: &ModelRequest) -> Value {
+    let obligations = records_of(request).len() - 1;
+    fidelity_reply(&vec!["part_of_claim"; obligations], true)
+}
+
+/// The checks of a request: one check for each obligation, numbered from 1. A refused reply numbers its first obligation 0.
+fn checks_answer(request: &ModelRequest, refuse: bool) -> Value {
+    let checks: Vec<Value> = obligations_of(request)
+        .iter()
+        .enumerate()
+        .map(|(index, (_, subject))| {
+            let number = if refuse && index == 0 {
+                0
+            } else {
+                index as u64 + 1
+            };
+            subject_check(subject, number)
+        })
+        .collect();
+    json!({"checks": checks})
+}
+
+/// A check of an obligation about `subject`. Each trace calls the subject, and the three traces differ. The fake runner
+/// decides each outcome, so the traces need only be well formed and about the subject.
+fn subject_check(subject: &str, number: u64) -> Value {
+    let name = subject
+        .strip_prefix("waiting_queue.")
+        .expect("a symbol of the package");
+    let call = |arg: &str| {
+        trace(vec![step(
+            name,
+            json!([arg]),
+            returns(Value::Null),
+            json!([]),
+        )])
+    };
+    check_item(number, call("a"), call("b"), call("c"))
+}
+
+/// The inferred claims of the 35-obligation fixture: one claim about each subject, each citing the guard in the code.
+fn six_claims_reply() -> Value {
+    let claims: Vec<Value> = SUBJECTS
+        .iter()
+        .map(|(subject, _)| {
+            json!({
+                "subject": subject,
+                "condition": "an item is enqueued",
+                "guarantee": format!("{subject} keeps its contract"),
+                "citations": [{
+                    "path": "waiting_queue/__init__.py",
+                    "start": 18,
+                    "end": 19,
+                    "quote": "if len(self._items) >= self.capacity:",
+                }],
+                "assumptions": [],
+            })
+        })
+        .collect();
+    json!({"claims": claims})
+}
+
+/// The scripted stages of the 35-obligation fixture: no stated claim, the six inferred claims, and no edge.
+fn thirty_five_model() -> FakeModel {
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, json!({"claims": []})),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, six_claims_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[])));
+    model
+}
+
+/// The obligation identifiers a build wrote, from its network.
+fn written_obligations(fixture: &Fixture) -> BTreeSet<RecordId> {
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("network");
+    network
+        .records()
+        .filter_map(|record| match record {
+            Record::Obligation(obligation) => Some(obligation.common.id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let reading = Reading::new(&model);
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.obligations.written, 35);
+    assert_eq!(report.checks.accepted, 35);
+    let asked = reading.asked.borrow();
+    let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
+    assert_eq!(
+        sizes, EXPECTED_SIZES,
+        "each subject's obligations in calls of at most five, subjects in order"
+    );
+    assert!(sizes.iter().all(|size| *size <= 5), "{sizes:?}");
+    for call in asked.iter() {
+        assert!(
+            call.iter().all(|(_, subject)| *subject == call[0].1),
+            "a call holds one subject: {call:?}"
+        );
+    }
+
+    // Every obligation of the build is in exactly one call.
+    let ids: Vec<RecordId> = asked.iter().flatten().map(|(id, _)| id.clone()).collect();
+    let unique: BTreeSet<RecordId> = ids.iter().cloned().collect();
+    assert_eq!(ids.len(), 35);
+    assert_eq!(unique.len(), ids.len(), "no obligation is asked twice");
+    assert_eq!(unique, written_obligations(&fixture));
+    // Two claims, edges and the stated stage, six fidelity calls, and ten checks calls.
+    assert_eq!(report.calls.attempted, 20);
+}
+
+#[test]
+fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.stop_at = Some(4);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    assert_eq!(stopped.stopped.clone().expect("stopped").stage, "checks");
+    assert_eq!(stopped.network, None);
+    assert_eq!(fixture.store.head(&fixture.revision()).expect("head"), None);
+    let stopped_asked = first.asked.borrow().clone();
+    let stopped_sizes: Vec<usize> = stopped_asked.iter().map(Vec::len).collect();
+    assert_eq!(
+        stopped_sizes,
+        [5, 3, 5, 2],
+        "the fourth call is the one stopped"
+    );
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(
+        model.requests().len(),
+        3,
+        "the stated, inferred and edges calls are replayed, not asked again"
+    );
+    assert!(
+        rest.stages.borrow().iter().all(|stage| stage == "checks"),
+        "only the checks stage is asked again: {:?}",
+        rest.stages.borrow()
+    );
+    let resumed_asked = rest.asked.borrow().clone();
+    let resumed_sizes: Vec<usize> = resumed_asked.iter().map(Vec::len).collect();
+    assert_eq!(
+        resumed_sizes,
+        [2, 5, 1, 4, 4, 5, 1],
+        "the three groups with a reply are replayed, and the other seven are asked"
+    );
+    assert_eq!(
+        resumed_asked[0], stopped_asked[3],
+        "the first group asked is the one that was stopped"
+    );
+    // The stages that completed before the stop are restored from their stage logs, so only the three checks groups with an
+    // indexed reply are replayed.
+    assert_eq!(resumed.calls.replayed, 3);
+
+    // An uninterrupted build over another copy of the fixture: the same counts, and each call charged once.
+    let clean_fixture = Fixture::new(&[]);
+    let clean_model = thirty_five_model();
+    let clean = run_on(
+        &clean_fixture,
+        &Reading::new(&clean_model),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("uninterrupted build");
+    assert_eq!(
+        resumed.model_cost, clean.model_cost,
+        "each call is charged once"
+    );
+    assert_eq!(resumed.checks.accepted, clean.checks.accepted);
+    assert_eq!(resumed.obligations.written, clean.obligations.written);
+    assert_eq!(
+        written_obligations(&fixture),
+        written_obligations(&clean_fixture),
+        "the resumed build writes the obligations of the uninterrupted one"
+    );
+}
+
+#[test]
+fn a_refused_item_in_one_group_repairs_that_group_only() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.refuse_at = Some(2);
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("not in the list"), "{refused:?}");
+    assert_eq!(report.checks.accepted, 35);
+    let asked = reading.asked.borrow();
+    assert_eq!(asked.len(), 11, "the repair is one more call");
+    assert_eq!(
+        asked[2], asked[1],
+        "the repair asks the group that was refused, with the same records"
+    );
+    assert_eq!(report.calls.attempted, 21);
 }

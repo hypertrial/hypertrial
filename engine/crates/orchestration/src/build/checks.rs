@@ -38,7 +38,12 @@ impl Keyed for Proposal {
     }
 }
 
-/// Stage S4. One call per code file that defines the subject of a written obligation.
+/// The most obligations one `checks` call carries. A subject's obligations are split into consecutive calls of at most this
+/// many, because one reply for more than that can exceed the output limit (O73).
+pub(crate) const CHECKS_PER_CALL: usize = 5;
+
+/// Stage S4. One call per group of at most `CHECKS_PER_CALL` obligations of one subject, in each code file that defines
+/// the subject of a written obligation.
 pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
     let mut out = StageOut::default();
     let subjects = subjects_of_obligations(state);
@@ -62,26 +67,29 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
         if owned.is_empty() {
             continue;
         }
-        let records: Vec<Record> = owned
-            .iter()
-            .map(|obligation| Record::Obligation((*obligation).clone()))
-            .collect();
-        let numbered: Vec<(RecordId, Symbol)> = owned
-            .iter()
-            .map(|obligation| {
-                (
-                    obligation.common.id.clone(),
-                    obligation.statement().subject.clone(),
-                )
-            })
-            .collect();
-        let prompt =
-            prompt_checks::prompt(&inventory.snapshot, &file, &records, &inventory.package)?;
-        proposals.extend(
-            run.gather(prompt_checks::STAGE, &prompt, &mut out, &|value, info| {
-                validate_reply(inventory, &numbered, value, info)
-            })?,
-        );
+        for group in groups(&owned) {
+            let records: Vec<Record> = group
+                .iter()
+                .map(|obligation| Record::Obligation((*obligation).clone()))
+                .collect();
+            let numbered: Vec<(RecordId, Symbol)> = group
+                .iter()
+                .map(|obligation| {
+                    (
+                        obligation.common.id.clone(),
+                        obligation.statement().subject.clone(),
+                    )
+                })
+                .collect();
+            let prompt =
+                prompt_checks::prompt(&inventory.snapshot, &file, &records, &inventory.package)?;
+            proposals.extend(run.gather(
+                prompt_checks::STAGE,
+                &prompt,
+                &mut out,
+                &|value, info| validate_reply(inventory, &numbered, value, info),
+            )?);
+        }
     }
     proposals.sort_by_key(|proposal| proposal.key());
     proposals.dedup_by(|a, b| a.key() == b.key());
@@ -120,6 +128,23 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
         out.held.push(Record::Discharges(edge));
     }
     Ok(out)
+}
+
+/// The obligations of one file, in the order they are asked: grouped by subject, subjects in order, and each subject's
+/// obligations in identifier order (the order `owned` holds them in), split into consecutive groups of at most
+/// `CHECKS_PER_CALL`. Every obligation is in exactly one group.
+fn groups<'a>(owned: &[&'a Obligation]) -> Vec<Vec<&'a Obligation>> {
+    let mut by_subject: BTreeMap<Symbol, Vec<&'a Obligation>> = BTreeMap::new();
+    for &obligation in owned {
+        by_subject
+            .entry(obligation.statement().subject.clone())
+            .or_default()
+            .push(obligation);
+    }
+    by_subject
+        .values()
+        .flat_map(|subject| subject.chunks(CHECKS_PER_CALL).map(<[_]>::to_vec))
+        .collect()
 }
 
 /// The subject of each obligation in the state, by obligation identifier. An obligation's subject is its claim's.

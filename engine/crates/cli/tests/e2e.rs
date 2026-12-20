@@ -180,7 +180,12 @@ impl Fakes {
                 },
                 Scripted::Reply {
                     stage: "checks",
-                    reply: checks_reply(),
+                    reply: checks_replies()[0].clone(),
+                    cost_micro: 5_000,
+                },
+                Scripted::Reply {
+                    stage: "checks",
+                    reply: checks_replies()[1].clone(),
                     cost_micro: 5_000,
                 },
             ],
@@ -487,7 +492,9 @@ fn fidelity_reply(verdicts: &[&str]) -> Value {
     json!({"judgements": judgements, "claim_covered": true, "missing": ""})
 }
 
-fn checks_reply() -> Value {
+/// The checks replies of the happy path, one per `checks` call in the order the calls are asked. A file's obligations are
+/// asked by subject, and `WaitingQueue` sorts before `WaitingQueue.enqueue`, so the capacity obligation is asked first.
+fn checks_replies() -> [Value; 2] {
     let node = |kind: &str, value: &str| json!({"kind": kind, "value": value});
     let int = |value: i64| node("integer", &value.to_string());
     let text = |value: &str| node("string", value);
@@ -521,10 +528,14 @@ fn checks_reply() -> Value {
         step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
         step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), json!([])),
     ]});
-    json!({"checks": [
-        {"obligation": 1, "body": enqueue_body, "failing_control": enqueue_control, "witness": enqueue_witness},
-        {"obligation": 2, "body": capacity_body, "failing_control": capacity_control, "witness": capacity_witness},
-    ]})
+    [
+        json!({"checks": [
+            {"obligation": 1, "body": capacity_body, "failing_control": capacity_control, "witness": capacity_witness},
+        ]}),
+        json!({"checks": [
+            {"obligation": 1, "body": enqueue_body, "failing_control": enqueue_control, "witness": enqueue_witness},
+        ]}),
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -830,7 +841,7 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
     assert!(is_digest(&report["network"]), "{report}");
     // The stated stage was completed and is restored from the index, so no call is made for it: the script has no
     // stated reply, and a call for it would stop the build.
-    assert_eq!(report["spent_usd"], "0.037000");
+    assert_eq!(report["spent_usd"], "0.042000");
     assert!(finished.stderr.is_empty());
     assert_eq!(sandbox.verify().code, 0);
 

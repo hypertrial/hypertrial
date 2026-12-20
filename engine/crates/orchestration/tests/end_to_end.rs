@@ -405,16 +405,19 @@ fn capacity_witness() -> Value {
     ])
 }
 
-/// The checks of the two obligations the happy fixture keeps: the enqueue guard, and the capacity.
-fn checks_reply() -> Value {
-    json!({"checks": [
-        check_item(1, enqueue_body(), enqueue_control(), enqueue_witness()),
-        check_item(2, capacity_body(), capacity_control(), capacity_witness()),
-    ]})
+/// The check of the capacity obligation: the first `checks` call of the happy fixture. A file's obligations are asked by
+/// subject, and `waiting_queue.WaitingQueue` sorts before `waiting_queue.WaitingQueue.enqueue`, so it is asked first.
+fn capacity_reply() -> Value {
+    json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]})
+}
+
+/// The check of the enqueue guard: the second `checks` call of the happy fixture.
+fn enqueue_reply() -> Value {
+    json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
 }
 
 /// The model's replies for the whole happy path, except the stated stage. Each stage's reply has a call identifier and a
-/// cost in micro-dollars: the total is 37,000 micro-dollars over seven calls.
+/// cost in micro-dollars: the total is 42,000 micro-dollars over eight calls.
 fn happy_rest(model: &FakeModel) {
     model.script(
         "claims-inferred",
@@ -441,7 +444,8 @@ fn happy_rest(model: &FakeModel) {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    model.script("checks", ok("call-checks", 5_000, checks_reply()));
+    model.script("checks", ok("call-checks", 5_000, capacity_reply()));
+    model.script("checks", ok("call-checks", 5_000, enqueue_reply()));
 }
 
 /// The complete scripted happy path.
