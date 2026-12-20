@@ -22,7 +22,10 @@ freeze in `docs/v2-plan.md`.
 - `RunRequest::new(image, argv, snapshot)`, then `with_inputs`, `with_stdin`, `with_env`, `with_workdir`, `with_limits`.
   Every setter validates its value, so a `RunRequest` that exists is one the runner accepts.
 - `Limits::new(timeout, memory_mib, cpus, pids, scratch_mib, output_bytes)`, with a `Default` of 300 s, 1024 MiB, 1 CPU,
-  256 processes, 256 MiB of scratch and 1 MiB of output per stream.
+  256 processes, 256 MiB of scratch and 1 MiB of output per stream. The timeout counts from the start command, the same
+  clock as `duration`. Time queued at the run gate, and time spent staging, creating and removing, is not counted, so a
+  run that times out has `duration` at least its timeout. Under load a run can wait at the gate for longer than its
+  timeout; that wait does not shorten the timeout.
 - `RunResult`: `outcome`, `image_id` (the image that ran), `stdout`/`stderr` with truncation flags, `duration`, `log_digest`.
 - `Outcome`: `Exited { code }`, `TimedOut`, `OutOfMemory`, `OutputLimitExceeded`.
 - `RunError`: `Request`, `RunnerUnavailable`, `ImageMissing`, `ImageRefused`, `NeverStarted { step, detail }` (the target

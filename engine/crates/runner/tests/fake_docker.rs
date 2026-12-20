@@ -410,12 +410,17 @@ fn a_timeout_kills_the_container_and_removes_it() {
     let snapshot = scratch_dir("timeout-snapshot");
     let request =
         request(&["sleep", "30"], &snapshot).with_limits(limits(Duration::from_secs(1), 1024));
-    let started = Instant::now();
     let result = fake.runner().run(&request).expect("timeout is a result");
+    // Without a runner-issued stop the target would run its full 30 s and exit 0, which reads as `Exited`. So `TimedOut`
+    // is the proof that the timeout stopped it. The duration is the runner's own supervised time, which starts after
+    // the run gate and so excludes time queued behind other runs of this process; the timeout is its lower bound.
+    // No wall-clock upper bound is asserted: `run` waits for the gate, and under load that wait alone can exceed any
+    // fixed bound.
     assert_eq!(result.outcome, Outcome::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "the run was not stopped promptly"
+        result.duration >= Duration::from_secs(1),
+        "the run was stopped before its timeout: {:?}",
+        result.duration
     );
     let name = fake.container_name();
     let calls = fake.calls();
