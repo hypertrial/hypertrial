@@ -197,7 +197,8 @@ runs) says nothing about the subject, and a body with no subject step has no suc
 subject. Concretely:
 
 - A body whose `enqueue` step enters the subject and whose later `dequeue` step mismatches counts: the crate reports the
-  body as failed, and orchestration decides that it is a Sources Disagree input.
+  body as failed. For a stated claim, orchestration decides that it is a Sources Disagree input; an inferred claim is
+  refused (S5).
 - A body whose only mismatch is at `WaitingQueue.__init__`, before the first `enqueue` step, is an error.
 - Limit: the harness report cannot tell a later mismatch caused by a bug in other code, after the subject ran, from one
   the subject caused. That case is attributed to the subject. A model-written body whose wrong expectation sits at a later

@@ -1,7 +1,6 @@
 //! Offline tests of the check and revision loops. Each test builds a small target as directories in a temporary folder,
 //! a hand-written network at revision 1, and a scripted check runner. Nothing touches a container, a model or the network.
 
-use hypertrial_adapters::{AdapterError, BODY_BEFORE_SUBJECT, Role};
 use hypertrial_contracts::{
     Artifact, Assumption, AssumptionRef, AssumptionStatement, Basis, Check, CheckRef, CheckResult,
     Cites, Claim, ClaimRef, ClaimStatus, Common, Correspondence, Cost, Coverage, CoverageDegree,
@@ -877,14 +876,12 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
     assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
 }
 
-/// The text the port reports for a body the adapters refuse before any subject step: the adapters' own `Display` of the
-/// refusal, which the CLI port passes through unchanged.
+/// The text the port reports for a body the adapters refuse before any subject step. It mirrors
+/// `BODY_BEFORE_SUBJECT` in `engine/crates/adapters/src/run.rs`, inside the adapters' `Display` of `Incomplete` with role
+/// `body`. This crate does not depend on the adapters crate (its README, decision 9), so the text is copied here; keep the
+/// two equal.
 fn body_before_subject_reason() -> String {
-    AdapterError::Incomplete {
-        role: Role::Body,
-        reason: BODY_BEFORE_SUBJECT.to_owned(),
-    }
-    .to_string()
+    "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one".to_owned()
 }
 
 #[test]

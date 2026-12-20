@@ -275,9 +275,9 @@ The field `reused_results` of the first slice is removed (D2). A manifest that c
   not reproduce is refused (`BuildError::Index`, naming the line).
 - An errored check is accepted from its begun entry and a stored refusal whose result is `null`. This is the one reuse that is not
   re-derived. A writer can therefore make a check read as an errored refusal, and the resumed build does not run it again.
-- A completed check keeps the rule it was judged under (O76). A resumed build restores a completed check's stored outcome and
-  does not run the orchestration's rules again, so a check completed before the body rule keeps the Sources Disagree input or the
-  refusal it was given. Only a check that began and did not complete is run under the current rules.
+- A completed check keeps the rule it was judged under (O76). On resume, the adapters' `run_check`, and so the body rule, is not
+  re-applied to a completed check. Orchestration's `judge` re-decides the stored outcome, so a check completed before the body
+  rule keeps the counting facts it was run with. Only a check that began and did not complete is run under the current rules.
 - A stub outcome has no stored record, so its index line is trusted as recorded. A forged stub line changes the verdicts, and the
   search object written from them is consistent with it.
 - `verify` checks each object and log against its digest. It does not check who wrote them, so a self-consistent forgery passes it

@@ -3,7 +3,6 @@
 
 mod common;
 
-use hypertrial_adapters::{AdapterError, BODY_BEFORE_SUBJECT, Role};
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
     CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -651,14 +650,12 @@ fn kinds(records: &[Record]) -> BTreeMap<&'static str, usize> {
 }
 
 /// The refusals of one stage.
-/// The text the port reports for a body the adapters refuse before any subject step: the adapters' own `Display` of the
-/// refusal, which the CLI port passes through unchanged.
+/// The text the port reports for a body the adapters refuse before any subject step. It mirrors
+/// `BODY_BEFORE_SUBJECT` in `engine/crates/adapters/src/run.rs`, inside the adapters' `Display` of `Incomplete` with role
+/// `body`. This crate does not depend on the adapters crate (its README, decision 9), so the text is copied here; keep the
+/// two equal.
 fn body_before_subject_reason() -> String {
-    AdapterError::Incomplete {
-        role: Role::Body,
-        reason: BODY_BEFORE_SUBJECT.to_owned(),
-    }
-    .to_string()
+    "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one".to_owned()
 }
 
 fn rejected_in(report: &BuildReport, stage: &str) -> Vec<String> {
