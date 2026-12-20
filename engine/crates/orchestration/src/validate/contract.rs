@@ -667,8 +667,8 @@ impl<'a> Hierarchy<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unsearchable {
     /// An owner decision under O75 (2026-12-20), outside the principle: the subject is a class or method that no class can
-    /// construct, so under the strict subject rule only a settled direct call counts for it. A check through an alias is
-    /// refused, and the claim gets no checks, so it cannot be corroborated. That is the cost of the decision.
+    /// construct, so under the strict subject rule only a settled direct call counts for it. A class-body alias, an instance
+    /// attribute, an unknown decorator or another unsettled name is refused, and the claim gets no checks, so it cannot be corroborated. That is the cost of the decision.
     Refused(String),
     /// The subject's last name is not a public name, so the stub search cannot stub it (`stub_owner`, harness.py 544) and no
     /// survives or fails verdict is possible, which is certain. The skip is an owner decision under O75, outside the

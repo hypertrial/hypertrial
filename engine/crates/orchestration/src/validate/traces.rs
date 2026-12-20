@@ -1412,10 +1412,10 @@ class D(B, C):
     }
 }
 
-/// The strict subject rule for a subject that shape (1) skips (O75, owner-confirmed 2026-12-20): only a settled direct call
-/// counts as reaching it, so a check through a public alias is refused. The skip and the rule read one predicate,
-/// `Hierarchy::unsearchable`. A subject whose last name is not public is skipped by that name alone, as the stub search
-/// cannot stub it (`Unstubbable`), so no reach is read for it.
+/// The strict subject rule for a subject that shape (1) skips (O75, owner-confirmed 2026-12-20): only a settled direct
+/// call counts as reaching it, so a class-body alias, an instance attribute, an unknown decorator or another unsettled
+/// name is refused. The skip and the rule read one predicate, `Hierarchy::unsearchable`. A subject whose last name is not
+/// public is skipped by that name alone, as the stub search cannot stub it (`Unstubbable`), so no reach is read for it.
 #[cfg(test)]
 mod strict_subject_tests {
     use super::{check_rules, counts_as_call, parse_check};

@@ -294,9 +294,9 @@ impl Run<'_> {
             // own refusal below, and the deferred copy is not written.
             let deferred_labels: BTreeSet<String> =
                 deferred.iter().map(|(item, _, _)| item.clone()).collect();
-            // Residual: a deferred refusal is matched to the repair by its label only. A first-reply `checks[i]` item names no
-            // obligation, so a repair that answers that obligation as `check N` does not clear the positional refusal, which
-            // is written anyway.
+            // Residual: a deferred refusal is matched to the repair by its label only. A first-reply `checks[i]` label names no
+            // obligation, so a repair that answers that obligation as `check N` does not clear the refusal recorded under
+            // `checks[i]`, which is written anyway.
             if attempt == 1 {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();

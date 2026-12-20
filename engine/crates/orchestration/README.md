@@ -16,10 +16,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
   a contract violation is repaired in the stage rather than errored in the runner. Obligations are not dropped from
-  the report. An obligation whose subject no check can search is not asked and is listed as not checkable (O75). Three
-  cases, checked in this order: the `__init__` of a class whose constructor is the package's is asked and marked
-  `cannot_be_searched`; a class or method
-  that no class of the package can construct is skipped under the strict subject rule, where only a settled direct call
+  the report. Three cases of a subject that no check can search (O75), checked in this order: the `__init__` of a class
+  whose constructor is the package's is asked and marked `cannot_be_searched`; a class or method that no class of the
+  package can construct is skipped under the strict subject rule, where only a settled direct call
   counts (owner-confirmed 2026-12-20); and any other subject whose last name is not public is skipped, because the stub
   search cannot stub it. That last skip is a decision under O75: no verdict is lost, but its claim gets no checks, so it is
   held back from corroboration and never searched. Every other obligation is asked, whatever its subject, including a
