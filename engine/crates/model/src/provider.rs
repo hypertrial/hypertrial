@@ -229,9 +229,10 @@ impl ProviderError {
     }
 
     /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
-    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a connection that
-    /// was refused before any byte was written, and a credential that could not be read, which sent nothing. Every
-    /// other failure is charged the worst case, unless it reported usage.
+    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a credential that could
+    /// not be read, which sent nothing, and a failure known to come before any request byte was written (for example a
+    /// connection that was refused, or a name that does not resolve). Every other failure is charged the worst case,
+    /// unless it reported usage.
     pub(crate) fn billing(&self) -> Billing {
         match self {
             Self::InvalidRequest { .. }

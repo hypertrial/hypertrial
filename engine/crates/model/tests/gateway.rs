@@ -917,4 +917,63 @@ fn a_retry_the_budget_cannot_cover_is_not_made_and_the_error_says_so() {
         "the one attempt is logged, and no retry is"
     );
     assert!(sleeper.sleeps().is_empty());
+    assert_eq!(gateway.budget().remaining(), worst);
+}
+
+#[test]
+fn a_rate_limit_whose_retry_the_budget_cannot_cover_is_charged_its_worst_case_and_leaves_nothing() {
+    let probe = Gateway::new(
+        Box::new(FakeProvider::new("fake")),
+        prices(),
+        Cost::from_micro_dollars(ONE_DOLLAR),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        Arc::new(MemorySink::new()),
+        &[],
+    )
+    .expect("a new log");
+    let worst = probe.worst_case(&request()).expect("priced");
+    let fake = FakeProvider::new("fake");
+    fake.push(Step::Fail(ProviderError::RateLimited {
+        retry_after: None,
+        message: "slow down".to_owned(),
+    }));
+    let sink = Arc::new(MemorySink::new());
+    let gateway = Gateway::new(
+        Box::new(fake),
+        prices(),
+        worst,
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink.clone(),
+        &[],
+    )
+    .expect("a new log");
+    match gateway.call(&request()) {
+        Err(CallError::RetryOverBudget {
+            error,
+            attempts,
+            waits,
+            cost,
+        }) => {
+            assert_eq!(
+                error,
+                ProviderError::RateLimited {
+                    retry_after: None,
+                    message: "slow down".to_owned(),
+                }
+            );
+            assert_eq!(attempts, 1);
+            assert!(waits.is_empty(), "no retry was made, so nothing waited");
+            assert_eq!(cost, worst, "the sent attempt is charged its worst case");
+        }
+        other => panic!("expected the budget to refuse the retry, got {other:?}"),
+    }
+    assert_eq!(
+        gateway.budget().remaining(),
+        Cost::from_micro_dollars(worst.micro_dollars() - worst.micro_dollars())
+    );
+    assert_eq!(
+        sink.entries().len(),
+        1,
+        "the one attempt is logged, and no retry is"
+    );
 }

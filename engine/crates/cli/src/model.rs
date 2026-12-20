@@ -770,6 +770,7 @@ mod tests {
             })
         );
         assert_eq!(budget.spent(), Cost::from_micro_dollars(0));
+        assert_eq!(budget.remaining(), Cost::from_micro_dollars(10_000_000));
         let entries = sink.entries();
         assert_eq!(entries.len(), 1, "the attempt is in the transfer log");
         assert_eq!(entries[0].cost, Cost::from_micro_dollars(0));
@@ -812,6 +813,52 @@ mod tests {
             })
         );
         assert_eq!(budget.spent(), Cost::from_micro_dollars(0));
+        assert_eq!(budget.remaining(), worst);
+        assert_eq!(
+            sink.entries().len(),
+            1,
+            "the one attempt is in the log, and no retry is"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_whose_retry_the_budget_cannot_cover_fails_with_its_charge_and_nothing_left() {
+        let built = to_request(
+            &request("call-run-0001-1"),
+            &Text::new(MODEL).expect("model"),
+            "2026-12-19T00:00:00Z",
+        )
+        .expect("the request converts");
+        let worst = gateway(
+            FakeProvider::new("fake"),
+            10_000_000,
+            Arc::new(MemorySink::new()),
+        )
+        .worst_case(&built)
+        .expect("priced");
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::RateLimited {
+            retry_after: None,
+            message: "slow down".to_owned(),
+        }));
+        let sink = Arc::new(MemorySink::new());
+        let gateway = gateway(provider, worst.micro_dollars(), sink.clone());
+        let budget = gateway.budget_handle();
+        let models = live(gateway, MODEL);
+        // The first attempt was sent and is charged its worst case, so the call is failed, not not-sent.
+        assert_eq!(
+            models.call(&request("call-run-0001-1")),
+            Err(ModelCallError::Failed {
+                call: call("call-run-0001-1"),
+                charged: worst,
+                reason: "the budget could not cover a retry",
+            })
+        );
+        assert_eq!(budget.spent(), worst);
+        assert_eq!(
+            budget.remaining(),
+            Cost::from_micro_dollars(worst.micro_dollars() - worst.micro_dollars())
+        );
         assert_eq!(
             sink.entries().len(),
             1,

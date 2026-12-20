@@ -75,7 +75,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - **Cost.** Integer micro-dollars, rounded up once per call. Every sum is checked, and a zero rate is refused. An unknown
   model is an error, never a zero cost. Cache tokens are priced only when the table confirms the cache prices for that
   model. Until then, a reply that reports cache tokens is charged the worst case. The builtin table confirms none.
-- **Billing by outcome.** A failure before any byte is sent (a connection that cannot be opened: a name that does not resolve, a
+- **Billing by outcome.** A failure before any byte is sent (a connection that cannot be opened, for example a name that does not resolve, a
   timed-out name lookup, or a refused connection, as in "Transport failures" below) is charged nothing. So is a request the provider rejected (400, 401, 403, 404, 413, 422), a rate limit
   (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
   are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
@@ -115,15 +115,16 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   | the pre-flight lookup fails or returns no address, or ureq's `HostNotFound` | the name could not be resolved | true |
   | the pre-flight lookup does not finish within 30 seconds | the name lookup timed out | true |
   | `Io` kind `ConnectionRefused` | the connection was refused | true |
-  | `ConnectionFailed`, and `Io` kind `AddrNotAvailable` | the connection failed | true |
+  | `ConnectionFailed` | the connection failed | true |
   | `Io` kind `HostUnreachable`, `NetworkUnreachable` or `NetworkDown` | the host or network was unreachable | false |
   | `Io` kind `TimedOut` or `WouldBlock` | the connection timed out | false |
   | `Io` kind `InvalidData`, and ureq's `Tls`, `Rustls` or `Pem` | the TLS handshake failed | false |
   | `Io` kind `ConnectionReset`, `BrokenPipe`, `UnexpectedEof` or `ConnectionAborted` | the connection was reset or closed | false |
   | ureq's `Protocol` or `LargeResponseHeader` | the reply was not valid HTTP | false |
-  | anything else, including an `Io` error from ureq's own lookup | the connection failed | false |
+  | anything else, including `Io` kind `AddrNotAvailable`, which can come from a write, and an `Io` error from ureq's own lookup | the connection failed | false |
 
-  The build has ureq's rustls feature only, so ureq's `Der` variant, which exists only with native-tls, is not matched.
+  `ConnectionRefused` is `true` because ECONNREFUSED is set only while connecting (SYN_SENT): a write or read on an
+  established socket never returns it. The build has ureq's rustls feature only, so ureq's `Der` variant, which exists only with native-tls, is not matched.
   A timeout is `Timeout`, not a transport failure.
 
   **Pre-flight lookup.** Before `.send()`, `exchange` resolves the endpoint's host and port with `ToSocketAddrs`, on a
@@ -136,8 +137,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   **Lookup succeeded, ureq's lookup failed.** ureq makes its own lookup a moment later. If that lookup finds no address,
   ureq reports `HostNotFound`, which is the name row. If the operating system's lookup returns an error, ureq returns it as
   an `Io` error of the kind the operating system gave, which is usually none of the kinds above, so it reads as "the
-  connection failed" and is charged the worst case. This crate cannot classify it more precisely: ureq's `Resolver`
-  trait names a private type (`NextTimeout`), so a resolver wrapper cannot be written here.
+  connection failed" and is charged the worst case. A resolver that classifies it is possible: `NextTimeout` is public in `ureq::unversioned::transport`, and
+  `Agent::with_parts` accepts a custom `Resolver`. It is not used here, because it would add a second resolver to the
+  attempt path and widen this change past the transport phrases. It is a follow-up.
 
   **Phrase in the log.** A failed attempt's outcome records its `ProviderError::phrase` as `cause` (see "Transfer log
   format"). That phrase is the transport phrase for a transport failure, and a fixed phrase for every other failure.
