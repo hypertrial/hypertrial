@@ -354,6 +354,41 @@ mod tests {
         assert!(check_instance(&schema, &json!([true, false, true])).is_err());
         assert!(check_instance(&schema, &json!([1])).is_err());
     }
+
+    #[test]
+    fn stripping_keeps_a_supported_schema_supported() {
+        // Shapes the stages send: closed nodes with an enum, an array of nodes with bounds, and an integer with bounds
+        // that stripping removes. Each is supported before stripping, so it must stay supported after.
+        let schemas = [
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "value"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["null", "boolean", "integer", "string"]},
+                    "value": {"type": "string", "minLength": 0, "maxLength": 64}
+                }
+            }),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["steps"],
+                "properties": {
+                    "steps": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"type": "object"}}
+                }
+            }),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["obligation"],
+                "properties": {"obligation": {"type": "integer", "minimum": 1, "maximum": 99, "multipleOf": 1}}
+            }),
+        ];
+        for schema in schemas {
+            check_supported(&schema).expect("supported before stripping");
+            check_supported(&strip_unsupported(&schema)).expect("supported after stripping");
+        }
+    }
 }
 
 #[cfg(test)]

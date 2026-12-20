@@ -643,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn every_stage_schema_is_sent_within_the_supported_subset() {
+    fn every_stage_schema_is_accepted_before_the_send() {
         use hypertrial_orchestration::prompt::{
             checks, claims_inferred, claims_stated, edges, fidelity, missing_claim, obligations,
             sources_disagree,

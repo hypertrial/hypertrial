@@ -9,18 +9,38 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/2";
+pub const PROMPT_VERSION: &str = "checks/3";
 
-/// A scalar: null, a boolean, an integer, or a string. The schema leaves the type open, because the supported subset has no
-/// union of types and no `null` (see `engine/crates/model/README.md`). The contracts parser still refuses any other value,
-/// so the engine checks the type of every scalar after the reply.
+/// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
+/// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
+/// `validate::traces::decode_scalar` decodes the node strictly before the contracts parser reads it.
 fn scalar() -> Value {
-    json!({})
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "value"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["null", "boolean", "integer", "string"]},
+            "value": {"type": "string"}
+        }
+    })
 }
 
-/// A trace: one or more steps, each a call with its expected outcome and the observations expected after it. The schema
-/// does not say that `expect` holds exactly one of `returns` and `raises`, since the supported subset has no `oneOf`. The
-/// contracts parser refuses an expectation with neither or both.
+/// An expectation: `kind` is `returns` with a scalar value, or `raises` with a string-kind scalar naming the exception.
+/// The node is closed, so it holds one of the two without `oneOf`. The decoder checks the pairing.
+fn expectation() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "value"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["returns", "raises"]},
+            "value": scalar()
+        }
+    })
+}
+
+/// A trace: one or more steps, each a call with its expected outcome and the observations expected after it.
 fn trace() -> Value {
     json!({
         "type": "object",
@@ -44,14 +64,7 @@ fn trace() -> Value {
                                 "args": {"type": "array", "items": scalar()}
                             }
                         },
-                        "expect": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": {
-                                "returns": scalar(),
-                                "raises": {"type": "string"}
-                            }
-                        },
+                        "expect": expectation(),
                         "observations": {
                             "type": "array",
                             "items": {
@@ -130,7 +143,12 @@ expected after the call.\n\
 \n\
 Write each operation relative to the package: `WaitingQueue.enqueue` names `{package}.WaitingQueue.enqueue`. Every \
 operation must be defined in the package. The body and the witness must call the obligation's subject or a member of \
-it. Give scalar values only: null, booleans, whole numbers and strings. Reply with JSON only, matching the schema, with \
-obligation given as the number above.\n"
+it.\n\
+\n\
+Write every scalar as an object with two fields, `kind` and `value`, where `value` is text. A null has kind `null` and \
+value `\"\"`. A boolean has kind `boolean` and value `\"true\"` or `\"false\"`. An integer has kind `integer` and value its \
+decimal digits, with a minus sign for a negative number and no plus sign or leading zeros. A string has kind `string` and \
+value the string itself. An expectation has kind `returns` with a scalar, or kind `raises` with a scalar of kind `string` \
+that names the exception. Reply with JSON only, matching the schema, with obligation given as the number above.\n"
     )
 }

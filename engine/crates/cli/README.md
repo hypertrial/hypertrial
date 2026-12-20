@@ -97,8 +97,8 @@ CLI uses 4 for the runner so that a caller can tell a runner outage from a stop 
 the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
-before it was sent: <reason>" (when the gateway refused the request before the send, the reason is its fixed phrase, such as
-"the schema uses a keyword outside the supported subset"), "call <id> was not sent: its sign-in could not be read", "call <id> was refused by the model", "call <id> failed",
+before it was sent: <reason>" (the gateway's fixed phrase for a request it refused before the send, such as
+"the schema uses a keyword outside the supported subset"; a replay build refuses every call without a reason, so its stop has no `: <reason>`), "call <id> was not sent: its sign-in could not be read", "call <id> was refused by the model", "call <id> failed",
 or "the repaired reply is still malformed".
 
 Exit 5 is not limited to `verify`. A command that reads a fault in the store exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).

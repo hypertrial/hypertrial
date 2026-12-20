@@ -488,33 +488,38 @@ fn fidelity_reply(verdicts: &[&str]) -> Value {
 }
 
 fn checks_reply() -> Value {
+    let node = |kind: &str, value: &str| json!({"kind": kind, "value": value});
+    let int = |value: i64| node("integer", &value.to_string());
+    let text = |value: &str| node("string", value);
+    let returns_null = json!({"kind": "returns", "value": node("null", "")});
+    let raises = |name: &str| json!({"kind": "raises", "value": text(name)});
     let step = |operation: &str, args: Value, expect: Value, observations: Value| json!({"call": {"operation": operation, "args": args}, "expect": expect, "observations": observations});
-    let size = |value: i64| json!([{"name": "WaitingQueue.size", "value": value}]);
+    let size = |value: i64| json!([{"name": "WaitingQueue.size", "value": int(value)}]);
     let enqueue_body = json!({"steps": [
-        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
-        step("WaitingQueue.enqueue", json!(["b"]), json!({"raises": "waiting_queue.QueueFull"}), size(1)),
+        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
+        step("WaitingQueue.enqueue", json!([text("b")]), raises("waiting_queue.QueueFull"), size(1)),
     ]});
     let enqueue_control = json!({"steps": [
-        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["b"]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("b")]), returns_null.clone(), json!([])),
     ]});
     let enqueue_witness = json!({"steps": [
-        step("WaitingQueue.__init__", json!([1]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
+        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
     ]});
     let capacity_body = json!({"steps": [
-        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), size(1)),
+        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
     ]});
     let capacity_control = json!({"steps": [
-        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "waiting_queue.QueueFull"}), json!([])),
+        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), raises("waiting_queue.QueueFull"), json!([])),
     ]});
     let capacity_witness = json!({"steps": [
-        step("WaitingQueue.__init__", json!([2]), json!({"returns": null}), json!([])),
-        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null}), json!([])),
+        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), json!([])),
     ]});
     json!({"checks": [
         {"obligation": 1, "body": enqueue_body, "failing_control": enqueue_control, "witness": enqueue_witness},

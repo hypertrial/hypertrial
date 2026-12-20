@@ -10,7 +10,7 @@ use super::state::{Rejected, StageOut, State};
 use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::checks as prompt_checks;
-use crate::validate::traces::{check_rules, parse_check};
+use crate::validate::traces::{check_rules, decode_trace, parse_check};
 use crate::validate::{array, exact_keys, integer};
 use hypertrial_contracts::{
     Check, CheckRef, Discharges, Obligation, ObligationRef, Record, RecordId, Symbol,
@@ -185,9 +185,9 @@ fn check_item(
     let check = parse_check(
         &inventory.revision,
         &model(info),
-        trace("body")?,
-        trace("failing_control")?,
-        trace("witness")?,
+        &decode_trace(trace("body")?)?,
+        &decode_trace(trace("failing_control")?)?,
+        &decode_trace(trace("witness")?)?,
     )?;
     check_rules(&inventory.index, &inventory.package, subject, &check)?;
     Ok(Proposal {

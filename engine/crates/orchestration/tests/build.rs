@@ -284,6 +284,13 @@ fn ok(call: &str, micro: u64, value: Value) -> Result<ModelReply, ModelCallError
 }
 
 fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Value {
+    let args: Vec<Value> = args
+        .as_array()
+        .expect("arguments are an array")
+        .iter()
+        .cloned()
+        .map(node)
+        .collect();
     json!({
         "call": {"operation": operation, "args": args},
         "expect": expect,
@@ -291,16 +298,27 @@ fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Val
     })
 }
 
+/// A scalar as the model writes it: a node of its `kind` and its text `value`.
+fn node(value: Value) -> Value {
+    match value {
+        Value::Null => json!({"kind": "null", "value": ""}),
+        Value::Bool(flag) => json!({"kind": "boolean", "value": flag.to_string()}),
+        Value::Number(number) => json!({"kind": "integer", "value": number.to_string()}),
+        Value::String(text) => json!({"kind": "string", "value": text}),
+        other => panic!("not a scalar: {other}"),
+    }
+}
+
 fn returns(value: Value) -> Value {
-    json!({"returns": value})
+    json!({"kind": "returns", "value": node(value)})
 }
 
 fn raises(name: &str) -> Value {
-    json!({"raises": name})
+    json!({"kind": "raises", "value": node(json!(name))})
 }
 
 fn size(value: i64) -> Value {
-    json!([{"name": "WaitingQueue.size", "value": value}])
+    json!([{"name": "WaitingQueue.size", "value": node(json!(value))}])
 }
 
 fn trace(steps: Vec<Value>) -> Value {
@@ -2091,8 +2109,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/2",
-            "f62fd78b567dc2289c2c54014fb20d404e230b5debf41ed4773d600f8707d894",
+            "checks/3",
+            "87853dde26f3a215138701b0f23efe76cf37b6fcc70f4d41dbab086ab8809f10",
         ),
     ),
     (
