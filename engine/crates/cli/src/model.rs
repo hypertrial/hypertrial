@@ -141,6 +141,22 @@ pub fn map_call_error(
             call: call.clone(),
             reason: "its sign-in could not be read",
         },
+        // The only attempt could not open its connection before any byte was sent, so nothing was sent and nothing was
+        // charged. The `attempts` guard is needed: a call with earlier attempts may have sent them, or been billed for
+        // them (a rate limit is charged its worst case until its status is confirmed unbilled), and `NotSent` would drop
+        // that charge. Such a call is `Failed`, with the same phrase, and its cost.
+        CallError::Provider {
+            error:
+                ProviderError::Transport {
+                    before_send: true,
+                    message,
+                },
+            attempts: 1,
+            ..
+        } => ModelCallError::NotSent {
+            call: call.clone(),
+            reason: message,
+        },
         CallError::Provider {
             error: ProviderError::Refused { .. },
             cost,
@@ -149,13 +165,20 @@ pub fn map_call_error(
             call: call.clone(),
             charged: cost,
         },
-        CallError::Provider { cost, .. } | CallError::Log { cost, .. } => ModelCallError::Failed {
+        CallError::Provider { error, cost, .. } => ModelCallError::Failed {
             call: call.clone(),
             charged: cost,
+            reason: error.phrase(),
+        },
+        CallError::Log { cost, .. } => ModelCallError::Failed {
+            call: call.clone(),
+            charged: cost,
+            reason: "the transfer log could not be written",
         },
         CallError::BoundExceeded { actual, .. } => ModelCallError::Failed {
             call: call.clone(),
             charged: actual,
+            reason: "the reply exceeded its reserved bound",
         },
     }
 }
@@ -202,15 +225,20 @@ pub fn credential_failure(error: &CallError) -> Option<CredentialFailure> {
 /// text can hold. Anything else is a failed call, charged what the gateway charged.
 pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, ModelCallError> {
     let charged = completion.cost;
-    let failed = || ModelCallError::Failed {
+    let failed = |reason: &'static str| ModelCallError::Failed {
         call: call.clone(),
         charged,
+        reason,
     };
     if &completion.call_id != call {
-        return Err(failed());
+        return Err(failed("the reply answers another call"));
     }
-    let value = completion.response.json.ok_or_else(failed)?;
-    let model = Text::new(&completion.response.model).map_err(|_| failed())?;
+    let value = completion
+        .response
+        .json
+        .ok_or_else(|| failed("the reply has no structured answer"))?;
+    let model = Text::new(&completion.response.model)
+        .map_err(|_| failed("the reply names no usable model"))?;
     Ok(ModelReply {
         value,
         call: call.clone(),
@@ -318,7 +346,7 @@ mod tests {
     use hypertrial_model::fake::{FakeProvider, Step};
     use hypertrial_model::{
         CallError, Gateway, Included as ModelIncluded, JsonLinesSink, MemorySink, PriceError,
-        PriceTable, ProviderError, Request, SinkError, SyncWrite, TransferSink, Usage,
+        PriceTable, ProviderError, Request, RetryPolicy, SinkError, SyncWrite, TransferSink, Usage,
     };
     use hypertrial_orchestration::ports::{
         Clock, Included, ModelCallError, ModelCalls, ModelRequest, Part, Timestamp,
@@ -434,7 +462,7 @@ mod tests {
                 assert_eq!(&call, expected_call, "a refusal names its call");
                 Mapped::Refused(charged.micro_dollars())
             }
-            ModelCallError::Failed { call, charged } => {
+            ModelCallError::Failed { call, charged, .. } => {
                 assert_eq!(&call, expected_call, "a failure names its call");
                 Mapped::Failed(charged.micro_dollars())
             }
@@ -540,6 +568,36 @@ mod tests {
                 Mapped::Failed(5_508),
             ),
             (
+                "a connection refused on the only attempt, before any send",
+                attempts(
+                    ProviderError::Transport {
+                        before_send: true,
+                        message: "the connection was refused",
+                    },
+                    1,
+                    Vec::new(),
+                    0,
+                ),
+                Mapped::NotSent,
+            ),
+            (
+                "a connection refused after retries, each charged nothing",
+                attempts(
+                    ProviderError::Transport {
+                        before_send: true,
+                        message: "the connection was refused",
+                    },
+                    4,
+                    vec![
+                        Duration::from_secs(1),
+                        Duration::from_secs(2),
+                        Duration::from_secs(4),
+                    ],
+                    0,
+                ),
+                Mapped::Failed(0),
+            ),
+            (
                 "a provider failure after retries",
                 attempts(
                     ProviderError::Overloaded {
@@ -586,6 +644,91 @@ mod tests {
             let mapped = map_call_error(error, &id, spent);
             assert_eq!(shape(mapped, &id), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_connection_failure_gives_its_phrase_as_the_reason_and_is_charged_by_its_attempts() {
+        let id = call("call-run-0001-1");
+        let spent = || Cost::from_micro_dollars(999);
+        let transport = |before_send: bool, attempts: u32, micro: u64, message: &'static str| {
+            CallError::Provider {
+                error: ProviderError::Transport {
+                    before_send,
+                    message,
+                },
+                attempts,
+                waits: Vec::new(),
+                cost: Cost::from_micro_dollars(micro),
+            }
+        };
+        assert_eq!(
+            map_call_error(
+                transport(true, 1, 0, "the connection was refused"),
+                &id,
+                spent
+            ),
+            ModelCallError::NotSent {
+                call: id.clone(),
+                reason: "the connection was refused",
+            }
+        );
+        assert_eq!(
+            map_call_error(
+                transport(true, 4, 0, "the connection was refused"),
+                &id,
+                spent
+            ),
+            ModelCallError::Failed {
+                call: id.clone(),
+                charged: Cost::from_micro_dollars(0),
+                reason: "the connection was refused",
+            },
+            "a call with earlier attempts is failed, not not-sent, so its attempts keep their charge"
+        );
+        assert_eq!(
+            map_call_error(
+                transport(false, 1, 9, "the connection was reset or closed"),
+                &id,
+                spent
+            ),
+            ModelCallError::Failed {
+                call: id.clone(),
+                charged: Cost::from_micro_dollars(9),
+                reason: "the connection was reset or closed",
+            },
+            "a failure after the send is charged what its attempt cost"
+        );
+    }
+
+    #[test]
+    fn a_connection_refused_on_the_only_attempt_is_not_sent_and_charged_nothing() {
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::Transport {
+            before_send: true,
+            message: "the connection was refused",
+        }));
+        let sink = Arc::new(MemorySink::new());
+        let gateway = gateway(provider, 10_000_000, sink.clone()).with_retry(RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        });
+        let budget = gateway.budget_handle();
+        let models = live(gateway, MODEL);
+        assert_eq!(
+            models.call(&request("call-run-0001-1")),
+            Err(ModelCallError::NotSent {
+                call: call("call-run-0001-1"),
+                reason: "the connection was refused",
+            })
+        );
+        assert_eq!(budget.spent(), Cost::from_micro_dollars(0));
+        let entries = sink.entries();
+        assert_eq!(entries.len(), 1, "the attempt is in the transfer log");
+        assert_eq!(entries[0].cost, Cost::from_micro_dollars(0));
+        assert_eq!(
+            entries[0].cause.as_deref(),
+            Some("the connection was refused")
+        );
     }
 
     #[test]
@@ -880,8 +1023,13 @@ mod tests {
             Rc::clone(&failed),
         );
         match models.call(&request("call-run-0001-1")) {
-            Err(ModelCallError::Failed { call, charged }) => {
+            Err(ModelCallError::Failed {
+                call,
+                charged,
+                reason,
+            }) => {
                 assert_eq!(call, self::call("call-run-0001-1"));
+                assert_eq!(reason, "the provider refused the credential");
                 assert!(charged.micro_dollars() > 0, "the rejected attempt was sent");
             }
             other => panic!("expected a failed call, got {other:?}"),
@@ -1015,6 +1163,7 @@ mod tests {
             ModelCallError::Failed {
                 call: call("call-run-0001-1"),
                 charged: Cost::from_micro_dollars(0),
+                reason: "the transfer log could not be written",
             },
             "the intent write failed, so nothing was sent and nothing was charged"
         );
@@ -1057,6 +1206,7 @@ mod tests {
             Err(ModelCallError::Failed {
                 call: call("call-run-0001-1"),
                 charged: Cost::from_micro_dollars(5),
+                reason: "the reply answers another call",
             })
         );
     }

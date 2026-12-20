@@ -24,7 +24,7 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Input tokens budgeted beyond the request's bytes, for the template tokens the API adds around a request. The
 /// reply's reported prompt tokens are checked against this bound. A reply above it is a bound violation.
@@ -43,6 +43,25 @@ pub struct ThreadSleeper;
 impl Sleeper for ThreadSleeper {
     fn sleep(&self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+}
+
+/// The clock that times each attempt, for the `elapsed_ms` of the transfer log. It is read only for that. It must be
+/// monotonic, so it never decreases; it is not a wall clock. Tests inject one that steps through a script.
+pub trait MonotonicClock: Send + Sync {
+    /// The time since an arbitrary origin, which is fixed for the clock's life.
+    fn now(&self) -> Duration;
+}
+
+/// The operating system's monotonic clock, measured from the moment it is made.
+#[derive(Debug)]
+struct SystemMonotonic {
+    origin: Instant,
+}
+
+impl MonotonicClock for SystemMonotonic {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
     }
 }
 
@@ -362,6 +381,7 @@ pub struct Gateway {
     sink: Arc<dyn TransferSink>,
     retry: RetryPolicy,
     sleeper: Arc<dyn Sleeper>,
+    clock: Arc<dyn MonotonicClock>,
     state: Mutex<State>,
 }
 
@@ -482,6 +502,9 @@ impl Gateway {
             sink,
             retry: RetryPolicy::default(),
             sleeper: Arc::new(ThreadSleeper),
+            clock: Arc::new(SystemMonotonic {
+                origin: Instant::now(),
+            }),
             state: Mutex::new(State {
                 call_ids,
                 poisoned: false,
@@ -507,6 +530,13 @@ impl Gateway {
     /// The same gateway with a different sleeper. Tests use one that records the waits.
     pub fn with_sleeper(mut self, sleeper: Arc<dyn Sleeper>) -> Self {
         self.sleeper = sleeper;
+        self
+    }
+
+    /// The same gateway with a different monotonic clock, which times each attempt for `elapsed_ms`. Tests use one that
+    /// steps through a script.
+    pub fn with_monotonic_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
         self
     }
 
@@ -555,15 +585,17 @@ impl Gateway {
                     &self.provider.destination(),
                     &refusal.body,
                 );
-                self.record(
-                    LogEvent::Outcome(base.entry(
-                        0,
-                        Duration::ZERO,
-                        refusal.outcome,
-                        Cost::from_micro_dollars(0),
-                    )),
+                let mut entry = base.entry(
                     0,
-                )?;
+                    Duration::ZERO,
+                    refusal.outcome,
+                    Cost::from_micro_dollars(0),
+                );
+                // An encode failure is a failed outcome, so it carries the phrase of its failure as its cause.
+                if let CallError::Provider { error, .. } = &refusal.error {
+                    entry.cause = Some(error.phrase().to_owned());
+                }
+                self.record(LogEvent::Outcome(entry), 0)?;
                 return Err(refusal.error);
             }
         };
@@ -703,7 +735,11 @@ impl Gateway {
             }
             accounted = accounted.saturating_add(call.time_limit);
             let attempt = Attempt::new(call.request, call.body, number);
-            let checked = match self.provider.exchange(attempt) {
+            let started = self.clock.now();
+            let exchanged = self.provider.exchange(attempt);
+            let elapsed_ms = u64::try_from(self.clock.now().saturating_sub(started).as_millis())
+                .unwrap_or(u64::MAX);
+            let checked = match exchanged {
                 Ok(response) => call.check(response),
                 Err(error) => call.check_error(error),
             };
@@ -719,6 +755,7 @@ impl Gateway {
                     entry.usage = Some(response.usage);
                     entry.response_digest = Some(response.response_digest);
                     entry.provider_request_id = response.provider_request_id.clone();
+                    entry.elapsed_ms = Some(elapsed_ms);
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Ok(call.completion(response, charged, number, waits));
                 }
@@ -734,6 +771,7 @@ impl Gateway {
                     entry.usage = Some(response.usage);
                     entry.response_digest = Some(response.response_digest);
                     entry.provider_request_id = response.provider_request_id.clone();
+                    entry.elapsed_ms = Some(elapsed_ms);
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
@@ -753,6 +791,7 @@ impl Gateway {
                         Cost::from_micro_dollars(cost),
                     );
                     entry.usage = error.usage();
+                    entry.elapsed_ms = Some(elapsed_ms);
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
                         reserved: Cost::from_micro_dollars(call.worst),
@@ -769,6 +808,8 @@ impl Gateway {
                         Cost::from_micro_dollars(cost),
                     );
                     entry.usage = error.usage();
+                    entry.elapsed_ms = Some(elapsed_ms);
+                    entry.cause = Some(error.phrase().to_owned());
                     let seed = jitter_seed(&call.base.call_id, number);
                     let wait =
                         self.retry_wait(error.retry(), number, seed, accounted, call.time_limit);
@@ -973,6 +1014,8 @@ impl Base {
             usage: None,
             cost,
             outcome,
+            elapsed_ms: None,
+            cause: None,
         }
     }
 }

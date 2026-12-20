@@ -6,8 +6,8 @@ mod support;
 use hypertrial_contracts::{Cost, Digest, Provenance, RecordId, Text};
 use hypertrial_model::{
     AllowRule, Attempt, Budget, CallError, ClaudeProvider, FailureClass, Gateway, Included,
-    JsonLinesSink, MemorySink, Outcome, PriceTable, Provider, ProviderError, RefusalReason,
-    Request, Response, StopReason, TransferSink, Usage, total_cost,
+    JsonLinesSink, MemorySink, MonotonicClock, Outcome, PriceTable, Provider, ProviderError,
+    RefusalReason, Request, Response, RetryPolicy, StopReason, TransferSink, Usage, total_cost,
 };
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -626,4 +626,192 @@ fn nothing_the_gateway_exposes_prints_the_key() {
     for output in outputs {
         assert!(!output.contains(FAKE_KEY), "key printed: {output}");
     }
+}
+
+/// An in-test provider that always fails with a refused connection, which left no request byte.
+struct Refused;
+
+impl Provider for Refused {
+    fn name(&self) -> &str {
+        "refused"
+    }
+
+    fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
+        Ok(format!("{{\"call\":\"{}\"}}", request.call_id).into_bytes())
+    }
+
+    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        Err(ProviderError::Transport {
+            before_send: true,
+            message: "the connection was refused",
+        })
+    }
+}
+
+/// A monotonic clock that reads the scripted instants in order, then keeps reading the last one.
+struct Script {
+    instants: Vec<Duration>,
+    next: Mutex<usize>,
+}
+
+impl Script {
+    fn new(millis: &[u64]) -> Self {
+        Self {
+            instants: millis.iter().map(|ms| Duration::from_millis(*ms)).collect(),
+            next: Mutex::new(0),
+        }
+    }
+}
+
+impl MonotonicClock for Script {
+    fn now(&self) -> Duration {
+        let mut next = self.next.lock().expect("the clock lock");
+        let at = (*next).min(self.instants.len() - 1);
+        *next += 1;
+        self.instants[at]
+    }
+}
+
+fn timed_gateway(
+    provider: Box<dyn Provider>,
+    budget_micro: u64,
+    sink: Arc<dyn TransferSink>,
+    clock: Script,
+) -> Gateway {
+    Gateway::new(
+        provider,
+        prices(),
+        Cost::from_micro_dollars(budget_micro),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink,
+        &[],
+    )
+    .expect("a new log")
+    .with_retry(RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    })
+    .with_sleeper(Arc::new(Recorder::default()))
+    .with_monotonic_clock(Arc::new(clock))
+}
+
+#[test]
+fn an_attempt_records_the_time_its_exchange_took() {
+    let sink = Arc::new(MemorySink::new());
+    let gateway = timed_gateway(
+        Box::new(Canned {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        }),
+        ONE_DOLLAR,
+        sink.clone(),
+        Script::new(&[100, 1_600]),
+    );
+    gateway.call(&request()).expect("completes");
+    let entries = sink.entries();
+    assert_eq!(entries[0].elapsed_ms, Some(1_500));
+    assert_eq!(entries[0].cause, None, "a success has no cause");
+}
+
+#[test]
+fn a_failed_attempt_records_its_time_and_the_phrase_of_its_failure() {
+    let sink = Arc::new(MemorySink::new());
+    let gateway = timed_gateway(
+        Box::new(Refused),
+        ONE_DOLLAR,
+        sink.clone(),
+        Script::new(&[0, 40]),
+    );
+    let error = gateway
+        .call(&request())
+        .expect_err("the connection is refused");
+    assert!(
+        matches!(error, CallError::Provider { attempts: 1, .. }),
+        "{error:?}"
+    );
+    let entries = sink.entries();
+    assert_eq!(entries[0].outcome, Outcome::Failed(FailureClass::Transport));
+    assert_eq!(entries[0].elapsed_ms, Some(40));
+    assert_eq!(
+        entries[0].cause.as_deref(),
+        Some("the connection was refused")
+    );
+}
+
+#[test]
+fn a_refused_call_made_no_exchange_so_it_has_no_elapsed_time() {
+    let sink = Arc::new(MemorySink::new());
+    // A cap of one micro-dollar cannot cover any call, so the call is stopped before its exchange.
+    let gateway = timed_gateway(
+        Box::new(Canned {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        }),
+        1,
+        sink.clone(),
+        Script::new(&[0]),
+    );
+    assert!(matches!(
+        gateway.call(&request()),
+        Err(CallError::OverBudget(_))
+    ));
+    let entries = sink.entries();
+    assert_eq!(entries[0].attempt, 0);
+    assert_eq!(entries[0].elapsed_ms, None);
+    assert_eq!(entries[0].cause, None);
+}
+
+/// An in-test provider whose request cannot be encoded, so nothing is sent.
+struct Unencodable;
+
+impl Provider for Unencodable {
+    fn name(&self) -> &str {
+        "unencodable"
+    }
+
+    fn encode(&self, _request: &Request) -> Result<Vec<u8>, ProviderError> {
+        Err(ProviderError::InvalidRequest {
+            status: None,
+            message: "the request cannot be encoded".to_owned(),
+        })
+    }
+
+    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        unreachable!("a request that does not encode is never sent")
+    }
+}
+
+#[test]
+fn a_request_that_cannot_be_encoded_is_a_failed_refusal_with_its_cause() {
+    let sink = Arc::new(MemorySink::new());
+    let gateway = timed_gateway(
+        Box::new(Unencodable),
+        ONE_DOLLAR,
+        sink.clone(),
+        Script::new(&[0]),
+    );
+    let error = gateway.call(&request()).expect_err("it does not encode");
+    assert!(
+        matches!(error, CallError::Provider { attempts: 0, .. }),
+        "{error:?}"
+    );
+    let entries = sink.entries();
+    assert_eq!(entries[0].attempt, 0);
+    assert_eq!(
+        entries[0].outcome,
+        Outcome::Failed(FailureClass::InvalidRequest)
+    );
+    assert_eq!(entries[0].elapsed_ms, None, "nothing was exchanged");
+    assert_eq!(
+        entries[0].cause.as_deref(),
+        Some("the request cannot be encoded")
+    );
 }

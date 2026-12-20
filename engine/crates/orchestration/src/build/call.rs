@@ -161,12 +161,13 @@ impl Run<'_> {
             Err(ModelCallError::Failed {
                 call: echoed,
                 charged,
+                reason,
             }) => {
                 self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
                 check_echo(&call, &echoed)?;
                 Err(Halt::Stop {
                     stage,
-                    reason: format!("call {call} failed"),
+                    reason: format!("call {call} failed: {reason}"),
                 })
             }
             Err(ModelCallError::NotSent {

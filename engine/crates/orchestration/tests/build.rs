@@ -1319,6 +1319,7 @@ fn a_resumed_build_has_the_same_counts_and_cost_as_an_uninterrupted_one() {
         Err(ModelCallError::Failed {
             call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(0),
+            reason: "the provider was overloaded",
         }),
     );
     let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
@@ -1412,6 +1413,7 @@ fn each_call_is_charged_once_including_refused_and_failed_attempts() {
         Err(ModelCallError::Failed {
             call: RecordId::new("call-stated").expect("call id"),
             charged: Cost::from_micro_dollars(3_000),
+            reason: "the provider was overloaded",
         }),
     );
     let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
@@ -1420,7 +1422,11 @@ fn each_call_is_charged_once_including_refused_and_failed_attempts() {
         .clone()
         .expect("the failed call stops the build");
     assert_eq!(stop.stage, "claims-inferred");
-    assert!(stop.reason.contains("failed"), "{}", stop.reason);
+    assert!(
+        stop.reason.ends_with("failed: the provider was overloaded"),
+        "{}",
+        stop.reason
+    );
     assert_eq!(report.network, None);
     assert_eq!(report.claims.stated, 1, "the completed stage is kept");
     assert_eq!(report.claims.refused, 1);
@@ -1838,6 +1844,32 @@ fn a_call_refused_before_the_send_stops_the_stage_with_the_reason() {
     assert_eq!(report.model_cost.to_string(), "0.000000");
     assert_eq!(report.calls.billed, 0);
     assert_verifies(fixture);
+}
+
+#[test]
+fn a_connection_refused_before_the_send_stops_the_stage_with_its_phrase_and_no_charge() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.set_worst_case(Cost::from_micro_dollars(10_000));
+    model.script(
+        "claims-stated",
+        Err(ModelCallError::NotSent {
+            call: RecordId::new("call-run-0001-1").expect("call id"),
+            reason: "the connection was refused",
+        }),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
+    let stop = report.stopped.clone().expect("stopped");
+    assert_eq!(
+        stop.reason,
+        format!(
+            "call call-{}-1 was not sent: the connection was refused",
+            report.run.as_str()
+        ),
+        "the stop names the phrase"
+    );
+    assert_eq!(report.model_cost.to_string(), "0.000000");
+    assert_eq!(report.calls.billed, 0);
 }
 
 #[test]
@@ -3914,6 +3946,7 @@ fn a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_o
         Err(ModelCallError::Failed {
             call: RecordId::new("call-repaired").expect("call id"),
             charged: Cost::from_micro_dollars(0),
+            reason: "the provider was overloaded",
         }),
     );
     let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
@@ -5390,6 +5423,7 @@ fn a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a
         Err(ModelCallError::Failed {
             call: RecordId::new("call-inferred").expect("call id"),
             charged: Cost::from_micro_dollars(9_000),
+            reason: "the connection was reset or closed",
         }),
     );
     let stopped = run(&fixture, &first, &Runner::default()).expect("a failure is a report");

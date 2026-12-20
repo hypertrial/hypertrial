@@ -89,6 +89,7 @@ impl ModelCalls for FakeModel {
             None => Err(ModelCallError::Failed {
                 call: request.call.clone(),
                 charged: Cost::from_micro_dollars(0),
+                reason: "the fake model has no scripted reply",
             }),
         };
         echo(request, outcome)
@@ -109,9 +110,12 @@ fn echo(
             call: request.call.clone(),
             charged,
         }),
-        Err(ModelCallError::Failed { charged, .. }) => Err(ModelCallError::Failed {
+        Err(ModelCallError::Failed {
+            charged, reason, ..
+        }) => Err(ModelCallError::Failed {
             call: request.call.clone(),
             charged,
+            reason,
         }),
         Err(ModelCallError::NotSent { reason, .. }) => Err(ModelCallError::NotSent {
             call: request.call.clone(),

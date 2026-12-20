@@ -1,6 +1,8 @@
 //! Parsing of the API base URL. Only the scheme, host and port are kept. Anything that could hide the real destination
 //! (userinfo, a path, a query, a fragment, a backslash, a percent escape, a space or a control character) is refused.
 
+use std::net::ToSocketAddrs;
+
 /// The scheme of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scheme {
@@ -130,10 +132,24 @@ impl Endpoint {
         }
     }
 
-    /// A loopback host, for tests against a local stub: `127.0.0.1`, `::1` or `localhost`, over http or https.
+    /// A host a test may send to: a loopback host, for a local stub (`127.0.0.1`, `::1` or `localhost`, over http or
+    /// https), or a name under the reserved `.invalid` domain, which no lookup resolves.
     #[cfg(feature = "loopback-test")]
-    pub(crate) fn is_loopback(&self) -> bool {
+    pub(crate) fn is_test_destination(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+            || self.host.ends_with(".invalid")
+    }
+
+    /// Whether the host and port resolve to at least one address, by the operating system's lookup. It is the lookup
+    /// `ToSocketAddrs` makes, and it sends nothing to the host.
+    pub(crate) fn resolves(&self) -> bool {
+        let port = self.port.unwrap_or(match self.scheme {
+            Scheme::Https => 443,
+            Scheme::Http => 80,
+        });
+        (self.host.as_str(), port)
+            .to_socket_addrs()
+            .is_ok_and(|mut addrs| addrs.next().is_some())
     }
 }
 
@@ -176,12 +192,12 @@ mod tests {
         assert!(
             !(parse("http://localhost.evil.com")
                 .expect("parses")
-                .is_loopback())
+                .is_test_destination())
         );
         assert!(
             !(parse("http://127.0.0.1.evil.com")
                 .expect("parses")
-                .is_loopback())
+                .is_test_destination())
         );
         assert_eq!(
             parse("https://api.anthropic.com.evil.com")
@@ -199,16 +215,24 @@ mod tests {
                 .destination(),
             "api.anthropic.com."
         );
-        assert!(!parse("http://localhost.").expect("parses").is_loopback());
+        assert!(
+            !parse("http://localhost.")
+                .expect("parses")
+                .is_test_destination()
+        );
     }
 
     #[test]
     fn ipv6_loopback_is_bracketed_and_loopback() {
         let endpoint = parse("http://[::1]:9000").expect("parses");
-        assert!(endpoint.is_loopback());
+        assert!(endpoint.is_test_destination());
         assert_eq!(endpoint.origin(), "http://[::1]:9000");
         assert_eq!(endpoint.destination(), "[::1]:9000");
-        assert!(parse("https://[::1]").expect("parses").is_loopback());
+        assert!(
+            parse("https://[::1]")
+                .expect("parses")
+                .is_test_destination()
+        );
         assert!(
             parse("::1").is_err(),
             "an unbracketed IPv6 address has no scheme"
@@ -222,7 +246,7 @@ mod tests {
     #[test]
     fn loopback_uppercase_scheme_and_host_are_accepted() {
         let endpoint = parse("HTTP://LOCALHOST:8080").expect("parses");
-        assert!(endpoint.is_loopback());
+        assert!(endpoint.is_test_destination());
         assert_eq!(endpoint.destination(), "localhost:8080");
     }
 

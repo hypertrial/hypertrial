@@ -191,6 +191,25 @@ impl ProviderError {
         }
     }
 
+    /// A fixed phrase that says what failed. It holds no provider text, URL, host or secret, so it is safe to log and to
+    /// print. The transport phrases are listed in the model README under "Transport failures".
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest { status: None, .. } => "the request cannot be encoded",
+            Self::InvalidRequest { .. } => "the provider rejected the request",
+            Self::CredentialUnreadable { .. } => "the credential could not be read",
+            Self::Auth { .. } => "the provider refused the credential",
+            Self::RateLimited { .. } => "the provider's rate limit was reached",
+            Self::Overloaded { .. } => "the provider was overloaded",
+            Self::Api { .. } => "the provider returned an error status",
+            Self::Refused { .. } => "the model refused to answer",
+            Self::Truncated { .. } => "the answer reached the output limit",
+            Self::Malformed { reason, .. } => reason,
+            Self::Timeout => "the provider call timed out",
+            Self::Transport { message, .. } => message,
+        }
+    }
+
     /// The failure class recorded in the transfer log.
     pub(crate) fn class(&self) -> crate::transfer::FailureClass {
         use crate::transfer::FailureClass as C;

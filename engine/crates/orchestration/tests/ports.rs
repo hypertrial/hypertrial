@@ -144,6 +144,7 @@ fn a_reply_and_a_refusal_echo_the_call_of_the_request_whatever_the_script_held()
         Err(ModelCallError::Failed {
             call: call_id(42),
             charged: Cost::from_micro_dollars(3),
+            reason: "the provider was overloaded",
         }),
     );
 
@@ -153,7 +154,8 @@ fn a_reply_and_a_refusal_echo_the_call_of_the_request_whatever_the_script_held()
         model.call(&request("edges")),
         Err(ModelCallError::Failed {
             call: call_id(1),
-            charged: Cost::from_micro_dollars(3)
+            charged: Cost::from_micro_dollars(3),
+            reason: "the provider was overloaded",
         })
     );
 }

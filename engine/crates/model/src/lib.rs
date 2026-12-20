@@ -3,8 +3,9 @@
 //! cost, a shared budget, a transfer log, and the gateway that joins them.
 //!
 //! Every call to a provider goes through [`Gateway`]. It is the only code that makes an [`Attempt`]. File I/O is
-//! limited to the transfer log, the directories that hold it, and the `ant` lookup. The crate reads no clock: the
-//! caller supplies the transfer sink, the allow rule and the timestamp.
+//! limited to the transfer log, the directories that hold it, and the `ant` lookup. The crate reads no wall clock: the
+//! caller supplies the transfer sink, the allow rule and the timestamp. It times each attempt with a monotonic clock,
+//! which is injectable, for the `elapsed_ms` of the transfer log.
 //!
 //! See the crate's `README.md` for what the crate guarantees, the secret-handling rules, and what it leaves out.
 
@@ -37,7 +38,7 @@ pub use credentials::{
 #[cfg(feature = "fake")]
 pub use gateway::take_synced_directories;
 pub use gateway::{
-    CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper,
+    CallError, Completion, Gateway, MonotonicClock, OpenError, RetryPolicy, Sleeper, ThreadSleeper,
     create_dir_durably, sync_dir,
 };
 pub use pricing::{Price, PriceError, PriceTable};
