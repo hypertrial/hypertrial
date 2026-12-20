@@ -292,6 +292,17 @@ fn is_type_checking(test: &Expr) -> bool {
     }
 }
 
+/// Whether a decorator makes the definition a property: `@property`, or `@name.setter`, `@name.getter` or `@name.deleter`.
+fn is_property(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|decorator| match decorator {
+        Expr::Name(name) => name.id.as_str() == "property",
+        Expr::Attribute(attribute) => {
+            matches!(attribute.attr.as_str(), "setter" | "getter" | "deleter")
+        }
+        _ => false,
+    })
+}
+
 /// Whether the decorators make the definition a part of a property or overload chain, and whether one is `overload`.
 fn decorator_flags(decorators: &[Expr]) -> (bool, bool) {
     let mut chain = false;
@@ -351,6 +362,7 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         if !foldable {
             continue;
         }
+        let property = members.iter().any(|record| record.definition.property);
         let start = members
             .iter()
             .map(|record| record.definition.lines.start())
@@ -370,6 +382,7 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         }
         if let Some(record) = slots[first].as_mut() {
             record.definition.lines = lines;
+            record.definition.property = property;
             record.chain = true;
         }
     }
@@ -404,6 +417,7 @@ impl Scanner<'_> {
                     symbol: self.module.clone(),
                     kind: SymbolKind::Module,
                     asynchronous: false,
+                    property: false,
                     path: self.path.clone(),
                     lines,
                 },
@@ -584,6 +598,7 @@ impl Scanner<'_> {
                 symbol: symbol.clone(),
                 kind,
                 asynchronous: head.asynchronous,
+                property: is_property(head.decorators),
                 path: self.path.clone(),
                 lines,
             },

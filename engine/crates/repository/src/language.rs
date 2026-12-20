@@ -27,6 +27,9 @@ pub struct Definition {
     pub kind: SymbolKind,
     /// Whether the definition is `async`.
     pub asynchronous: bool,
+    /// Whether the definition is a property: a method marked `@property`, or a part of a property chain (a setter, getter
+    /// or deleter). A property is read as an attribute, so no call names one.
+    pub property: bool,
     /// The file that defines it.
     pub path: RelPath,
     /// The lines the definition spans, decorators included, 1-based and inclusive. A definition built from several

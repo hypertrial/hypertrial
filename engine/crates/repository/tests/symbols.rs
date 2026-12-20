@@ -266,6 +266,7 @@ fn a_property_chain_and_an_overload_are_one_symbol_each() {
         .expect("range"),
         "the span covers every part"
     );
+    assert!(size[0].property, "a folded property chain is a property");
     let pick: Vec<_> = index
         .definitions()
         .filter(|d| d.symbol.as_str() == "demo.props.pick")
@@ -277,6 +278,7 @@ fn a_property_chain_and_an_overload_are_one_symbol_each() {
     );
     assert_eq!(pick[0].lines.start(), line_of(DEMO_PROPS, "@overload"));
     assert_eq!(pick[0].lines.end(), line_of(DEMO_PROPS, "return x"));
+    assert!(!pick[0].property, "an overload is not a property");
     assert!(matches!(
         index.resolve(&sym("demo.props.pick")),
         Resolution::Defined(_)

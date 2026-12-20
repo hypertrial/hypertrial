@@ -317,11 +317,39 @@ numbered and written as the first round's were. Dropped obligations are counted 
 of a first round that a re-derivation replaces. A malformed fidelity reply is counted (`fidelity.malformed`) and the claim
 is uncovered.
 
-**Checks and the package rule (S4).** A check has a body, a failing control and a witness, each a trace in the
-contracts wire shape. The engine's rules, applied to every check: the body differs from the failing control; every
-operation of every trace is a definition of the package; and the body, the failing control and the witness each call the
-subject or a member of it. The model writes all three traces, so these rules refuse a check, and they do not make it
-true.
+**Checks and the package rule (S4, O74).** A check has a body, a failing control and a witness, each a trace in the
+contracts wire shape. The engine's rules, applied to every check, in this order:
+- The body differs from the failing control.
+- Every operation of every trace resolves to a definition of the package. A name that resolves to no definition of the
+  package is refused.
+- Each of the three traces calls the subject or a member of it. The comparison is of the definitions that the operations
+  and the subject resolve to. An operation calls the subject when it resolves to the subject's definition, whether the
+  trace names it through the defining module (`queue.WaitingQueue.enqueue`) or through a re-export of the package
+  (`WaitingQueue.enqueue`).
+- Each trace meets the static part of the harness contract, applied step by step. `validate::traces::check_rules` refuses
+  the first violation it finds, and the refusal names the step, so the repair round can fix it. Each rule mirrors
+  `engine/crates/adapters/harness/python/harness.py`, and the code cites the lines:
+  1. A call's operation has public names only: each part starts with a letter, and `__init__` is allowed only as the last
+     part of a constructor (lines 118-128, 160-169). So no dunder such as `__len__` is called.
+  2. A class named alone is refused. A class is constructed by `Class.__init__` (lines 369-378, 395).
+  3. A method call needs its class constructed by an earlier step of the same trace. An observation needs the same, and a
+     step's own constructor counts for that step's observations (lines 379-381, 412-413).
+  4. A property is not called. It is read as an observation (lines 386-389).
+  5. An observation is `Class.attribute`: a public attribute of a class of the package, with nothing after it (lines
+     185-193, 402-410).
+
+  A module-level function is called by its name (lines 396-398). A call that goes past a method is refused (lines 395, 399).
+
+  The rules that need the run stay with the harness: whether a constructor raises, whether an attribute exists on the
+  instance, and whether a value is callable (lines 383-385, 389, 415-422). The harness reports those as errors, and the
+  engine does not repair an error.
+
+  Two differences from the harness are deliberate. Rule 4 refuses a call on a property whatever its value, while the
+  harness calls a property's value when that value is callable (line 388); the engine cannot know a value before the run.
+  Rule 3 refuses an observation before its class is constructed, which the brief did not list; the harness makes it an
+  error (lines 412-413).
+
+The model writes all three traces, so these rules refuse a check, and they do not make it true.
 
 **Checks batching (S4, O73).** The checks stage asks one call per group of obligations, not one call per code file. The
 obligations of a code file (those whose subject the file defines) are ordered by subject, then by obligation identifier.
@@ -341,7 +369,7 @@ that link between reply size and time is a hypothesis, not measured. The invaria
   group with an indexed reply is replayed at no charge, and only the missing groups are asked.
 - The instruction and the schema do not depend on the count, so the instruction digest is unchanged. `PROMPT_VERSION`
   is `checks/5`, because the content of each request changed. `MAX_OUTPUT_TOKENS`, the schema, the transport and the
-  non-streaming call are unchanged.
+  non-streaming call are unchanged. O74 later changed the instruction, and `PROMPT_VERSION` is `checks/6`.
 - The stage's report counts (checks accepted, refused and errored, and the obligations written) are the same, given the
   same replies, for the same obligations. The call counts and the cost are not: each group is one more call.
 - Each group resends its file, so input tokens grow with the number of groups. This is not measured. A long-prompt
@@ -871,3 +899,5 @@ owner to accept or change.
 | O72 | The spend of a torn Refused or Failed transfer, and the authority for spend and the cap. **For the owner.** | Open. The run ledger charges the intent of a torn Refused or Failed transfer its worst case when the run resumes. The real charge can be above that worst case (a bound violation, or a retried call answered with an error), so the run ledger is then a lower bound. The gateway transfer log, `state/transfer-logs/<target>.jsonl`, is authoritative for spend and for the cap. The cap holds except through a `BoundExceeded` reply, which is charged its actual
 cost and can take spend past it; the budget then refuses later calls (the model README). The CLI never calls `Gateway::override_cap`: the cap is the current invocation's `--max-dollars`, so a resume with a larger value raises the cumulative cap, unless the log holds a `BoundExceeded` reply. After one, the budget stays exhausted in every later invocation, and only a cap override clears it, which the CLI never makes. The CLI enforces no phase cap: the operator or driver must pass a `--max-dollars` within it. Open decision: settle such intents from the gateway's outcome records at resume, so the run ledger matches the gateway. Not decided; the owner chooses. | `a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a_charge_above_it` (`tests/build.rs`). |
 | O73 | How many obligations one `checks` call carries. | Decided by the orchestrator; owner to confirm. The batching is section 2, checks batching. A code file's obligations are grouped by subject, in subject order and then obligation identifier order, and each subject's group is split into consecutive chunks of at most `CHECKS_PER_CALL` = 5, one call per chunk. Reason: one call for the 35 obligations of the waiting-queue smoke target was estimated at 12K to 17K output tokens, above `MAX_OUTPUT_TOKENS` = 8,192. That limit is an engine choice. The one live call was cut off at it and failed (the answer reached the output limit) after 59 s; an identical call had failed at about 61 s, possibly an idle cut. The reply size and the time are estimates, and the link from smaller replies to finishing sooner is a hypothesis. `MAX_OUTPUT_TOKENS`, the schema, the transport and the non-streaming call are unchanged. The instruction and schema do not depend on the count, so the instruction digest pin holds; `PROMPT_VERSION` is `checks/5`, because each request's content changed. Repair stays per group, and resume replays each indexed group at no charge. The alternatives were a larger `MAX_OUTPUT_TOKENS`, which the engine could set, and streaming, which is a transport change. The cost is one call more per group, and the file is sent once per group. | `checks_are_asked_in_groups_of_at_most_five_per_subject` (fails on a one-call-per-file base; the fake model does not enforce `max_output_tokens`, so this test checks request content, not the reply limit); `a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups`; `a_refused_item_in_one_group_repairs_that_group_only`; `a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again`; `a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_repair`. |
+| O74 | The checks rules: the subject is compared by resolved definition, and the static part of the harness contract is a stage refusal. | Decided by the orchestrator; owner to confirm. The rules are section 2, checks and the package rule. Reason: the waiting-queue smoke build completed with no verdict. Of 65 candidate checks, 32 were refused by the subject rule: `WaitingQueue.enqueue`, a re-export, was compared as text with `queue.WaitingQueue.enqueue`, although the name resolves. Of the 31 accepted, 25 errored in the runner, for contract violations the prompt did not state: a bare constructor (4), a method before any construction (5), the dunder `__len__` (5), an observation without `Class.` (8), and a property called as a method (3). The runner's errors are not repaired and the stage's refusals are, so the static rules now refuse these before the runner sees them, and the repair round can fix them. Choices: the subject is compared by resolved definition, so a re-export counts, and a name that is not a definition is still refused. The contract rules are the five in section 2, each citing `harness.py`, applied to all three traces in step order. Two differences from the harness are deliberate: a call on a property is refused whatever its value, and an observation before its class is constructed is refused. The prompt states the same contract, so `PROMPT_VERSION` is `checks/6` and the instruction digest is re-pinned. The repository index's `Definition` gained a `property` flag, set for `@property` and its setter, getter or deleter. A consequence: a group holding a subject that no trace can call under these rules is refused and repaired, one more call per group (O75). | `validate::traces::check_rule_tests`, one test per rule and the re-export regression; `tests/build.rs`, the O73 grouping tests re-derived for the uncallable groups, and `each_prompt_is_pinned_to_its_version`; `tests/end_to_end.rs` and the build golden, whose only change is the network digest; `a_property_chain_and_an_overload_are_one_symbol_each` for the flag. |
+| O75 | Claims that no check can reach under the checks rules, so no survives or fails verdict. **For the owner.** | Open, and not solved here. Three claim shapes have no check the engine accepts. A claim on `__init__` can be called, but the harness cannot stub it (`stub_owner` refuses a name that is not public, line 544), so the search cannot reach a survives or fails verdict for it. A claim on a dunder such as `__len__` is one the harness refuses in every call (lines 165-169), yet the subject rule requires a call on the subject. A claim on a property (`capacity`, or `capacity.__set__`) needs a call that the property rule refuses. A class whose constructor the target does not define has no `Class.__init__` that the index resolves, and the harness refuses an inherited stdlib constructor (lines 369-373). `QueueFull` in the fixture target is one such class. In the waiting-queue smoke run these were 8 of 19 claims. The rules here do not choose among: (a) report such a claim as unreachable, (b) let a rule the owner writes reach it, for example by reading the property as an observation or by a stub that the harness can replace, or (c) keep the repair round, which costs one call per refused group. | Not tested: the owner decides. |

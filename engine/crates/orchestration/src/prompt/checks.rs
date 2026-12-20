@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/5";
+pub const PROMPT_VERSION: &str = "checks/6";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
@@ -142,8 +142,23 @@ expected after the call.\n\
 - witness: a trace that shows the case the obligation is about can occur.\n\
 \n\
 Write each operation relative to the package: `WaitingQueue.enqueue` names `{package}.WaitingQueue.enqueue`. Every \
-operation must be defined in the package. The body and the witness must call the obligation's subject or a member of \
-it.\n\
+operation must be defined in the package. Each of the three traces must call the obligation's subject or a member of \
+it. The subject may be named through its defining module, such as `queue.WaitingQueue.enqueue`, or through the package, \
+such as `WaitingQueue.enqueue`, when the package re-exports it. Both name the same definition, so a call through either \
+calls the subject.\n\
+\n\
+The harness runs each trace in one process, step by step, against one import of the package. It refuses a trace that \
+breaks these rules, so write each trace to keep them:\n\
+- A class is constructed by a step whose operation is `Class.__init__`, with the constructor's arguments. A step that \
+names a class without `__init__` is refused.\n\
+- Construct a class before a step that calls one of its methods or reads one of its observations, in the same trace. The \
+call of a step counts for that step's observations.\n\
+- Use public names. No part of an operation or of an observation name starts with an underscore, and no dunder such as \
+`__len__` is called. The one exception is `__init__`, as the last part of a constructor.\n\
+- A property is read as an observation and is never called: `WaitingQueue.capacity` is an observation, and a call to it \
+is refused.\n\
+- An observation is named `Class.attribute`, the class and then the attribute, such as `WaitingQueue.size`. A bare name \
+such as `size` is refused.\n\
 \n\
 Write every scalar as an object with two fields, `kind` and `value`, where `value` is text. A null has kind `null` and \
 value `\"\"`. A boolean has kind `boolean` and value `\"true\"` or `\"false\"`. An integer has kind `integer` and value its \

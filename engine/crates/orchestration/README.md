@@ -14,9 +14,14 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   as a store fault (`BuildError::Store`, exit 5 from the CLI), and a run whose index has no complete line over an empty journal with
   `BuildError::Unstarted` (exit 1); over a journal with entries it is a store fault (exit 5). The checks stage (S4) asks one
   call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
-  no reply for. Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+  no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
+  a contract violation is repaired in the stage rather than errored in the runner. Its tests are in `tests/build.rs`, with a
+  fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
-  with its version, schema and instruction.
+  with its version, schema and instruction. `validate::traces::check_rules` compares a check's subject and operations by
+  the definitions they resolve to, so a call through a re-export counts (O74). It also applies the static part of the
+  harness contract to each trace: the rules that `harness.py` applies before a run, each citing its lines. The rules that
+  need a run are left to the harness.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never
   mints a verdict.
