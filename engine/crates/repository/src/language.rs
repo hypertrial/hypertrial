@@ -116,31 +116,6 @@ pub struct Scan {
     pub faults: Vec<FileFault>,
     /// The lines of the module's star imports. A star import binds names the scan does not read, from its line on.
     pub star_import_lines: Vec<u32>,
-    /// The values the file assigns, as far as the scan reads them, in source order.
-    pub values: Vec<Value>,
-    /// Constructs that can give a name a value the scan does not read. A file the scan could not read in full is one.
-    pub hazards: Vec<Hazard>,
-}
-
-/// A value a file assigns, as far as the scan reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    /// A name the value is, as written, such as `Stale.refresh`, `self._tick` or `Queue`. A name bound in the enclosing
-    /// function's parameters is a local, so it is not recorded.
-    Name(String),
-    /// A value the scan cannot read as names, such as the result of a call, which may be any object.
-    Unknown,
-}
-
-/// A construct that can give a name a value the scan does not read, so the scan of the package is not complete.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hazard {
-    /// The file that holds the construct.
-    pub path: RelPath,
-    /// The line of the construct, 1-based.
-    pub line: u32,
-    /// What the construct is, in words.
-    pub what: &'static str,
 }
 
 /// A source language that the repository crate can index.

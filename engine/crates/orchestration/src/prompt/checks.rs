@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/6";
+pub const PROMPT_VERSION: &str = "checks/7";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.

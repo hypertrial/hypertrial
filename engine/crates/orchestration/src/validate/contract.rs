@@ -9,9 +9,9 @@
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
 
-use hypertrial_contracts::{RelPath, Symbol, Trace};
+use hypertrial_contracts::{Symbol, Trace};
 use hypertrial_repository::{
-    Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved, Value,
+    Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -430,8 +430,6 @@ pub struct Hierarchy<'a> {
     orders: BTreeMap<String, Option<Vec<Node>>>,
     /// Whether the computation in progress was cut at `MAX_DEPTH`.
     cut: bool,
-    /// The code files whose values and hazards the skip reads, or every file the index read when `None` (O75).
-    code: Option<BTreeSet<RelPath>>,
 }
 
 impl<'a> Hierarchy<'a> {
@@ -442,15 +440,7 @@ impl<'a> Hierarchy<'a> {
             package,
             orders: BTreeMap::new(),
             cut: false,
-            code: None,
         }
-    }
-
-    /// Reads the values and hazards of the given code files only, for the skip (O75). The harness runs code, not tests or
-    /// documents, so a value in a test cannot reach a check. Without this, every file the index read counts.
-    pub fn over_code(mut self, code: &[RelPath]) -> Self {
-        self.code = Some(code.iter().cloned().collect());
-        self
     }
 
     fn in_package(&self, symbol: &str) -> bool {
@@ -666,11 +656,6 @@ pub enum Unsearchable {
     Init,
 }
 
-/// The last segment of a dotted name.
-fn last_segment(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
-}
-
 /// Whether a name is private: it begins with an underscore and is not a dunder.
 fn is_private(name: &str) -> bool {
     name.starts_with('_') && !is_dunder(name)
@@ -702,10 +687,6 @@ impl<'a> Hierarchy<'a> {
         {
             return Some(Unsearchable::Init);
         }
-        // A skip is taken only where no value the package assigns may be the subject (O75).
-        if !self.skip_allowed(subject, owner.as_ref()) {
-            return None;
-        }
         if let Some(owner) = &owner
             && let Some(reason) = self.certainly_unconstructed(owner)
         {
@@ -721,34 +702,10 @@ impl<'a> Hierarchy<'a> {
                 "a private name"
             };
             return Some(Unsearchable::Refused(format!(
-                "`{last}` is {kind}: the harness refuses it by name in every trace, and no value the package assigns names it"
+                "`{last}` is {kind}, which the harness refuses by name in every trace"
             )));
         }
         None
-    }
-
-    /// Whether a skip may be taken for `subject` (O75). It may not when the scan has not read the whole package, since a
-    /// construct it cannot read may reach the subject. It may not when a value the package assigns may be the subject or
-    /// its owner: an unknown value (a call, say) may be any object, and a name is the subject when its last segment is the
-    /// subject's or the owner's. Names are not resolved, since a written name has no qualified form to resolve.
-    fn skip_allowed(&self, subject: &Symbol, owner: Option<&Definition>) -> bool {
-        let read = |path: &RelPath| self.code.as_ref().is_none_or(|code| code.contains(path));
-        if self.index.hazards().iter().any(|hazard| read(&hazard.path)) {
-            return false;
-        }
-        let last = last_segment(subject.as_str());
-        let owner_last = owner.map(|owner| last_segment(owner.symbol.as_str()));
-        self.index
-            .values()
-            .iter()
-            .filter(|(path, _)| read(path))
-            .all(|(_, value)| match value {
-                Value::Unknown => false,
-                Value::Name(name) => {
-                    let end = last_segment(name);
-                    end != last && Some(end) != owner_last
-                }
-            })
     }
 
     /// The class that defines `method`, when its parent is a class of the package.
@@ -822,9 +779,9 @@ impl<'a> Hierarchy<'a> {
         true
     }
 
-    /// Whether a name that is public in the package may reach `subject`, so a check can call it by that name. A public
-    /// import reaches the subject when it resolves to it or cannot be resolved. An assignment is read through its value
-    /// by `skip_allowed`, not here.
+    /// Whether a public name of the package may reach `subject` by a settled step, which a check through it would count as a
+    /// call. A public import reaches the subject when it resolves to it or cannot be resolved. An assignment is not settled,
+    /// so a step through it does not count for a skipped subject (O75), and it does not reach the subject here.
     fn public_alias_may_reach(&self, subject: &Symbol) -> bool {
         self.index.bindings().any(|binding| {
             let name = binding
@@ -838,7 +795,6 @@ impl<'a> Hierarchy<'a> {
             }
             match &binding.role {
                 BindingRole::Definition => false,
-                // An assignment reaches the subject only through its value, which `skip_allowed` reads.
                 BindingRole::Assignment => false,
                 BindingRole::Import { target } => {
                     if !self.in_package(target.as_str()) {
@@ -1123,7 +1079,7 @@ mod tests {
         ]);
         for name in ["pkg.mod.Quiet._tick", "pkg.mod.Quiet.__len__"] {
             assert!(
-                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("refuses it by name")),
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("refuses by name")),
                 "{name}"
             );
         }
@@ -1131,119 +1087,8 @@ mod tests {
         assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet"), None);
     }
 
-    /// The exception class `Stale` and the private method `Quiet._tick`, with `extra` appended to the module.
-    fn routes_module(extra: &str) -> SymbolIndex {
-        let text = format!(
-            "class Stale(Exception):\n    def refresh(self):\n        return 1\n\n\nclass Quiet:\n    def _tick(self):\n        return 1\n\n{extra}"
-        );
-        index_of(&[("pkg/__init__.py", ""), ("pkg/mod.py", &text)])
-    }
-
     #[test]
-    fn an_alias_of_the_subject_or_its_owner_keeps_it_asked() {
-        // An alias in a constructible class (A), in a class body (B), and at module level (B): each is evaluated after the
-        // stub is installed, so the subject is asked. The control has no alias, and is skipped.
-        let control = routes_module("");
-        assert!(matches!(
-            unsearchable_of(&control, "pkg.mod.Stale.refresh"),
-            Some(Unsearchable::Refused(_))
-        ));
-        for extra in [
-            "class Other:\n    def __init__(self):\n        self.refresh = Stale.refresh\n",
-            "class Other:\n    refresh = Stale.refresh\n",
-            "REFRESH = Stale.refresh\n",
-        ] {
-            let index = routes_module(extra);
-            assert_eq!(
-                unsearchable_of(&index, "pkg.mod.Stale.refresh"),
-                None,
-                "{extra:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_instance_attribute_that_holds_a_private_method_keeps_it_asked() {
-        // M2: `self.tick = self._tick` gives an instance a route to the private method.
-        let aliased = index_of(&[
-            ("pkg/__init__.py", ""),
-            (
-                "pkg/mod.py",
-                "class Quiet:\n    def __init__(self):\n        self.tick = self._tick\n\n    def _tick(self):\n        return 1\n",
-            ),
-        ]);
-        assert_eq!(unsearchable_of(&aliased, "pkg.mod.Quiet._tick"), None);
-        let plain = index_of(&[
-            ("pkg/__init__.py", ""),
-            (
-                "pkg/mod.py",
-                "class Quiet:\n    def __init__(self, size):\n        self.size = size\n\n    def _tick(self):\n        return 1\n",
-            ),
-        ]);
-        // A parameter assigned to an attribute names a local, not the subject.
-        assert!(matches!(
-            unsearchable_of(&plain, "pkg.mod.Quiet._tick"),
-            Some(Unsearchable::Refused(_))
-        ));
-    }
-
-    #[test]
-    fn a_construct_the_scan_cannot_read_keeps_every_subject_asked() {
-        // M3 and the guard patterns: each one can give a name a value the scan does not read, so no skip is taken for any
-        // subject of the package.
-        for extra in [
-            "def tamper(o):\n    setattr(o, 'x', 1)\n",
-            "def tamper(o):\n    return o.__dict__\n",
-            "def tamper(o):\n    o.attr = 1\n",
-            "def tamper(o):\n    exec('pass')\n",
-            "class Dyn:\n    def __getattr__(self, name):\n        return 1\n",
-            "def tamper(o, name):\n    return getattr(o, name)\n",
-        ] {
-            let index = routes_module(extra);
-            assert_eq!(
-                unsearchable_of(&index, "pkg.mod.Quiet._tick"),
-                None,
-                "{extra:?}"
-            );
-            assert_eq!(
-                unsearchable_of(&index, "pkg.mod.Stale.refresh"),
-                None,
-                "{extra:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_construct_in_a_test_file_does_not_block_a_skip_over_the_code_files() {
-        // The harness runs code, not tests, so a test file's `setattr` and call on the right of an assignment are not
-        // routes to a check. The skip reads the code files only.
-        let index = index_of(&[
-            ("pkg/__init__.py", ""),
-            (
-                "pkg/mod.py",
-                "class Quiet:\n    def _tick(self):\n        return 1\n",
-            ),
-            (
-                "tests/test_mod.py",
-                "queue = Quiet()\nsetattr(queue, 'x', 1)\n",
-            ),
-        ]);
-        let code = [
-            RelPath::new("pkg/__init__.py").expect("a path"),
-            RelPath::new("pkg/mod.py").expect("a path"),
-        ];
-        let mut hierarchy = Hierarchy::new(&index, "pkg").over_code(&code);
-        let subject = Symbol::new("pkg.mod.Quiet._tick").expect("a symbol");
-        assert!(matches!(
-            hierarchy.unsearchable(&subject),
-            Some(Unsearchable::Refused(_))
-        ));
-        // Without the scope, the test file's `setattr` keeps it asked.
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet._tick"), None);
-    }
-
-    #[test]
-    fn a_public_assignment_or_import_that_may_reach_a_private_name_keeps_it_asked() {
+    fn a_public_import_that_may_reach_a_private_name_keeps_it_asked() {
         let assigned = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1251,7 +1096,11 @@ mod tests {
                 "class Quiet:\n    def _tick(self):\n        return 1\n\n\nclass Other:\n    tick = Quiet._tick\n",
             ),
         ]);
-        assert_eq!(unsearchable_of(&assigned, "pkg.mod.Quiet._tick"), None);
+        // A class-body alias is not a settled step, so a check through it is refused by the stage: the subject is still skipped.
+        assert!(matches!(
+            unsearchable_of(&assigned, "pkg.mod.Quiet._tick"),
+            Some(Unsearchable::Refused(_))
+        ));
         let reexported = index_of(&[
             ("pkg/__init__.py", "from .mod import _helper as helper\n"),
             ("pkg/mod.py", "def _helper():\n    return 1\n"),

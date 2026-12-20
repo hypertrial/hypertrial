@@ -23,7 +23,7 @@ pub use error::{PathRefusal, RepositoryError};
 pub use git::Repository;
 pub use index::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};
 pub use language::{
-    Binding, BindingRole, Definition, FileFault, Hazard, Language, Scan, SymbolKind, Token, Value,
+    Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
 };
 pub use python::{MAX_TOKENS, Python};
 pub use snapshot::{FileEntry, MAX_BLOB_BYTES, MAX_SNAPSHOT_BYTES, Origin, Snapshot, SourceText};

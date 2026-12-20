@@ -8,8 +8,7 @@ use common::{
 };
 use hypertrial_contracts::{LineRange, Symbol};
 use hypertrial_repository::{
-    AmbiguityReason, BindingRole, Python, Resolution, Snapshot, SymbolIndex, SymbolKind,
-    Unresolved, Value,
+    AmbiguityReason, BindingRole, Python, Resolution, Snapshot, SymbolIndex, SymbolKind, Unresolved,
 };
 
 fn demo_index() -> (tempfile::TempDir, Snapshot, SymbolIndex) {
@@ -835,81 +834,5 @@ fn a_re_export_chain_longer_than_the_hop_limit_is_too_many_hops_not_missing() {
     assert_eq!(
         index.resolve(&sym("pkg.m19.X")),
         Resolution::Unresolved(Unresolved::TooManyHops)
-    );
-}
-
-/// The index of one module file of the package `src/demo`, for the static signals.
-fn index_of_module(text: &str) -> SymbolIndex {
-    let (_dir, snapshot) = snapshot_of(&[("src/demo/m.py", text)]);
-    SymbolIndex::build(&snapshot, &[&Python]).expect("indexes")
-}
-
-#[test]
-fn each_construct_that_can_reach_an_unread_name_is_a_hazard() {
-    for text in [
-        "def f(o):\n    setattr(o, 'x', 1)\n",
-        "class A:\n    def __getattr__(self, name):\n        return 1\n",
-        "def f(text):\n    exec(text)\n",
-        "def f(o):\n    o.attr = 1\n",
-        "class A:\n    def m(self):\n        return self.__dict__\n",
-        "def f(o, name):\n    return getattr(o, name)\n",
-        "import importlib\n",
-        "def f():\n    return globals()\n",
-        "def f(obj):\n    obj.inner.attr = 1\n",
-        "def f(o):\n    object.__setattr__(o, 'x', 1)\n",
-    ] {
-        assert!(
-            !index_of_module(text).hazards().is_empty(),
-            "a hazard in {text:?}"
-        );
-    }
-}
-
-#[test]
-fn a_method_setting_its_receiver_and_a_literal_getattr_are_not_hazards() {
-    let index = index_of_module(
-        "class A:\n    def __init__(self, size):\n        self.size = size\n    def m(self):\n        return getattr(self, 'size')\n",
-    );
-    assert!(index.hazards().is_empty(), "{:?}", index.hazards());
-}
-
-#[test]
-fn a_file_the_scan_cannot_read_is_a_hazard() {
-    let index = index_of_module("def broken(:\n");
-    assert_eq!(index.hazards().len(), 1, "{:?}", index.hazards());
-}
-
-#[test]
-fn the_values_a_module_assigns_are_its_names_or_unknown() {
-    let index = index_of_module(
-        "class Other:\n    refresh = Stale.refresh\n    def __init__(self, capacity):\n        self.capacity = capacity\n        self.items = []\n        self.refresh2 = self._tick\n        self.made = make()\nR = Stale.refresh\n",
-    );
-    let values: Vec<Value> = index
-        .values()
-        .iter()
-        .map(|(_, value)| value.clone())
-        .collect();
-    let values = values.as_slice();
-    assert!(
-        values.contains(&Value::Name("Stale.refresh".to_owned())),
-        "{values:?}"
-    );
-    assert!(
-        values.contains(&Value::Name("self._tick".to_owned())),
-        "{values:?}"
-    );
-    assert!(values.contains(&Value::Unknown), "{values:?}");
-    // The parameter `capacity` is a local, and `[]` names nothing: neither is recorded.
-    assert!(
-        !values.contains(&Value::Name("capacity".to_owned())),
-        "{values:?}"
-    );
-    assert_eq!(
-        values
-            .iter()
-            .filter(|value| **value == Value::Unknown)
-            .count(),
-        1,
-        "{values:?}"
     );
 }

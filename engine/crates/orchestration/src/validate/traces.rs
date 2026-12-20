@@ -1,7 +1,7 @@
 //! Check traces: the model's body, failing control and witness, parsed by the contracts crate and then checked against the
 //! symbol index and the subject.
 
-use super::contract::{Hierarchy, harness_contract_in, resolve_call_in};
+use super::contract::{Hierarchy, Unsearchable, harness_contract_in, resolve_call_in};
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
 use hypertrial_repository::{Resolution, SymbolIndex};
@@ -169,8 +169,14 @@ pub fn check_rules(
         }
     }
     let resolved = resolved_subject(index, subject);
+    // The subject the engine skips as unsearchable (O75) is reached only by a settled step that calls it. The same predicate
+    // decides the skip, so a skipped subject's every check is refused here.
+    let strict = matches!(
+        hierarchy.unsearchable(subject),
+        Some(Unsearchable::Refused(_))
+    );
     for (name, trace) in traces(check) {
-        if !calls(&mut hierarchy, trace, &resolved) {
+        if !calls(&mut hierarchy, trace, &resolved, strict) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }
         harness_contract_in(&mut hierarchy, name, trace)?;
@@ -196,13 +202,13 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
     }
 }
 
-/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. An operation
-/// the engine cannot settle may stand for the subject, so it counts (the harness decides). `subject` is the resolved
-/// symbol's text.
-fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
+/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. `subject` is the
+/// resolved symbol's text. An operation the engine cannot settle may stand for the subject, so it counts, unless `strict`
+/// (O75): for a subject the engine skips, only a settled step counts.
+fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str, strict: bool) -> bool {
     trace.steps().iter().any(|step| {
         resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
-            named.unsettled
+            (named.unsettled && !strict)
                 || named
                     .symbols
                     .iter()
@@ -1393,5 +1399,137 @@ class D(B, C):
             json!([observed("bases.Shadowed.bump", json!(1))]),
         )];
         assert_eq!(contract_of(steps), Ok(()));
+    }
+}
+
+/// The skip of an unsearchable subject (O75) and the subject rule use one predicate, so a skipped subject's every check is
+/// refused through an unsettled step, and a normal subject's is not.
+#[cfg(test)]
+mod strict_subject_tests {
+    use super::{check_rules, parse_check};
+    use crate::validate::contract::{Hierarchy, Unsearchable};
+    use hypertrial_contracts::{Provenance, Revision, Symbol};
+    use hypertrial_repository::{Python, Snapshot, SymbolIndex};
+    use serde_json::{Value, json};
+
+    /// An exception class with a method (shape 1), a private method reached by an instance attribute (shape 2), a class-body
+    /// alias of the exception method, and a normal method with an instance attribute to reach it by.
+    const MODULE: &str = "class Stale(Exception):
+    def refresh(self):
+        return 1
+
+
+class Quiet:
+    def __init__(self):
+        self.tick = self._tick
+
+    def _tick(self):
+        return 1
+
+    def run(self):
+        return 2
+
+
+class Other:
+    refresh_alias = Stale.refresh
+
+    def __init__(self):
+        pass
+";
+
+    fn index() -> SymbolIndex {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
+        std::fs::write(
+            source.join("pkg/__init__.py"),
+            "from .mod import Other, Quiet, Stale\n",
+        )
+        .expect("__init__.py");
+        std::fs::write(source.join("pkg/mod.py"), MODULE).expect("mod.py");
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    fn step(operation: &str) -> Value {
+        json!({
+            "call": {"operation": operation, "args": []},
+            "expect": {"returns": null},
+            "observations": [],
+        })
+    }
+
+    fn rules(
+        index: &SymbolIndex,
+        subject: &str,
+        body: Vec<Value>,
+        control: Vec<Value>,
+        witness: Vec<Value>,
+    ) -> Result<(), String> {
+        let check = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &json!({"steps": body}),
+            &json!({"steps": control}),
+            &json!({"steps": witness}),
+        )
+        .expect("a check the parser reads");
+        check_rules(
+            index,
+            "pkg",
+            &Symbol::new(subject).expect("a subject"),
+            &check,
+        )
+    }
+
+    #[test]
+    fn every_skipped_subject_is_refused_through_an_unsettled_step() {
+        let index = index();
+        // Each skipped subject with the unsettled step that reaches it: a class-body alias (shape 1), an instance attribute (shape 2).
+        for (subject, class, operation) in [
+            ("pkg.mod.Stale.refresh", "Other", "Other.refresh_alias"),
+            ("pkg.mod.Quiet._tick", "Quiet", "Quiet.tick"),
+        ] {
+            let skipped = Hierarchy::new(&index, "pkg")
+                .unsearchable(&Symbol::new(subject).expect("a symbol"));
+            assert!(
+                matches!(skipped, Some(Unsearchable::Refused(_))),
+                "{subject} is skipped: {skipped:?}"
+            );
+            let construct = step(&format!("{class}.__init__"));
+            let error = rules(
+                &index,
+                subject,
+                vec![construct.clone(), step(operation)],
+                vec![construct.clone(), step(operation), step(operation)],
+                vec![construct.clone(), step(operation)],
+            )
+            .expect_err("a skipped subject's check is refused");
+            assert!(
+                error.contains("does not call the subject"),
+                "{subject}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_unsettled_step_for_a_normal_subject_is_accepted() {
+        let index = index();
+        let subject = "pkg.mod.Quiet.run";
+        let skipped =
+            Hierarchy::new(&index, "pkg").unsearchable(&Symbol::new(subject).expect("a symbol"));
+        assert_eq!(skipped, None, "{subject} is asked");
+        let construct = step("Quiet.__init__");
+        assert_eq!(
+            rules(
+                &index,
+                subject,
+                vec![construct.clone(), step("Quiet.tick")],
+                vec![construct.clone(), step("Quiet.tick"), step("Quiet.tick")],
+                vec![construct.clone(), step("Quiet.tick")],
+            ),
+            Ok(())
+        );
     }
 }

@@ -231,7 +231,7 @@ impl Run<'_> {
     ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
-        // The labels of the accepted items. A label that names an obligation is the same obligation in a repair (L1).
+        // The labels of the accepted items. A label that names a group is the same group in a repair (L1).
         let mut accepted_labels: BTreeSet<String> = BTreeSet::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
@@ -270,9 +270,9 @@ impl Run<'_> {
             if refused.is_empty() || attempt == 1 {
                 for (item, reason) in refused {
                     // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
-                    // not recorded (L1). Only a label that names an obligation is compared: a position such as `claims[2]`
+                    // not recorded (L1). Only a label that names a group is compared: a position such as `claims[2]`
                     // may name another item in the repair.
-                    if attempt == 1 && names_obligation(&item) && accepted_labels.contains(&item) {
+                    if attempt == 1 && names_group(&item) && accepted_labels.contains(&item) {
                         continue;
                     }
                     let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
@@ -312,9 +312,10 @@ impl Run<'_> {
     }
 }
 
-/// Whether an item label names an obligation, which keeps its label across a repair.
-fn names_obligation(label: &str) -> bool {
-    label.starts_with("obligation ")
+/// Whether an item label names a group of the checks stage (`check N`), which keeps its meaning across a repair. The record
+/// identifiers of the checks stage (`obligation <id>`) are not group numbers.
+fn names_group(label: &str) -> bool {
+    label.starts_with("check ")
 }
 
 /// The format name of a rejected-output record.

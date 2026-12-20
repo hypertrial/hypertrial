@@ -50,8 +50,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
     let subjects = subjects_of_obligations(state);
     let mut proposals = Vec::new();
     // One hierarchy for the stage, so each class's order is computed once (O75).
-    let mut hierarchy =
-        Hierarchy::new(&inventory.index, &inventory.package).over_code(&inventory.code_files());
+    let mut hierarchy = Hierarchy::new(&inventory.index, &inventory.package);
     for file in inventory.code_files() {
         let candidates: Vec<&Obligation> = state
             .records
@@ -205,9 +204,10 @@ fn validate_reply(
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            // The label names the obligation when the item gives one, so a repair's item keeps its label (L1).
+            // The label names the group number when the item gives one, so a repair's item keeps its label (L1). The
+            // group numbers are `check N`, distinct from the record identifiers of `obligation <id>`.
             let label = match item.get("obligation").and_then(Value::as_i64) {
-                Some(number) => format!("obligation {number}"),
+                Some(number) => format!("check {number}"),
                 None => format!("checks[{index}]"),
             };
             (label, check_item(inventory, numbered, item, info))
@@ -222,7 +222,7 @@ fn validate_reply(
         let number = i64::try_from(index + 1).unwrap_or(i64::MAX);
         if !named.contains(&number) {
             items.push((
-                format!("obligation {number}"),
+                format!("check {number}"),
                 Err(format!("no check for obligation {number}")),
             ));
         }

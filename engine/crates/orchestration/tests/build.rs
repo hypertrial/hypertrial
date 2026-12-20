@@ -1822,7 +1822,7 @@ fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded()
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
     assert_eq!(refused.len(), 1, "{refused:?}");
-    assert!(refused[0].starts_with("obligation 2:"), "{refused:?}");
+    assert!(refused[0].starts_with("check 2:"), "{refused:?}");
     assert_eq!(report.checks.accepted, 2);
 }
 
@@ -2211,8 +2211,8 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. checks/6 was re-pinned within PR #281 before release, as
-    // O74 says, and it is re-pinned again whenever the instruction or schema changes.
+    // digest, so the version and the digest must change together. The version is checks/7, bumped in PR #281 when the repair
+    // request's labels changed (the first request's instruction and schema did not). The digest is re-pinned whenever they change.
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
@@ -2259,7 +2259,7 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/6",
+            "checks/7",
             "7523c873bfdcd3bfbf7b85e7a9bdd4736c12e81b369734b8254f52c11730cefd",
         ),
     ),
@@ -6381,7 +6381,7 @@ fn a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_re
     assert_eq!(
         first_calls.len(),
         4,
-        "the two calls of QueueFull's group of five, the group of three's reply, and its stopped repair"
+        "the groups of WaitingQueue (five and two), the group of five of WaitingQueue.__init__, and its stopped repair"
     );
     assert!(first_calls[3].1, "the stopped request is the repair");
 
@@ -6555,7 +6555,7 @@ fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched()
     assert_eq!(
         not_checkable
             .iter()
-            .filter(|item| item.contains("refuses it by name"))
+            .filter(|item| item.contains("refuses by name"))
             .count(),
         4,
         "{not_checkable:?}"
