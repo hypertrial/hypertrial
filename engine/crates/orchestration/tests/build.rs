@@ -3,6 +3,7 @@
 
 mod common;
 
+use hypertrial_adapters::{AdapterError, BODY_BEFORE_SUBJECT, Role};
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
     CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -244,7 +245,7 @@ impl CheckRunner for Runner {
             }
             Plan::BodyBeforeSubject => {
                 return Err(CheckRunError {
-                    reason: "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one".to_owned(),
+                    reason: body_before_subject_reason(),
                     unavailable: false,
                 });
             }
@@ -650,6 +651,16 @@ fn kinds(records: &[Record]) -> BTreeMap<&'static str, usize> {
 }
 
 /// The refusals of one stage.
+/// The text the port reports for a body the adapters refuse before any subject step: the adapters' own `Display` of the
+/// refusal, which the CLI port passes through unchanged.
+fn body_before_subject_reason() -> String {
+    AdapterError::Incomplete {
+        role: Role::Body,
+        reason: BODY_BEFORE_SUBJECT.to_owned(),
+    }
+    .to_string()
+}
+
 fn rejected_in(report: &BuildReport, stage: &str) -> Vec<String> {
     report
         .rejected
@@ -1228,7 +1239,7 @@ fn a_body_that_fails_before_any_subject_step_is_counted_as_errored_and_is_not_di
     let listed = rejected_in(&report, "checks-run");
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(
-        listed[0].contains("before the first step that entered a subject"),
+        listed[0].ends_with(&body_before_subject_reason()),
         "{listed:?}"
     );
 }

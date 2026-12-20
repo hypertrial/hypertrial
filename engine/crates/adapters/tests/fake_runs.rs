@@ -4,7 +4,8 @@
 mod support;
 
 use hypertrial_adapters::{
-    AdapterError, PYTHON_SHA256, PYTHON_SOURCE, PythonHarness, Role, RunInputs, run_check,
+    AdapterError, CONTROL_OUTSIDE_SUBJECTS, PYTHON_SHA256, PYTHON_SOURCE, PythonHarness, Role,
+    RunInputs, run_check,
 };
 use hypertrial_contracts::{
     Check, Correspondence, CoverageDegree, Method, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -817,8 +818,8 @@ fn a_control_that_fails_at_the_constructor_counts_when_the_constructor_is_the_su
 
 // The body rule (O76): a failing body counts only when a mismatch is at or after the first step that entered a subject. The
 // control rule is per step and is unchanged. The report shape is the same for a call mismatch and an observation mismatch:
-// the harness marks the step `mismatched` for either. So the observation cases below are the same reports as the call
-// cases, and they show that the body rule holds for both.
+// the harness marks the step `mismatched` for either, and the adapter reads only that status. So the two tests below that
+// name a step's mismatch are generic: they hold for a call mismatch and for an observation mismatch alike.
 
 #[test]
 fn a_body_mismatch_after_a_subject_step_counts_across_steps() {
@@ -905,10 +906,10 @@ fn a_failed_body_before_any_subject_step_is_an_error_even_when_the_control_passe
 }
 
 #[test]
-fn an_observation_only_mismatch_at_a_step_that_entered_a_subject_counts() {
-    let scratch = Scratch::new("observation-entered");
+fn a_mismatched_step_at_a_subject_step_counts_whether_the_mismatch_is_a_call_or_an_observation() {
+    let scratch = Scratch::new("mismatch-entered");
     let constructor = Symbol::new(CONSTRUCT).expect("symbol");
-    // The body's step enters the constructor, which is the subject, and one of its observations differs.
+    // The body's step enters the constructor, which is the subject, and the step is mismatched.
     let fake = runner([
         failing_at(CONSTRUCT),
         failing_at(CONSTRUCT),
@@ -922,9 +923,10 @@ fn an_observation_only_mismatch_at_a_step_that_entered_a_subject_counts() {
 }
 
 #[test]
-fn an_observation_only_mismatch_before_any_subject_step_is_an_error() {
-    let scratch = Scratch::new("observation-unentered");
-    // The body's step enters only the constructor, not the subject `enqueue`, and one of its observations differs.
+fn a_mismatched_step_before_any_subject_step_is_an_error_whether_the_mismatch_is_a_call_or_an_observation()
+ {
+    let scratch = Scratch::new("mismatch-unentered");
+    // The body's only step enters the constructor, not the subject `enqueue`, and the step is mismatched.
     let fake = runner([failing_at(CONSTRUCT), failed(), passed()]);
     let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
     assert!(matches!(
@@ -948,6 +950,32 @@ fn a_control_outside_every_subject_is_reported_as_the_control_when_the_body_also
             ..
         }
     ));
+}
+
+#[test]
+fn a_control_with_a_later_mismatch_outside_the_subject_is_an_error_after_a_subject_step() {
+    // The control enters the subject at step 0 and matches. A later step, at the constructor, mismatches. The control rule
+    // is per step (O76): that mismatch did not enter the subject, so the control is an error. A causal rule would count it,
+    // because it comes after the subject step, so this test pins the per-step control rule.
+    let scratch = Scratch::new("control-later-mismatch");
+    let control = Ok(result(
+        Outcome::Exited { code: 0 },
+        report_with_steps(
+            "failed",
+            NONCE,
+            &[ENQUEUE, CONSTRUCT],
+            &[("matched", &[ENQUEUE]), ("mismatched", &[CONSTRUCT])],
+        ),
+    ));
+    let fake = runner([passed(), control, passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    match error {
+        AdapterError::Incomplete { role, reason } => {
+            assert_eq!(role, Role::Control);
+            assert_eq!(reason, CONTROL_OUTSIDE_SUBJECTS);
+        }
+        other => panic!("expected an incomplete control, got {other}"),
+    }
 }
 
 /// A runner that changes a file in the snapshot after its first run, as a host-side edit during a check would.

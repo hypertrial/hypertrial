@@ -183,8 +183,8 @@ a step that enters no subject, says nothing about the claim. Such a control ends
   failing control.
 - A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`.
 - When the subject is the constructor itself, a constructor mismatch counts.
-- With **no subjects** nothing can count, so a failing control makes no record. A check that names no subject cannot be
-  evidence.
+- With **no subjects** nothing can count, so a failing control or body makes no record. A check that names no subject
+  cannot be evidence.
 
 ## The body rule
 
@@ -196,11 +196,12 @@ runs) says nothing about the subject, and a body with no subject step has no suc
 `AdapterError::Incomplete` with role `body`, the same non-evidence treatment as a control that fails outside every
 subject. Concretely:
 
-- A body whose `enqueue` step enters the subject and whose later `dequeue` step mismatches counts, and the claim is
-  disagreed with.
+- A body whose `enqueue` step enters the subject and whose later `dequeue` step mismatches counts: the crate reports the
+  body as failed, and orchestration decides that it is a Sources Disagree input.
 - A body whose only mismatch is at `WaitingQueue.__init__`, before the first `enqueue` step, is an error.
 - Limit: the harness report cannot tell a later mismatch caused by a bug in other code, after the subject ran, from one
-  the subject caused. That case is attributed to the subject.
+  the subject caused. That case is attributed to the subject. A model-written body whose wrong expectation sits at a later
+  step that enters no subject, after the subject ran, is therefore counted as disagreement.
 
 ## Observations and the two rules
 
@@ -325,6 +326,9 @@ is not a dotted name of at least two parts beginning with the package; and a stu
 - A stub replaces the name for every caller in the process that looks it up. Other functions in the package that call the
   subject also reach the stub, and the verdict counts every call during the body run, not only the calls the body's
   steps make directly.
+- `Killed` has no entered-subject test on its failing body. A failure in other code that runs after the stub was called is
+  therefore not separated from the stub's effect. The search pairs `Killed` with a normal result that is a counting pass
+  (O39), which makes the stub the likely cause, but this crate does not check that pairing.
 - A constructor (`__init__`) is a dunder, so it is not applicable. A method called on an instance that no step has
   constructed is not attempted, and the run is an error, as for a normal run.
 

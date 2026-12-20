@@ -23,6 +23,8 @@ serde_json_canonicalizer.workspace = true
 hypertrial-orchestration = { path = ".", features = ["fake"] }
 # Used only by a test of the log rule: the runner's own digest is not a result's log digest.
 hypertrial-runner.workspace = true
+# Used only by the tests of the body and control rules: they name the adapters' refusal text, so it is not copied.
+hypertrial-adapters.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 

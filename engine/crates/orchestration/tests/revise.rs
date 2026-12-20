@@ -1,6 +1,7 @@
 //! Offline tests of the check and revision loops. Each test builds a small target as directories in a temporary folder,
 //! a hand-written network at revision 1, and a scripted check runner. Nothing touches a container, a model or the network.
 
+use hypertrial_adapters::{AdapterError, BODY_BEFORE_SUBJECT, Role};
 use hypertrial_contracts::{
     Artifact, Assumption, AssumptionRef, AssumptionStatement, Basis, Check, CheckRef, CheckResult,
     Cites, Claim, ClaimRef, ClaimStatus, Common, Correspondence, Cost, Coverage, CoverageDegree,
@@ -876,8 +877,18 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
     assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
 }
 
+/// The text the port reports for a body the adapters refuse before any subject step: the adapters' own `Display` of the
+/// refusal, which the CLI port passes through unchanged.
+fn body_before_subject_reason() -> String {
+    AdapterError::Incomplete {
+        role: Role::Body,
+        reason: BODY_BEFORE_SUBJECT.to_owned(),
+    }
+    .to_string()
+}
+
 #[test]
-fn a_cross_step_body_failure_that_counts_is_behavior_changed() {
+fn a_counting_failed_body_is_behavior_changed() {
     // The adapters crate counts a failing body whose mismatch is at or after the first step that entered a subject (O76).
     // That counting result is scripted here as a failed, counting run of the enqueue check. Revise reads it as a change of
     // behaviour for the claim that passed before.
@@ -911,7 +922,6 @@ fn a_body_that_fails_before_any_subject_step_orphans_its_claim_as_a_control_outs
     // O76, option B: the body run is refused as an incomplete run. Revise then treats that check as not run, exactly as
     // it treats a failing control outside every subject on main: the claim is an orphan with reason NotRun, observed, and
     // the reason is listed under check errors. This is the documented consequence, not Inconclusive.
-    let reason = "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one";
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);
 
@@ -919,7 +929,7 @@ fn a_body_that_fails_before_any_subject_step_orphans_its_claim_as_a_control_outs
     let runner = Scripted::new(|_, check, inputs| {
         if check.common.id.as_str() == CHECK_ENQUEUE {
             Err(CheckRunError {
-                reason: reason.to_owned(),
+                reason: body_before_subject_reason(),
                 unavailable: false,
             })
         } else {
@@ -930,7 +940,7 @@ fn a_body_that_fails_before_any_subject_step_orphans_its_claim_as_a_control_outs
 
     assert_eq!(report.check_errors.len(), 1);
     assert_eq!(report.check_errors[0].check, id(CHECK_ENQUEUE));
-    assert_eq!(report.check_errors[0].reason, reason);
+    assert_eq!(report.check_errors[0].reason, body_before_subject_reason());
     assert_eq!(report.identity.orphans.len(), 1);
     assert_eq!(report.identity.orphans[0].claim, id(CLAIM_ENQUEUE));
     assert_eq!(

@@ -181,6 +181,16 @@ fn redact(bytes: &[u8], nonce: &str) -> Vec<u8> {
     out
 }
 
+/// The reason a control is refused when its failing step entered no subject (O76). The text is the reason of
+/// [`AdapterError::Incomplete`] with role `control`, and it is public so that the orchestration tests name the same text.
+pub const CONTROL_OUTSIDE_SUBJECTS: &str =
+    "its mismatch is at a step that entered no subject of the check";
+
+/// The reason a body is refused when no mismatch is at or after the first step that entered a subject (O76). The text is
+/// the reason of [`AdapterError::Incomplete`] with role `body`, and it is public so that the orchestration tests name the
+/// same text.
+pub const BODY_BEFORE_SUBJECT: &str = "its mismatch is before the first step that entered a subject of the check, or no step entered one";
+
 /// Runs `check` against the snapshot at `snapshot` in `image`, staging its inputs in `work`, and returns its result.
 ///
 /// `work` must be an existing directory the caller owns; the crate writes three subdirectories into it and nowhere
@@ -253,7 +263,7 @@ pub fn run_check(
     {
         return Err(AdapterError::Incomplete {
             role: Role::Control,
-            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
+            reason: CONTROL_OUTSIDE_SUBJECTS.to_owned(),
         });
     }
     // The body rule (O76): a failing body counts only when a mismatch is at or after the first step that entered a
@@ -263,8 +273,7 @@ pub fn run_check(
     {
         return Err(AdapterError::Incomplete {
             role: Role::Body,
-            reason: "its mismatch is before the first step that entered a subject of the check, or no step entered one"
-                .to_owned(),
+            reason: BODY_BEFORE_SUBJECT.to_owned(),
         });
     }
     let reached = body.verdict.reached.clone();
@@ -322,10 +331,10 @@ pub fn run_check(
 
 /// Runs the body of `check` with `inputs.stub` in place of its subject, and returns what the stub showed. The control and
 /// the witness are not run: the caller pairs this result with the normal result of the same check at the same revision.
-/// The `Killed` verdict has no entered-subject test on its failing body, and needs none. The search pairs it with a normal
-/// baseline that passes cleanly (O39), and it needs the stub to have been called at least once (`stub_calls > 0`), so a
-/// failure is attributed to the stub, which the clean baseline makes the likely cause. Other code that fails after the stub
-/// ran is not separated from it here, and that is a stated limit of the stub search.
+/// The `Killed` verdict has no entered-subject test on its failing body. The search pairs it with a normal result that is a
+/// counting pass (O39), and it needs the stub to have been called at least once (`stub_calls > 0`). Other code that fails
+/// after the stub ran is not separated from the stub's effect; this limit is stated in the crate's README under "Limits of
+/// stubbed runs".
 ///
 /// The verdict follows from the number of calls the stub received and the body's outcome; see [`StubVerdict`]. When the
 /// harness cannot apply the stub, the verdict is [`StubVerdict::NotApplicable`]. A run that cannot give a verdict is an
