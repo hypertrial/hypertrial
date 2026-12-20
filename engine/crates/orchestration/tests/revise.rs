@@ -876,6 +876,82 @@ fn errored_check_has_no_result_and_its_gap_is_listed() {
     assert_eq!(report.identity.carried, vec![id(CLAIM_ENQUEUE)]);
 }
 
+/// The text the port reports for a body the adapters refuse before any subject step. It mirrors
+/// `BODY_BEFORE_SUBJECT` in `engine/crates/adapters/src/run.rs`, inside the adapters' `Display` of `Incomplete` with role
+/// `body`. This crate does not depend on the adapters crate (its README, decision 9), so the text is copied here; keep the
+/// two equal.
+fn body_before_subject_reason() -> String {
+    "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one".to_owned()
+}
+
+#[test]
+fn a_counting_failed_body_is_behavior_changed() {
+    // The adapters crate counts a failing body whose mismatch is at or after the first step that entered a subject (O76).
+    // That counting result is scripted here as a failed, counting run of the enqueue check. Revise reads it as a change of
+    // behaviour for the claim that passed before.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        let outcome = if check.common.id.as_str() == CHECK_ENQUEUE {
+            RunOutcome::Failed
+        } else {
+            RunOutcome::Passed
+        };
+        Ok(ran(check, inputs, outcome))
+    });
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            claim: id(CLAIM_ENQUEUE),
+            checks: vec![id(CHECK_ENQUEUE)],
+        }]
+    );
+    assert_eq!(report.identity.carried, claim_ids());
+}
+
+#[test]
+fn a_body_that_fails_before_any_subject_step_orphans_its_claim_as_a_control_outside_every_subject_does()
+ {
+    // O76, option B: the body run is refused as an incomplete run. Revise then treats that check as not run, exactly as
+    // it treats a failing control outside every subject on main: the claim is an orphan with reason NotRun, observed, and
+    // the reason is listed under check errors. This is the documented consequence, not Inconclusive.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = Scripted::new(|_, check, inputs| {
+        if check.common.id.as_str() == CHECK_ENQUEUE {
+            Err(CheckRunError {
+                reason: body_before_subject_reason(),
+                unavailable: false,
+            })
+        } else {
+            Ok(ran(check, inputs, RunOutcome::Passed))
+        }
+    });
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(report.check_errors.len(), 1);
+    assert_eq!(report.check_errors[0].check, id(CHECK_ENQUEUE));
+    assert_eq!(report.check_errors[0].reason, body_before_subject_reason());
+    assert_eq!(report.identity.orphans.len(), 1);
+    assert_eq!(report.identity.orphans[0].claim, id(CLAIM_ENQUEUE));
+    assert_eq!(
+        report.identity.orphans[0].reasons,
+        vec![OrphanReasonEntry::NotRun {
+            check: id(CHECK_ENQUEUE),
+        }]
+    );
+    assert_eq!(report.identity.carried, vec![id(CLAIM_SIZE)]);
+    assert!(report.findings.is_empty());
+    let network = load(&ws, &report.revision);
+    assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+}
+
 #[test]
 fn a_verdict_that_reached_none_of_its_subjects_is_refused_and_nothing_is_committed() {
     let ws = Workspace::new();

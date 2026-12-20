@@ -192,6 +192,9 @@ enum Plan {
     Error,
     /// The run reports a result for another identifier than the one it was given.
     WrongId,
+    /// The body fails before any step that entered a subject. The adapters crate refuses it as an incomplete run (O76),
+    /// and the port reports that refusal as an ordinary run error.
+    BodyBeforeSubject,
 }
 
 /// A check runner that plans each run by the number of steps in its body. The fixture's enqueue check has three steps,
@@ -236,6 +239,12 @@ impl CheckRunner for Runner {
             Plan::Error => {
                 return Err(CheckRunError {
                     reason: "the harness did not start".to_owned(),
+                    unavailable: false,
+                });
+            }
+            Plan::BodyBeforeSubject => {
+                return Err(CheckRunError {
+                    reason: body_before_subject_reason(),
                     unavailable: false,
                 });
             }
@@ -641,6 +650,14 @@ fn kinds(records: &[Record]) -> BTreeMap<&'static str, usize> {
 }
 
 /// The refusals of one stage.
+/// The text the port reports for a body the adapters refuse before any subject step. It mirrors
+/// `BODY_BEFORE_SUBJECT` in `engine/crates/adapters/src/run.rs`, inside the adapters' `Display` of `Incomplete` with role
+/// `body`. This crate does not depend on the adapters crate (its README, decision 9), so the text is copied here; keep the
+/// two equal.
+fn body_before_subject_reason() -> String {
+    "the body run did not finish with a verdict: its mismatch is before the first step that entered a subject of the check, or no step entered one".to_owned()
+}
+
 fn rejected_in(report: &BuildReport, stage: &str) -> Vec<String> {
     report
         .rejected
@@ -1202,6 +1219,25 @@ fn a_check_that_errors_leaves_nothing_written_and_is_listed() {
     assert_eq!(
         checks, 0,
         "a check that did not run writes no check and no result"
+    );
+}
+
+#[test]
+fn a_body_that_fails_before_any_subject_step_is_counted_as_errored_and_is_not_disagreement_input() {
+    // O76: the body run is refused as incomplete, so the build counts it under checks.errored. Before the rule, the same
+    // body was accepted and listed for Sources Disagree, so this pins the move from accepted to errored.
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(&happy_checks());
+    let runner = Runner::with(&[(ENQUEUE_STEPS, Plan::BodyBeforeSubject)]);
+    let report = run(&fixture, &model, &runner).expect("build");
+    assert_eq!(report.checks.errored, 1);
+    assert_eq!(report.checks.accepted, 1, "the capacity check is kept");
+    assert!(report.sources_disagree_inputs.is_empty());
+    let listed = rejected_in(&report, "checks-run");
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(
+        listed[0].ends_with(&body_before_subject_reason()),
+        "{listed:?}"
     );
 }
 

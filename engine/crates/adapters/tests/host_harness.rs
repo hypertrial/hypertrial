@@ -7,14 +7,17 @@
 mod support;
 
 use hypertrial_adapters::Harness;
+use hypertrial_adapters::{AdapterError, CheckRun, Role, RunInputs, run_check};
 use hypertrial_adapters::{PYTHON_SHA256, PythonHarness};
+use hypertrial_contracts::{Check, Record, RecordId, Revision, RunOutcome, Symbol};
+use hypertrial_runner::{FakeRunner, ImageRef, Outcome};
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use support::{NONCE, Scratch};
+use support::{IMAGE, NONCE, Scratch, report, report_with_steps, result};
 
 const QUEUE: &str = r#"
 class Full(Exception):
@@ -1062,6 +1065,173 @@ fn an_unset_slot_read_as_an_observation_is_not_attempted_and_so_is_an_error() {
         reason_of(&report).contains("declared but not set"),
         "{report}"
     );
+}
+
+#[test]
+fn an_observation_only_mismatch_marks_its_step_mismatched_and_names_what_it_entered() {
+    // The call returns None as expected and the observation differs, so only the observation mismatches. The entered-subject
+    // rule (O76) reads the step's status and its entered symbols, so the step must be `mismatched` and name the constructor.
+    let body = trace(vec![step(
+        "WaitingQueue.__init__",
+        serde_json::json!([2]),
+        Value::Null,
+        serde_json::json!([{"name": "WaitingQueue.capacity", "value": 3}]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][0]["call"]["status"], "returned", "{report}");
+    assert_eq!(
+        report["steps"][0]["observations"][0]["status"], "mismatched",
+        "{report}"
+    );
+    assert_eq!(report["steps"][0]["status"], "mismatched", "{report}");
+    assert!(
+        report["steps"][0]["reached"]
+            .as_array()
+            .expect("the step's reached symbols are a list")
+            .contains(&serde_json::json!("fixpkg.queue.WaitingQueue.__init__")),
+        "{report}"
+    );
+}
+
+/// The check whose body is `steps`, read from the repository's fixture with its body replaced. Its control and witness are
+/// not run here: the test scripts them.
+fn check_with_body(steps: &Value) -> Check {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/full_queue_check.json")).expect("the fixture");
+    fixture["body"] = serde_json::json!({"steps": steps});
+    match Record::from_json(&fixture.to_string()).expect("the check parses") {
+        Record::Check(check) => check,
+        _ => panic!("the fixture is not a check"),
+    }
+}
+
+/// Runs the real harness on `steps` against `fixpkg` and passes its report through `run_check` as the body's run. The
+/// control fails at `subject` and the witness reaches it; both are scripted. The harness is run with `--no-isolation`, which
+/// reports `isolation: none`, and `run_check` refuses any report that does not claim `non-dumpable`. So the one field is
+/// set to the claim, and every step fact in the report is the harness's own.
+fn judged_through_run_check(steps: &Value, subject: &str) -> Result<CheckRun, AdapterError> {
+    let scratch = Scratch::new("host-through-run-check");
+    write_fixtures(scratch.snapshot());
+    let step_list: Vec<Value> = steps.as_array().expect("the steps are a list").clone();
+    let harnessed = run(scratch.snapshot(), &trace(step_list), 10);
+    let mut body_report = report_of(&harnessed);
+    body_report["isolation"] = serde_json::json!("non-dumpable");
+    let subjects = [Symbol::new(subject).expect("symbol")];
+
+    let fake = FakeRunner::new().with_image(ImageRef::parse(IMAGE).expect("image"));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        format!("{body_report}\n"),
+    )));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        report_with_steps("failed", NONCE, &[subject], &[("mismatched", &[subject])]),
+    )));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        report("passed", NONCE, &[subject]),
+    )));
+
+    let result_id = RecordId::new("result-1").expect("id");
+    let revision = Revision::new("246b8b2f94f7004707a42582b1560eba41178ea7").expect("revision");
+    let inputs = RunInputs {
+        result_id: &result_id,
+        revision: &revision,
+        package: "fixpkg",
+        nonce: NONCE,
+        subjects: &subjects,
+    };
+    run_check(
+        &fake,
+        &PythonHarness,
+        IMAGE,
+        scratch.snapshot(),
+        scratch.work(),
+        &check_with_body(steps),
+        &inputs,
+    )
+}
+
+const ENQUEUE_SUBJECT: &str = "fixpkg.queue.WaitingQueue.enqueue";
+
+#[test]
+fn a_body_mismatch_after_the_subject_step_counts_through_run_check() {
+    // enqueue stores None at step 1, which is the subject. dequeue at step 2 returns None where "a" was expected, so the
+    // mismatch is at a later step that enters no subject. The subject's bad state shows there, so it counts.
+    let steps = serde_json::json!([
+        step(
+            "WaitingQueue.__init__",
+            serde_json::json!([2]),
+            Value::Null,
+            serde_json::json!([])
+        ),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!([null]),
+            Value::Null,
+            serde_json::json!([])
+        ),
+        step(
+            "WaitingQueue.dequeue",
+            serde_json::json!([]),
+            serde_json::json!("a"),
+            serde_json::json!([])
+        ),
+    ]);
+    let run = judged_through_run_check(&steps, ENQUEUE_SUBJECT).expect("the body counts");
+    assert_eq!(run.result.outcome, RunOutcome::Failed);
+    assert!(run.result.counts_as_evidence());
+}
+
+#[test]
+fn an_observation_only_mismatch_at_the_subject_step_counts_through_run_check() {
+    // The call enqueue matches, and the observation of the capacity differs at that same step, which entered the subject.
+    let steps = serde_json::json!([
+        step(
+            "WaitingQueue.__init__",
+            serde_json::json!([2]),
+            Value::Null,
+            serde_json::json!([])
+        ),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::Null,
+            serde_json::json!([{"name": "WaitingQueue.capacity", "value": 3}]),
+        ),
+    ]);
+    let run = judged_through_run_check(&steps, ENQUEUE_SUBJECT).expect("the body counts");
+    assert_eq!(run.result.outcome, RunOutcome::Failed);
+    assert!(run.result.counts_as_evidence());
+}
+
+#[test]
+fn an_observation_only_mismatch_before_the_first_subject_step_is_an_error_with_role_body() {
+    // The observation differs at step 0, before enqueue, the subject, runs at step 1. That mismatch says nothing about it.
+    let steps = serde_json::json!([
+        step(
+            "WaitingQueue.__init__",
+            serde_json::json!([2]),
+            Value::Null,
+            serde_json::json!([{"name": "WaitingQueue.capacity", "value": 3}]),
+        ),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::Null,
+            serde_json::json!([])
+        ),
+    ]);
+    let error = judged_through_run_check(&steps, ENQUEUE_SUBJECT).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
 }
 
 #[test]

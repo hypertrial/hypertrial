@@ -181,16 +181,29 @@ fn redact(bytes: &[u8], nonce: &str) -> Vec<u8> {
     out
 }
 
+/// The reason a control is refused when its failing step entered no subject (O76). The text is the reason of
+/// [`AdapterError::Incomplete`] with role `control`, and it is public so that the orchestration tests name the same text.
+pub const CONTROL_OUTSIDE_SUBJECTS: &str =
+    "its mismatch is at a step that entered no subject of the check";
+
+/// The reason a body is refused when no mismatch is at or after the first step that entered a subject (O76). The text is
+/// the reason of [`AdapterError::Incomplete`] with role `body`, and it is public so that the orchestration tests name the
+/// same text.
+pub const BODY_BEFORE_SUBJECT: &str = "its mismatch is before the first step that entered a subject of the check, or no step entered one";
+
 /// Runs `check` against the snapshot at `snapshot` in `image`, staging its inputs in `work`, and returns its result.
 ///
 /// `work` must be an existing directory the caller owns; the crate writes three subdirectories into it and nowhere
 /// else. The three runs use the same harness: the body first, then the failing control and the witness.
 ///
-/// A check makes a record only when all three runs finish with a verdict, and the control's failure enters a subject.
-/// A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a run whose harness reports `error`, or
-/// a control that fails outside every subject, fails it with [`AdapterError::Incomplete`]; a snapshot that changes during
-/// the check fails it with [`AdapterError::Snapshot`]. No record is made in any case, since a check that ends in an error
-/// has not run.
+/// A check makes a record only when all three runs finish with a verdict, and its failing runs are about the subject: a
+/// failing control has a mismatch at a step that entered a subject (the control rule, per step), and a failing body has a
+/// mismatch at or after the first step that entered a subject (the body rule, causal). The two rules differ on purpose:
+/// the control must fail at the claim's own step, while the body may fail at a later step that a subject's bad state
+/// reached. A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a run whose harness reports
+/// `error`, or a control or body that fails under its rule, fails it with [`AdapterError::Incomplete`]; a snapshot that
+/// changes during the check fails it with [`AdapterError::Snapshot`]. No record is made in any case, since a check that
+/// ends in an error has not run.
 pub fn run_check(
     runner: &dyn Runner,
     harness: &dyn Harness,
@@ -243,12 +256,24 @@ pub fn run_check(
     let body = &runs[0];
     let control = &runs[1];
     let witness = &runs[2];
+    // The control rule (O76): a failing control counts only when a step that mismatched entered a subject. Its failure must
+    // be at the claim's own step, so the rule is per step.
     if control.verdict.outcome == RunOutcome::Failed
         && !mismatch_entered_subject(&control.verdict, inputs.subjects)
     {
         return Err(AdapterError::Incomplete {
             role: Role::Control,
-            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
+            reason: CONTROL_OUTSIDE_SUBJECTS.to_owned(),
+        });
+    }
+    // The body rule (O76): a failing body counts only when a mismatch is at or after the first step that entered a
+    // subject. Steps run in order in one process, so a mismatch can surface after the subject ran.
+    if body.verdict.outcome == RunOutcome::Failed
+        && !body_mismatch_counts(&body.verdict, inputs.subjects)
+    {
+        return Err(AdapterError::Incomplete {
+            role: Role::Body,
+            reason: BODY_BEFORE_SUBJECT.to_owned(),
         });
     }
     let reached = body.verdict.reached.clone();
@@ -306,6 +331,10 @@ pub fn run_check(
 
 /// Runs the body of `check` with `inputs.stub` in place of its subject, and returns what the stub showed. The control and
 /// the witness are not run: the caller pairs this result with the normal result of the same check at the same revision.
+/// The `Killed` verdict has no entered-subject test on its failing body. The search pairs it with a normal result that is a
+/// counting pass (O39), and it needs the stub to have been called at least once (`stub_calls > 0`). Other code that fails
+/// after the stub ran is not separated from the stub's effect; this limit is stated in the crate's README under "Limits of
+/// stubbed runs".
 ///
 /// The verdict follows from the number of calls the stub received and the body's outcome; see [`StubVerdict`]. When the
 /// harness cannot apply the stub, the verdict is [`StubVerdict::NotApplicable`]. A run that cannot give a verdict is an
@@ -440,8 +469,8 @@ fn stub_log_bytes(
     })
 }
 
-/// Whether a step whose expectation mismatched entered one of the subjects. A control that fails anywhere else, such as
-/// in setup, does not count: its failure says nothing about the claim.
+/// The control's rule (O76): whether a step whose call or observation mismatched entered one of the subjects. A control
+/// that fails anywhere else, such as in setup, does not count: its failure must be at the claim's own step.
 fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
     verdict.steps.iter().any(|step| {
         step.mismatched
@@ -449,6 +478,20 @@ fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
                 .iter()
                 .any(|subject| step.reached.contains(subject))
     })
+}
+
+/// The body's rule (O76): whether a mismatch is at or after the first step that entered a subject. The steps run in order in
+/// one process, so a subject whose state a step left bad can show as a mismatch at a later step that enters no subject. That
+/// mismatch is kept. A mismatch before any subject step (setup, or an expectation wrong before the subject runs) says nothing
+/// about the subject, and a body with no subject step has no such mismatch to keep. The harness report cannot tell a later
+/// mismatch caused by other code after the subject ran from one caused by the subject, so the rule attributes it to the
+/// subject.
+fn body_mismatch_counts(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
+    let first_entered = verdict
+        .steps
+        .iter()
+        .position(|step| step.reached.iter().any(|symbol| subjects.contains(symbol)));
+    first_entered.is_some_and(|first| verdict.steps[first..].iter().any(|step| step.mismatched))
 }
 
 fn validate_nonce(nonce: &str) -> Result<(), AdapterError> {
