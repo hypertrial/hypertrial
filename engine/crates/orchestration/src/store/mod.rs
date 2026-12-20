@@ -16,7 +16,8 @@
 //! `<aa>` is the first two hex digits of the digest. `<run>` is a run identifier, `run-NNNN`. Writes are atomic: a temp
 //! sibling in the same directory is written, synced, renamed over the name, and the directory is synced. Objects are
 //! written once and never overwritten. A network is committed when its manifest is written and HEAD names it, in that
-//! order. A run directory holds only the two files above, which are appended to and never rewritten; see [`RunDir`].
+//! order. A run directory holds only the two files above, which are only appended to: an append first truncates a torn last
+//! line, then appends. See [`RunDir`].
 //!
 //! Access. [`Store::open`] takes the exclusive lock, sweeps the temp files that interrupted writes left behind, and
 //! refuses a store whose id counters are missing, or whose counter for any kind is below an identifier already issued

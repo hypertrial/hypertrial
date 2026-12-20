@@ -37,9 +37,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
-  `verify` checks every index line with `IndexRules`. `report` checks only what it reads: each run index's line shape (a line that is not a JSON object, a stage named
-  twice, a stage line that names no stage or no log), the `complete` entry that names the head's network and its manifest,
-  and the stage logs and manifests a report needs. It also reads each stage's output (see Guarantees).
+  `verify` checks every index line with `IndexRules`. `report` checks only what it reads: the `complete` entry that names the head's network and its manifest, and the
+  manifests and stage logs a report needs. For a head a build made, it also checks each run index's line shape (a line
+  that is not a JSON object, a stage named twice, a stage line that names no stage or no log) and that run's stage logs. It also reads each stage's output (see Guarantees).
 
 ## What does not exist yet
 
@@ -144,9 +144,9 @@ the journal refuses one that does.
   whose manifest is missing, invalid, names another run or network, names another revision than its network's stored
   revision, or has a spend that is not its journal's, and a `complete` entry that names a network that is not stored. An incomplete run has no manifest, and `verify` does not report it: a build's HEAD does
   not name its run (O68).
-- `report` reads more than `verify`, and refuses what `verify` passes: it parses each stage's log and the outputs in it,
+- `report` reads more than `verify`, and refuses what `verify` passes: for a head a build made, it parses each stage's log and the outputs in it,
   requires the search object that the run manifest names to be stored, and requires the manifest's status keys (`search`,
-  `missing_claims`, `sources_disagree`) and the search cap. `verify` checks each log's digest and the manifest's format,
+  `missing_claims`, `sources_disagree`) and the search cap. `verify` fully parses the run manifest and checks its run, network, revision and spend, and checks each log's digest,
   not those contents. The index lines are checked by the same rules for both `verify` and the resume (`IndexRules`).
   `verify` passing means every complete index line is one the resume admits; a resume can still refuse a run whose index
   has no complete line over an empty journal (`BuildError::Unstarted`, which `verify` reports as a notice for a torn first line) or whose `run` line records no environment

@@ -8,7 +8,8 @@
 //! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
 //! check record per line. The store checks its lines for size and shape, that each is a JSON object, reads the logs
 //! they name, and reads its `complete` entry; other fields of a line are opaque to it. Any other file or directory in a
-//! run directory is a notice, not a fault. Both files are only ever appended to. A torn last line of the journal or the
+//! run directory is a notice, not a fault, except a symbolic link, which is a fault. Both files are only appended to, after a
+//! torn last line is truncated. A torn last line of the journal or the
 //! index is not an entry: the next append removes it, and the removal is recorded as a repair. A build's resume reads its
 //! index through [`RunDir::index_lines_tolerant`], which leaves the torn line out, so the resumed build's first index
 //! append repairs it.
@@ -439,7 +440,7 @@ impl Store {
         match Journal::new(self.root(), path.to_owned()).read() {
             Ok(contents) if contents.torn => report.notice(
                 self.rel(path),
-                "a torn last line: the next append removes it",
+                "a torn last line: the next append removes it, unless the run has no complete index line, which a resume refuses without appending",
             ),
             Ok(_) => {}
             Err(error) => report.push_error(self.root(), &error),
@@ -459,7 +460,7 @@ impl Store {
                 if torn {
                     report.notice(
                         self.rel(&path),
-                        "a torn last line: the next append removes it",
+                        "a torn last line: the next append removes it, unless the run has no complete index line, which a resume refuses without appending",
                     );
                 }
                 if lines.is_empty() && self.journal_started(dir) {
