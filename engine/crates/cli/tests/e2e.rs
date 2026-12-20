@@ -3135,7 +3135,7 @@ fn a_new_store_under_a_fresh_nested_state_syncs_each_parent_it_creates() {
 }
 
 #[test]
-fn a_live_build_over_an_existing_state_syncs_each_entry_on_its_path_before_its_first_call() {
+fn a_live_build_over_an_existing_state_syncs_its_path_as_the_log_opens() {
     let sandbox = Sandbox::new();
     // A state directory an earlier run created, with no store under it: this build creates the target's store and log.
     fs::create_dir(&sandbox.state).expect("state");

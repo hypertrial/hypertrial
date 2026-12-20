@@ -288,6 +288,20 @@ fn live_preflight_with(
     }
 }
 
+/// The directory that holds the entry of the state directory, as `--state` names it. A link's entry is in the link's
+/// own parent, so a link is not resolved. A last component of `.` or `..` names a directory that is resolved first,
+/// since its entry is in the parent of the directory it resolves to. `None` for the root, which has no entry.
+fn state_entry_holder(state: &Path) -> io::Result<Option<PathBuf>> {
+    let absolute = std::path::absolute(state)?;
+    let resolved = match absolute.components().next_back() {
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir) => {
+            absolute.canonicalize()?
+        }
+        _ => absolute,
+    };
+    Ok(resolved.parent().map(Path::to_path_buf))
+}
+
 /// The live model port, for the credential the preflight returned. The budget is the transfer log of the target, so the
 /// spend it records counts against `max_cost` on every run. It reads no secret.
 pub fn live_models(
@@ -308,17 +322,15 @@ fn live_port(
 ) -> Result<Box<dyn ModelCalls>, String> {
     let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
-    // Every entry on the path from the state directory's parent to the target's directory is synced before the first
-    // call, on every live build. An earlier build may have created one of these and failed before syncing its parent,
-    // so this does not depend on what this build creates.
+    // Every entry on the path from the directory that holds the state directory's entry down to the transfer log is
+    // synced before the first call, on every live build. An earlier build may have created one of these and failed
+    // before syncing its parent, so this does not depend on what this build creates.
     let sync_entry =
         |dir: &Path| sync_dir(dir).map_err(|error| format!("{}: {error}", dir.display()));
-    if let Some(parent) = setup
-        .state
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        sync_entry(parent)?;
+    let holder = state_entry_holder(setup.state)
+        .map_err(|error| format!("{}: {error}", setup.state.display()))?;
+    if let Some(holder) = holder {
+        sync_entry(&holder)?;
     }
     sync_entry(setup.state)?;
     let targets = setup.state.join("targets");
@@ -662,8 +674,8 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        Failure, cannot_run, live_models, live_preflight_with, resolve, store_failure, usage,
-        valid_target,
+        Failure, cannot_run, live_models, live_preflight_with, resolve, state_entry_holder,
+        store_failure, usage, valid_target,
     };
     use crate::args::{Credentials, ModelMode};
     use crate::env::ModelSetup;
@@ -676,6 +688,7 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use tempfile::TempDir;
 
     /// A fake key of the shape the model crate accepts. No test reads a real one.
     const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
@@ -844,6 +857,37 @@ mod tests {
         ] {
             assert_eq!(valid_target(bad).map_err(|f| f.code), Err(2), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_state_entry_holder_follows_how_the_state_is_named() {
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("cwd");
+        let parent = cwd.parent().expect("a parent").to_path_buf();
+        let grandparent = parent.parent().expect("a grandparent").to_path_buf();
+        let holder = |name: &str| state_entry_holder(std::path::Path::new(name)).expect("a holder");
+        assert_eq!(holder("state"), Some(cwd.clone()));
+        assert_eq!(holder("./state"), Some(cwd.clone()));
+        assert_eq!(holder("state/"), Some(cwd.clone()));
+        assert_eq!(holder("."), Some(parent));
+        assert_eq!(holder(".."), Some(grandparent));
+        assert_eq!(holder("/x"), Some(PathBuf::from("/")));
+        assert_eq!(holder("/"), None);
+    }
+
+    #[test]
+    fn a_link_to_the_state_directory_is_held_by_the_link_not_by_its_target() {
+        let dir = TempDir::new().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert_eq!(
+            state_entry_holder(&link).expect("a holder"),
+            Some(dir.path().to_path_buf())
+        );
     }
 
     #[test]

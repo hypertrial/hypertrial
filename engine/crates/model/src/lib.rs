@@ -2,8 +2,9 @@
 //! credentials from the macOS Keychain, a named environment variable or the `ant` sign-in, a price table with integer
 //! cost, a shared budget, a transfer log, and the gateway that joins them.
 //!
-//! Every call to a provider goes through [`Gateway`]. It is the only code that makes an [`Attempt`]. The crate does no
-//! file I/O of its own and reads no clock: the caller supplies the transfer sink, the allow rule and the timestamp.
+//! Every call to a provider goes through [`Gateway`]. It is the only code that makes an [`Attempt`]. File I/O is
+//! limited to the transfer log, the directories that hold it, and the `ant` lookup. The crate reads no clock: the
+//! caller supplies the transfer sink, the allow rule and the timestamp.
 //!
 //! See the crate's `README.md` for what the crate guarantees, the secret-handling rules, and what it leaves out.
 

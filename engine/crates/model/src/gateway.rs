@@ -238,11 +238,23 @@ pub fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Creates the directory `path`, and each missing directory above it, and syncs the parent of each one it creates, so
-/// every new entry is synced before the call returns. A path that exists is left as it is, and it is not synced. A
-/// directory that another creator makes first is accepted, and its parent is synced like one this call creates. An
-/// error is not durable: a directory created before it may not have its entry synced, so the caller must not treat the
-/// path as durable.
+/// every new entry is synced before the call returns. A path that exists is left as it is, and it is not synced, but it
+/// must be a directory, following links: a file, a dangling link or a link to a file fails with
+/// [`std::io::ErrorKind::NotADirectory`]. A directory that another creator makes first is accepted, and its parent is
+/// synced like one this call creates. An error is not durable: a directory created before it may not have its entry
+/// synced, so the caller must not treat the path as durable.
 pub fn create_dir_durably(path: &Path) -> std::io::Result<()> {
+    // A path that exists is checked at its leaf only. Metadata follows links, so a link to a directory passes.
+    if std::fs::symlink_metadata(path).is_ok() {
+        return match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(()),
+            Ok(_) => Err(not_a_directory(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(not_a_directory(path))
+            }
+            Err(error) => Err(error),
+        };
+    }
     let mut missing = Vec::new();
     let mut current = path;
     while !current.as_os_str().is_empty() {
@@ -268,6 +280,13 @@ pub fn create_dir_durably(path: &Path) -> std::io::Result<()> {
         sync_dir(dir.parent().unwrap_or(Path::new("")))?;
     }
     Ok(())
+}
+
+fn not_a_directory(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotADirectory,
+        format!("{} is not a directory", path.display()),
+    )
 }
 
 /// The log file as the gateway holds it. Every write and every sync first checks that the path still names the locked

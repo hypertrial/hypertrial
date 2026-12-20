@@ -197,12 +197,14 @@ run, which the search records as an error.
   the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
 - Durability. A build that creates a new store creates a missing `--state`, and each missing directory above it, with
-  `create_dir_durably`, which syncs the parent of each directory it creates. Every live build then syncs the parent of
-  `--state` (when it has one), `--state` itself, `state/targets` and `state/targets/<target>` (where they exist), and creates
-  `transfer-logs/` with `create_dir_durably`, all before it opens the log. So every entry from the parent of `--state` down to the
-  log is synced before the first billed call, whatever an earlier run did. The log's own entry is synced when the log is
-  opened. A replay build bills nothing, so it does not do this sync. The guarantee is only as strong as the operating
-  system's sync.
+  `create_dir_durably`, which syncs the parent of each directory it creates. Every live build then syncs, before it opens
+  the log: the directory that holds `--state`'s entry (a link's entry is in the link's own parent; for `.`, `..` and a
+  bare relative name, the directory the path resolves to is used); `--state` itself; `state/targets` and
+  `state/targets/<target>` (where they exist); and `transfer-logs/`, which it creates with `create_dir_durably`. The open
+  then syncs the log's own entry. So the entries on the path to the transfer log are synced before the first billed call,
+  whatever an earlier run did. Store entries below `state/targets/<target>`, such as `runs/<id>`, are synced only when the
+  store creates them; that is a follow-up. A replay build bills nothing, so it does not do this sync. The guarantee is
+  only as strong as the operating system's sync.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
 - The CLI does not print the key, the `ant` token or any request body. It prints the error messages that the model crate
