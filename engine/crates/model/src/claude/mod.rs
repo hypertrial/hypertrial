@@ -12,7 +12,7 @@ use crate::provider::{Attempt, Provider, ProviderError};
 use crate::request::{Message, Request, Role};
 use crate::response::Response;
 use crate::schema;
-use endpoint::Endpoint;
+use endpoint::{Endpoint, Lookup, Resolve, system_resolve};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::ErrorKind;
@@ -27,6 +27,19 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest reply read. A reply to the largest permitted output is far smaller.
 const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
+/// The fixed phrases of a transport failure. Each names the phase that failed. None holds a URL, a host, an address, an
+/// error's text or a secret. The model README lists which error each one comes from.
+const NAME_NOT_RESOLVED: &str = "the name could not be resolved";
+const NAME_LOOKUP_TIMED_OUT: &str = "the name lookup timed out";
+const REFUSED: &str = "the connection was refused";
+const UNREACHABLE: &str = "the host or network was unreachable";
+const TIMED_OUT: &str = "the connection timed out";
+const TLS_FAILED: &str = "the TLS handshake failed";
+const RESET_OR_CLOSED: &str = "the connection was reset or closed";
+const NOT_HTTP: &str = "the reply was not valid HTTP";
+const CONNECTION_FAILED: &str = "the connection failed";
+/// The longest the name lookup before a send may take. It is counted in the attempt's time limit.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(30);
 
 /// A configuration the provider refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,17 +61,18 @@ pub struct ClaudeProvider {
     endpoint: Endpoint,
     timeout: Duration,
     agent: ureq::Agent,
+    resolve: Resolve,
 }
 
 impl ClaudeProvider {
-    /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `key`, with a 300-second limit per
-    /// attempt.
+    /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `key`, with a 300-second limit on the
+    /// send and the reply of each attempt.
     pub fn new(key: ApiKey) -> Self {
         Self::with_credential(Credential::ApiKey(key))
     }
 
     /// A provider for the Anthropic API at `https://api.anthropic.com`, signed with `credential`, with a 300-second limit
-    /// per attempt.
+    /// on the send and the reply of each attempt.
     pub fn with_credential(credential: Credential) -> Self {
         Self::build(
             credential,
@@ -69,7 +83,8 @@ impl ClaudeProvider {
 
     /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests, and it is compiled
     /// only with the `loopback-test` feature, which only this crate's own dev-dependency enables. It refuses any host
-    /// other than `127.0.0.1`, `::1` or `localhost`, so the key cannot leave the machine through it.
+    /// other than `127.0.0.1`, `::1`, `localhost` or a name under `.invalid`, which should not resolve, so the key should
+    /// not leave the machine through it.
     #[cfg(feature = "loopback-test")]
     pub fn with_loopback_base_url_for_tests(
         key: ApiKey,
@@ -87,15 +102,16 @@ impl ClaudeProvider {
         let endpoint = Endpoint::parse(base_url).map_err(|_| ConfigError {
             reason: "the base URL is not an http or https origin",
         })?;
-        if !endpoint.is_loopback() {
+        if !endpoint.is_test_destination() {
             return Err(ConfigError {
-                reason: "the test base URL must name 127.0.0.1, ::1 or localhost",
+                reason: "the test base URL must name 127.0.0.1, ::1, localhost or a name under .invalid",
             });
         }
         Ok(Self::build(credential, endpoint, DEFAULT_TIMEOUT))
     }
 
-    /// The same provider with another limit per attempt. The limit covers the whole attempt, reply included.
+    /// The same provider with another limit on the send and the reply of each attempt. The whole attempt is bounded by
+    /// `time_limit()`, which adds the name lookup and the sign-in.
     pub fn with_timeout(self, timeout: Duration) -> Self {
         Self::build(self.credential, self.endpoint, timeout)
     }
@@ -118,7 +134,22 @@ impl ClaudeProvider {
             endpoint,
             timeout,
             agent: ureq::Agent::new_with_config(config),
+            resolve: system_resolve(),
         }
+    }
+
+    /// The name lookup before a send, within `limit`. Nothing is sent before it ends, so a name without an address, or a
+    /// lookup that does not finish in time, ends the attempt with no sign-in read and no request byte written.
+    fn resolve_before_send(&self, limit: Duration) -> Result<(), ProviderError> {
+        let message = match self.endpoint.lookup(limit, &self.resolve) {
+            Lookup::Found => return Ok(()),
+            Lookup::NotFound => NAME_NOT_RESOLVED,
+            Lookup::TimedOut => NAME_LOOKUP_TIMED_OUT,
+        };
+        Err(ProviderError::Transport {
+            before_send: true,
+            message,
+        })
     }
 }
 
@@ -142,8 +173,10 @@ impl Provider for ClaudeProvider {
     }
 
     fn time_limit(&self) -> Duration {
-        // An attempt may first wait for the sign-in to answer, so its limit is counted with the request's.
-        self.timeout.saturating_add(self.credential.sign_in_limit())
+        // An attempt may first look up the name and wait for the sign-in to answer, so both are counted with the request's.
+        self.timeout
+            .saturating_add(LOOKUP_LIMIT)
+            .saturating_add(self.credential.sign_in_limit())
     }
 
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
@@ -168,6 +201,9 @@ impl Provider for ClaudeProvider {
     }
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        // The name is looked up before anything else, so a name that does not resolve is reported as such and no sign-in
+        // is read for a call that cannot reach the host.
+        self.resolve_before_send(LOOKUP_LIMIT)?;
         let request = attempt.request();
         // The secret is read for this attempt, so an `ant` token that expired since the last attempt is replaced. A
         // secret that cannot be read sends nothing, and is not retried.
@@ -225,29 +261,40 @@ fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
     value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }
 
-/// Connection failures. Only a refused connection or a failed name lookup is known to have sent nothing.
+/// Connection failures, each with its fixed phrase. `before_send` is true only where the failure is known to come before
+/// any request byte: a name that does not resolve, a lookup that times out, a refused connection, and `ConnectionFailed`.
+/// An unreachable host or network, and `AddrNotAvailable`, are not known to be before the send, because their error kinds
+/// do not say whether a request byte was written, so they are charged the worst case. Everything else is too.
 fn transport_error(error: ureq::Error) -> ProviderError {
-    match error {
-        ureq::Error::Timeout(_) => ProviderError::Timeout,
-        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => ProviderError::Transport {
-            before_send: true,
-            message: "the connection could not be opened",
-        },
-        ureq::Error::Io(io)
-            if matches!(
-                io.kind(),
-                ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
-            ) =>
-        {
-            ProviderError::Transport {
-                before_send: true,
-                message: "the connection was refused",
+    let (before_send, message) = match error {
+        ureq::Error::Timeout(_) => return ProviderError::Timeout,
+        ureq::Error::HostNotFound => (true, NAME_NOT_RESOLVED),
+        ureq::Error::ConnectionFailed => (true, CONNECTION_FAILED),
+        ureq::Error::Io(io) => match io.kind() {
+            // ECONNREFUSED is set only while connecting (SYN_SENT), so a write or read on an established socket never
+            // returns it: a refused connection left no request byte.
+            ErrorKind::ConnectionRefused => (true, REFUSED),
+            // EADDRNOTAVAIL can come from a write (macOS returns it on output), so the phase is not known.
+            ErrorKind::AddrNotAvailable => (false, CONNECTION_FAILED),
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
+                (false, UNREACHABLE)
             }
-        }
-        _ => ProviderError::Transport {
-            before_send: false,
-            message: "the connection failed",
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => (false, TIMED_OUT),
+            ErrorKind::InvalidData => (false, TLS_FAILED),
+            ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected => (false, RESET_OR_CLOSED),
+            _ => (false, CONNECTION_FAILED),
         },
+        ureq::Error::Tls(_) | ureq::Error::Pem(_) | ureq::Error::Rustls(_) => (false, TLS_FAILED),
+        ureq::Error::Protocol(_) | ureq::Error::LargeResponseHeader(..) => (false, NOT_HTTP),
+        _ => (false, CONNECTION_FAILED),
+    };
+    ProviderError::Transport {
+        before_send,
+        message,
     }
 }
 
@@ -265,5 +312,171 @@ fn body_error(error: ureq::Error) -> ProviderError {
             usage: None,
             model: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    fn io_error(kind: ErrorKind) -> ureq::Error {
+        ureq::Error::Io(io::Error::from(kind))
+    }
+
+    fn provider_resolving(resolve: Resolve) -> ClaudeProvider {
+        let endpoint = Endpoint::parse("https://api.invalid").expect("the origin parses");
+        let key = ApiKey::new("sk-ant-api03-FAKE-TEST-KEY-0123456789")
+            .expect("the key has the key shape");
+        let mut provider =
+            ClaudeProvider::build(Credential::ApiKey(key), endpoint, DEFAULT_TIMEOUT);
+        provider.resolve = resolve;
+        provider
+    }
+
+    #[test]
+    fn a_name_with_an_address_passes_the_lookup() {
+        let provider = provider_resolving(Arc::new(|_: &str, _: u16| true));
+        assert_eq!(provider.resolve_before_send(LOOKUP_LIMIT), Ok(()));
+    }
+
+    #[test]
+    fn a_name_without_an_address_gives_the_name_phrase_before_any_send() {
+        // `.invalid` names should not resolve. This resolver answers as a sane one would, so the mapping is tested without DNS.
+        let provider =
+            provider_resolving(Arc::new(|host: &str, _: u16| !host.ends_with(".invalid")));
+        assert_eq!(
+            provider.resolve_before_send(LOOKUP_LIMIT),
+            Err(ProviderError::Transport {
+                before_send: true,
+                message: NAME_NOT_RESOLVED,
+            })
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_does_not_finish_gives_the_timed_out_phrase_before_any_send() {
+        // The resolver waits until the test releases it, after the lookup has timed out, so the outcome does not race.
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let provider = provider_resolving(Arc::new(move |_: &str, _: u16| {
+            let _ = gate.lock().expect("the gate").recv();
+            true
+        }));
+        assert_eq!(
+            provider.resolve_before_send(Duration::from_millis(10)),
+            Err(ProviderError::Transport {
+                before_send: true,
+                message: NAME_LOOKUP_TIMED_OUT,
+            })
+        );
+        let _ = release.send(());
+    }
+
+    /// Every transport phrase, the error that gives it, and whether the failure is known to have left no request byte.
+    /// An unreachable host or network and `AddrNotAvailable` are `false`, because their error kinds do not show that no
+    /// request byte was written.
+    #[test]
+    fn each_connection_failure_gives_its_phrase_and_its_before_send_class() {
+        let cases: Vec<(ureq::Error, bool, &str)> = vec![
+            (
+                ureq::Error::HostNotFound,
+                true,
+                "the name could not be resolved",
+            ),
+            (
+                io_error(ErrorKind::ConnectionRefused),
+                true,
+                "the connection was refused",
+            ),
+            (
+                io_error(ErrorKind::HostUnreachable),
+                false,
+                "the host or network was unreachable",
+            ),
+            (
+                io_error(ErrorKind::NetworkUnreachable),
+                false,
+                "the host or network was unreachable",
+            ),
+            (
+                io_error(ErrorKind::NetworkDown),
+                false,
+                "the host or network was unreachable",
+            ),
+            (ureq::Error::ConnectionFailed, true, "the connection failed"),
+            (
+                io_error(ErrorKind::AddrNotAvailable),
+                false,
+                "the connection failed",
+            ),
+            (
+                io_error(ErrorKind::NotConnected),
+                false,
+                "the connection was reset or closed",
+            ),
+            (
+                io_error(ErrorKind::InvalidData),
+                false,
+                "the TLS handshake failed",
+            ),
+            (
+                ureq::Error::Tls("a bad certificate"),
+                false,
+                "the TLS handshake failed",
+            ),
+            (
+                io_error(ErrorKind::ConnectionReset),
+                false,
+                "the connection was reset or closed",
+            ),
+            (
+                io_error(ErrorKind::BrokenPipe),
+                false,
+                "the connection was reset or closed",
+            ),
+            (
+                io_error(ErrorKind::UnexpectedEof),
+                false,
+                "the connection was reset or closed",
+            ),
+            (
+                io_error(ErrorKind::ConnectionAborted),
+                false,
+                "the connection was reset or closed",
+            ),
+            (
+                ureq::Error::LargeResponseHeader(2, 1),
+                false,
+                "the reply was not valid HTTP",
+            ),
+            (
+                io_error(ErrorKind::TimedOut),
+                false,
+                "the connection timed out",
+            ),
+            (
+                io_error(ErrorKind::WouldBlock),
+                false,
+                "the connection timed out",
+            ),
+            (
+                ureq::Error::BodyExceedsLimit(1),
+                false,
+                "the connection failed",
+            ),
+        ];
+        for (error, before_send, message) in cases {
+            let described = format!("{error:?}");
+            assert_eq!(
+                transport_error(error),
+                ProviderError::Transport {
+                    before_send,
+                    message,
+                },
+                "{described}"
+            );
+        }
     }
 }

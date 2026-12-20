@@ -1,6 +1,35 @@
 //! Parsing of the API base URL. Only the scheme, host and port are kept. Anything that could hide the real destination
 //! (userinfo, a path, a query, a fragment, a backslash, a percent escape, a space or a control character) is refused.
 
+use std::net::ToSocketAddrs;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+/// The outcome of the name lookup before a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// The name has at least one address.
+    Found,
+    /// The name has no address, or the lookup failed.
+    NotFound,
+    /// The lookup did not finish within its limit.
+    TimedOut,
+}
+
+/// Whether a host and port have at least one address. The production provider uses the operating system's lookup, which
+/// `system_resolve` gives, and a test may give another. It is shared with the lookup thread, hence the `Arc`.
+pub(crate) type Resolve = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
+
+/// The operating system's lookup, the one `ToSocketAddrs` makes.
+pub(crate) fn system_resolve() -> Resolve {
+    Arc::new(|host: &str, port: u16| {
+        (host, port)
+            .to_socket_addrs()
+            .is_ok_and(|mut addrs| addrs.next().is_some())
+    })
+}
+
 /// The scheme of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scheme {
@@ -130,15 +159,70 @@ impl Endpoint {
         }
     }
 
-    /// A loopback host, for tests against a local stub: `127.0.0.1`, `::1` or `localhost`, over http or https.
+    /// A host a test may send to: a loopback host, for a local stub (`127.0.0.1`, `::1` or `localhost`, over http or
+    /// https), or a name under the reserved `.invalid` domain, which should not resolve.
     #[cfg(feature = "loopback-test")]
-    pub(crate) fn is_loopback(&self) -> bool {
+    pub(crate) fn is_test_destination(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+            || self.host.ends_with(".invalid")
+    }
+
+    /// Looks up the host and port with `resolve`, and waits at most `limit` for it. The lookup sends nothing to the host.
+    /// A lookup still running when the wait ends finishes on its own thread and its result is dropped, as ureq's resolver
+    /// leaves one; nothing the caller holds depends on it.
+    pub(crate) fn lookup(&self, limit: Duration, resolve: &Resolve) -> Lookup {
+        let host = self.host.clone();
+        let port = self.port.unwrap_or(match self.scheme {
+            Scheme::Https => 443,
+            Scheme::Http => 80,
+        });
+        let resolve = Arc::clone(resolve);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(resolve(&host, port));
+        });
+        match receiver.recv_timeout(limit) {
+            Ok(true) => Lookup::Found,
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => Lookup::NotFound,
+            Err(mpsc::RecvTimeoutError::Timeout) => Lookup::TimedOut,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lookup_reports_found_or_not_found_from_its_resolver() {
+        let endpoint = Endpoint::parse("https://api.example.test").expect("the origin parses");
+        let found: Resolve = Arc::new(|_: &str, _: u16| true);
+        let missing: Resolve = Arc::new(|_: &str, _: u16| false);
+        assert_eq!(
+            endpoint.lookup(Duration::from_secs(5), &found),
+            Lookup::Found
+        );
+        assert_eq!(
+            endpoint.lookup(Duration::from_secs(5), &missing),
+            Lookup::NotFound
+        );
+    }
+
+    #[test]
+    fn a_lookup_that_does_not_finish_in_time_is_timed_out() {
+        // The resolver waits until the test releases it, after the limit has passed, so the outcome does not race.
+        let endpoint = Endpoint::parse("https://api.example.test").expect("the origin parses");
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let blocked: Resolve = Arc::new(move |_: &str, _: u16| {
+            let _ = gate.lock().expect("the gate").recv();
+            true
+        });
+        assert_eq!(
+            endpoint.lookup(Duration::from_millis(10), &blocked),
+            Lookup::TimedOut
+        );
+        let _ = release.send(());
+    }
+
     use super::*;
 
     fn parse(input: &str) -> Result<Endpoint, &'static str> {
@@ -176,12 +260,12 @@ mod tests {
         assert!(
             !(parse("http://localhost.evil.com")
                 .expect("parses")
-                .is_loopback())
+                .is_test_destination())
         );
         assert!(
             !(parse("http://127.0.0.1.evil.com")
                 .expect("parses")
-                .is_loopback())
+                .is_test_destination())
         );
         assert_eq!(
             parse("https://api.anthropic.com.evil.com")
@@ -199,16 +283,24 @@ mod tests {
                 .destination(),
             "api.anthropic.com."
         );
-        assert!(!parse("http://localhost.").expect("parses").is_loopback());
+        assert!(
+            !parse("http://localhost.")
+                .expect("parses")
+                .is_test_destination()
+        );
     }
 
     #[test]
     fn ipv6_loopback_is_bracketed_and_loopback() {
         let endpoint = parse("http://[::1]:9000").expect("parses");
-        assert!(endpoint.is_loopback());
+        assert!(endpoint.is_test_destination());
         assert_eq!(endpoint.origin(), "http://[::1]:9000");
         assert_eq!(endpoint.destination(), "[::1]:9000");
-        assert!(parse("https://[::1]").expect("parses").is_loopback());
+        assert!(
+            parse("https://[::1]")
+                .expect("parses")
+                .is_test_destination()
+        );
         assert!(
             parse("::1").is_err(),
             "an unbracketed IPv6 address has no scheme"
@@ -222,7 +314,7 @@ mod tests {
     #[test]
     fn loopback_uppercase_scheme_and_host_are_accepted() {
         let endpoint = parse("HTTP://LOCALHOST:8080").expect("parses");
-        assert!(endpoint.is_loopback());
+        assert!(endpoint.is_test_destination());
         assert_eq!(endpoint.destination(), "localhost:8080");
     }
 

@@ -493,12 +493,16 @@ pub enum ModelCallError {
         /// The cost of the refused attempt.
         charged: Cost,
     },
-    /// The call failed after it was sent. `charged` is what the failed attempt cost.
+    /// The call failed. `charged` is the total over its attempts. It is zero when every attempt failed before its send,
+    /// such as a connection refused on each attempt, so `Failed` does not always mean a request was sent. `reason` is a
+    /// fixed phrase that says what failed, with no provider text, such as that the connection was refused.
     Failed {
         /// The call that failed.
         call: RecordId,
         /// The cost of the failed attempt.
         charged: Cost,
+        /// What failed, in a fixed phrase.
+        reason: &'static str,
     },
     /// The call was not sent, and nothing was charged for it. `reason` is a fixed phrase that says why, such as that its
     /// sign-in could not be read. Unlike `Failed`, it does not say the call was sent.

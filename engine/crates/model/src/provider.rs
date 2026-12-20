@@ -146,8 +146,8 @@ pub enum ProviderError {
     },
     /// The attempt exceeded its time limit. Never retried, and assumed to have cost the worst case.
     Timeout,
-    /// The connection failed. `before_send` is true only when no request bytes can have left, which is the only
-    /// case retried.
+    /// The connection failed. `before_send` is true only for a failure known to come before any request byte, which is
+    /// the only case retried. A failure whose phase is unknown is `false`, and it is charged the worst case.
     Transport {
         /// Whether the failure happened before any request bytes were written.
         before_send: bool,
@@ -191,6 +191,25 @@ impl ProviderError {
         }
     }
 
+    /// A fixed phrase that says what failed. It holds no provider text, URL, host or secret, so it is safe to log and to
+    /// print. The transport phrases are listed in the model README under "Transport failures".
+    pub fn phrase(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest { status: None, .. } => "the request cannot be encoded",
+            Self::InvalidRequest { .. } => "the provider rejected the request",
+            Self::CredentialUnreadable { .. } => "the credential could not be read",
+            Self::Auth { .. } => "the provider refused the credential",
+            Self::RateLimited { .. } => "the provider's rate limit was reached",
+            Self::Overloaded { .. } => "the provider was overloaded",
+            Self::Api { .. } => "the provider returned an error status",
+            Self::Refused { .. } => "the model refused to answer",
+            Self::Truncated { .. } => "the answer reached the output limit",
+            Self::Malformed { reason, .. } => reason,
+            Self::Timeout => "the provider call timed out",
+            Self::Transport { message, .. } => message,
+        }
+    }
+
     /// The failure class recorded in the transfer log.
     pub(crate) fn class(&self) -> crate::transfer::FailureClass {
         use crate::transfer::FailureClass as C;
@@ -210,9 +229,10 @@ impl ProviderError {
     }
 
     /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
-    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a connection that
-    /// was refused before any byte was written, and a credential that could not be read, which sent nothing. Every
-    /// other failure is charged the worst case, unless it reported usage.
+    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a credential that could
+    /// not be read, which sent nothing, and a failure known to come before any request byte was written (for example a
+    /// connection that was refused, or a name that does not resolve). Every other failure is charged the worst case,
+    /// unless it reported usage.
     pub(crate) fn billing(&self) -> Billing {
         match self {
             Self::InvalidRequest { .. }

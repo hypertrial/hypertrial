@@ -338,10 +338,10 @@ fn the_sign_in_provider_targets_the_production_endpoint_and_counts_the_sign_in_i
     let profile = AntProfile::at(program, Some("work")).expect("a valid profile");
     let provider = ClaudeProvider::with_credential(Credential::Ant(profile));
     assert!(provider.destination().contains("api.anthropic.com"));
-    // The 300-second attempt limit plus the 32-second sign-in limit.
-    assert_eq!(provider.time_limit(), Duration::from_secs(332));
+    // The 300-second attempt limit, plus the 30-second name lookup, plus the 32-second sign-in limit.
+    assert_eq!(provider.time_limit(), Duration::from_secs(362));
     assert_eq!(
         ClaudeProvider::new(key()).time_limit(),
-        Duration::from_secs(300)
+        Duration::from_secs(330)
     );
 }

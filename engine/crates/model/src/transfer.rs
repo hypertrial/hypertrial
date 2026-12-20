@@ -187,6 +187,15 @@ pub struct TransferEntry {
     pub cost: Cost,
     /// How the attempt ended.
     pub outcome: Outcome,
+    /// The milliseconds the attempt's exchange took, by the gateway's monotonic clock. It is set on every attempt, and
+    /// absent on a refused call and a budget stop, which made no exchange. A line written before this field existed
+    /// has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// For a failed attempt, the fixed phrase that says why, from `ProviderError::phrase`. It holds no provider text.
+    /// Absent on every other outcome, and on a line written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// A cap set by hand after the budget was exhausted. It sets the cap for the calls that follow, and clears the
@@ -656,6 +665,8 @@ mod tests {
             usage: None,
             cost: Cost::from_micro_dollars(cost),
             outcome: Outcome::Succeeded,
+            elapsed_ms: None,
+            cause: None,
         })
     }
 
@@ -717,6 +728,38 @@ mod tests {
         assert!(text.contains(r#""destination":"api.anthropic.com""#));
         let events = read_log(&text).expect("strict read");
         assert_eq!(events, vec![intent("c5", 1, 9), outcome("c5", 1, 4)]);
+    }
+
+    #[test]
+    fn an_outcome_round_trips_with_and_without_its_optional_fields() {
+        // Without the fields, the line is the one a log written before they existed holds, and it reads back as None.
+        let bare = outcome("c10", 1, 4);
+        let bare_line = serde_json::to_string(&bare).expect("encodes");
+        assert!(!bare_line.contains("elapsed_ms"), "{bare_line}");
+        assert!(!bare_line.contains("cause"), "{bare_line}");
+        assert_eq!(
+            read_log(&format!("{bare_line}\n")).expect("reads"),
+            vec![bare]
+        );
+
+        let mut timed = match outcome("c10", 1, 4) {
+            LogEvent::Outcome(entry) => entry,
+            LogEvent::Intent(_) | LogEvent::CapOverride(_) => unreachable!(),
+        };
+        timed.outcome = Outcome::Failed(FailureClass::Transport);
+        timed.elapsed_ms = Some(1_250);
+        timed.cause = Some("the connection was refused".to_owned());
+        let timed = LogEvent::Outcome(timed);
+        let timed_line = serde_json::to_string(&timed).expect("encodes");
+        assert!(timed_line.contains(r#""elapsed_ms":1250"#), "{timed_line}");
+        assert!(
+            timed_line.contains(r#""cause":"the connection was refused""#),
+            "{timed_line}"
+        );
+        assert_eq!(
+            read_log(&format!("{timed_line}\n")).expect("reads"),
+            vec![timed]
+        );
     }
 
     #[test]

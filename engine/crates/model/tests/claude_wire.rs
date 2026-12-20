@@ -8,7 +8,10 @@ use hypertrial_model::{
     AllowRule, CallError, ClaudeProvider, Completion, Gateway, LogEvent, MemorySink, Outcome,
     PriceTable, Provider, ProviderError, RetryPolicy, Usage,
 };
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 use support::{
     FAKE_KEY, GOLDEN_BODY, Recorder, Reply, Stub, assert_jittered, closed_base_url, haiku_answer,
@@ -683,4 +686,133 @@ fn the_provider_name_is_anthropic() {
 fn the_provider_is_shareable_across_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ClaudeProvider>();
+}
+
+/// A gateway over `base_url` with one attempt, so a transport failure is not retried. Returns the sink, for the log.
+fn single_attempt(base_url: &str) -> (Gateway, Arc<MemorySink>) {
+    let provider = ClaudeProvider::with_loopback_base_url_for_tests(key(), base_url)
+        .expect("loopback or .invalid base URL");
+    let sink = Arc::new(MemorySink::new());
+    let gateway = Gateway::new(
+        Box::new(provider),
+        Arc::new(PriceTable::builtin().expect("builtin prices")),
+        Cost::from_micro_dollars(1_000_000),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink.clone(),
+        &[],
+    )
+    .expect("a new log")
+    .with_retry(RetryPolicy {
+        max_attempts: 1,
+        ..RetryPolicy::default()
+    })
+    .with_sleeper(Arc::new(Recorder::default()));
+    (gateway, sink)
+}
+
+/// The error of one call on a single attempt, its charge, and the worst case the gateway priced for the request.
+fn single_attempt_failure(base_url: &str) -> (ProviderError, u32, Cost, Cost) {
+    let (gateway, _) = single_attempt(base_url);
+    let req = request();
+    let worst = gateway.worst_case(&req).expect("the request is priced");
+    match gateway.call(&req) {
+        Err(CallError::Provider {
+            error,
+            attempts,
+            cost,
+            ..
+        }) => (error, attempts, cost, worst),
+        other => panic!("expected a provider error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_refused_connection_names_its_phrase_and_is_charged_nothing() {
+    let (error, attempts, cost, _) = single_attempt_failure(&closed_base_url());
+    assert_eq!(
+        error,
+        ProviderError::Transport {
+            before_send: true,
+            message: "the connection was refused",
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        cost.micro_dollars(),
+        0,
+        "a refused connection sends nothing"
+    );
+}
+
+#[test]
+#[ignore = "uses the system resolver for api.invalid: run with --ignored only where that name does not resolve"]
+fn a_name_that_does_not_resolve_names_its_phrase_and_is_charged_nothing() {
+    // `.invalid` is reserved (RFC 2606) and should not resolve. The mapping is also tested without DNS, in the unit tests.
+    let (error, attempts, cost, _) = single_attempt_failure("https://api.invalid");
+    assert_eq!(
+        error,
+        ProviderError::Transport {
+            before_send: true,
+            message: "the name could not be resolved",
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        cost.micro_dollars(),
+        0,
+        "a name that does not resolve sends nothing"
+    );
+}
+
+#[test]
+fn a_connection_closed_after_the_request_is_read_names_its_phrase_and_is_charged_the_worst_case() {
+    // The stub reads the whole request, then closes without a reply.
+    let stub = Stub::start(vec![Reply::raw(b"")]);
+    let (error, attempts, cost, worst) = single_attempt_failure(&stub.base_url);
+    assert_eq!(stub.received().len(), 1, "the request was read");
+    assert_eq!(
+        error,
+        ProviderError::Transport {
+            before_send: false,
+            message: "the connection was reset or closed",
+        },
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        cost.micro_dollars(),
+        worst.micro_dollars(),
+        "a sent request is charged"
+    );
+}
+
+/// A plaintext server that reads the client's first bytes, the TLS hello, and answers them with an HTTP reply.
+fn plaintext_server_base_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+    let address = listener.local_addr().expect("local address");
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut hello = [0_u8; 4096];
+            let _ = stream.read(&mut hello);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+    format!("https://{address}")
+}
+
+#[test]
+fn a_tls_handshake_with_a_plaintext_server_names_its_phrase_and_is_charged_the_worst_case() {
+    let https = plaintext_server_base_url();
+    let (error, attempts, cost, worst) = single_attempt_failure(&https);
+    assert_eq!(
+        error,
+        ProviderError::Transport {
+            before_send: false,
+            message: "the TLS handshake failed",
+        },
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(cost.micro_dollars(), worst.micro_dollars());
 }

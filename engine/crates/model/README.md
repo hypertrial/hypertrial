@@ -5,9 +5,12 @@ credential (an API key from the macOS Keychain or a named environment variable, 
 table with integer cost, a shared budget, a transfer log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
 
 The crate reads no wall clock. The caller supplies the log path, the allow rule, the timestamp and any price table.
+The gateway times each attempt with a monotonic clock (`MonotonicClock`, which defaults to `std::time::Instant`, and
+which `Gateway::with_monotonic_clock` replaces for tests). A monotonic clock is not a wall clock, and it is read only to
+set `elapsed_ms` in the transfer log.
 File I/O is confined to `Gateway::open`, which reads the transfer log and appends to it; to `create_dir_durably` and
 `sync_dir`, which create directories and sync them; and to the `ant` lookup, which reads `PATH` and the mode bits of candidate files. The credential commands run as child processes. Its only network access is the
-provider's HTTPS call. The normal test run never makes that call. The tests that send a request use a loopback stub, and
+provider's HTTPS call, and the name lookup that comes before it (see "Transport failures"). The normal test run never makes that call. The tests that send a request use a loopback stub, and
 the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 
 **The API is unstable** until the schema freeze at the end of Phase 2 of `docs/v2-plan.md`.
@@ -27,7 +30,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   a new cap, which is itself logged. `Gateway::call` is the only way to reach a provider.
 - Each call checks the allow rule, prices the call, reserves the worst case from the budget, writes an intent and syncs
   it before each attempt, makes attempts under a `RetryPolicy`, settles the budget, and writes an outcome after each
-  attempt. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
+  attempt, with the attempt's `elapsed_ms` and, when it failed, its `cause`. It returns a `Completion` with the `Response`, the cost, the attempts and the waits.
 - `Gateway::worst_case` runs the checks `call` runs before its reservation, through the same code, and returns the amount
   `call` would reserve for one attempt of the request. It refuses what `call` refuses before its reservation for the request's content (the allow rule, an unsupported schema, an
   unpriced model, a request that cannot be encoded), with the same error. It sends
@@ -72,17 +75,19 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - **Cost.** Integer micro-dollars, rounded up once per call. Every sum is checked, and a zero rate is refused. An unknown
   model is an error, never a zero cost. Cache tokens are priced only when the table confirms the cache prices for that
   model. Until then, a reply that reports cache tokens is charged the worst case. The builtin table confirms none.
-- **Billing by outcome.** A failure before any byte is sent (a connection that cannot be opened, including a DNS failure
-  or a refusal) is charged nothing. So is a request the provider rejected (400, 401, 403, 404, 413, 422), a rate limit
+- **Billing by outcome.** A failure before any byte is sent (a connection that cannot be opened, for example a name that does not resolve, a
+  timed-out name lookup, or a refused connection, as in "Transport failures" below) is charged nothing. So is a request the provider rejected (400, 401, 403, 404, 413, 422), a rate limit
   (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
   are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
   reply reported usage. A reply that reports usage is charged that usage. A credential that cannot be read is charged
   nothing, because that attempt sends nothing (see "Secret handling").
 - **Retries.** Only rate limits, overload and connections that cannot be opened before any byte is sent are retried. An invalid
-  request is never retried. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
+  request is never retried. A retry that the budget cannot reserve is not made: the call ends with
+  `CallError::RetryOverBudget`. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
   half and all of its base, from the call id and attempt, so it is the same on every run. The overall deadline counts
   each attempt at the provider's time limit and each wait. The crate reads no wall clock, so the deadline is an accounted
-  bound from the time limits, not a measurement.
+  bound from the time limits, not a measurement. The transfer log's `elapsed_ms` is measured by a monotonic clock, and no
+  deadline reads it.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
@@ -101,6 +106,44 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   charged its worst case. A refused structured answer is charged the reply's usage, because the reply itself was read. Free
   text is not parsed, so its keys are not checked. The status of an error body decides its class, as before. Its message is read only from a body that
   parses strictly and holds no key in any decoded string or object key. A body gives `invalid` when its raw bytes contain the key, or when it parses strictly and holds the key in a decoded string or object key. Any remaining body, which is one that does not parse strictly and whose raw bytes do not contain the key, gives a fixed phrase with the status, the length and the digest of the body, and no body text.
+- **Transport failures.** `ProviderError::Transport` carries one fixed phrase, a `&'static str` that names the phase of
+  the failure. No phrase holds a URL, a host, an address, an error's text or a secret. Its `before_send` is true only
+  when no request byte can have left. The phrases and their sources are:
+
+  | Source | Phrase | `before_send` |
+  | --- | --- | --- |
+  | the pre-flight lookup fails or returns no address, or ureq's `HostNotFound` | the name could not be resolved | true |
+  | the pre-flight lookup does not finish within 30 seconds | the name lookup timed out | true |
+  | `Io` kind `ConnectionRefused` | the connection was refused | true |
+  | `ConnectionFailed` | the connection failed | true |
+  | `Io` kind `HostUnreachable`, `NetworkUnreachable` or `NetworkDown` | the host or network was unreachable | false |
+  | `Io` kind `TimedOut` or `WouldBlock` | the connection timed out | false |
+  | `Io` kind `InvalidData`, and ureq's `Tls`, `Rustls` or `Pem` | the TLS handshake failed | false |
+  | `Io` kind `ConnectionReset`, `BrokenPipe`, `UnexpectedEof`, `ConnectionAborted` or `NotConnected` | the connection was reset or closed | false |
+  | ureq's `Protocol` or `LargeResponseHeader` | the reply was not valid HTTP | false |
+  | anything else, including `Io` kind `AddrNotAvailable`, which can come from a write, and an `Io` error from ureq's own lookup | the connection failed | false |
+
+  `ConnectionRefused` is `true` because ECONNREFUSED is set only while connecting (SYN_SENT): a write or read on an
+  established socket never returns it. The build has ureq's rustls feature only, so ureq's `Der` variant, which exists only with native-tls, is not matched.
+  A timeout is `Timeout`, not a transport failure.
+
+  **Pre-flight lookup.** Before `.send()`, `exchange` resolves the endpoint's host and port with `ToSocketAddrs`, on a
+  thread, and waits at most 30 seconds (`LOOKUP_LIMIT`). A lookup that fails or returns no address gives the first row
+  above, a lookup still running at the limit gives the timed-out row, and ureq is not called in either case. A lookup that
+  succeeds does not pin the connection: ureq resolves again when it connects, as it did before, so a call makes one more
+  DNS lookup and no more connections. The lookup is counted in the attempt's time limit (`time_limit()` adds it). A lookup
+  that outlives its limit keeps running on its thread and its result is dropped.
+
+  **Lookup succeeded, ureq's lookup failed.** ureq makes its own lookup a moment later. If that lookup finds no address,
+  ureq reports `HostNotFound`, which is the name row. If the operating system's lookup returns an error, ureq returns it as
+  an `Io` error of the kind the operating system gave, which is usually none of the kinds above, so it reads as "the
+  connection failed" and is charged the worst case. A resolver that classifies it is possible: `NextTimeout` is public in `ureq::unversioned::transport`, and
+  `Agent::with_parts` accepts a custom `Resolver`. It is not used here, because it would add a second resolver to the
+  attempt path and widen this change past the transport phrases. It is a follow-up.
+
+  **Phrase in the log.** A failed attempt's outcome records its `ProviderError::phrase` as `cause` (see "Transfer log
+  format"). That phrase is the transport phrase for a transport failure, and a fixed phrase for every other failure.
+
 - **The answer's text.** `Response::text` is the answer as the provider sent it, after JSON string decoding. For a
   structured request it has passed the key check and the strict parse, and `Response::json` is the parse of it. A caller
   may parse `text` again with its own rules, and digest it with `hypertrial_contracts::Digest::of_bytes`.
@@ -122,10 +165,11 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   `with_loopback_credential_for_tests`, exist only with the `loopback-test` feature. The feature trees show the
   following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
   `hypertrial-model`, so a normal build has no `loopback-test`. `cargo tree -p hypertrial-cli --edges normal,dev -e features`
-  lists `loopback-test`, enabled by `hypertrial-cli`'s dev-dependency. `cargo tree --workspace --edges normal,dev -e features`
+  lists `fake` and `loopback-test` on `hypertrial-model`, which `hypertrial-cli`'s dev-dependencies enable. `cargo tree --workspace --edges normal,dev -e features`
   lists it from this crate's own dev-dependency and from `hypertrial-cli`'s. Neither dev-dependency enables it in a normal
   build. These trees show feature sets. They do not show what a particular build compiles. The constructor accepts
-  `127.0.0.1`, `::1` and `localhost`, and nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot
+  `127.0.0.1`, `::1` and `localhost`, and a name under the reserved `.invalid` domain, which should not resolve (RFC 2606),
+  so a test can exercise the name lookup without reaching a host. Nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot
   host is refused.
 - **One credential header per request.** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
   `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The `ant` token is
@@ -184,7 +228,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   never reads `~/.config/anthropic`.
 - A credential that cannot be read sends nothing. The attempt fails with `ProviderError::CredentialUnreadable`, which is
   charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret. The attempt's intent is
-  written first, as for every attempt, and its outcome is written as `failed` with the class `credential_unreadable`.
+  written first, as for every attempt, and its outcome is written as `"outcome":{"failed":"credential_unreadable"}`.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
   set the `x-api-key` header and to scrub replies and errors. `Credential` prints `ApiKey(<redacted>)` for a key. The
   `ant` token, `AccessToken`, is handled the same way: its `Debug` prints `AccessToken(<redacted>)`, and its text is used
@@ -231,20 +275,50 @@ contain. The adapter maps the port to this crate as follows.
 | `InvalidRequest(_)`, `NotAllowed(_)`, `DuplicateCallId(_)`, `UnknownModel(_)`, `Pricing(_)` | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
-| `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
+| `Provider { error: ProviderError::Transport { before_send: true, message }, attempts: 1, .. }`, a connection that could not be opened on the only attempt, and no retry was allowed: a one-attempt policy, or a retry that would pass the deadline. Nothing was sent | `NotSent { call, reason: message }`, with the transport phrase as `reason` | `0`, nothing was sent. The `attempts` guard is needed: a call with earlier attempts may have sent or been billed for them (a rate limit is charged its worst case until its status is confirmed unbilled), so `NotSent`, which claims nothing was sent and charges nothing, would drop that charge. The CLI sets no retry policy, so under the default policy a refused connection is retried, and a retry the budget cannot cover is the next row. |
+| `RetryOverBudget { error: Transport { before_send: true, .. }, attempts: 1, .. }`, the retry of a connection that failed before the send was refused by the budget | `NotSent { call, reason: "the budget could not cover a retry of a connection that failed before the send" }` | `0`, nothing was sent. The budget reserves the next attempt's worst case while the failed attempt's reservation is still held, so a cap that holds exactly one worst case refuses the retry even though the failed attempt cost nothing. |
+| `RetryOverBudget { .. }`, for any other error or with `attempts` above 1 | `Failed { call, reason: "the budget could not cover a retry", charged: cost }` | `cost`, the total over the attempts that were made |
+| `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, reason, charged: cost }`, with `reason` from `ProviderError::phrase` (the transport phrase for a transport failure) | `cost`, the total over the attempts that were sent |
 | `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: 1, cost: 0 }`, a credential that could not be read on the only attempt, so nothing was sent | `NotSent { call, reason }`, with the reason "its sign-in could not be read" | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `credential_unreadable`. `NotSent` is the port's variant for a call that was not sent, so `Failed`, which says the call was sent, is not claimed. The orchestration journals it as `not_sent` with no charge, and the stop says why. |
-| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after one or more earlier attempts | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. It is `0` when every earlier attempt failed before its send, and then `Failed` does not say a request was sent; the rule is one attempt for `NotSent` and more for `Failed`. |
-| `Provider { error: ProviderError::Auth { .. }, cost }`, a credential the provider rejected (401 or 403) | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The rejected attempt was sent. |
-| `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
-| `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
+| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after one or more earlier attempts | `Failed { call, reason, charged: cost }` | `cost`, the total over the attempts that were sent. It is `0` when every earlier attempt failed before its send, and then `Failed` does not say a request was sent; the rule is one attempt for `NotSent` and more for `Failed`. |
+| `Provider { error: ProviderError::Auth { .. }, cost }`, a credential the provider rejected (401 or 403) | `Failed { call, reason, charged: cost }` | `cost`, the total over the attempts that were sent. The rejected attempt was sent. |
+| `Log { cost, .. }` | `Failed { call, reason: "the transfer log could not be written", charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
+| `BoundExceeded { actual, .. }` | `Failed { call, reason: "the reply exceeded its reserved bound", charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 
 A `Log` error from the first intent write sends nothing, and its `cost` is `0`. `CallError::Log` does not say whether
 anything was sent, so this table maps it to `Failed`, as the rows above do. That does not match `ports.rs`, which defines
 `Failed` as a call that failed after it was sent. The mismatch is open: it needs a field on `CallError::Log` or a decision
 in the port.
 
+`reason` is a fixed phrase, never provider text. `ProviderError::phrase` gives it for every provider failure, and the
+transport phrases are listed under "Transport failures".
+
 `call` in `ModelReply` and in each error is the id the adapter was given. The adapter does not write the orchestration
 journal. That is the orchestration crate's job, and the gateway's transfer log is a separate record.
+
+## Transfer log format
+
+The transfer log is JSON lines, one event per line: `intent` (written and synced before an attempt), `outcome` (written
+after an attempt, or once for a refused call, with attempt 0) and `cap_override`. `read_log` reads it strictly, and an
+unknown field is refused.
+
+An outcome records the fields of `TransferEntry`. Two are optional, and a line written before they existed reads as
+`None`:
+
+- `elapsed_ms` (an integer): the milliseconds from before `exchange` to its return, by the monotonic clock. It is set on
+  every attempt's outcome. It is absent on an attempt-0 outcome, a refused call or a budget stop, which made no exchange. It measures the time
+  inside `exchange` only. It does not say whether a request byte was sent: that is the `before_send` class of the failure.
+- `cause` (a string): on an outcome whose class is `failed`, the `ProviderError::phrase` of the failure, a fixed phrase
+  with no provider text. An encode failure is a `failed` outcome with attempt 0, so it carries its cause and no
+  `elapsed_ms`. It is absent on every other outcome.
+
+Both are omitted from the line when absent, so a refused call's line is the same bytes as before. A log
+written by this version holds `elapsed_ms` and `cause` on attempts, which a build made before this version refuses
+(its strict reader has no such fields). The v2 engine is not released, so that is not a migration. A run written by this
+build therefore cannot be resumed or capped by an older build.
+
+The round trip is tested in `transfer.rs`: a line with the fields and a line without them each read back to the event
+that wrote them.
 
 ## Limits
 
@@ -253,7 +327,8 @@ journal. That is the orchestration crate's job, and the gateway's transfer log i
   violation (see above).
 - **Output cap.** A non-streaming request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
   the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation.
-- **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured.
+- **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured. The name lookup before
+  each send is in the accounted time, at its 30-second limit (see "Transport failures").
 - **Non-streaming only.** The request sends no thinking or effort field and no tools.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
   `CallError::Log` carries the cost. The intent for that attempt stays in the log, so `spend_so_far` charges it its

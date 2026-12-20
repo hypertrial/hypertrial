@@ -2484,7 +2484,7 @@ fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_
     assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
     assert!(
         run.stderr[0]
-            .starts_with("stopped claims-stated: call call-run-0001-1 failed; resume with"),
+            .starts_with("stopped claims-stated: call call-run-0001-1 failed: the provider refused the credential; resume with"),
         "{:?}",
         run.stderr
     );
@@ -2531,7 +2531,7 @@ fn a_live_keychain_build_whose_key_is_rejected_prints_the_cause_without_the_ant_
     assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
     assert!(
         run.stderr[0]
-            .starts_with("stopped claims-stated: call call-run-0001-1 failed; resume with")
+            .starts_with("stopped claims-stated: call call-run-0001-1 failed: the provider refused the credential; resume with")
             && run.stderr[0].ends_with("--model-mode live --credentials keychain"),
         "{:?}",
         run.stderr
