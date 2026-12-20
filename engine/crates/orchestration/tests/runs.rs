@@ -431,6 +431,25 @@ fn verify_faults_a_second_complete_entry() {
 }
 
 #[test]
+fn verify_faults_a_run_line_that_names_another_run_than_its_directory() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    run.append_index(r#"{"kind":"run","run":"run-0002","build":"b","search":"off"}"#)
+        .expect("the run line");
+    drop(run);
+    let report = store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 1: the run line names another run"),
+        "{:?}",
+        report.faults
+    );
+}
+
+#[test]
 fn verify_faults_an_index_with_entries_and_no_run_line() {
     let (_dir, _state, store) = fresh();
     let run = run_on(&store);

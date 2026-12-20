@@ -65,7 +65,7 @@ impl TransferOutcome {
 /// A call with an intent and no transfer was interrupted, and its worst case is counted as spent.
 ///
 /// The entries pair. A call has at most one intent, written first, and at most one transfer, written after that
-/// intent. An intent with no transfer is valid: it is a call that was interrupted (see [`super::RunDir::unsettled`]).
+/// intent. An intent with no transfer is valid: it is a call that was interrupted, which the build's ledger charges at its worst case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum JournalEntry {
@@ -266,9 +266,9 @@ impl Journal {
         pairs.admit(entry).map_err(|reason| self.corrupt(&reason))
     }
 
-    /// Appends one encoded line, from [`encode`], and syncs it. Any torn last line is removed first, and the removal is
-    /// returned as a notice. `entry` is the entry `line` encodes: its pairing is checked first, so a refused entry writes
-    /// nothing.
+    /// Appends one encoded line, from [`encode`], and syncs it. Any torn last line is removed first, and `record` is called
+    /// with the removal as soon as it is made, before any later step that can fail. `entry` is the entry `line` encodes:
+    /// its pairing is checked first, so a refused entry writes nothing.
     ///
     /// Fails when the entry does not pair, or when the append would take the file over [`MAX_JOURNAL_BYTES`], before
     /// anything is written.
@@ -276,10 +276,15 @@ impl Journal {
         &self,
         entry: &JournalEntry,
         line: &[u8],
-    ) -> Result<Option<Notice>, Error> {
+        record: impl FnOnce(&Notice),
+    ) -> Result<(), Error> {
         self.refuse_symlink()?;
         self.check_next(entry)?;
-        let notice = prepare_append(&self.root, &self.path, line.len() as u64, MAX_JOURNAL_BYTES)?;
+        if let Some(notice) =
+            prepare_append(&self.root, &self.path, line.len() as u64, MAX_JOURNAL_BYTES)?
+        {
+            record(&notice);
+        }
         let created = !self.path.exists();
         let mut file = OpenOptions::new()
             .create(true)
@@ -296,7 +301,7 @@ impl Journal {
                     source,
                 })?;
         }
-        Ok(notice)
+        Ok(())
     }
 
     /// Reads every entry. A missing file has no entries. A torn last line, a line that is not canonical JSON of a

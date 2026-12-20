@@ -291,6 +291,11 @@ impl Index {
         self.build.as_ref().map(|(run, key)| (run, key.as_str()))
     }
 
+    /// Whether the index has no complete line. A run whose index has none never recorded its start.
+    pub fn is_empty(&self) -> bool {
+        self.lines == 0
+    }
+
     /// The reply recorded for the request `key`: its call identifier and the log that holds its provenance and value.
     pub fn reply(&self, key: &str) -> Option<(RecordId, Digest)> {
         self.replies.get(key).cloned()

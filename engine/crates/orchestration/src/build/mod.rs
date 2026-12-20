@@ -425,6 +425,13 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
         let index = Index::open(&dir).map_err(into_error)?;
         if index.build().is_none() {
+            // An index with complete lines and no run line was not written by a build: it is a fault, not a torn start.
+            if !index.is_empty() {
+                return Err(BuildError::Store(crate::Error::Corrupt {
+                    path: dir.index_path(),
+                    reason: "the index has entries and no run line".to_owned(),
+                }));
+            }
             return Err(BuildError::Unstarted { run: run.clone() });
         }
         if index.environment().is_none() {

@@ -341,10 +341,13 @@ fn an_intent_with_no_transfer_is_valid_and_is_unsettled_until_its_transfer_is_wr
 
     let report = store.verify();
     assert!(report.ok(), "faults: {:?}", report.faults);
-    assert_eq!(run.unsettled().expect("unsettled"), vec![intent(2)]);
+    assert_eq!(
+        run.journal_entries_tolerant().expect("entries"),
+        vec![intent(1), intent(2), transfer(1)]
+    );
 
     run.append_journal(&transfer(2)).expect("transfer 2");
-    assert!(run.unsettled().expect("unsettled").is_empty());
+    assert_eq!(run.journal_entries().expect("entries").len(), 4);
 }
 
 #[test]
@@ -357,5 +360,8 @@ fn a_torn_transfer_leaves_its_intent_unsettled() {
     bytes.extend_from_slice(b"{\"kind\":\"transfer\",\"ca");
     fs::write(&path, bytes).expect("tear");
 
-    assert_eq!(run.unsettled().expect("unsettled"), vec![intent(1)]);
+    assert_eq!(
+        run.journal_entries_tolerant().expect("entries"),
+        vec![intent(1)]
+    );
 }

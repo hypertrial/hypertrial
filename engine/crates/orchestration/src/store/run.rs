@@ -249,33 +249,12 @@ impl RunDir<'_> {
         let journal = Journal::new(self.store.root(), self.file(JOURNAL_FILE)?);
         journal.check_next(entry)?;
         self.make_dir()?;
-        let notice = journal.append(entry, &line)?;
-        if let Some(notice) = &notice {
+        let mut removed = None;
+        journal.append(entry, &line, |notice| {
             self.store.record_repair(notice);
-        }
-        Ok(notice)
-    }
-
-    /// The intents of this run that have no transfer: calls that were started and whose outcome was never written. A
-    /// loop charges these their worst case when it resumes. A torn last line is not an intent, so it is left out. An
-    /// intent with no transfer is valid, so this is not an error.
-    pub fn unsettled(&self) -> Result<Vec<JournalEntry>, Error> {
-        let path = self.file(JOURNAL_FILE)?;
-        let entries = Journal::new(self.store.root(), path).read()?.entries;
-        let settled: BTreeSet<&RecordId> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                JournalEntry::Transfer { call, .. } => Some(call),
-                JournalEntry::Intent { .. } => None,
-            })
-            .collect();
-        Ok(entries
-            .iter()
-            .filter(|entry| {
-                matches!(entry, JournalEntry::Intent { call, .. } if !settled.contains(call))
-            })
-            .cloned()
-            .collect())
+            removed = Some(notice.clone());
+        })?;
+        Ok(removed)
     }
 
     /// The run's journal entries, read with the strict reader. A torn last line is an error here. [`Store::verify`]
@@ -313,6 +292,10 @@ impl RunDir<'_> {
             bytes.len() as u64,
             MAX_INDEX_BYTES,
         )?;
+        // The repair is recorded before the write, so a later failure cannot lose the notice of a removed line.
+        if let Some(notice) = &notice {
+            self.store.record_repair(notice);
+        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -325,9 +308,6 @@ impl RunDir<'_> {
             fs::File::open(&directory)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|source| io_error(&directory, source))?;
-        }
-        if let Some(notice) = &notice {
-            self.store.record_repair(notice);
         }
         Ok(notice)
     }
@@ -513,6 +493,16 @@ impl Store {
             let Value::Object(entry) = value else {
                 continue;
             };
+            // The run line names the run of its directory: a run line of another run is not this run's start.
+            if entry.get("kind").and_then(Value::as_str) == Some("run")
+                && entry.get("run").and_then(Value::as_str) != Some(run.as_str())
+            {
+                report.fault(
+                    self.rel(&path),
+                    format!("line {number}: the run line names another run"),
+                );
+                continue;
+            }
             let mut logs = Vec::new();
             match entry.get("kind").and_then(Value::as_str) {
                 Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),

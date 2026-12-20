@@ -5100,3 +5100,101 @@ fn a_torn_reply_line_is_charged_worst_case_and_its_stage_is_asked_again_under_ne
         journal_charged(&entries) + worst_case
     );
 }
+
+#[test]
+fn a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a_charge_above_it() {
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_worst_case(Cost::from_micro_dollars(5_000));
+    first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    // The inferred call fails after a charge of 9,000, which is above its worst case of 5,000.
+    first.script(
+        "claims-inferred",
+        Err(ModelCallError::Failed {
+            call: RecordId::new("call-inferred").expect("call id"),
+            charged: Cost::from_micro_dollars(9_000),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a failure is a report");
+    assert_eq!(
+        stopped.stopped.as_ref().map(|stop| stop.stage.as_str()),
+        Some("claims-inferred")
+    );
+    let run_id = stopped.run.clone();
+
+    // The crash tore the failed transfer: only its intent is complete in the journal.
+    let journal = run_journal(&fixture, &run_id);
+    let text = fs::read_to_string(&journal).expect("journal");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    let torn = &lines[3][..lines[3].len() / 2];
+    fs::write(
+        &journal,
+        format!("{}\n{}\n{}\n{torn}", lines[0], lines[1], lines[2]),
+    )
+    .expect("tear");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume finishes the run");
+    assert_eq!(resumed.stopped, None);
+    assert!(
+        resumed
+            .notices
+            .iter()
+            .any(|notice| notice.path == "runs/run-0001/journal.jsonl"),
+        "{:?}",
+        resumed.notices
+    );
+    // The interrupted call is charged its worst case, 5,000, and not the 9,000 its failed transfer recorded: the run ledger
+    // is a lower bound here. The gateway transfer log is the authority for spend and the cap.
+    let entries = journal_of(&fixture, &run_id);
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries) + 5_000,
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn a_resume_that_appends_nothing_leaves_a_torn_tail_in_place_and_prints_no_notice() {
+    let fixture = Fixture::new(&[]);
+    let finished = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (path, _) = index_of(&fixture);
+    let mut bytes = fs::read(&path).expect("index");
+    bytes.extend_from_slice(br#"{"kind":"reply","key":"torn"#);
+    fs::write(&path, &bytes).expect("the torn tail");
+
+    let resumed = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&finished.run),
+    )
+    .expect("a completed run resumes without appending");
+    assert_eq!(resumed.network, finished.network);
+    assert!(resumed.notices.is_empty(), "{:?}", resumed.notices);
+    assert_eq!(
+        fs::read(&path).expect("index"),
+        bytes,
+        "the torn tail is removed by the next append, and this resume made none"
+    );
+}
+
+#[test]
+fn an_index_with_entries_and_no_run_line_is_a_store_fault_on_resume_not_an_unstarted_run() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let (path, _) = index_of(&fixture);
+    fs::write(&path, "{\"kind\":\"void\",\"key\":\"x\"}\n").expect("the index without a run line");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("an index with entries and no run line cannot be resumed");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the index has entries and no run line"
+        ),
+        "{refused:?}"
+    );
+}
