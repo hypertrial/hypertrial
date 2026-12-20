@@ -1,12 +1,11 @@
 //! Check traces: the model's body, failing control and witness, parsed by the contracts crate and then checked against the
 //! symbol index and the subject.
 
-use super::subjects::qualify;
+use super::contract::{harness_contract, resolve_call};
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
-use hypertrial_repository::{Definition, Resolution, SymbolIndex, SymbolKind};
+use hypertrial_repository::{Resolution, SymbolIndex};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
 
 /// Decodes a trace as the model writes it into the trace [`parse_check`] reads. Every scalar is a node with a `kind` and
 /// a `value` of text, decoded by [`decode_scalar`]. Each expectation has a `kind` of `returns` or `raises`, and becomes
@@ -163,7 +162,7 @@ pub fn check_rules(
     }
     for (name, trace) in traces(check) {
         for step in trace.steps() {
-            resolve_operation(index, package, step.call.operation.as_str())
+            resolve_call(index, package, step.call.operation.as_str())
                 .map_err(|reason| format!("the {name} {reason}"))?;
         }
     }
@@ -186,29 +185,6 @@ fn traces(check: &Check) -> [(&'static str, &Trace); 3] {
     ]
 }
 
-/// The definition `operation` resolves to, when it is a definition inside `package`. The message names the qualified
-/// operation and is the refusal's reason.
-fn resolve_operation(
-    index: &SymbolIndex,
-    package: &str,
-    operation: &str,
-) -> Result<Definition, String> {
-    let symbol = qualify(package, operation)?;
-    match index.resolve(&symbol) {
-        Resolution::Defined(definition)
-            if definition
-                .symbol
-                .as_str()
-                .starts_with(&format!("{package}.")) =>
-        {
-            Ok(definition)
-        }
-        _ => Err(format!(
-            "calls {symbol}, which is not a definition of the package"
-        )),
-    }
-}
-
 /// The symbol the subject resolves to, as text, so that a re-exported name and the defining name compare equal. A subject
 /// that does not resolve keeps its own text, which then matches nothing.
 fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
@@ -218,157 +194,17 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
     }
 }
 
-/// Whether some step of `trace` calls `subject`, or a member of it, by the definition the operation resolves to. `subject`
-/// is the resolved symbol's text.
+/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. `subject` is
+/// the resolved symbol's text.
 fn calls(index: &SymbolIndex, package: &str, trace: &Trace, subject: &str) -> bool {
     trace.steps().iter().any(|step| {
-        resolve_operation(index, package, step.call.operation.as_str()).is_ok_and(|definition| {
-            let symbol = definition.symbol.as_str();
-            symbol == subject || symbol.starts_with(&format!("{subject}."))
+        resolve_call(index, package, step.call.operation.as_str()).is_ok_and(|named| {
+            named
+                .symbols
+                .iter()
+                .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
         })
     })
-}
-
-/// The static part of the harness contract, for one trace: the rules `harness.py` applies to the names, the order and the
-/// kinds of a trace, which need no run. A rule that needs the run is not here: whether a constructor raises, whether an
-/// attribute exists on the instance, and whether a value is callable. The harness reports those as errors. Each rule
-/// names the harness lines it mirrors. A refusal names the step and the reason, so the repair round can fix the step.
-fn harness_contract(
-    index: &SymbolIndex,
-    package: &str,
-    name: &str,
-    trace: &Trace,
-) -> Result<(), String> {
-    // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
-    // and a trace starts with none (harness.py 641, bound[obj] at 376).
-    let mut constructed: BTreeSet<String> = BTreeSet::new();
-    for (number, step) in trace.steps().iter().enumerate() {
-        let at = format!("the {name} step {}", number + 1);
-        let written = step.call.operation.as_str();
-        let definition = resolve_operation(index, package, written)
-            .map_err(|reason| format!("{at} {reason}"))?;
-        // A call's names are public, except `Class.__init__` (harness.py 160-169 through operation_name_ok, 118-128).
-        let parts: Vec<&str> = written.split('.').collect();
-        if let Some(part) = refused_part(&parts, true) {
-            return Err(format!(
-                "{at} calls {written}, which has {part}: the harness calls public names only, and a class is constructed by `Class.__init__`"
-            ));
-        }
-        // What the first class or function on the path is (harness.py 315-344 locate, 369-399 invoke).
-        match reached(index, package, &parts) {
-            Some((class, count)) if class.kind == SymbolKind::Class => {
-                let class_name = parts[count - 1];
-                match &parts[count..] {
-                    ["__init__"] => {
-                        // A constructor step binds the class for the rest of the trace (harness.py 370-378).
-                        constructed.insert(class.symbol.to_string());
-                    }
-                    [_method] => {
-                        // A method needs an instance of its class, bound by an earlier step (harness.py 379-381).
-                        if !constructed.contains(class.symbol.as_str()) {
-                            return Err(format!(
-                                "{at} calls {written} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
-                            ));
-                        }
-                        // A property is read as an attribute, and the harness does not call it (harness.py 386-389).
-                        if definition.property {
-                            return Err(format!(
-                                "{at} calls {written}, which is a property: read it as an observation, not as a call"
-                            ));
-                        }
-                    }
-                    [] => {
-                        return Err(format!(
-                            "{at} calls {written}, which names the class {class_name}: a class is constructed by `{written}.__init__`"
-                        ));
-                    }
-                    _ => {
-                        return Err(format!(
-                            "{at} calls {written}, which names no method of a class"
-                        ));
-                    }
-                }
-            }
-            // A module-level function is called directly (harness.py 396-398).
-            Some((function, count))
-                if function.kind == SymbolKind::Function && count == parts.len() => {}
-            _ => {
-                return Err(format!(
-                    "{at} calls {written}, which does not name a class or a function"
-                ));
-            }
-        }
-        for observation in &step.observations {
-            let observed = observation.name.as_str();
-            let at = format!("{at} observes {observed}");
-            // An observation is `Class.attribute`, with public names and no constructor (harness.py 185-193, 118-128).
-            if !observed.contains('.') {
-                return Err(format!("{at}: an observation names `Class.attribute`"));
-            }
-            let parts: Vec<&str> = observed.split('.').collect();
-            if let Some(part) = refused_part(&parts, false) {
-                return Err(format!(
-                    "{at}, which has {part}: an observation names public names, as `Class.attribute`"
-                ));
-            }
-            // The part before the attribute must be a class, with nothing after it (harness.py 402-410).
-            let prefix = &parts[..parts.len() - 1];
-            let class_name = prefix[prefix.len() - 1];
-            match reached(index, package, prefix) {
-                Some((class, count))
-                    if class.kind == SymbolKind::Class && count == prefix.len() =>
-                {
-                    // The instance must be bound by a construction in this trace, which this step's call may be (harness.py 412-413).
-                    if !constructed.contains(class.symbol.as_str()) {
-                        return Err(format!(
-                            "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
-                        ));
-                    }
-                }
-                _ => return Err(format!("{at}: an observation names `Class.attribute`")),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The first part of a dotted name that the harness refuses (harness.py 118-128, operation_name_ok). A part is a public
-/// name, which starts with a letter. `__init__` is allowed only as the last part of a call that names a constructor, and
-/// only after a class name.
-fn refused_part<'a>(parts: &[&'a str], constructor_allowed: bool) -> Option<&'a str> {
-    let last = parts.len() - 1;
-    parts.iter().enumerate().find_map(|(index, part)| {
-        let allowed = if *part == "__init__" {
-            constructor_allowed && index == last && index > 0
-        } else {
-            is_public_name(part)
-        };
-        (!allowed).then_some(*part)
-    })
-}
-
-/// A public name, as the harness reads it (harness.py 65, PUBLIC_NAME): a letter, then letters, digits and underscores.
-fn is_public_name(part: &str) -> bool {
-    let mut chars = part.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic())
-        && chars.all(|next| next.is_ascii_alphanumeric() || next == '_')
-}
-
-/// The longest chain of parts that reaches a definition inside `package`, as the harness walks it (harness.py 315-344,
-/// locate): modules are passed through, and the first class or function ends the walk. Returns that definition and the
-/// number of parts it takes. A prefix that does not resolve gives `None`.
-fn reached(index: &SymbolIndex, package: &str, parts: &[&str]) -> Option<(Definition, usize)> {
-    for count in 1..=parts.len() {
-        let symbol = qualify(package, &parts[..count].join(".")).ok()?;
-        match index.resolve(&symbol) {
-            Resolution::Defined(definition) if definition.kind == SymbolKind::Module => {}
-            Resolution::Defined(definition) => return Some((definition, count)),
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -553,6 +389,7 @@ mod tests {
 #[cfg(test)]
 mod check_rule_tests {
     use super::{check_rules, parse_check};
+    use crate::validate::contract::{harness_contract, resolve_call, uncallable};
     use hypertrial_contracts::{Check, Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
@@ -591,6 +428,57 @@ class WaitingQueue:
         return len(self._items)
 ";
 
+    /// The inheritance and constructor shapes: a base and a subclass that inherits both its constructor and a method, a
+    /// class on `object`, a class whose base is outside the package, an instance attribute that shadows a method, and a
+    /// cached property.
+    const DERIVED: &str = "\
+import functools
+
+from .queue import QueueFull
+
+
+class Base:
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    def enqueue(self, item):
+        self.last = item
+
+
+class Derived(Base):
+    pass
+
+
+class Plain(object):
+    def __init__(self):
+        self.count = 0
+
+    def bump(self):
+        self.count += 1
+
+    @property
+    def doubled(self):
+        return self.count * 2
+
+
+class Stale(QueueFull):
+    pass
+
+
+class Shadow(Base):
+    def __init__(self):
+        self.enqueue = None
+
+
+class Lazy:
+    def __init__(self):
+        self.n = 1
+
+    @functools.cached_property
+    def total(self):
+        return self.n
+";
+
     fn index() -> SymbolIndex {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let source = dir.path().join("source");
@@ -601,9 +489,14 @@ class WaitingQueue:
         )
         .expect("__init__.py");
         std::fs::write(source.join("pkg/queue.py"), QUEUE).expect("queue.py");
+        std::fs::write(source.join("pkg/derived.py"), DERIVED).expect("derived.py");
         let snapshot =
             Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
         SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    fn subject_of(name: &str) -> Symbol {
+        Symbol::new(name).expect("a symbol")
     }
 
     fn subject() -> Symbol {
@@ -815,5 +708,287 @@ class WaitingQueue:
         ];
         let reason = refusal(body);
         assert!(reason.contains("Class.attribute"), "{reason}");
+    }
+
+    fn returns() -> Value {
+        json!({"returns": null})
+    }
+
+    /// Whether the contract accepts a body of `steps`, through the static rules alone.
+    fn contract_of(steps: Vec<Value>) -> Result<(), String> {
+        harness_contract(&index(), "pkg", "body", &check_with(steps).body)
+    }
+
+    /// The rules of a check whose subject is `subject`, with the three traces given.
+    fn rules_for(
+        subject: &str,
+        body: Vec<Value>,
+        control: Vec<Value>,
+        witness: Vec<Value>,
+    ) -> Result<(), String> {
+        let check = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &json!({"steps": body}),
+            &json!({"steps": control}),
+            &json!({"steps": witness}),
+        )
+        .expect("a check the parser reads");
+        check_rules(
+            &index(),
+            "pkg",
+            &Symbol::new(subject).expect("a subject"),
+            &check,
+        )
+    }
+
+    #[test]
+    fn a_trace_that_does_not_call_the_subject_is_refused() {
+        let body = vec![step("queue.count_of", json!(["a"]), returns(), json!([]))];
+        assert_eq!(
+            refusal(body),
+            "the body does not call the subject pkg.queue.WaitingQueue.enqueue"
+        );
+    }
+
+    #[test]
+    fn a_method_inherited_from_a_package_base_counts_as_the_base_subject() {
+        let body = vec![
+            step("derived.Derived.__init__", json!([2]), returns(), json!([])),
+            step(
+                "derived.Derived.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([]),
+            ),
+        ];
+        let control = vec![
+            step("derived.Derived.__init__", json!([2]), returns(), json!([])),
+            step(
+                "derived.Derived.enqueue",
+                json!(["b"]),
+                returns(),
+                json!([]),
+            ),
+        ];
+        assert_eq!(
+            rules_for("pkg.derived.Base.enqueue", body.clone(), control, body),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_inherited_constructor_is_called_through_the_derived_class() {
+        let steps = vec![
+            step("derived.Derived.__init__", json!([2]), returns(), json!([])),
+            step(
+                "derived.Derived.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([]),
+            ),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+        let named = resolve_call(&index(), "pkg", "derived.Derived.__init__").expect("it resolves");
+        assert!(
+            named
+                .symbols
+                .contains(&"pkg.derived.Base.__init__".to_owned()),
+            "{:?}",
+            named.symbols
+        );
+    }
+
+    #[test]
+    fn a_constructor_from_a_base_outside_the_package_is_refused_with_its_reason() {
+        for operation in ["derived.Stale.__init__", "queue.QueueFull.__init__"] {
+            let error = contract_of(vec![step(operation, json!([]), returns(), json!([]))])
+                .expect_err("refused");
+            assert!(
+                error.contains("constructed by code outside the package")
+                    && error.contains("Exception"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_class_on_object_is_constructed_and_its_attributes_are_read() {
+        let steps = vec![
+            step("derived.Plain.__init__", json!([]), returns(), json!([])),
+            step(
+                "derived.Plain.bump",
+                json!([]),
+                returns(),
+                json!([
+                    observed("derived.Plain.count", json!(1)),
+                    observed("derived.Plain.doubled", json!(2))
+                ]),
+            ),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+    }
+
+    #[test]
+    fn a_package_prefixed_call_and_observation_are_read_without_the_package_part() {
+        let steps = vec![
+            step(
+                "pkg.WaitingQueue.__init__",
+                json!([2]),
+                returns(),
+                json!([]),
+            ),
+            step(
+                "pkg.WaitingQueue.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([observed("pkg.WaitingQueue.size", json!(1))]),
+            ),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+    }
+
+    #[test]
+    fn an_observation_naming_a_method_is_refused_unless_an_instance_attribute_shadows_it() {
+        let method = vec![
+            step("derived.Plain.__init__", json!([]), returns(), json!([])),
+            step(
+                "derived.Plain.bump",
+                json!([]),
+                returns(),
+                json!([observed("derived.Plain.bump", json!(1))]),
+            ),
+        ];
+        let error = contract_of(method).expect_err("refused");
+        assert!(error.contains("is a method, not an attribute"), "{error}");
+        let shadowed = vec![step(
+            "derived.Shadow.__init__",
+            json!([]),
+            returns(),
+            json!([observed("derived.Shadow.enqueue", json!(1))]),
+        )];
+        assert_eq!(contract_of(shadowed), Ok(()));
+    }
+
+    #[test]
+    fn a_cached_property_is_read_as_an_observation_and_never_called() {
+        let call = contract_of(vec![
+            step("derived.Lazy.__init__", json!([]), returns(), json!([])),
+            step("derived.Lazy.total", json!([]), returns(), json!([])),
+        ])
+        .expect_err("refused");
+        assert!(call.contains("is a property"), "{call}");
+        let read = vec![step(
+            "derived.Lazy.__init__",
+            json!([]),
+            returns(),
+            json!([observed("derived.Lazy.total", json!(1))]),
+        )];
+        assert_eq!(contract_of(read), Ok(()));
+    }
+
+    #[test]
+    fn an_observation_of_a_private_or_dunder_name_is_refused() {
+        for name in ["WaitingQueue._capacity", "WaitingQueue.__len__"] {
+            let error = contract_of(vec![step(
+                "WaitingQueue.__init__",
+                json!([2]),
+                returns(),
+                json!([observed(name, json!(1))]),
+            )])
+            .expect_err("refused");
+            assert!(
+                error.contains("an observation names public names"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trace_longer_than_the_harness_runs_is_refused() {
+        assert_eq!(contract_of(vec![construct(); 200]), Ok(()));
+        assert_eq!(
+            contract_of(vec![construct(); 201]),
+            Err("the body has 201 steps, and the harness runs at most 200".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_constructor_step_is_accepted_first_or_in_the_middle_of_a_trace() {
+        let middle = vec![
+            construct(),
+            step("derived.Derived.__init__", json!([2]), returns(), json!([])),
+            step(
+                "derived.Derived.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([]),
+            ),
+        ];
+        assert_eq!(contract_of(middle), Ok(()));
+    }
+
+    #[test]
+    fn a_dunder_init_that_is_not_the_last_part_of_a_name_is_refused() {
+        for name in [
+            "__init__.WaitingQueue",
+            "WaitingQueue.__init__.size",
+            "pkg.__init__.WaitingQueue",
+        ] {
+            assert!(
+                contract_of(vec![step(name, json!([]), returns(), json!([]))]).is_err(),
+                "{name} is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_property_subject_is_never_callable() {
+        let reason = uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue.size"))
+            .expect("uncallable");
+        assert!(reason.contains("property"), "{reason}");
+        assert_eq!(
+            uncallable(
+                &index(),
+                "pkg",
+                &subject_of("pkg.queue.WaitingQueue.enqueue")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_subject_whose_constructor_comes_from_outside_the_package_is_uncallable() {
+        for name in ["pkg.queue.QueueFull", "pkg.derived.Stale"] {
+            let reason = uncallable(&index(), "pkg", &subject_of(name)).expect("uncallable");
+            assert!(
+                reason.contains("constructed by code outside the package"),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_dunder_subject_is_uncallable() {
+        let reason = uncallable(
+            &index(),
+            "pkg",
+            &subject_of("pkg.queue.WaitingQueue.__len__"),
+        )
+        .expect("uncallable");
+        assert!(reason.contains("calls public names only"), "{reason}");
+    }
+
+    #[test]
+    fn a_long_model_text_is_cut_in_a_refusal() {
+        let error = resolve_call(&index(), "pkg", &"a".repeat(400)).expect_err("refused");
+        assert!(
+            error.len() < 320 && error.contains("..., which is not a definition"),
+            "{error}"
+        );
     }
 }

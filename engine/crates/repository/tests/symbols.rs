@@ -448,3 +448,37 @@ fn a_symbol_longer_than_the_contracts_limit_says_so() {
         "the class itself is within the limit"
     );
 }
+
+#[test]
+fn a_class_records_its_bases_and_the_attributes_its_methods_assign() {
+    let source = "from .base import Base\n\nclass Child(Base, pkg.Mixin, make()):\n    def __init__(self, n):\n        self.n = n\n        if n:\n            self.first, [self.second] = n, n\n    def grow(self):\n        self.third += 1\n        def inner(self):\n            self.hidden = 1\n\nclass Plain:\n    pass\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/child.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let child = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.child.Child")
+        .expect("the class is indexed");
+    assert_eq!(child.bases, ["Base", "pkg.Mixin", ""]);
+    assert_eq!(child.instance_attributes, ["first", "n", "second", "third"]);
+    let plain = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.child.Plain")
+        .expect("the class is indexed");
+    assert!(plain.bases.is_empty());
+    assert!(plain.instance_attributes.is_empty());
+}
+
+#[test]
+fn a_cached_property_is_a_property() {
+    let source = "import functools\n\nclass Box:\n    @functools.cached_property\n    def total(self):\n        return 1\n\n    @cached_property\n    def other(self):\n        return 2\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/cached.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    for name in ["total", "other"] {
+        let symbol = format!("demo.cached.Box.{name}");
+        let found = index
+            .definitions()
+            .find(|d| d.symbol.as_str() == symbol)
+            .expect("the method is indexed");
+        assert!(found.property, "{symbol} is a cached property");
+    }
+}

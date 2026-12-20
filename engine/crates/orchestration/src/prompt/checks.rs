@@ -40,7 +40,7 @@ fn expectation() -> Value {
     })
 }
 
-/// A trace: one or more steps, each a call with its expected outcome and the observations expected after it.
+/// A trace: one to 200 steps (the harness runs at most 200), each a call with its expected outcome and the observations expected after it.
 fn trace() -> Value {
     json!({
         "type": "object",
@@ -50,6 +50,7 @@ fn trace() -> Value {
             "steps": {
                 "type": "array",
                 "minItems": 1,
+                "maxItems": 200,
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -147,18 +148,17 @@ it. The subject may be named through its defining module, such as `queue.Waiting
 such as `WaitingQueue.enqueue`, when the package re-exports it. Both name the same definition, so a call through either \
 calls the subject.\n\
 \n\
-The harness runs each trace in one process, step by step, against one import of the package. It refuses a trace that \
-breaks these rules, so write each trace to keep them:\n\
+The harness runs each trace in one process, step by step, against one import of the package. A trace that breaks one of \
+these rules makes the check fail or error, so write each trace to keep them. A trace has at most 200 steps.\n\
 - A class is constructed by a step whose operation is `Class.__init__`, with the constructor's arguments. A step that \
-names a class without `__init__` is refused.\n\
+names a class without `__init__` breaks the check.\n\
 - Construct a class before a step that calls one of its methods or reads one of its observations, in the same trace. The \
 call of a step counts for that step's observations.\n\
 - Use public names. No part of an operation or of an observation name starts with an underscore, and no dunder such as \
 `__len__` is called. The one exception is `__init__`, as the last part of a constructor.\n\
-- A property is read as an observation and is never called: `WaitingQueue.capacity` is an observation, and a call to it \
-is refused.\n\
+- A property is read as an observation and is never called. Name it as an observation; a call to it breaks the check.\n\
 - An observation is named `Class.attribute`, the class and then the attribute, such as `WaitingQueue.size`. A bare name \
-such as `size` is refused.\n\
+such as `size` breaks the check. An observation reads a property or an instance attribute, not a method.\n\
 \n\
 Write every scalar as an object with two fields, `kind` and `value`, where `value` is text. A null has kind `null` and \
 value `\"\"`. A boolean has kind `boolean` and value `\"true\"` or `\"false\"`. An integer has kind `integer` and value its \

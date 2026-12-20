@@ -22,7 +22,7 @@ use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
 use rustpython_parser::lexer::lex;
 use rustpython_parser::text_size::TextRange;
 use rustpython_parser::{Mode, parse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most tokens a Python file may have. A file over this is reported as a fault, not parsed.
 pub const MAX_TOKENS: usize = 100_000;
@@ -295,12 +295,71 @@ fn is_type_checking(test: &Expr) -> bool {
 /// Whether a decorator makes the definition a property: `@property`, or `@name.setter`, `@name.getter` or `@name.deleter`.
 fn is_property(decorators: &[Expr]) -> bool {
     decorators.iter().any(|decorator| match decorator {
-        Expr::Name(name) => name.id.as_str() == "property",
+        Expr::Name(name) => matches!(name.id.as_str(), "property" | "cached_property"),
         Expr::Attribute(attribute) => {
-            matches!(attribute.attr.as_str(), "setter" | "getter" | "deleter")
+            matches!(
+                attribute.attr.as_str(),
+                "setter" | "getter" | "deleter" | "cached_property"
+            )
         }
         _ => false,
     })
+}
+
+/// The dotted text of a name or an attribute chain, such as `pkg.Base`. Any other expression has none.
+fn dotted(expression: &Expr) -> Option<String> {
+    match expression {
+        Expr::Name(name) => Some(name.id.as_str().to_owned()),
+        Expr::Attribute(attribute) => {
+            dotted(&attribute.value).map(|head| format!("{head}.{}", attribute.attr.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// The names assigned as `self.<name>` in a method body, including in its nested blocks and not in nested definitions.
+fn self_assignments(body: &[Stmt], names: &mut BTreeSet<String>) {
+    for statement in body {
+        match statement {
+            Stmt::Assign(node) => {
+                for target in &node.targets {
+                    self_target(target, names);
+                }
+            }
+            Stmt::AugAssign(node) => self_target(&node.target, names),
+            Stmt::AnnAssign(node) => self_target(&node.target, names),
+            Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::If(node) => {
+                self_assignments(&node.body, names);
+                self_assignments(&node.orelse, names);
+            }
+            other => {
+                for nested in nested_bodies(other) {
+                    self_assignments(nested, names);
+                }
+            }
+        }
+    }
+}
+
+/// Records `self.<name>` when it is an assignment target, and the names inside a tuple or list target.
+fn self_target(target: &Expr, names: &mut BTreeSet<String>) {
+    match target {
+        Expr::Attribute(attribute) => {
+            if matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == "self") {
+                names.insert(attribute.attr.as_str().to_owned());
+            }
+        }
+        Expr::Tuple(tuple) => tuple
+            .elts
+            .iter()
+            .for_each(|element| self_target(element, names)),
+        Expr::List(list) => list
+            .elts
+            .iter()
+            .for_each(|element| self_target(element, names)),
+        _ => {}
+    }
 }
 
 /// Whether the decorators make the definition a part of a property or overload chain, and whether one is `overload`.
@@ -418,6 +477,8 @@ impl Scanner<'_> {
                     kind: SymbolKind::Module,
                     asynchronous: false,
                     property: false,
+                    bases: Vec::new(),
+                    instance_attributes: Vec::new(),
                     path: self.path.clone(),
                     lines,
                 },
@@ -482,6 +543,7 @@ impl Scanner<'_> {
                         range: class.range(),
                     };
                     if let Some(symbol) = self.define(prefix, &head, SymbolKind::Class, flow) {
+                        self.describe_class(&symbol, class);
                         let inner = Flow {
                             conditional: false,
                             runtime: flow.runtime,
@@ -599,6 +661,8 @@ impl Scanner<'_> {
                 kind,
                 asynchronous: head.asynchronous,
                 property: is_property(head.decorators),
+                bases: Vec::new(),
+                instance_attributes: Vec::new(),
                 path: self.path.clone(),
                 lines,
             },
@@ -608,6 +672,31 @@ impl Scanner<'_> {
             runtime: flow.runtime,
         });
         Some(symbol)
+    }
+
+    /// Sets the bases and the instance attributes of a class that `define` has just recorded.
+    fn describe_class(&mut self, symbol: &Symbol, class: &ast::StmtClassDef) {
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| &record.definition.symbol == symbol)
+        {
+            record.definition.bases = class
+                .bases
+                .iter()
+                .map(|base| dotted(base).unwrap_or_default())
+                .collect();
+            let mut names = BTreeSet::new();
+            for statement in &class.body {
+                if let Stmt::FunctionDef(method) = statement {
+                    self_assignments(&method.body, &mut names);
+                } else if let Stmt::AsyncFunctionDef(method) = statement {
+                    self_assignments(&method.body, &mut names);
+                }
+            }
+            record.definition.instance_attributes = names.into_iter().collect();
+        }
     }
 
     /// The lines from the first decorator, or the keyword, through the statement's last line.
