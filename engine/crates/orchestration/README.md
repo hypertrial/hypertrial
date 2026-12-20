@@ -12,7 +12,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   journal and its index with a torn last line left out, and its next append to either file removes that line; the
   build's report carries the removal as a notice (`BuildReport::notices`). A resume refuses an index line it cannot read
   as a store fault (`BuildError::Store`, exit 5 from the CLI), and a run whose index has no complete line over an empty journal with
-  `BuildError::Unstarted` (exit 1); over a journal with entries it is a store fault (exit 5). Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+  `BuildError::Unstarted` (exit 1); over a journal with entries it is a store fault (exit 5). The checks stage (S4) asks one
+  call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
+  no reply for. Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.

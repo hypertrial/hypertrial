@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/4";
+pub const PROMPT_VERSION: &str = "checks/5";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
@@ -109,7 +109,7 @@ pub fn schema() -> Value {
     })
 }
 
-/// The prompt for one code file and the obligations of the claims about its symbols.
+/// The prompt for one group of a code file's obligations: at most five obligations of one subject, asked together (O73).
 pub fn prompt(
     snapshot: &Snapshot,
     file: &RelPath,
