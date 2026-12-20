@@ -368,7 +368,7 @@ order:
     refused for that reason. For a shape (1) subject the engine skips as unsearchable (O75), the rule is strict: only a
     settled step counts, and it counts when its symbols name the subject or a member of it (`names_subject`, so a call of
     `Stale.refresh` counts for the class `Stale`). An operation the engine cannot settle does not count there, so a check
-    through an instance attribute, a class-body alias or an unknown decorator is refused. For every other subject, an
+    through a class-body alias, an instance attribute, an unknown decorator or another unsettled name is refused. For every other subject, an
     operation the engine cannot settle still counts as a possible call, so the rule refuses only when every operation of
     the trace is certainly not a call of it. Owner-confirmed 2026-12-20: for the methods the engine skips under shape (1),
     only a direct call counts as reaching them. Shape (2) subjects are not asked (section 2), and a check of one is refused
