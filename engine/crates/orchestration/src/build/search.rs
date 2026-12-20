@@ -94,7 +94,8 @@ struct Facts {
     discharges: BTreeMap<RecordId, BTreeSet<RecordId>>,
     checks: BTreeMap<RecordId, Check>,
     passing: BTreeSet<RecordId>,
-    /// The obligations no check can search, or whose check the stub search cannot stub (O75).
+    /// The obligations no check can call directly under the strict subject rule, or whose check the stub search cannot stub
+    /// (O75).
     unsearchable: BTreeMap<RecordId, Unsearchable>,
 }
 
@@ -164,8 +165,9 @@ impl Facts {
         }
     }
 
-    /// Whether every obligation of a claim is one the strict subject rule cannot reach directly (O75). Such a claim cannot be
-    /// searched, whatever its checks say.
+    /// Whether every obligation of a claim is skipped (O75: no check can call its subject directly under the strict subject
+    /// rule) or is an `__init__` the stub search cannot stub (Init). The claim is then inconclusive, `cannot_be_searched`,
+    /// whatever its checks say.
     fn cannot_be_searched(&self, claim: &RecordId) -> bool {
         self.derives.get(claim).is_some_and(|obligations| {
             !obligations.is_empty()

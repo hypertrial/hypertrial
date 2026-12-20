@@ -446,6 +446,8 @@ pub struct Hierarchy<'a> {
     orders: BTreeMap<String, Option<Vec<Node>>>,
     /// Whether the computation in progress was cut at `MAX_DEPTH`.
     cut: bool,
+    /// The candidate operations of the package (`candidate_operations`), computed on first use.
+    operations: Option<Vec<String>>,
 }
 
 impl<'a> Hierarchy<'a> {
@@ -456,6 +458,7 @@ impl<'a> Hierarchy<'a> {
             package,
             orders: BTreeMap::new(),
             cut: false,
+            operations: None,
         }
     }
 
@@ -660,9 +663,8 @@ impl<'a> Hierarchy<'a> {
     }
 }
 
-/// The enclosing scopes of a class, from its own parent outward to the package's module.
-/// Why an obligation's subject is certainly not searched, or that its constructor is the package's (O75). The checks stage
-/// records each one, and the search reads them, so the reason and the search agree.
+/// Why no check can call an obligation's subject directly under the strict subject rule, or that its constructor is the
+/// package's (O75). The checks stage records each one, and the search reads them, so the reason and the search agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unsearchable {
     /// The subject cannot be called directly under the strict subject rule, so the obligation is not asked. The reason names
@@ -712,7 +714,7 @@ impl<'a> Hierarchy<'a> {
             return Some(Unsearchable::Refused(reason));
         }
         if (is_dunder(last) && last != "__init__") || is_private(last) {
-            if self.public_alias_may_reach(&definition.symbol) {
+            if self.uncertain_public_import() || self.settled_route_to(definition.symbol.as_str()) {
                 return None;
             }
             let kind = if is_dunder(last) {
@@ -721,7 +723,7 @@ impl<'a> Hierarchy<'a> {
                 "a private name"
             };
             return Some(Unsearchable::Refused(format!(
-                "`{last}` is {kind}, so the subject cannot be called directly under the strict subject rule"
+                "`{last}` is {kind}, so no check can call the subject directly under the strict subject rule"
             )));
         }
         None
@@ -761,7 +763,7 @@ impl<'a> Hierarchy<'a> {
         }
         Some(format!(
             "`{}` is constructed by code outside the package: its `__init__` comes from {}, a builtin exception class, and no \
-             class of the package that has `{}` in its order can be constructed, so the subject cannot be called directly under \
+             class of the package that has `{}` in its order can be constructed, so no check can call the subject directly under \
              the strict subject rule",
             owner.symbol,
             echo(&exception),
@@ -799,32 +801,50 @@ impl<'a> Hierarchy<'a> {
         true
     }
 
-    /// Whether a public name of the package may reach `subject` by a settled step, which a check through it would count as a
-    /// call. A public import reaches the subject when it resolves to it or cannot be resolved. An assignment is not settled,
-    /// so a step through it does not count for a skipped subject (O75), and it does not reach the subject here.
-    fn public_alias_may_reach(&self, subject: &Symbol) -> bool {
+    /// Whether some operation the harness could run reaches `subject`, or a member of it, by a settled step, under the strict
+    /// subject rule. The candidates are `candidate_operations`, and the test is `names_subject` on the resolution that
+    /// `resolve_call_in` gives, the same one `calls` reads. An unsettled resolution does not count (O75).
+    fn settled_route_to(&mut self, subject: &str) -> bool {
+        if self.operations.is_none() {
+            self.operations = Some(candidate_operations(self.index, self.package));
+        }
+        let count = self.operations.as_ref().map_or(0, Vec::len);
+        for position in 0..count {
+            let Some(operation) = self
+                .operations
+                .as_ref()
+                .and_then(|all| all.get(position))
+                .cloned()
+            else {
+                continue;
+            };
+            if resolve_call_in(self, &operation)
+                .is_ok_and(|named| !named.unsettled && names_subject(&named, subject))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a public name of the package may bind something the candidates cannot see, so a route through it is not
+    /// ruled out: a public import that does not resolve, a binding form the engine does not know, a star import or a
+    /// module-level `__getattr__` in the package, or a file that does not parse. Such a name is not a candidate, so the
+    /// subject is asked.
+    fn uncertain_public_import(&self) -> bool {
+        if self.index.has_dynamic_modules() || !self.index.faults().is_empty() {
+            return true;
+        }
         self.index.bindings().any(|binding| {
-            let name = binding
-                .symbol
-                .as_str()
-                .rsplit('.')
-                .next()
-                .unwrap_or_default();
-            if name.starts_with('_') {
+            if last_part(binding.symbol.as_str()).starts_with('_') {
                 return false;
             }
             match &binding.role {
-                BindingRole::Definition => false,
-                BindingRole::Assignment => false,
-                BindingRole::Import { target } => {
-                    if !self.in_package(target.as_str()) {
-                        return false;
-                    }
-                    match self.index.resolve(&binding.symbol) {
-                        Resolution::Defined(definition) => definition.symbol == *subject,
-                        _ => true,
-                    }
-                }
+                BindingRole::Import { .. } => matches!(
+                    self.index.resolve(&binding.symbol),
+                    Resolution::Unresolved(_)
+                ),
+                BindingRole::Definition | BindingRole::Assignment => false,
                 // A binding form the engine does not know may bind anything.
                 _ => true,
             }
@@ -832,6 +852,77 @@ impl<'a> Hierarchy<'a> {
     }
 }
 
+/// The last part of a dotted name.
+fn last_part(name: &str) -> String {
+    name.rsplit('.').next().unwrap_or_default().to_owned()
+}
+
+/// Whether the settled `named` names `subject`, or a member of it, by its symbols: the rule the subject rule applies to a
+/// settled step under the strict subject rule (`traces::calls`), and the skip of a shape (2) subject (`settled_route_to`).
+pub fn names_subject(named: &Named, subject: &str) -> bool {
+    named
+        .symbols
+        .iter()
+        .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
+}
+
+/// The candidate operations of the package: every definition and binding name of the index, joined with every member name
+/// of the index (a definition's last part, an instance attribute, a binding's last part, and `__init__`), keeping the
+/// operations the harness's name rule accepts (every part public, or `__init__` last). Inherited members are members of
+/// the index, so they are included. An operation is given relative to the package, which is the form `resolve_call_in`
+/// reads: the package-prefixed form resolves the same, since one leading package part is dropped. One function serves the
+/// skip of a shape (2) subject and the test that enumerates the bodies.
+pub fn candidate_operations(index: &SymbolIndex, package: &str) -> Vec<String> {
+    // A name that a member can follow: a class, a module, or a binding (an alias may be a class). A function or a method
+    // cannot be followed, since `reached` stops at it.
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut followed: BTreeSet<String> = BTreeSet::new();
+    let mut members: BTreeSet<String> = BTreeSet::new();
+    members.insert("__init__".to_owned());
+    for definition in index.definitions() {
+        names.insert(definition.symbol.as_str().to_owned());
+        members.insert(last_part(definition.symbol.as_str()));
+        members.extend(definition.instance_attributes.iter().cloned());
+        if matches!(definition.kind, SymbolKind::Class | SymbolKind::Module) {
+            followed.insert(definition.symbol.as_str().to_owned());
+        }
+    }
+    for binding in index.bindings() {
+        names.insert(binding.symbol.as_str().to_owned());
+        followed.insert(binding.symbol.as_str().to_owned());
+        members.insert(last_part(binding.symbol.as_str()));
+    }
+    let accepted =
+        |operation: &str| refused_part(&relative_parts(package, operation), true).is_none();
+    let mut operations: BTreeSet<String> = BTreeSet::new();
+    for name in &names {
+        // The package itself is the empty relative name, so its members are operations of their own.
+        let relative = if name == package {
+            String::new()
+        } else {
+            relative_parts(package, name).join(".")
+        };
+        if !relative.is_empty() && accepted(&relative) {
+            operations.insert(relative.clone());
+        }
+        if !followed.contains(name) {
+            continue;
+        }
+        for member in &members {
+            let operation = if relative.is_empty() {
+                member.clone()
+            } else {
+                format!("{relative}.{member}")
+            };
+            if accepted(&operation) {
+                operations.insert(operation);
+            }
+        }
+    }
+    operations.into_iter().collect()
+}
+
+/// The enclosing scopes of a class, from its own parent outward to the package's module.
 fn scopes_of(class: &Definition) -> Vec<String> {
     let mut scopes = Vec::new();
     let mut scope = class.symbol.as_str();
@@ -1099,7 +1190,7 @@ mod tests {
         ]);
         for name in ["pkg.mod.Quiet._tick", "pkg.mod.Quiet.__len__"] {
             assert!(
-                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("cannot be called directly")),
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("can call the subject directly")),
                 "{name}"
             );
         }

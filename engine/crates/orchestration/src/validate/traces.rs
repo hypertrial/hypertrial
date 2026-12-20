@@ -1,7 +1,9 @@
 //! Check traces: the model's body, failing control and witness, parsed by the contracts crate and then checked against the
 //! symbol index and the subject.
 
-use super::contract::{Hierarchy, Unsearchable, harness_contract_in, resolve_call_in};
+use super::contract::{
+    Hierarchy, Unsearchable, harness_contract_in, names_subject, resolve_call_in,
+};
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
 use hypertrial_repository::{Resolution, SymbolIndex};
@@ -207,13 +209,8 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
 /// (O75): for a subject the engine skips, only a settled step counts.
 fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str, strict: bool) -> bool {
     trace.steps().iter().any(|step| {
-        resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
-            (named.unsettled && !strict)
-                || named
-                    .symbols
-                    .iter()
-                    .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
-        })
+        resolve_call_in(hierarchy, step.call.operation.as_str())
+            .is_ok_and(|named| (named.unsettled && !strict) || names_subject(&named, subject))
     })
 }
 
@@ -1408,7 +1405,7 @@ class D(B, C):
 #[cfg(test)]
 mod strict_subject_tests {
     use super::{check_rules, parse_check};
-    use crate::validate::contract::{Hierarchy, Unsearchable};
+    use crate::validate::contract::{Hierarchy, Unsearchable, candidate_operations, resolve_call};
     use hypertrial_contracts::{Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
@@ -1445,6 +1442,19 @@ class Other:
 
 def helper():
     return 3
+
+
+def _h():
+    return 5
+
+
+class _Hidden:
+    def run(self):
+        return 4
+
+
+class Pub(_Hidden):
+    pass
 ";
 
     fn index() -> SymbolIndex {
@@ -1453,10 +1463,12 @@ def helper():
         std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
         std::fs::write(
             source.join("pkg/__init__.py"),
-            "from .mod import Other, Quiet, Stale\nfrom .mod import helper as _helper\n",
+            "from .mod import Other, Pub, Quiet, Stale\nfrom .mod import helper as _helper\nfrom glue import h\n",
         )
         .expect("__init__.py");
         std::fs::write(source.join("pkg/mod.py"), MODULE).expect("mod.py");
+        // A root-level module outside the package re-exports a private function under a public name (MUST-1).
+        std::fs::write(source.join("glue.py"), "from pkg.mod import _h as h\n").expect("glue.py");
         let snapshot =
             Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
         SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
@@ -1593,57 +1605,115 @@ def helper():
         assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
     }
 
-    /// Every operation a body of the bounded check may use.
-    const ALPHABET: [&str; 8] = [
-        "Stale.__init__",
-        "Stale.refresh",
-        "Sub.refresh",
-        "Other.__init__",
-        "Other.refresh_alias",
-        "Quiet.__init__",
-        "Quiet.tick",
-        "Quiet.run",
-    ];
+    /// Deepest body the enumeration tries for a small alphabet.
+    const SMALL_ALPHABET: usize = 24;
 
     #[test]
-    fn no_body_of_up_to_three_steps_is_accepted_for_a_skipped_subject() {
-        // A bounded check of the invariant: every check of a skipped subject is refused by its body. It enumerates each body of
-        // one to three steps over `ALPHABET` (584 bodies) for each subject and asserts that the body alone is refused. It is
-        // evidence for bodies up to three steps in this package, not a proof, and observations are not enumerated.
+    fn a_private_re_export_through_a_root_module_is_asked() {
+        // `pkg.h` is a public name that a root-level module re-exports from `pkg.mod._h`. The subject `pkg.mod._h` is reached by
+        // the public call `h`, so it is asked (MUST-1).
         let index = index();
-        let mut bodies: Vec<Vec<&str>> = Vec::new();
-        for first in ALPHABET {
-            bodies.push(vec![first]);
-            for second in ALPHABET {
-                bodies.push(vec![first, second]);
-                for third in ALPHABET {
-                    bodies.push(vec![first, second, third]);
-                }
+        let subject = "pkg.mod._h";
+        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
+        let body = vec![step("h")];
+        let traced = with_construction(&body);
+        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
+    }
+
+    #[test]
+    fn a_private_class_with_a_public_subclass_is_asked() {
+        // `Pub` is a public subclass of the private `_Hidden`, so `Pub.run` is `_Hidden.run`, a settled call of a member of
+        // `_Hidden`. The subject `_Hidden` is asked, and the call through `Pub` counts (MUST-2).
+        let index = index();
+        let subject = "pkg.mod._Hidden";
+        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
+        let body = vec![step("Pub.__init__"), step("Pub.run")];
+        let traced = with_construction(&body);
+        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
+    }
+
+    #[test]
+    fn the_package_prefixed_operation_resolves_as_the_relative_one() {
+        // `resolve_call_in` drops one leading package part, so every candidate resolves the same with or without it.
+        let index = index();
+        for operation in candidate_operations(&index, "pkg") {
+            let relative = resolve_call(&index, "pkg", &operation)
+                .map(|named| (named.symbols, named.unsettled));
+            let prefixed = resolve_call(&index, "pkg", &format!("pkg.{operation}"))
+                .map(|named| (named.symbols, named.unsettled));
+            assert_eq!(relative.is_ok(), prefixed.is_ok(), "{operation}");
+            if let (Ok(relative), Ok(prefixed)) = (relative, prefixed) {
+                assert_eq!(relative, prefixed, "{operation}");
             }
         }
-        // `Sub` inherits `Stale.refresh`, so the subject is the definition `pkg.mod.Stale.refresh`, which is listed.
-        for subject in [
-            "pkg.mod.Stale",
-            "pkg.mod.Stale.refresh",
-            "pkg.mod.Quiet._tick",
-        ] {
-            assert!(
+    }
+
+    #[test]
+    fn every_skipped_subject_of_the_fixture_is_refused_by_its_body_for_bounded_bodies() {
+        // A bounded check of the invariant over the fixture, with the subjects taken from the index: every definition the
+        // predicate reports as refused, and every body of up to `depth` steps over the candidate operations that resolve.
+        // An operation that does not resolve is refused by every trace, so it is left out of the alphabet. The depth is three
+        // for a small alphabet and two for a large one. This is evidence for this package, not a proof, and observations are
+        // not enumerated.
+        let index = index();
+        let alphabet: Vec<String> = candidate_operations(&index, "pkg")
+            .into_iter()
+            .filter(|operation| resolve_call(&index, "pkg", operation).is_ok())
+            .collect();
+        let depth = if alphabet.len() <= SMALL_ALPHABET {
+            3
+        } else {
+            2
+        };
+        let subjects: Vec<String> = index
+            .definitions()
+            .filter(|definition| {
                 matches!(
-                    unsearchable(&index, subject),
-                    Some(Unsearchable::Refused(_))
-                ),
-                "{subject} is skipped"
-            );
+                    definition.kind,
+                    hypertrial_repository::SymbolKind::Class
+                        | hypertrial_repository::SymbolKind::Function
+                        | hypertrial_repository::SymbolKind::Method
+                )
+            })
+            .map(|definition| definition.symbol.as_str().to_owned())
+            .collect();
+        let mut skipped = 0;
+        for subject in &subjects {
+            if !matches!(
+                unsearchable(&index, subject),
+                Some(Unsearchable::Refused(_))
+            ) {
+                continue;
+            }
+            skipped += 1;
+            let mut bodies: Vec<Vec<&str>> = Vec::new();
+            let mut frontier: Vec<Vec<&str>> = vec![Vec::new()];
+            for _ in 0..depth {
+                frontier = frontier
+                    .into_iter()
+                    .flat_map(|prefix| {
+                        alphabet.iter().map(move |operation| {
+                            let mut body = prefix.clone();
+                            body.push(operation.as_str());
+                            body
+                        })
+                    })
+                    .collect();
+                bodies.extend(frontier.iter().cloned());
+            }
             for body in &bodies {
                 let steps: Vec<Value> = body.iter().map(|operation| step(operation)).collect();
                 let traced = with_construction(&steps);
-                let error = rules(&index, subject, steps, traced.clone(), traced)
-                    .expect_err("the check is refused");
+                let error = match rules(&index, subject, steps, traced.clone(), traced) {
+                    Err(error) => error,
+                    Ok(()) => panic!("{subject} is accepted through {body:?}"),
+                };
                 assert!(
                     error.starts_with("the body"),
                     "{subject} is not refused by its body through {body:?}: {error}"
                 );
             }
         }
+        assert!(skipped >= 3, "the fixture skips {skipped} subjects");
     }
 }

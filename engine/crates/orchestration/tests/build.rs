@@ -1848,6 +1848,32 @@ fn a_repair_refusal_for_a_label_only_the_same_repair_accepts_is_recorded() {
     assert!(refused[0].starts_with("check 1:"), "{refused:?}");
 }
 
+#[test]
+fn a_first_reply_refusal_the_repair_does_not_answer_is_recorded() {
+    // The first reply accepts obligation 1 and refuses obligation 2, which the group does not have, so a repair is asked. The
+    // repair answers obligation 1 only: its check is accepted, and it does not mention obligation 2. Obligation 2's refusal
+    // from the first reply is unanswered, so it is recorded (LOW-1). Nothing is recorded for obligation 1, which the repair
+    // accepted.
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(&[
+        json!({"checks": [
+            check_item(1, capacity_body(), capacity_control(), capacity_witness()),
+            check_item(2, capacity_body(), capacity_control(), capacity_witness()),
+        ]}),
+        json!({"checks": [
+            check_item(1, capacity_body(), capacity_control(), capacity_witness()),
+        ]}),
+        enqueue_reply(),
+    ]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("check 2:"), "{refused:?}");
+    // Obligation 1's check from the first reply, its repair's check, and the enqueue group's check are accepted: the repair's
+    // check of obligation 1 is the same obligation, so the count is the enqueue group's check and obligation 1's one check.
+    assert_eq!(report.checks.accepted, 2);
+}
+
 /// A model that cannot price a call: its worst case is refused, so nothing is sent.
 struct Unpriced;
 
@@ -5754,8 +5780,8 @@ const SUBJECTS: [(&str, usize); 6] = [
 /// subject: 7 into 5 and 2, 6 into 5 and 1, 4, 4, and 6 into 5 and 1. No call is refused, so no call is a repair.
 const ASKED_SIZES: [usize; 8] = [5, 2, 5, 1, 4, 4, 5, 1];
 
-/// The subject whose obligations are not asked: its constructor comes from `Exception.__init__`, so no check can call it under the
-/// harness contract (O75).
+/// The subject whose obligations are not asked: its constructor comes from `Exception.__init__`, so no check can call it
+/// directly under the strict subject rule (O75).
 const UNCALLABLE: [&str; 1] = ["waiting_queue.QueueFull"];
 
 /// A model for the 35-obligation fixture. Its claims-stated, claims-inferred and edges stages are scripted on `inner`. Its
@@ -6063,7 +6089,7 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
             .iter()
             .flatten()
             .all(|(_, subject)| !UNCALLABLE.contains(&subject.as_str())),
-        "no certainly unsearchable subject is asked: {asked:?}"
+        "no subject that no check can call directly is asked: {asked:?}"
     );
     // QueueFull's 8 obligations are listed as not checkable with their rule, and stay unchecked (O75).
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
@@ -6269,13 +6295,15 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
     .expect("build");
 
     assert_eq!(report.stopped, None);
-    // The refusal is repaired, so it is not recorded: only a refusal the repair leaves is in the rejected list (LOW 2).
-    // The obligations listed as not checkable (O75) are not refusals, so they are left out here.
+    // The first reply's refused item carries an obligation number the group does not have, so the repair, which answers the
+    // group's real obligations, does not answer its label. The refusal is written (LOW-1), since no label of the repair
+    // matches it. The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
         .filter(|item| !item.contains("not checkable under the strict subject rule"))
         .collect();
-    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("check 0:"), "{refused:?}");
     assert_eq!(report.checks.accepted, 27);
     let asked = reading.asked.borrow();
     assert_eq!(asked.len(), 9, "the repair is one more call");
@@ -6454,7 +6482,7 @@ fn a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_re
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Subjects no check can search (O75). The extra file has a private method and a dunder on `Quiet`, `Frozen` on `Exception`,
+// Subjects no check can call directly under the strict subject rule (O75). The extra file has a private method and a dunder on `Quiet`, `Frozen` on `Exception`,
 // `Quiet.__init__` with the package's constructor, and `Lazy` on an unknown base. A subject is skipped only when the engine is
 // certain, so `Frozen` is skipped only when no class of the package can be built on it: `Lazy`'s base could be `Frozen`.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -6546,7 +6574,7 @@ fn outcomes_of<'r>(
 
 #[test]
 fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched() {
-    // The package has no class with an unknown base, so no class could be built on `Frozen`: it is certainly unsearchable.
+    // The package has no class with an unknown base, so no class could be built on `Frozen`: no check can call it directly.
     let subjects = [
         ("waiting_queue.extra.Quiet.__init__", 2),
         ("waiting_queue.extra.Quiet._tick", 2),
@@ -6668,7 +6696,7 @@ fn a_class_that_an_unknown_base_could_extend_is_asked_and_its_claim_is_not_canno
                 !entry
                     .reasons
                     .contains(&InconclusiveReason::CannotBeSearched),
-                "{subject} is asked, so it is not certainly unsearchable: {entry:?}"
+                "{subject} is asked, so a check can call it directly: {entry:?}"
             );
         }
     }
