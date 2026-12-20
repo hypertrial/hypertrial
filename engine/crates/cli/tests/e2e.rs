@@ -3093,3 +3093,70 @@ fn a_resume_that_loses_the_runner_after_a_repair_exits_4_and_prints_the_notice()
         run.stderr
     );
 }
+
+/// Stops a build at its budget, optionally tears its journal's last line, and resumes it to the end.
+fn resumed_over_a_journal(tear_journal: bool) -> Run {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    if tear_journal {
+        let journal = sandbox
+            .target_dir()
+            .join("runs")
+            .join("run-0001")
+            .join("journal.jsonl");
+        let mut text = fs::read_to_string(&journal).expect("the journal");
+        // A torn intent of a call that was never sent: nothing was charged for it.
+        text.push_str(
+            r#"{"kind":"intent","call":"call-run-0001-9","stage":"claims-inferred","worst_case":"#,
+        );
+        fs::write(&journal, text).expect("the torn intent");
+    }
+    call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    )
+}
+
+/// A spend of the stdout object's `spent_usd`, in micro-dollars.
+fn micro_dollars(spent: &Value) -> u64 {
+    spent
+        .as_str()
+        .expect("a spend string")
+        .replace('.', "")
+        .parse()
+        .expect("a six-decimal spend")
+}
+
+#[test]
+fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_stays_within_the_cap() {
+    let torn = resumed_over_a_journal(true);
+    let untorn = resumed_over_a_journal(false);
+    assert_eq!(torn.code, 0, "stderr: {:?}", torn.stderr);
+    assert_eq!(untorn.code, 0, "stderr: {:?}", untorn.stderr);
+
+    assert_eq!(torn.stderr.len(), 1, "{:?}", torn.stderr);
+    assert!(
+        torn.stderr[0].starts_with("notice build runs/run-0001/journal.jsonl: ")
+            && torn.stderr[0].contains("removed"),
+        "{:?}",
+        torn.stderr
+    );
+    let stdout = stdout_of(&torn);
+    let notices = &stdout["notices"];
+    assert_eq!(notices.as_array().map(Vec::len), Some(1), "{notices}");
+    assert_eq!(notices[0]["path"], "runs/run-0001/journal.jsonl");
+    assert!(
+        notices[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("removed"))
+    );
+
+    // The torn intent costs nothing: the spend is the untorn resume's, and within the one-dollar cap.
+    let report = &stdout["report"];
+    assert_eq!(
+        report["spent_usd"],
+        stdout_of(&untorn)["report"]["spent_usd"]
+    );
+    assert!(micro_dollars(&report["spent_usd"]) <= 1_000_000, "{report}");
+}
