@@ -113,6 +113,10 @@ fn echo(
             call: request.call.clone(),
             charged,
         }),
+        Err(ModelCallError::NotSent { reason, .. }) => Err(ModelCallError::NotSent {
+            call: request.call.clone(),
+            reason,
+        }),
         Err(stop @ ModelCallError::BudgetStop { .. }) => Err(stop),
     }
 }

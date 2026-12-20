@@ -1,8 +1,10 @@
-//! A scripted provider for other crates' tests. It is built with the `fake` feature.
+//! A scripted provider and a secret store for other crates' tests. They are built with the `fake` feature.
 //!
 //! Its calls go through [`Gateway`](crate::Gateway) like any provider's, so the budget, the allow rule and the transfer
-//! log all apply. It answers from a queue of [`Step`]s and records the body of every attempt it receives.
+//! log all apply. It answers from a queue of [`Step`]s and records the body of every attempt it receives. [`FakeStore`]
+//! holds one value, or fails, and reads no Keychain and no environment variable.
 
+use crate::credentials::{CredentialError, SecretSource, SecretStore};
 use crate::provider::{Attempt, Provider, ProviderError};
 use crate::request::Request;
 use crate::response::{Response, StopReason, Usage};
@@ -10,7 +12,58 @@ use crate::strict;
 use hypertrial_contracts::Digest;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use zeroize::Zeroizing;
+
+/// A secret store for other crates' tests. It holds one value for every source, or has none, or cannot be read, and it
+/// counts its reads. It reads no Keychain and no environment variable.
+#[derive(Debug)]
+pub struct FakeStore {
+    outcome: Result<Option<String>, &'static str>,
+    reads: AtomicUsize,
+}
+
+impl FakeStore {
+    /// A store that holds `value` for every source.
+    pub fn holding(value: &str) -> Self {
+        Self {
+            outcome: Ok(Some(value.to_owned())),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// A store that holds no value for any source.
+    pub fn empty() -> Self {
+        Self {
+            outcome: Ok(None),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// A store that cannot be read. `reason` is the fixed phrase its error gives.
+    pub fn unreadable(reason: &'static str) -> Self {
+        Self {
+            outcome: Err(reason),
+            reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// How many times the store has been read.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl SecretStore for FakeStore {
+    fn read(&self, _source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        match &self.outcome {
+            Ok(value) => Ok(value.as_ref().map(|text| Zeroizing::new(text.clone()))),
+            Err(reason) => Err(CredentialError::Store(reason)),
+        }
+    }
+}
 
 /// One scripted outcome, used by the next attempt.
 #[derive(Debug, Clone, PartialEq)]

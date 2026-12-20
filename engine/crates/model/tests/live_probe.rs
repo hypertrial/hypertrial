@@ -234,6 +234,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 fn provider_error_name(error: &ProviderError) -> String {
     match error {
         ProviderError::InvalidRequest { .. } => "InvalidRequest".to_owned(),
+        ProviderError::CredentialUnreadable { .. } => "CredentialUnreadable".to_owned(),
         ProviderError::Auth { .. } => "Auth".to_owned(),
         ProviderError::RateLimited { .. } => "RateLimited".to_owned(),
         ProviderError::Overloaded { .. } => "Overloaded".to_owned(),

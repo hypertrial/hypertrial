@@ -50,7 +50,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
 | `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>`, `run_stub(&Snapshot, &Check, &Stub) -> Result<StubOutcome, CheckRunError>` (refuses by default) | An error means the check did not run. With `unavailable` set, the runner is down: the build and the search stop, no result or outcome is recorded for the check, and only its begun entry stays, so `--resume` runs it again under the same identifiers. `revise` and `check` return `ReviseError::Unavailable` before they write a network or a head. An outage at a later check of `revise` leaves the logs of the checks that finished, which no result names: `verify` reports each as `unreferenced log: no referenced result names it`, a notice, and a rerun commits (O42). |
-| `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }` or `Failed { call, charged }`. Orchestration does not estimate cost. |
+| `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }`, `Failed { call, charged }` or `NotSent { call, reason }`. Orchestration does not estimate cost. |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
 carries the digest of the bytes it sends), `ModelRequest`, `ModelReply` and `IdKind`.
@@ -99,7 +99,7 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
 1 MiB. A torn last line of the journal is removed by the next append, which returns a notice naming the file relative to
 the target. A torn last line of a run's index is not repaired by a build: `build --resume` refuses the run until the
-line is repaired by hand. A transfer with `TransferOutcome::NotSent` (a budget stop or a refusal before any send) must
+line is repaired by hand. A transfer with `TransferOutcome::NotSent` (a call the port reports as not sent, or one stopped before any send) must
 have zero charge, and the journal refuses one that does.
 
 ## Guarantees

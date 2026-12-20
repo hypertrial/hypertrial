@@ -35,10 +35,22 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) ->
     )
 }
 
-/// The stderr line after a live build stopped because a call could not read its `ant` sign-in on its last attempt. That
+/// The stderr line that gives the cause of a live build's stop when a call's credential failed on its last attempt. The
+/// message is the credential error's own text, or the provider's status for a rejected sign-in or key. It holds no secret.
+pub fn sign_in_cause(message: &str) -> String {
+    format!("cause: {message}")
+}
+
+/// The stderr line after a live build stopped on a call whose `ant` sign-in failed on its last attempt. `rejected` is true
+/// when the provider refused the sign-in, so the attempt was sent, and false when the sign-in could not be read, so the
 /// attempt was not sent. The line is fixed apart from the run and the profile, so the operator always sees what to check and run.
-pub fn sign_in_hint(run: &RecordId, profile: Option<&str>) -> String {
+pub fn sign_in_hint(run: &RecordId, profile: Option<&str>, rejected: bool) -> String {
     let profile = profile.map_or_else(String::new, |name| format!(" --ant-profile {name}"));
+    if rejected {
+        return format!(
+            "hint: the API rejected the ant sign-in: run `ant auth login`, then resume with --resume {run} --model-mode live --credentials ant{profile}"
+        );
+    }
     format!(
         "hint: could not read the ant sign-in: run `ant auth login`, and check that `ant auth print-credentials --access-token` prints a token (an `ant` earlier on PATH that is not the Anthropic CLI also fails here); then resume with --resume {run} --model-mode live --credentials ant{profile}"
     )

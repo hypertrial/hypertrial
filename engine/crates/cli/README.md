@@ -77,7 +77,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
 | 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
-| 3 | A model-side stop of a build, which can be resumed: the budget, a call that was refused or failed, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, when the last attempt of the failed call could not read its `ant` sign-in, one `hint:` line that says to run `ant auth login` and gives the same resume flags. |
+| 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
 | 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it, so `verify` can pass a store that `report` refuses. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
@@ -91,12 +91,14 @@ Exit 4 has three cases:
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
   result is numbered before the runner is asked.
 
-Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is the model side, and 4 is the runner. The CLI uses
-4 for the runner so that a caller can tell a runner outage from a model stop. The exit codes are decided in section 7 of
+Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is a stop at a model call (the model refused, the budget
+ran out, the call failed, or the call could not be sent), and 4 is the runner. A call-time sign-in failure stays exit 3. The
+CLI uses 4 for the runner so that a caller can tell a runner outage from a stop at a model call. The exit codes are decided in section 7 of
 the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
-before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
+before it was sent", "call <id> was not sent: its sign-in could not be read", "call <id> was refused by the model", "call <id> failed",
+or "the repaired reply is still malformed".
 
 Exit 5 is not limited to `verify`. A command that reads a fault in the store exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
@@ -167,27 +169,37 @@ run, which the search records as an error.
   unanswered model stage.
 - `live` sends calls to the provider over the network. It needs `--model-mode live`, `--credentials`, `--model`, and
   `--max-dollars` above zero. With `--credentials keychain`, the key is read only through the model crate's Keychain source
-  (`SecretSource::anthropic_keychain()`), and the CLI passes no other source. With `--credentials ant`, the `ant` program is
-  found on `PATH` once, at preflight, and the model crate runs `ant auth print-credentials --access-token` before each
-  attempt; the token is sent as the `authorization` header. Both are looked up at preflight, before the store is created, so
-  a missing key or `ant` leaves nothing behind.
+  (`SecretSource::anthropic_keychain()`), and the CLI passes no other source. With `--credentials ant`, only the `ant`
+  program's path is resolved at preflight, on `PATH`, once. The token is not fetched at preflight: the model crate runs
+  `ant auth print-credentials --access-token` before each attempt, and the token is sent as the `authorization` header. The
+  key is read at preflight, before the store is created, and the `ant` program is looked up there too, so a missing key or
+  `ant` leaves nothing behind. The key is read once, at preflight: the preflight returns it, and the port is built from that
+  key with no second read, so no Keychain read follows the store's creation.
 - A call whose `ant` sign-in cannot be read does not send its last attempt, and that attempt is charged nothing. The
-  provider reports it as an invalid request with no status, after one or more attempts (each attempt reads the sign-in
-  again), and the adapter maps it to a failed call. Earlier attempts of the same call may have been sent. A rate-limited
-  attempt, for example, is charged the worst case until the price table confirms that a status costs nothing, so the
-  call's charge can be above zero. The transfer log records each attempt's intent and outcome. The orchestration port's reason is
-  "call X failed", which does not say why, so the command prints a hint after the stop line, which names the run and any profile to resume with. The hint is printed
-  by the command, not by the port: the live port sets a flag that the command reads when the build stops.
+  provider reports it as a credential error, `CredentialUnreadable`, after one or more attempts (each attempt reads the
+  sign-in again). When that attempt is the call's first, the adapter maps the call to `ModelCallError::NotSent`, which the
+  orchestration journals as `not_sent` with no charge. The stop reads `call <id> was not sent: its sign-in could not be
+  read`. The call is asked again under a new identifier on resume, and nothing for it is indexed. When the call has an earlier
+  attempt, the adapter maps it to a failed call charged the total over its attempts. That total is zero when no earlier attempt
+  was sent, as after a transport failure before the send; the call is still reported as failed. A rate-limited attempt,
+  for example, is charged the worst case until the price table confirms that a status costs nothing, so the call's charge
+  can be above zero. The transfer log records each attempt's intent and outcome, and the outcome's class is
+  `credential_unreadable`. The command prints the credential error's message on a `cause:` line after the stop line, then
+  the `hint:` line, which names the run and any profile to resume with. The message and the hint are printed by the
+  command, not by the port: the live port stores the failure in a slot that the command reads when the build stops.
+- A call that the provider rejects with 401 or 403 was sent, and it is a failed call charged for its attempt. Its stop
+  prints a `cause:` line, `the API rejected the sign-in (status N)` for `ant`, followed by the `hint:` line, or
+  `the API rejected the key (status N)` for a keychain key, with no hint. The stop stays exit 3.
 - A run does not store the model mode or the credential, and a resume does not check them. `--resume` must give
   `--model-mode live --credentials keychain|ant` again, with `--ant-profile` if one was named. The stop line and the hint
-  name them. The run's manifest records the models its calls named, and a resume does not check `--model` against them.
+  name them. The run's manifest records the models that answered its calls, and a resume does not check `--model` against them.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
   the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
 - The CLI does not print the key, the `ant` token or any request body. It prints the error messages that the model crate
-  returns, and the crate's `ant` messages name no token.
+  returns, the status of a rejected sign-in, and its own hint lines, and none of them names a token.
 - The price table is `PriceTable::builtin()` from the model crate.
 - The allow rule sends only files matching `**/*.md`, `**/*.rst` and `**/*.py`, and record ids with a known kind prefix.
   It checks the form of a record id, not whether the store holds it.
@@ -232,9 +244,9 @@ model crate's `loopback-test` feature, which this crate's dev-dependency enables
 `live_port_for_tests`, which exists only with this crate's `test-seam` feature. That feature is enabled only by the crate's
 dev-dependency on itself, so the shipped binary and the normal build do not have it. That constructor accepts only
 `127.0.0.1`, `::1` or `localhost`, so a test's `ant` call can reach only loopback: a stub the test starts, or a port with no
-listener when the test names none. The one test that
-builds the production Anthropic provider is a unit test of the `ant` branch of `live_models`, which constructs the port and
-sends nothing. No end-to-end test builds it, and no test in the default run resolves `ant` from `PATH`, so the production lookup,
+listener when the test names none. Two unit tests build
+the production Anthropic provider through `live_models` in `commands.rs`: one for the `ant` branch and one for the API-key
+branch. Each constructs the port and sends nothing. No end-to-end test builds it, and no test in the default run resolves `ant` from `PATH`, so the production lookup,
 `AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
@@ -278,11 +290,15 @@ The end-to-end tests cover:
   `verify`.
 - The credential flags: each combination that is a usage error exits 2 and writes nothing, and a missing `ant` or an invalid
   `--ant-profile` exits 1 at preflight, before the store.
-- A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line names the flags a
-  resume must give, the hint follows it, the charge is zero, the stand-in ran once with the named profile, and the stub saw
-  no request.
-- A live `ant` build whose first attempt is rate-limited (429) and whose retry's sign-in fails: the stop line and the hint
-  are printed, exit 3, the stub saw one request, and the stand-in ran twice. The charge is the rate-limited attempt's worst
+- A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line names the call as not
+  sent, with its reason, and the flags a resume must give. The cause and the hint follow it, the charge is zero, the
+  stand-in ran once with the named profile, and the stub saw no request.
+- A live `ant` build whose stub answers 401: exit 3, the stop line, the cause `the API rejected the sign-in (status 401)`,
+  and the hint. The request was sent once and charged. A live keychain build whose stub answers 401 prints the cause
+  `the API rejected the key (status 401)` and no hint. A keychain build reads its key once, at preflight, from a fake
+  store, before the store exists. A missing key exits 1 and leaves nothing behind.
+- A live `ant` build whose first attempt is rate-limited (429) and whose retry's sign-in fails: the stop line, the cause and
+  the hint are printed, exit 3, the stub saw one request, and the stand-in ran twice. The charge is the rate-limited attempt's worst
   case, not zero.
 - A live `ant` build whose stand-in prints a token: the loopback stub sees `Bearer <token>`, the build gets past its
   first stage, and it stops at obligations, its fourth call, which the stub's reply does not satisfy. A runner that is down with `ant` missing is exit 4, which the gate decides before the sign-in is looked up.
@@ -298,8 +314,9 @@ The end-to-end tests cover:
 
 The unit tests cover the stub mapping (every verdict, and every adapter error, with only an unavailable runner flagged),
 every stub kind's name, every store error's exit code, the argument parser's `--max-stub-runs`, its conflicts and the
-credential flags, and the flags of `report`. The sign-in failure is classed by `is_sign_in_failure`, and the live port
-sets its flag only for it, with a fake provider. The runner errors in the table are all eight variants of `RunError` at
+credential flags, and the flags of `report`. The credential failure is matched by `credential_failure`, and the live port
+stores it only for a call that had one, with a fake provider. The key's preflight is tested through `fake::FakeStore`, which reads
+no Keychain: one read, a missing key, a key not in the expected form (never echoed), and an unreadable store. The runner errors in the table are all eight variants of `RunError` at
 this version. The binary tests cover `version`, the usage errors, and the live refusals: each is a live build with one
 required piece removed or zeroed (the budget, the zero budget, the model or the credential), and each exits 2 with its message.
 
@@ -328,5 +345,5 @@ Before live mode is used, one supervised call must confirm each of these. None o
 - The `ant` sign-in: that `ant auth print-credentials --access-token` prints one bare token of the shape the model crate
   accepts. The crate's shape rule is a guess, and no live call has confirmed it.
 - The prices in `PriceTable::builtin()`.
-- Which provider statuses are unbilled. The CLI charges a refused or failed call whatever the gateway records for it, so
-  a status wrongly taken as billed or unbilled changes the recorded spend.
+- Which provider statuses are unbilled. The CLI charges a refused, failed or not-sent call the cost the gateway records for
+  it. A not-sent call is charged 0. So a status wrongly taken as billed or unbilled changes the recorded spend.

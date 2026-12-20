@@ -174,8 +174,7 @@ impl Provider for ClaudeProvider {
         let signed =
             self.credential
                 .for_attempt()
-                .map_err(|error| ProviderError::InvalidRequest {
-                    status: None,
+                .map_err(|error| ProviderError::CredentialUnreadable {
                     message: error.to_string(),
                 })?;
         let (header, value) = signed.header();
