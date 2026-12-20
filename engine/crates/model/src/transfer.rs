@@ -296,7 +296,10 @@ impl fmt::Display for SinkError {
 
 impl std::error::Error for SinkError {}
 
-/// A log that cannot be read as a ledger: an attempt recorded twice, or an outcome with no intent.
+/// A log that cannot be read as a ledger, or whose directory cannot be synced. The reasons are: an intent with attempt
+/// number zero; an attempt with two intents or two outcomes; an outcome with no intent; an attempt number above the
+/// retry limit; a file that cannot be opened or read; a line that is not a valid entry; and a directory that cannot be
+/// synced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerError {
     reason: &'static str,
@@ -324,7 +327,7 @@ impl LedgerError {
     /// The directory that holds the log cannot be synced. `kind` is the operating system's error.
     pub(crate) fn directory_unsynced(kind: io::ErrorKind) -> Self {
         Self {
-            reason: "the transfer log's directory cannot be synced",
+            reason: "its directory cannot be synced",
             kind: Some(kind),
         }
     }

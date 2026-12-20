@@ -403,24 +403,30 @@ fn creating_a_nested_directory_syncs_the_parent_of_each_level_it_creates() {
     );
 }
 
+/// A fresh directory under the temporary directory, named for the test. A directory an earlier run left behind is made
+/// readable and writable first, so it can be removed.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hypertrial-model-{name}-{}", std::process::id()));
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    dir
+}
+
 /// A directory the process can write to and search but not read. Such a directory cannot be opened to sync it. The
 /// guard restores its mode when it is dropped, so the directory can be removed.
 struct WriteOnly(PathBuf);
 
 impl WriteOnly {
-    /// `None` when this process can open the directory for reading anyway, as root can. The caller then skips the test,
-    /// because no sync can fail here.
-    fn new(name: &str) -> Option<Self> {
-        let dir =
-            std::env::temp_dir().join(format!("hypertrial-model-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
-        let guard = Self(dir);
+    fn new(name: &str) -> Self {
+        let guard = Self(fresh_dir(name));
         std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o300)).expect("chmod");
-        if std::fs::File::open(&guard.0).is_ok() {
-            return None;
-        }
-        Some(guard)
+        assert!(
+            std::fs::File::open(&guard.0).is_err(),
+            "this test needs a process that cannot read a directory without read permission: run the suite as a normal \
+             user, since root can read it and no sync can fail"
+        );
+        guard
     }
 }
 
@@ -433,12 +439,7 @@ impl Drop for WriteOnly {
 #[test]
 fn a_directory_that_cannot_be_synced_refuses_the_open_and_the_creation() {
     let _serial = serial();
-    let Some(dir) = WriteOnly::new("unsyncable") else {
-        eprintln!(
-            "skipped: this process can read a directory without read permission, so no sync fails"
-        );
-        return;
-    };
+    let dir = WriteOnly::new("unsyncable");
     let file = dir.0.join("transfer.jsonl");
     match open(&file, 10 * ONE_DOLLAR, vec![]) {
         Err(OpenError::Ledger(error)) => assert!(
@@ -450,4 +451,49 @@ fn a_directory_that_cannot_be_synced_refuses_the_open_and_the_creation() {
     let child = dir.0.join("child");
     let error = create_dir_durably(&child).expect_err("the parent cannot be synced");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn a_path_through_dot_dot_is_created_and_each_parent_is_synced() {
+    let _serial = serial();
+    let base = fresh_dir("dotdot");
+    take_synced_directories();
+    create_dir_durably(&base.join("x").join("..").join("y")).expect("x/.. names the directory x");
+    assert!(base.join("y").is_dir());
+    assert_eq!(
+        take_synced_directories(),
+        vec![base.clone(), base.join("x"), base.join("x").join("..")],
+        "x is created and its parent synced; x/.. already exists, so its parent is synced and nothing is created; \
+         y is created and its parent, x/.., is synced"
+    );
+}
+
+#[test]
+fn concurrent_creators_of_one_nested_directory_all_succeed() {
+    let _serial = serial();
+    let base = fresh_dir("racing");
+    // Each round starts six creators at once on the same new path. A creator that finds a level already made by another
+    // takes the already-exists branch, which is accepted when the level is a directory. Interleaving is not forced, so
+    // passing does not by itself prove the branch ran; the `x/..` test above is the deterministic case.
+    for round in 0..40 {
+        let nested = base.join(round.to_string()).join("a").join("b");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let creators: Vec<_> = (0..6)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                let nested = nested.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    create_dir_durably(&nested)
+                })
+            })
+            .collect();
+        for creator in creators {
+            creator
+                .join()
+                .expect("a creator does not panic")
+                .expect("every creator succeeds");
+        }
+        assert!(nested.is_dir());
+    }
 }

@@ -308,12 +308,30 @@ fn live_port(
 ) -> Result<Box<dyn ModelCalls>, String> {
     let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
+    // Every entry on the path from the state directory's parent to the target's directory is synced before the first
+    // call, on every live build. An earlier build may have created one of these and failed before syncing its parent,
+    // so this does not depend on what this build creates.
+    let sync_entry =
+        |dir: &Path| sync_dir(dir).map_err(|error| format!("{}: {error}", dir.display()));
+    if let Some(parent) = setup
+        .state
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        sync_entry(parent)?;
+    }
+    sync_entry(setup.state)?;
+    let targets = setup.state.join("targets");
+    if targets.is_dir() {
+        sync_entry(&targets)?;
+        let target_dir = targets.join(setup.target);
+        if target_dir.is_dir() {
+            sync_entry(&target_dir)?;
+        }
+    }
     let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
         create_dir_durably(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        // The state directory is synced on every live build, not only when it creates the log directory, so a sync that
-        // failed after an earlier build created the directory is retried here.
-        sync_dir(setup.state).map_err(|error| format!("{}: {error}", setup.state.display()))?;
     }
     let gateway = Gateway::open(
         provider,

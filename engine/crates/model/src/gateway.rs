@@ -238,7 +238,10 @@ pub fn sync_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Creates the directory `path`, and each missing directory above it, and syncs the parent of each one it creates, so
-/// every new entry is synced before the call returns. A path that exists is left as it is, and it is not synced.
+/// every new entry is synced before the call returns. A path that exists is left as it is, and it is not synced. A
+/// directory that another creator makes first is accepted, and its parent is synced like one this call creates. An
+/// error is not durable: a directory created before it may not have its entry synced, so the caller must not treat the
+/// path as durable.
 pub fn create_dir_durably(path: &Path) -> std::io::Result<()> {
     let mut missing = Vec::new();
     let mut current = path;
@@ -256,7 +259,12 @@ pub fn create_dir_durably(path: &Path) -> std::io::Result<()> {
         }
     }
     for dir in missing.into_iter().rev() {
-        std::fs::create_dir(dir)?;
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            // Another creator made it since the check, or it is named through `..`, as in `x/..` after `x` was created.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => return Err(error),
+        }
         sync_dir(dir.parent().unwrap_or(Path::new("")))?;
     }
     Ok(())
@@ -341,15 +349,15 @@ pub struct Gateway {
 impl Gateway {
     /// A gateway over the transfer log at `path`, created when it does not exist. The directory that holds the log must
     /// already exist, and `open` does not create it. Before this returns, the open syncs that directory, so the entry
-    /// of a log it created is synced. The sync does not cover the entry of that directory in its own parent: the
-    /// caller syncs that, as the CLI does with [`create_dir_durably`]. The file is locked for the life of the gateway:
-    /// another open of the same log, in this process or another, is refused with [`OpenError::Locked`] and makes no
-    /// call. The path must name the locked file: a symbolic link, or a path that names another file once the lock is
-    /// taken, is refused with [`OpenError::Replaced`]. Every write checks the path again, and a log that has been moved
-    /// or replaced stops the gateway before anything is sent. The log is read with the strict reader. The budget starts
-    /// with the spend it records, its call ids are refused, and every event is appended to the same file. An exhausted
-    /// log leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap given here applies until the
-    /// first override in the log.
+    /// of a log it created is synced. The open does not sync the directories above that one: the caller syncs them
+    /// before it opens the log, as the CLI does with [`create_dir_durably`] and `sync_dir`. The file is locked for the
+    /// life of the gateway: another open of the same log, in this process or another, is refused with
+    /// [`OpenError::Locked`] and makes no call. The path must name the locked file: a symbolic link, or a path that
+    /// names another file once the lock is taken, is refused with [`OpenError::Replaced`]. Every write checks the path
+    /// again, and a log that has been moved or replaced stops the gateway before anything is sent. The log is read with
+    /// the strict reader. The budget starts with the spend it records, its call ids are refused, and every event is
+    /// appended to the same file. An exhausted log leaves the gateway exhausted until [`Gateway::override_cap`] is
+    /// called. The cap given here applies until the first override in the log.
     pub fn open(
         provider: Box<dyn Provider>,
         prices: Arc<PriceTable>,

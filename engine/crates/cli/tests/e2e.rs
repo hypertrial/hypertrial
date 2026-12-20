@@ -3109,7 +3109,7 @@ fn a_runner_outage_during_the_search_exits_4_and_a_resume_completes_with_the_uni
 }
 
 #[test]
-fn a_fresh_nested_state_syncs_the_parent_of_each_directory_the_build_creates() {
+fn a_new_store_under_a_fresh_nested_state_syncs_each_parent_it_creates() {
     let sandbox = Sandbox::new();
     let nested = sandbox.root.join("nested").join("a").join("b");
     let mut words = sandbox.build_args(&[]);
@@ -3131,5 +3131,46 @@ fn a_fresh_nested_state_syncs_the_parent_of_each_directory_the_build_creates() {
             sandbox.root.join("nested").join("a"),
         ],
         "each directory the build created had its parent synced, outermost first"
+    );
+}
+
+#[test]
+fn a_live_build_over_an_existing_state_syncs_each_entry_on_its_path_before_its_first_call() {
+    let sandbox = Sandbox::new();
+    // A state directory an earlier run created, with no store under it: this build creates the target's store and log.
+    fs::create_dir(&sandbox.state).expect("state");
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    take_synced_directories();
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    // The stub's calls reach the gateway, so the build got past the sync block and opened the log. The stub's stop is
+    // the same one the live ant test above checks.
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    let state = &sandbox.state;
+    assert_eq!(
+        take_synced_directories(),
+        vec![
+            sandbox.root.clone(),
+            state.clone(),
+            state.join("targets"),
+            state.join("targets").join(TARGET),
+            state.clone(),
+            state.join("transfer-logs"),
+        ],
+        "the state's parent, the state, the store's directories, the state again when the log directory is created, \
+         and the log directory when the log is opened"
     );
 }
