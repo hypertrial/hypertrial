@@ -231,6 +231,8 @@ impl Run<'_> {
     ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
+        // The labels of the accepted items. A label that names an obligation is the same obligation in a repair (L1).
+        let mut accepted_labels: BTreeSet<String> = BTreeSet::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
@@ -258,6 +260,7 @@ impl Run<'_> {
                         if keys.insert(value.key()) {
                             items.push(value);
                         }
+                        accepted_labels.insert(item);
                     }
                     Err(reason) => refused.push((item, reason)),
                 }
@@ -266,6 +269,12 @@ impl Run<'_> {
             // and the repair's refusals are the ones written, against the repair's own reply.
             if refused.is_empty() || attempt == 1 {
                 for (item, reason) in refused {
+                    // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
+                    // not recorded (L1). Only a label that names an obligation is compared: a position such as `claims[2]`
+                    // may name another item in the repair.
+                    if attempt == 1 && names_obligation(&item) && accepted_labels.contains(&item) {
+                        continue;
+                    }
                     let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
                     out.rejected.push(Rejected {
                         stage: stage.to_owned(),
@@ -301,6 +310,11 @@ impl Run<'_> {
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
         Ok(self.store.put_rejected(&bytes)?)
     }
+}
+
+/// Whether an item label names an obligation, which keeps its label across a repair.
+fn names_obligation(label: &str) -> bool {
+    label.starts_with("obligation ")
 }
 
 /// The format name of a rejected-output record.

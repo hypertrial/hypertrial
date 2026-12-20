@@ -1802,6 +1802,30 @@ fn a_reply_that_leaves_out_an_obligation_is_repaired_and_nothing_is_recorded() {
     assert_eq!(report.checks.accepted, 2);
 }
 
+#[test]
+fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded() {
+    // The first reply accepts obligation 1 and refuses obligation 2, which the group does not have, so a repair is asked. The
+    // repair resends obligation 1 with a body equal to its control, which is refused, and obligation 2 again. Obligation 1's
+    // check stands, so its refusal is not recorded (L1). Obligation 2's is.
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(&[
+        json!({"checks": [
+            check_item(1, capacity_body(), capacity_control(), capacity_witness()),
+            check_item(2, capacity_body(), capacity_control(), capacity_witness()),
+        ]}),
+        json!({"checks": [
+            check_item(1, capacity_control(), capacity_control(), capacity_witness()),
+            check_item(2, capacity_body(), capacity_control(), capacity_witness()),
+        ]}),
+        enqueue_reply(),
+    ]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("obligation 2:"), "{refused:?}");
+    assert_eq!(report.checks.accepted, 2);
+}
+
 /// A model that cannot price a call: its worst case is refused, so nothing is sent.
 struct Unpriced;
 
@@ -6282,8 +6306,8 @@ fn a_refusal_that_the_repair_keeps_is_recorded_once() {
 
 #[test]
 fn a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again() {
-    // The group of three of QueueFull refuses an item on its first reply, and its repair is malformed as a whole. The stage
-    // stops, and that group's replies are voided. The replies of the groups before it are not.
+    // The group of five of WaitingQueue.__init__ (request 3) refuses an item on its first reply, and its repair (request 4) is
+    // malformed as a whole. The stage stops, and that group's replies are voided. The replies of the groups before it are not.
     let fixture = Fixture::new(&[]);
     let model = thirty_five_model();
     let mut first = Reading::new(&model);
@@ -6305,7 +6329,7 @@ fn a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again()
     assert_eq!(
         first_calls.len(),
         4,
-        "the two calls of QueueFull's group of five, then the group of three and its repair"
+        "the groups of WaitingQueue (five and two), then the group of five of WaitingQueue.__init__ and its repair"
     );
     assert!(first_calls[3].1, "the fourth request is the repair");
 
@@ -6531,7 +6555,7 @@ fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched()
     assert_eq!(
         not_checkable
             .iter()
-            .filter(|item| item.contains("refuses by name"))
+            .filter(|item| item.contains("refuses it by name"))
             .count(),
         4,
         "{not_checkable:?}"

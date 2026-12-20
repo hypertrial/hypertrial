@@ -12,7 +12,7 @@
 
 use crate::error::surfaced;
 use crate::language::{
-    Binding, BindingRole, Definition, FileFault, Language, Scan, SymbolKind, Token,
+    Binding, BindingRole, Definition, FileFault, Hazard, Language, Scan, SymbolKind, Token, Value,
 };
 use crate::lines::LineIndex;
 use hypertrial_contracts::{LineRange, RelPath, Symbol};
@@ -64,6 +64,8 @@ impl Language for Python {
                     bindings: Vec::new(),
                     faults: vec![fault(path, None, &reason)],
                     star_import_lines: Vec::new(),
+                    values: Vec::new(),
+                    hazards: vec![unread(path, None)],
                 };
             }
         };
@@ -179,7 +181,20 @@ fn scan_module(path: &RelPath, module: &Symbol, is_package: bool, text: &str) ->
             runtime: true,
         },
     );
-    scanner.finish()
+    let mut scan = scanner.finish();
+    let mut finder = StaticFinder {
+        path,
+        lines: &lines,
+        frames: Vec::new(),
+        hazards: Vec::new(),
+        values: Vec::new(),
+    };
+    for statement in body {
+        finder.visit_stmt(statement);
+    }
+    scan.values = finder.values;
+    scan.hazards = finder.hazards;
+    scan
 }
 
 /// Checks the file's size and nesting from its tokens, before any parser recursion. Returns the reason to refuse.
@@ -231,6 +246,17 @@ fn faulted(path: &RelPath, module: Option<&Symbol>, line: Option<u32>, message: 
         bindings: Vec::new(),
         faults: vec![fault(path, line, message)],
         star_import_lines: Vec::new(),
+        values: Vec::new(),
+        hazards: vec![unread(path, line)],
+    }
+}
+
+/// The hazard of a file the scan could not read in full: its names and values are not known.
+fn unread(path: &RelPath, line: Option<u32>) -> Hazard {
+    Hazard {
+        path: path.clone(),
+        line: line.unwrap_or(1),
+        what: "a file the scanner could not read in full",
     }
 }
 
@@ -342,6 +368,264 @@ fn dotted(expression: &Expr) -> Option<String> {
         // A subscripted base, such as `Queue[int]`, is the base it subscripts.
         Expr::Subscript(subscript) => dotted(&subscript.value),
         _ => None,
+    }
+}
+
+/// The constructs of a module that can give a name a value the scan does not read, and the values it assigns (O75). It
+/// visits the whole module, so a hazard in a nested class or function is found too.
+struct StaticFinder<'a> {
+    path: &'a RelPath,
+    lines: &'a LineIndex,
+    /// The enclosing scopes, outermost first.
+    frames: Vec<Frame>,
+    hazards: Vec<Hazard>,
+    values: Vec<Value>,
+}
+
+/// An enclosing scope: a class body, or a function with its receiver (the first parameter of a method) and its
+/// parameters.
+enum Frame {
+    Class,
+    Function {
+        receiver: Option<String>,
+        parameters: Vec<String>,
+    },
+}
+
+impl StaticFinder<'_> {
+    fn hazard(&mut self, start: usize, what: &'static str) {
+        let line = self.lines.line_of(start);
+        self.hazards.push(Hazard {
+            path: self.path.clone(),
+            line,
+            what,
+        });
+    }
+
+    /// Whether `name` is the receiver of an enclosing method.
+    fn is_receiver(&self, name: &str) -> bool {
+        self.frames.iter().any(|frame| {
+            matches!(frame, Frame::Function { receiver: Some(receiver), .. } if receiver == name)
+        })
+    }
+
+    /// The parameters of the enclosing functions, which are locals of the assignment.
+    fn locals(&self) -> Vec<String> {
+        self.frames
+            .iter()
+            .flat_map(|frame| match frame {
+                Frame::Function { parameters, .. } => parameters.clone(),
+                Frame::Class => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// The frame of a function about to be entered. A method's receiver is its first positional parameter. A definition
+    /// named `__getattr__` or `__getattribute__` is a hazard, since it answers names the scan does not read.
+    fn enter_function(&mut self, name: &str, arguments: &ast::Arguments, start: usize) -> Frame {
+        if name == "__getattr__" || name == "__getattribute__" {
+            self.hazard(start, "a definition of __getattr__ or __getattribute__");
+        }
+        let receiver = if matches!(self.frames.last(), Some(Frame::Class)) {
+            arguments
+                .posonlyargs
+                .first()
+                .or_else(|| arguments.args.first())
+                .map(|first| first.def.arg.as_str().to_owned())
+        } else {
+            None
+        };
+        let parameters = arguments
+            .posonlyargs
+            .iter()
+            .chain(&arguments.args)
+            .chain(&arguments.kwonlyargs)
+            .map(|parameter| parameter.def.arg.as_str().to_owned())
+            .chain(
+                arguments
+                    .vararg
+                    .iter()
+                    .map(|arg| arg.arg.as_str().to_owned()),
+            )
+            .chain(
+                arguments
+                    .kwarg
+                    .iter()
+                    .map(|arg| arg.arg.as_str().to_owned()),
+            )
+            .collect();
+        Frame::Function {
+            receiver,
+            parameters,
+        }
+    }
+
+    /// Checks an assignment target: an attribute set on anything but a method's receiver can reach any object.
+    fn target(&mut self, target: &Expr) {
+        match target {
+            Expr::Attribute(node) => {
+                let receiver =
+                    matches!(&*node.value, Expr::Name(name) if self.is_receiver(name.id.as_str()));
+                if !receiver {
+                    self.hazard(
+                        node.range().start().to_usize(),
+                        "an attribute set on something other than a method's receiver",
+                    );
+                }
+            }
+            Expr::Tuple(node) => node.elts.iter().for_each(|elt| self.target(elt)),
+            Expr::List(node) => node.elts.iter().for_each(|elt| self.target(elt)),
+            Expr::Starred(node) => self.target(&node.value),
+            _ => {}
+        }
+    }
+
+    /// Records the value an assignment gives its targets: each name it is, or unknown.
+    fn assigned(&mut self, value: &Expr) {
+        let locals = self.locals();
+        let mut names = Vec::new();
+        if value_names(value, &locals, &mut names) {
+            self.values.extend(names.into_iter().map(Value::Name));
+        } else {
+            self.values.push(Value::Unknown);
+        }
+    }
+}
+
+/// The names a value may be, pushed to `names`. Returns false when the value is not made of constants and names, such as
+/// the result of a call, so it may be any object.
+fn value_names(expression: &Expr, locals: &[String], names: &mut Vec<String>) -> bool {
+    match expression {
+        Expr::Constant(_) => true,
+        Expr::Name(name) => {
+            if !locals.iter().any(|local| local == name.id.as_str()) {
+                names.push(name.id.as_str().to_owned());
+            }
+            true
+        }
+        Expr::Attribute(_) => match dotted(expression) {
+            Some(text) => {
+                names.push(text);
+                true
+            }
+            None => false,
+        },
+        Expr::Tuple(node) => node.elts.iter().all(|elt| value_names(elt, locals, names)),
+        Expr::List(node) => node.elts.iter().all(|elt| value_names(elt, locals, names)),
+        Expr::Set(node) => node.elts.iter().all(|elt| value_names(elt, locals, names)),
+        Expr::Dict(node) => {
+            node.keys
+                .iter()
+                .flatten()
+                .all(|key| value_names(key, locals, names))
+                && node
+                    .values
+                    .iter()
+                    .all(|value| value_names(value, locals, names))
+        }
+        _ => false,
+    }
+}
+
+/// The hazard a call names, when the call can give a name a value the scan does not read. `getattr` is one only when its
+/// name is not a string literal.
+fn call_hazard(name: &str, arguments: &[Expr]) -> Option<&'static str> {
+    match name {
+        "setattr" => Some("a call of setattr"),
+        "exec" => Some("a call of exec"),
+        "eval" => Some("a call of eval"),
+        "globals" => Some("a call of globals"),
+        "vars" => Some("a call of vars"),
+        "__import__" => Some("a call of __import__"),
+        "getattr" => match arguments.get(1) {
+            Some(Expr::Constant(constant)) if matches!(constant.value, ast::Constant::Str(_)) => {
+                None
+            }
+            _ => Some("a getattr whose name is not a literal"),
+        },
+        _ => None,
+    }
+}
+
+impl Visitor for StaticFinder<'_> {
+    fn visit_stmt(&mut self, node: Stmt) {
+        let start = node.range().start().to_usize();
+        let frame = match &node {
+            Stmt::ClassDef(_) => Some(Frame::Class),
+            Stmt::FunctionDef(definition) => {
+                Some(self.enter_function(definition.name.as_str(), &definition.args, start))
+            }
+            Stmt::AsyncFunctionDef(definition) => {
+                Some(self.enter_function(definition.name.as_str(), &definition.args, start))
+            }
+            _ => None,
+        };
+        match &node {
+            Stmt::Assign(assign) => {
+                assign.targets.iter().for_each(|target| self.target(target));
+                self.assigned(&assign.value);
+            }
+            Stmt::AugAssign(assign) => {
+                self.target(&assign.target);
+                self.assigned(&assign.value);
+            }
+            Stmt::AnnAssign(assign) => {
+                self.target(&assign.target);
+                if let Some(value) = &assign.value {
+                    self.assigned(value);
+                }
+            }
+            Stmt::Import(import)
+                if import
+                    .names
+                    .iter()
+                    .any(|alias| alias.name.as_str().split('.').next() == Some("importlib")) =>
+            {
+                self.hazard(start, "an import of importlib");
+            }
+            Stmt::ImportFrom(import)
+                if import.module.as_ref().is_some_and(|module| {
+                    module.as_str().split('.').next() == Some("importlib")
+                }) =>
+            {
+                self.hazard(start, "an import of importlib");
+            }
+            _ => {}
+        }
+        let entered = frame.is_some();
+        if let Some(frame) = frame {
+            self.frames.push(frame);
+        }
+        self.generic_visit_stmt(node);
+        if entered {
+            self.frames.pop();
+        }
+    }
+
+    fn visit_expr(&mut self, node: Expr) {
+        let start = node.range().start().to_usize();
+        match &node {
+            Expr::Call(call) => {
+                if let Expr::Name(name) = &*call.func
+                    && let Some(what) = call_hazard(name.id.as_str(), &call.args)
+                {
+                    self.hazard(start, what);
+                }
+            }
+            Expr::Name(name) if name.id.as_str() == "importlib" => {
+                self.hazard(start, "a use of importlib");
+            }
+            Expr::Attribute(attribute) if attribute.attr.as_str() == "__dict__" => {
+                self.hazard(start, "a use of __dict__");
+            }
+            Expr::Attribute(attribute)
+                if matches!(attribute.attr.as_str(), "__setattr__" | "__delattr__") =>
+            {
+                self.hazard(start, "a use of __setattr__ or __delattr__");
+            }
+            _ => {}
+        }
+        self.generic_visit_expr(node);
     }
 }
 
@@ -980,6 +1264,8 @@ impl Scanner<'_> {
             bindings,
             faults: self.faults,
             star_import_lines: self.star_import_lines,
+            values: Vec::new(),
+            hazards: Vec::new(),
         }
     }
 }

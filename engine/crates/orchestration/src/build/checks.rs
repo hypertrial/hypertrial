@@ -50,7 +50,8 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
     let subjects = subjects_of_obligations(state);
     let mut proposals = Vec::new();
     // One hierarchy for the stage, so each class's order is computed once (O75).
-    let mut hierarchy = Hierarchy::new(&inventory.index, &inventory.package);
+    let mut hierarchy =
+        Hierarchy::new(&inventory.index, &inventory.package).over_code(&inventory.code_files());
     for file in inventory.code_files() {
         let candidates: Vec<&Obligation> = state
             .records
@@ -204,10 +205,12 @@ fn validate_reply(
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            (
-                format!("checks[{index}]"),
-                check_item(inventory, numbered, item, info),
-            )
+            // The label names the obligation when the item gives one, so a repair's item keeps its label (L1).
+            let label = match item.get("obligation").and_then(Value::as_i64) {
+                Some(number) => format!("obligation {number}"),
+                None => format!("checks[{index}]"),
+            };
+            (label, check_item(inventory, numbered, item, info))
         })
         .collect();
     // An obligation the reply does not number gets no check. It is refused, so the repair asks for it (LOW 4).

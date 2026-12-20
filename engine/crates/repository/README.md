@@ -112,6 +112,8 @@ written, so its maintenance is a risk to watch.
   last binding does not. Several star imports of one module are read together, and a container that is `DynamicModule`
   makes its members `DynamicModule` too. Imports and assignments inside a function do not bind a module-level name.
 
+The scan also records two things for the checks stage (O75). Each assignment's value is recorded as the dotted name it is, or `Value::Unknown` when it is not made of constants and names, and a name that is a parameter of the enclosing function is a local and is not recorded. A `Hazard` is a construct that can give a name a value the scan does not read: a call of `setattr`, `exec`, `eval`, `globals`, `vars`, `__import__`, or `getattr` with a name that is not a literal; a use of `importlib`, `__dict__`, `__setattr__` or `__delattr__`; a definition of `__getattr__` or `__getattribute__`; an attribute set on anything other than a method's receiver; and a file the scanner could not read. Both are read per file, and a caller decides which files count.
+
 ## Binding rules
 
 Module and class bodies bind names in file order. The binding forms are: `def`, `class`, `import`, `from ... import`,

@@ -5,7 +5,9 @@
 //! reported rather than chosen: a name bound in branches (`if`, `try`, loops), and a name rebound by assignment.
 
 use crate::error::RepositoryError;
-use crate::language::{Binding, BindingRole, Definition, FileFault, Language, SymbolKind};
+use crate::language::{
+    Binding, BindingRole, Definition, FileFault, Hazard, Language, SymbolKind, Value,
+};
 use crate::lines::LineIndex;
 use crate::snapshot::Snapshot;
 use hypertrial_contracts::{RelPath, Symbol};
@@ -33,6 +35,8 @@ pub struct SymbolIndex {
     faulted_paths: BTreeSet<RelPath>,
     faulted_modules: BTreeMap<String, RelPath>,
     dynamic_modules: BTreeMap<String, DynamicModule>,
+    values: Vec<(RelPath, Value)>,
+    hazards: Vec<Hazard>,
 }
 
 /// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
@@ -184,8 +188,8 @@ impl SymbolIndex {
                 definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
             });
             if !scan.star_import_lines.is_empty() || getattr_defined {
-                // A module named by two files is `Ambiguous` (SeveralFiles) for every name under it, so its entry is the
-                // first file's, and the star lines of a second file are not merged into it.
+                // The entry is the first file's in snapshot order. A module named by two files is `Ambiguous` for every name
+                // under it (`ambiguous_container`), so the second file's star lines are not needed.
                 self.dynamic_modules
                     .entry(module.to_string())
                     .or_insert_with(|| DynamicModule {
@@ -195,6 +199,9 @@ impl SymbolIndex {
             }
         }
         self.faults.extend(scan.faults);
+        self.values
+            .extend(scan.values.into_iter().map(|value| (path.clone(), value)));
+        self.hazards.extend(scan.hazards);
         if !self.faulted_paths.contains(path) {
             let tokens = language.significant_tokens(text);
             let lines = LineIndex::new(text);
@@ -260,6 +267,17 @@ impl SymbolIndex {
     /// Every binding the languages found, in name order and then file order.
     pub fn bindings(&self) -> impl Iterator<Item = &Binding> {
         self.bindings.values().flatten()
+    }
+
+    /// The values the package's files assign, with the file of each, as the scan reads them, in file order.
+    pub fn values(&self) -> &[(RelPath, Value)] {
+        &self.values
+    }
+
+    /// The constructs of the package the scan cannot read in full (a `setattr` call, a definition of `__getattr__`, an
+    /// attribute set on something other than a receiver, and the like). Empty when the scan has read the whole package.
+    pub fn hazards(&self) -> &[Hazard] {
+        &self.hazards
     }
 
     /// The places that could not be read, in path order.
