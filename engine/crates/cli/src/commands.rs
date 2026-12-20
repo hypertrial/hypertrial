@@ -474,9 +474,11 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 let sign_in = args.credentials == Some(Credentials::Ant);
                 stderr.push(output::sign_in_cause(&failure.cause(sign_in)));
                 if sign_in {
+                    let rejected = matches!(failure, CredentialFailure::Rejected(_));
                     stderr.push(output::sign_in_hint(
                         &report.run,
                         args.ant_profile.as_deref(),
+                        rejected,
                     ));
                 }
             }

@@ -565,8 +565,9 @@ recommended mapping: one bug per obligation with a changed check; `reproduction`
 - **Call identifier.** `ModelRequest::call` is minted by orchestration as `call-<run>-<n>`. The adapter passes it to the
   gateway as the gateway's call id, so the transfer log and the run journal share ids. The reply echoes it, and so do the
   errors that report a charge.
-- `ModelCallError` has three variants. `BudgetStop { spent }` means the call was not made, and it carries no call, since
-  the request holds the call. `Refused { call, charged }` and `Failed { call, charged }` carry what the attempt cost, so the
+- `ModelCallError` has four variants. `BudgetStop { spent }` means the call was not made, and it carries no call, since
+  the request holds the call. `NotSent { call, reason }` means the call was not sent and is charged nothing.
+  `Refused { call, charged }` and `Failed { call, charged }` carry what the attempt cost, so the
   spend of a refused or failed attempt is never lost.
 - A replay mode treats a cache miss as an error. No key is loaded.
 - **Resume.** Before each call, an intent with the port's worst case is journaled, and after it a transfer. An intent with no
@@ -608,7 +609,7 @@ store alone and read-only, for the `report` command (O35, O60, O69).
 `keychain` reads the API key from the Keychain item once, at preflight, before the store is created, and the model port is built from that key without a second read. `ant` finds the `ant` program on `PATH` once, at preflight, after the runner gate, and runs
 `ant auth print-credentials --access-token` before each attempt, with `--profile NAME` when `--ant-profile` is given. That flag is
 valid only with `ant`, and an empty value is exit 2. A missing `ant`, or a profile name that is not valid, is exit 1 before anything is written. A call whose
-sign-in cannot be read does not send its last attempt: the build stops with exit 3, prints the stop line, a `cause:` line with the credential error's own message (which holds no secret), and a `hint:` line to run `ant auth login`, then resume with the same credential flags. The unread attempt is charged nothing, and the port reports the call as not sent. A provider that rejects the credential with 401 or 403 is a call that was sent: the stop stays exit 3, and its `cause:` line says the API rejected the sign-in (or the key), with the same hint for `ant`. Earlier attempts of that call may have been sent and charged. A run does not
+sign-in cannot be read does not send its last attempt: the build stops with exit 3, prints the stop line, a `cause:` line with the credential error's own message (which holds no secret), and, for `ant`, a `hint:` line to run `ant auth login`, then resume with the same credential flags. The unread attempt is charged nothing, and the port reports the call as not sent. A provider that rejects the credential with 401 or 403 is a call that was sent: the stop stays exit 3, and its `cause:` line says the API rejected the sign-in (or the key), with a `hint:` line for `ant` that says so. Earlier attempts of that call may have been sent and charged. A run does not
 store the model mode or the credential, and a resume does not check them: `--resume` must give `--model-mode live --credentials ...`
 again, with `--ant-profile` if one was named.
 

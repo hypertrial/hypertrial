@@ -77,7 +77,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
 | 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
-| 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, when the last attempt of the failed call could not read its `ant` sign-in, one `cause:` line with that credential error's message, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. |
+| 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
 | 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it, so `verify` can pass a store that `report` refuses. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
 
@@ -97,7 +97,8 @@ CLI uses 4 for the runner so that a caller can tell a runner outage from a stop 
 the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
-before it was sent", "call <id> was refused by the model", "call <id> failed", or "the repaired reply is still malformed".
+before it was sent", "call <id> was not sent: its sign-in could not be read", "call <id> was refused by the model", "call <id> failed",
+or "the repaired reply is still malformed".
 
 Exit 5 is not limited to `verify`. A command that reads a fault in the store exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
 
@@ -178,8 +179,9 @@ run, which the search records as an error.
   provider reports it as a credential error, `CredentialUnreadable`, after one or more attempts (each attempt reads the
   sign-in again). When that attempt is the call's first, the adapter maps the call to `ModelCallError::NotSent`, which the
   orchestration journals as `not_sent` with no charge. The stop reads `call <id> was not sent: its sign-in could not be
-  read`. The call is asked again under a new identifier on resume, and nothing for it is indexed. When an earlier attempt
-  was sent, the adapter maps it to a failed call charged the total over the attempts that were sent. A rate-limited attempt,
+  read`. The call is asked again under a new identifier on resume, and nothing for it is indexed. When the call has an earlier
+  attempt, the adapter maps it to a failed call charged the total over its attempts. That total is zero when no earlier attempt
+  was sent, as after a transport failure before the send; the call is still reported as failed. A rate-limited attempt,
   for example, is charged the worst case until the price table confirms that a status costs nothing, so the call's charge
   can be above zero. The transfer log records each attempt's intent and outcome, and the outcome's class is
   `credential_unreadable`. The command prints the credential error's message on a `cause:` line after the stop line, then
@@ -197,7 +199,7 @@ run, which the search records as an error.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
 - The CLI does not print the key, the `ant` token or any request body. It prints the error messages that the model crate
-  returns, and the crate's `ant` messages name no token.
+  returns, the status of a rejected sign-in, and its own hint lines, and none of them names a token.
 - The price table is `PriceTable::builtin()` from the model crate.
 - The allow rule sends only files matching `**/*.md`, `**/*.rst` and `**/*.py`, and record ids with a known kind prefix.
   It checks the form of a record id, not whether the store holds it.

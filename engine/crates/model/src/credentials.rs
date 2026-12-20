@@ -170,11 +170,11 @@ impl fmt::Display for CredentialError {
                 status: Some(status),
             } => write!(
                 f,
-                "`ant auth print-credentials --access-token` exited with status {status}; run `ant auth login`, then try again"
+                "`ant auth print-credentials --access-token` exited with status {status}"
             ),
             Self::AntExit { status: None } => write!(
                 f,
-                "`ant auth print-credentials --access-token` was stopped by a signal; run `ant auth login`, then try again"
+                "`ant auth print-credentials --access-token` was stopped by a signal"
             ),
         }
     }
@@ -619,9 +619,7 @@ fn token_from_output(out: &[u8]) -> Result<AccessToken, CredentialError> {
         ));
     }
     if text.is_empty() {
-        return Err(CredentialError::AntSignIn(
-            "the ant output is empty; run `ant auth login`",
-        ));
+        return Err(CredentialError::AntSignIn("the ant output is empty"));
     }
     if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(CredentialError::AntSignIn(
@@ -850,9 +848,7 @@ mod tests {
         let program = stand_in("ant-empty", "printf '\\n\\n'");
         assert_eq!(
             ant(&program).fetch().err(),
-            Some(CredentialError::AntSignIn(
-                "the ant output is empty; run `ant auth login`"
-            ))
+            Some(CredentialError::AntSignIn("the ant output is empty"))
         );
     }
 
@@ -887,7 +883,6 @@ mod tests {
         assert_eq!(error, CredentialError::AntExit { status: Some(3) });
         let text = error.to_string();
         assert!(text.contains("status 3"), "{text}");
-        assert!(text.contains("ant auth login"), "{text}");
         assert!(!text.contains("FAKE-"), "{text}");
     }
 

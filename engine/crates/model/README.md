@@ -180,7 +180,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
   JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
   what `ant` prints, and no live call has confirmed it. A non-zero exit, or a signal, gives `CredentialError::AntExit`,
-  which names the exit status when there is one, and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
+  which names the exit status when there is one. The crate never runs `ant` without `--access-token`, and it
   never reads `~/.config/anthropic`.
 - A credential that cannot be read sends nothing. The attempt fails with `ProviderError::CredentialUnreadable`, which is
   charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret. The attempt's intent is
@@ -233,7 +233,7 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: 1, cost: 0 }`, a credential that could not be read on the only attempt, so nothing was sent | `NotSent { call, reason }`, with the reason "its sign-in could not be read" | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `credential_unreadable`. `NotSent` is the port's variant for a call that was not sent, so `Failed`, which says the call was sent, is not claimed. The orchestration journals it as `not_sent` with no charge, and the stop says why. |
-| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after a sent attempt | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The earlier attempt was sent, so `Failed` is accurate. |
+| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after one or more earlier attempts | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. It is `0` when every earlier attempt failed before its send, and then `Failed` does not say a request was sent; the rule is one attempt for `NotSent` and more for `Failed`. |
 | `Provider { error: ProviderError::Auth { .. }, cost }`, a credential the provider rejected (401 or 403) | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The rejected attempt was sent. |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |

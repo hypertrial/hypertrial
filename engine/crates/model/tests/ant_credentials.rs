@@ -173,7 +173,6 @@ fn a_sign_in_that_fails_sends_nothing_is_not_retried_and_is_logged_without_the_t
     };
     assert!(matches!(error, ProviderError::CredentialUnreadable { .. }));
     let text = format!("{error:?} {error}");
-    assert!(text.contains("ant auth login"), "{text}");
     assert!(text.contains("nothing was sent"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
     assert_eq!(stub.received().len(), 0, "no request reached the stub");

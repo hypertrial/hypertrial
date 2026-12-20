@@ -1,6 +1,6 @@
 //! Model calls. A call is answered from the index when the same request completed before. Otherwise its intent is
 //! journaled, the port is called, and the reply is validated item by item. A reply with refused items gets one repair
-//! retry, which names the refusals. A call that is refused or fails stops the stage: nothing of the stage is journaled as
+//! retry, which names the refusals. A call that is not sent, refused or fails stops the stage: nothing of the stage is journaled as
 //! complete, and a resumed build runs the stage again under new call identifiers.
 
 use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfer};
@@ -39,7 +39,8 @@ impl Run<'_> {
     /// journaled before it is made. A call that does not reply stops the stage with [`Halt::Stop`].
     ///
     /// The request must carry the next call identifier, as [`Run::next_call`] gives it. A call that is not sent, because
-    /// the port prices it past the budget or stops it before the send, is journaled as `not_sent` with no charge.
+    /// the port stops it before the send (a budget stop, or a call it reports as not sent), is journaled as `not_sent` with no
+    /// charge.
     pub(crate) fn ask(&mut self, stage: &'static str, request: &ModelRequest) -> Step<Reply> {
         let key = request_key(request)?;
         if let Some((call, log)) = self.index.reply(&key) {
@@ -168,8 +169,10 @@ impl Run<'_> {
                 call: echoed,
                 reason,
             }) => {
+                let stopped =
+                    self.not_sent(&call, stage, &format!("call {call} was not sent: {reason}"));
                 check_echo(&call, &echoed)?;
-                self.not_sent(&call, stage, &format!("call {call} was not sent: {reason}"))
+                stopped
             }
         }
     }

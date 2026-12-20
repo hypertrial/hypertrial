@@ -1722,6 +1722,7 @@ fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
 fn a_call_that_was_not_sent_is_journaled_as_not_sent_with_no_charge_and_stops_the_stage() {
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
+    model.set_worst_case(Cost::from_micro_dollars(10_000));
     model.script(
         "claims-stated",
         Err(ModelCallError::NotSent {
@@ -1757,6 +1758,16 @@ fn a_call_that_was_not_sent_is_journaled_as_not_sent_with_no_charge_and_stops_th
     assert_eq!(transfers.len(), 1, "{text}");
     assert_eq!(transfers[0]["outcome"], "not_sent");
     assert_eq!(transfers[0]["charged"], "0.000000");
+    let intents: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a journal line"))
+        .filter(|entry| entry["kind"] == "intent")
+        .collect();
+    assert_eq!(intents.len(), 1, "{text}");
+    assert_eq!(
+        intents[0]["worst_case"], "0.010000",
+        "the intent reserved the worst case, and the transfer still charges nothing"
+    );
 
     let (_, lines) = index_of(&fixture);
     assert!(
@@ -1773,6 +1784,7 @@ fn a_build_stopped_on_a_call_not_sent_resumes_by_asking_again_under_a_new_call_i
 
     let fixture = Fixture::new(&[]);
     let first = FakeModel::new();
+    first.set_worst_case(Cost::from_micro_dollars(10_000));
     first.script(
         "claims-stated",
         Err(ModelCallError::NotSent {
@@ -1787,6 +1799,20 @@ fn a_build_stopped_on_a_call_not_sent_resumes_by_asking_again_under_a_new_call_i
     let resumed =
         run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed build");
     assert_eq!(resumed.stopped, None);
+    let manifest = fixture
+        .store
+        .run_manifest_of(&resumed.network.expect("network"))
+        .expect("read")
+        .expect("the completed run has a manifest");
+    assert_eq!(
+        manifest
+            .models
+            .iter()
+            .map(|model| model.as_str())
+            .collect::<Vec<_>>(),
+        ["claude-haiku-5-5"],
+        "the transfer not sent is journaled as `none`, which names no model"
+    );
     let stated = second
         .requests()
         .into_iter()

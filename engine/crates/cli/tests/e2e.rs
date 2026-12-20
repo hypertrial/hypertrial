@@ -2381,6 +2381,74 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
 }
 
 #[test]
+fn a_sign_in_stop_resumed_with_a_working_sign_in_sends_the_call_and_goes_past_the_stop() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_ant(&sandbox.root, 1);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let first = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+    assert_eq!(first.code, 3, "{:?}", first.stderr);
+    assert!(stub.authorizations().is_empty(), "no request was sent");
+
+    // The sign-in works now. The resume asks the stage again, under a new call identifier.
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let resumed = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &[
+                "--resume",
+                "run-0001",
+                "--credentials",
+                "ant",
+                "--ant-profile",
+                "console",
+            ],
+        ),
+        &env,
+    );
+
+    assert!(
+        !resumed
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("cause:") || line.starts_with("hint:")),
+        "a resume with a working sign-in prints no sign-in cause or hint: {:?}",
+        resumed.stderr
+    );
+    let authorizations = stub.authorizations();
+    assert!(
+        !authorizations.is_empty(),
+        "the resumed build sent a request"
+    );
+    assert!(
+        authorizations
+            .iter()
+            .all(|header| header == &format!("Bearer {TOKEN}")),
+        "every request the resumed build sent carried the token: {authorizations:?}"
+    );
+    let report = &stdout_of(&resumed)["report"];
+    assert_ne!(
+        report["error"]["stage"], "claims-stated",
+        "the resumed build went past the sign-in stop: {report}"
+    );
+}
+
+#[test]
 fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_the_call_was_sent()
 {
     let sandbox = Sandbox::new();
@@ -2414,7 +2482,7 @@ fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_
         "cause: the API rejected the sign-in (status 401)"
     );
     assert!(
-        run.stderr[2].starts_with("hint: could not read the ant sign-in")
+        run.stderr[2].starts_with("hint: the API rejected the ant sign-in: run `ant auth login`, then resume with")
             && run.stderr[2].ends_with(
                 "then resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
             ),
