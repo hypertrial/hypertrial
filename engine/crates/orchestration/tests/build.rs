@@ -5468,3 +5468,36 @@ fn a_journal_with_entries_over_an_empty_or_missing_index_is_a_store_fault_on_res
         );
     }
 }
+
+#[test]
+fn a_torn_first_line_over_journal_entries_is_a_store_fault_on_resume_and_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let text = fs::read_to_string(&index).expect("index");
+    let first = text.lines().next().expect("the run line");
+    fs::write(&index, &first[..first.len() / 2]).expect("the torn first line");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a journal with entries has started, so its index must name the run");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the journal has entries and the index has no run line"
+        ),
+        "{refused:?}"
+    );
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "the journal has entries and the index has no run line"),
+        "{:?}",
+        verified.faults
+    );
+}

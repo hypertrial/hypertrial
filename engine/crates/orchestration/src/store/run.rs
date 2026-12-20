@@ -313,8 +313,7 @@ impl RunDir<'_> {
 
     /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
     /// skipped, because it is torn: `verify` reports it as a notice, and the next append removes it. Any other line that
-    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries. This is the
-    /// reader of the report's lookups only: [`RunDir::index_lines`] is unchanged.
+    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries.
     pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {

@@ -11,8 +11,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   (the CLI exposes it as `--resume RUN`). A completed run is not run again. A resume reads its
   journal and its index with a torn last line left out, and its next append to either file removes that line; the
   build's report carries the removal as a notice (`BuildReport::notices`). A resume refuses an index line it cannot read
-  as a store fault (`BuildError::Store`, exit 5 from the CLI), and a run whose index has no complete line with
-  `BuildError::Unstarted` (exit 1). Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+  as a store fault (`BuildError::Store`, exit 5 from the CLI), and a run whose index has no complete line over an empty journal with
+  `BuildError::Unstarted` (exit 1); over a journal with entries it is a store fault (exit 5). Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
@@ -37,9 +37,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
-  `verify` checks every index line with `IndexRules`. `report` checks only the stage lines of an index (a stage named
-  twice, a stage line with no stage or no log) and the non-object lines of the runs it reads, not the rest of the rules,
-  and it also reads each stage's output (see Guarantees).
+  `verify` checks every index line with `IndexRules`. `report` checks only what it reads: each run index's line shape (a line that is not a JSON object, a stage named
+  twice, a stage line that names no stage or no log), the `complete` entry that names the head's network and its manifest,
+  and the stage logs and manifests a report needs. It also reads each stage's output (see Guarantees).
 
 ## What does not exist yet
 
@@ -149,14 +149,14 @@ the journal refuses one that does.
   `missing_claims`, `sources_disagree`) and the search cap. `verify` checks each log's digest and the manifest's format,
   not those contents. The index lines are checked by the same rules for both `verify` and the resume (`IndexRules`).
   `verify` passing means every complete index line is one the resume admits; a resume can still refuse a run whose index
-  has no complete line (`BuildError::Unstarted`, which `verify` reports as a notice for a torn first line) or whose `run` line records no environment
+  has no complete line over an empty journal (`BuildError::Unstarted`, which `verify` reports as a notice for a torn first line) or whose `run` line records no environment
   (`LegacyRun`).
 - The run's `run` line records the harness digest and the image. A resume under another is refused with
   `BuildError::ResumeEnvironment` at the first check or stub run it would make, before that run begins; a resume that only
   replays and finishes is not refused. To finish a refused run, resume it under the recorded environment. A run whose `run` line records no environment cannot be
-  resumed at all: a resume is refused at its start with `BuildError::LegacyRun`. A run whose index has no complete line has no
-  call and is refused with `BuildError::Unstarted`: start a new build over the revision. An index with complete lines and
-  no run line is a store fault (exit 5).
+  resumed at all: a resume is refused at its start with `BuildError::LegacyRun`. A run whose index has no complete line and whose journal is empty
+  has no call and is refused with `BuildError::Unstarted`: start a new build over the revision. An index with complete
+  lines and no run line, or a journal with entries over an index with no run line, is a store fault (exit 5).
 - A check's records are stored when the check completes, and its `check` line names them, with its outcome log. The
   network's records are stored at commit. A log, record or report that a run's index names is referenced: `verify` fetches
   each one, faults it when it is missing or fails its digest, and does not notice it. So a clean build, an outage after one
@@ -192,7 +192,8 @@ the journal refuses one that does.
   the tear in place, and `verify` notices it.
 - An index line that is not a JSON object, or that `build --resume` cannot read, is a store fault. `build --resume` exits 5
   and leaves the store unchanged, apart from temp files its open sweeps. The store does not repair it, so it needs a repair
-  by hand. A run whose index has no complete line is `BuildError::Unstarted` (exit 1).
+  by hand. A run whose index has no complete line and whose journal is empty is `BuildError::Unstarted` (exit 1); with journal
+  entries it is exit 5.
 
 ## Limits
 

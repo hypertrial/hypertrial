@@ -170,7 +170,8 @@ impl Store {
 
     /// Opens an existing target for writing: takes the exclusive lock, refuses a store whose id counters are missing
     /// while it holds records, refuses a counter below an identifier already issued, and sweeps the temp files left by
-    /// interrupted writes. The swept files are notices of the store's next [`Store::verify`].
+    /// interrupted writes. Each swept file is recorded as a notice that only a [`Store::verify`] on this same instance reports; the
+    /// CLI does not print it.
     ///
     /// The issued identifiers are read from the network manifests and the run directory names, which costs one read of
     /// each manifest. Objects are not read here; [`Store::verify`] checks them.

@@ -473,8 +473,11 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             notices,
         });
     }
-    let stdout = output::build(&report)
-        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let stdout = output::build(&report).map_err(|error| Failure {
+        code: CANNOT_RUN,
+        message: format!("the engine report: {error}"),
+        notices: notices.clone(),
+    })?;
     match &report.stopped {
         Some(stopped) => {
             let mut stderr = vec![output::build_stop_line(
