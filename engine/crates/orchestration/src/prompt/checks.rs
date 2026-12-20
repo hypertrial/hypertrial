@@ -109,7 +109,7 @@ pub fn schema() -> Value {
     })
 }
 
-/// The prompt for one code file and the obligations of the claims about its symbols.
+/// The prompt for one group of a code file's obligations: at most five obligations of one subject, asked together (O73).
 pub fn prompt(
     snapshot: &Snapshot,
     file: &RelPath,

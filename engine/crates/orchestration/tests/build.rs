@@ -1020,8 +1020,9 @@ fn a_body_identical_to_its_control_is_refused() {
 
 #[test]
 fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
-    // The first reply's check for obligation 1 has the integer node "007", which is not canonical decimal. That check is
-    // refused and the stage repairs it. The other check of the reply is kept, and the repair supplies the corrected one.
+    // The enqueue group's reply has the integer node "007" in its check, which is not canonical decimal. That check is
+    // refused and the group is repaired. The capacity group's reply is well formed, and the repair supplies the corrected
+    // enqueue check.
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
@@ -5689,9 +5690,13 @@ struct Reading<'m> {
     stop_at: Option<usize>,
     /// The checks request (counted from 1) whose reply refuses its first item, or none. A repair is answered in full.
     refuse_at: Option<usize>,
+    /// Whether every repair is answered with a reply that is malformed as a whole.
+    malform_repairs: bool,
     checks_requests: Cell<usize>,
     stages: RefCell<Vec<String>>,
     asked: RefCell<Vec<Vec<(RecordId, String)>>>,
+    /// Each checks request, by its call identifier, and whether it is a repair.
+    checks_calls: RefCell<Vec<(RecordId, bool)>>,
 }
 
 impl<'m> Reading<'m> {
@@ -5700,9 +5705,11 @@ impl<'m> Reading<'m> {
             inner,
             stop_at: None,
             refuse_at: None,
+            malform_repairs: false,
             checks_requests: Cell::new(0),
             stages: RefCell::new(Vec::new()),
             asked: RefCell::new(Vec::new()),
+            checks_calls: RefCell::new(Vec::new()),
         }
     }
 }
@@ -5724,14 +5731,22 @@ impl ModelCalls for Reading<'_> {
             _ => {
                 let number = self.checks_requests.get() + 1;
                 self.checks_requests.set(number);
+                let repair = is_repair(request);
                 self.asked.borrow_mut().push(obligations_of(request));
+                self.checks_calls
+                    .borrow_mut()
+                    .push((request.call.clone(), repair));
                 if self.stop_at == Some(number) {
                     return Err(ModelCallError::BudgetStop {
                         spent: Cost::from_micro_dollars(0),
                     });
                 }
-                let refuse = self.refuse_at == Some(number) && !is_repair(request);
-                checks_answer(request, refuse)
+                if repair && self.malform_repairs {
+                    json!({"checks": "malformed"})
+                } else {
+                    let refuse = self.refuse_at == Some(number) && !repair;
+                    checks_answer(request, refuse)
+                }
             }
         };
         Ok(ModelReply {
@@ -5815,25 +5830,26 @@ fn checks_answer(request: &ModelRequest, refuse: bool) -> Value {
     let checks: Vec<Value> = obligations_of(request)
         .iter()
         .enumerate()
-        .map(|(index, (_, subject))| {
+        .map(|(index, (id, subject))| {
             let number = if refuse && index == 0 {
                 0
             } else {
                 index as u64 + 1
             };
-            subject_check(subject, number)
+            subject_check(subject, id, number)
         })
         .collect();
     json!({"checks": checks})
 }
 
-/// A check of an obligation about `subject`. Each trace calls the subject, and the three traces differ. The fake runner
-/// decides each outcome, so the traces need only be well formed and about the subject.
-fn subject_check(subject: &str, number: u64) -> Value {
+/// A check of an obligation about `subject`. Each trace calls the subject. The body names the obligation by its identifier,
+/// so each check is distinct and can be matched to its obligation. The fake runner decides each outcome, so the traces need
+/// only be well formed and about the subject.
+fn subject_check(subject: &str, obligation: &RecordId, number: u64) -> Value {
     let name = subject
         .strip_prefix("waiting_queue.")
         .expect("a symbol of the package");
-    let call = |arg: &str| {
+    let call = |arg: String| {
         trace(vec![step(
             name,
             json!([arg]),
@@ -5841,7 +5857,12 @@ fn subject_check(subject: &str, number: u64) -> Value {
             json!([]),
         )])
     };
-    check_item(number, call("a"), call("b"), call("c"))
+    check_item(
+        number,
+        call(obligation.to_string()),
+        call(format!("{obligation} control")),
+        call(format!("{obligation} witness")),
+    )
 }
 
 /// The inferred claims of the 35-obligation fixture: one claim about each subject, each citing the guard in the code.
@@ -5933,8 +5954,65 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
     assert_eq!(ids.len(), 35);
     assert_eq!(unique.len(), ids.len(), "no obligation is asked twice");
     assert_eq!(unique, written_obligations(&fixture));
-    // Two claims, edges and the stated stage, six fidelity calls, and ten checks calls.
+
+    // Each check names the obligation it was asked for: its body carries that identifier, and its discharge points at it.
+    let discharged = check_discharges(&fixture);
+    assert_eq!(discharged.len(), 35);
+    for (check, obligation, body) in &discharged {
+        assert!(
+            body.contains(&format!("\"{obligation}\"")),
+            "{check} is discharged to {obligation}, but its body names another obligation: {body}"
+        );
+    }
+    let distinct: BTreeSet<&String> = discharged.iter().map(|(_, _, body)| body).collect();
+    assert_eq!(distinct.len(), 35, "each obligation has its own traces");
+    let named: BTreeSet<RecordId> = discharged
+        .iter()
+        .map(|(_, obligation, _)| RecordId::new(obligation).expect("an obligation identifier"))
+        .collect();
+    assert_eq!(named, unique);
+
+    // The stated, inferred, edges and obligations calls (one each), six fidelity calls, and ten checks calls.
     assert_eq!(report.calls.attempted, 20);
+}
+
+/// Each check of a network, with the obligation its discharge points at and its body as canonical JSON.
+fn check_discharges(fixture: &Fixture) -> Vec<(String, String, String)> {
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("network");
+    let mut bodies = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    for record in network.records() {
+        let value: Value =
+            serde_json::from_slice(&record.canonical_bytes().expect("canonical")).expect("JSON");
+        match record {
+            Record::Check(_) => {
+                bodies.insert(
+                    value["id"].as_str().expect("an id").to_owned(),
+                    value["body"].to_string(),
+                );
+            }
+            Record::Discharges(_) => {
+                targets.insert(
+                    value["from"].as_str().expect("from").to_owned(),
+                    value["to"].as_str().expect("to").to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    bodies
+        .into_iter()
+        .map(|(check, body)| {
+            let obligation = targets
+                .get(&check)
+                .expect("a discharge names the check")
+                .clone();
+            (check, obligation, body)
+        })
+        .collect()
 }
 
 #[test]
@@ -6001,14 +6079,20 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     // An uninterrupted build over another copy of the fixture: the same counts, and each call charged once.
     let clean_fixture = Fixture::new(&[]);
     let clean_model = thirty_five_model();
+    let clean_reading = Reading::new(&clean_model);
     let clean = run_on(
         &clean_fixture,
-        &Reading::new(&clean_model),
+        &clean_reading,
         &Runner::default(),
         &CounterNonce::default(),
         None,
     )
     .expect("uninterrupted build");
+    assert_eq!(
+        resumed_asked,
+        clean_reading.asked.borrow()[3..].to_vec(),
+        "the groups asked after the stop are the uninterrupted build's groups four to ten, by identifier"
+    );
     assert_eq!(
         resumed.model_cost, clean.model_cost,
         "each call is charged once"
@@ -6049,4 +6133,131 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
         "the repair asks the group that was refused, with the same records"
     );
     assert_eq!(report.calls.attempted, 21);
+}
+
+#[test]
+fn a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again() {
+    // The second group's first reply refuses an item, and its repair is malformed as a whole. The stage stops, and the
+    // second group's replies are voided. The first group's reply is not.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.refuse_at = Some(2);
+    first.malform_repairs = true;
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a malformed reply is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "checks");
+    assert!(stop.reason.contains("still malformed"), "{}", stop.reason);
+    assert_eq!(stopped.network, None);
+    let first_calls = first.checks_calls.borrow().clone();
+    assert_eq!(
+        first_calls.len(),
+        3,
+        "the first group, the second group and its repair"
+    );
+    assert!(first_calls[2].1, "the third request is the repair");
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    // The first group is replayed. The second group, which was voided, and the groups after it are asked again.
+    assert_eq!(resumed.calls.replayed, 1);
+    let sizes: Vec<usize> = rest.asked.borrow().iter().map(Vec::len).collect();
+    assert_eq!(sizes, EXPECTED_SIZES[1..]);
+    let resumed_calls = rest.checks_calls.borrow().clone();
+    assert!(
+        !resumed_calls[0].1,
+        "the voided group is asked again, not as a repair"
+    );
+    for (call, _) in &resumed_calls {
+        assert!(
+            first_calls.iter().all(|(old, _)| old != call),
+            "{call} was issued before the stop"
+        );
+    }
+}
+
+#[test]
+fn a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_repair() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.refuse_at = Some(2);
+    first.stop_at = Some(3);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    assert_eq!(stopped.stopped.clone().expect("stopped").stage, "checks");
+    assert_eq!(stopped.network, None);
+    let first_calls = first.checks_calls.borrow().clone();
+    assert_eq!(
+        first_calls.len(),
+        3,
+        "the first group, the second group's reply, and its stopped repair"
+    );
+    assert!(first_calls[2].1, "the stopped request is the repair");
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    // The first group and the second group's first reply are replayed. Only the repair is asked, then the groups after it.
+    assert_eq!(resumed.calls.replayed, 2);
+    let resumed_calls = rest.checks_calls.borrow().clone();
+    assert!(resumed_calls[0].1, "the first request asked is the repair");
+    assert_ne!(
+        resumed_calls[0].0, first_calls[2].0,
+        "the repair has a new call identifier"
+    );
+    let sizes: Vec<usize> = rest.asked.borrow().iter().map(Vec::len).collect();
+    assert_eq!(sizes, EXPECTED_SIZES[1..]);
+    assert_eq!(
+        rest.asked.borrow()[0],
+        first.asked.borrow()[1],
+        "the repair asks the second group's obligations"
+    );
+
+    // An uninterrupted build with the same refusal: each call is charged once, the replayed reply included.
+    let clean_fixture = Fixture::new(&[]);
+    let clean_model = thirty_five_model();
+    let mut clean_reading = Reading::new(&clean_model);
+    clean_reading.refuse_at = Some(2);
+    let clean = run_on(
+        &clean_fixture,
+        &clean_reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("uninterrupted build");
+    assert_eq!(
+        resumed.model_cost, clean.model_cost,
+        "each call is charged once"
+    );
+    assert_eq!(resumed.checks.accepted, clean.checks.accepted);
 }
