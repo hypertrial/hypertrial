@@ -13,6 +13,7 @@ use super::inventory::Inventory;
 use super::state::{InconclusiveReason, SearchEntry, StageOut, State, Survivor};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckRunError, Stub, StubKind, StubOutcome};
+use crate::validate::contract::Unsearchable;
 use hypertrial_contracts::{
     Check, CheckResult, ClaimStatus, Network, Record, RecordId, RunOutcome, Symbol,
 };
@@ -93,6 +94,8 @@ struct Facts {
     discharges: BTreeMap<RecordId, BTreeSet<RecordId>>,
     checks: BTreeMap<RecordId, Check>,
     passing: BTreeSet<RecordId>,
+    /// The obligations no check can search (O75), by identifier.
+    unsearchable: BTreeMap<RecordId, Unsearchable>,
 }
 
 impl Facts {
@@ -157,7 +160,19 @@ impl Facts {
             discharges,
             checks,
             passing,
+            unsearchable: state.unsearchable.clone(),
         }
+    }
+
+    /// Whether every obligation of a claim is skipped (O75) or is an `__init__` the stub search cannot stub (Init). The claim is then inconclusive, `cannot_be_searched`,
+    /// whatever its checks say.
+    fn cannot_be_searched(&self, claim: &RecordId) -> bool {
+        self.derives.get(claim).is_some_and(|obligations| {
+            !obligations.is_empty()
+                && obligations
+                    .iter()
+                    .all(|obligation| self.unsearchable.contains_key(obligation))
+        })
     }
 
     /// The checks that discharge an obligation a claim derives, sorted.
@@ -208,7 +223,7 @@ impl Facts {
             (SearchVerdict::NoObligation, Vec::new())
         } else {
             let mut failing = Vec::new();
-            let mut inconclusive = !unchecked.is_empty();
+            let mut inconclusive = !unchecked.is_empty() || self.cannot_be_searched(claim);
             for check in self.checks_of_claim(claim) {
                 match ended.get(&check) {
                     Some(Ended::Killed) => failing.push(check),
@@ -244,6 +259,9 @@ impl Facts {
         ended: &BTreeMap<RecordId, Ended>,
         searched: bool,
     ) -> Vec<InconclusiveReason> {
+        if self.cannot_be_searched(claim) {
+            return vec![InconclusiveReason::CannotBeSearched];
+        }
         let mut reasons = BTreeSet::new();
         let obligations = self.derives.get(claim).cloned().unwrap_or_default();
         if obligations.iter().any(|obligation| {

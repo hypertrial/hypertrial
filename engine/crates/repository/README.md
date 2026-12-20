@@ -96,9 +96,21 @@ written, so its maintenance is a risk to watch.
 - **Same-name parts fold into one definition.** A property with its `setter`, `getter` and `deleter`, and an
   `@overload` set with its one plain implementation, are one symbol. Its span covers every part, so a change to any
   part is a change to the symbol. Parts in a block are not folded.
+- **Definition fields for the checks.** A `Definition` has `property`, set for `@property`, `cached_property` (by name or
+  as an attribute), and a setter, getter or deleter part of a chain. `bases` lists a class's explicit base expressions as
+  dotted text, in order; a subscripted base (`Base[int]`) is the base it subscripts, and a base that is not a name or an
+  attribute chain is an empty string. `instance_attributes` lists, sorted and unique, the names a class's methods assign on
+  their first parameter (`<receiver>.<name>`), in their nested blocks but not in nested definitions. `unknown_decorator` is
+  set when a decorator is not one the engine knows (`staticmethod`, `classmethod`, `overload`, the property parts). A
+  folded chain has it if any part does. `dynamic_attributes` is set on a class whose method calls `setattr` or uses
+  `__dict__`. The index resolves no base: the caller does. Fields other than `property` are empty or false for other kinds.
 - **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
   name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
-  followed. Imports and assignments inside a function do not bind a module-level name.
+  followed. A module with a star import or a module-level `__getattr__` makes a name it does not bind
+  `Unresolved::DynamicModule`, not `NoSuchSymbol`. A name is also `DynamicModule` when a star
+  import of its module comes after the name's last binding, since the star import may rebind it; a star import before the
+  last binding does not. Several star imports of one module are read together, and a container that is `DynamicModule`
+  makes its members `DynamicModule` too. Imports and assignments inside a function do not bind a module-level name.
 
 ## Binding rules
 
@@ -153,7 +165,7 @@ a function is not followed; that is out of scope. A binding inside a block (`if`
 - **Object integrity.** Git's object contents are not re-hashed against their IDs. Git's own errors are the only check.
 - **Memory.** The size limits above bound each file and each snapshot. Each file is read once per index build.
 - **Empty directories** are not part of a snapshot, and so not of its digest.
-- **Re-export cycles and ambiguity** are reported as unresolved, not followed past a fixed number of hops.
+- **Re-export cycles and ambiguity** are reported as unresolved. A re-export chain that runs past the fixed number of hops, or cycles, is `Unresolved::TooManyHops`, not `NoSuchSymbol`.
 - **No language but Python** is implemented. Go is added by implementing `Language` (Phase 5). The `Language` trait
   scans one file at a time; it does not yet receive the package's file list.
 

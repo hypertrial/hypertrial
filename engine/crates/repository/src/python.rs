@@ -22,7 +22,7 @@ use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
 use rustpython_parser::lexer::lex;
 use rustpython_parser::text_size::TextRange;
 use rustpython_parser::{Mode, parse};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most tokens a Python file may have. A file over this is reported as a fault, not parsed.
 pub const MAX_TOKENS: usize = 100_000;
@@ -63,6 +63,7 @@ impl Language for Python {
                     definitions: Vec::new(),
                     bindings: Vec::new(),
                     faults: vec![fault(path, None, &reason)],
+                    star_import_lines: Vec::new(),
                 };
             }
         };
@@ -164,6 +165,7 @@ fn scan_module(path: &RelPath, module: &Symbol, is_package: bool, text: &str) ->
         records: Vec::new(),
         bindings: Vec::new(),
         faults: Vec::new(),
+        star_import_lines: Vec::new(),
         depth: 0,
         too_deep_reported: false,
     };
@@ -228,6 +230,7 @@ fn faulted(path: &RelPath, module: Option<&Symbol>, line: Option<u32>, message: 
         definitions: Vec::new(),
         bindings: Vec::new(),
         faults: vec![fault(path, line, message)],
+        star_import_lines: Vec::new(),
     }
 }
 
@@ -292,6 +295,133 @@ fn is_type_checking(test: &Expr) -> bool {
     }
 }
 
+/// Whether a decorator makes the definition a property: `@property`, or `@name.setter`, `@name.getter` or `@name.deleter`.
+fn is_property(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|decorator| match decorator {
+        Expr::Name(name) => matches!(name.id.as_str(), "property" | "cached_property"),
+        Expr::Attribute(attribute) => {
+            matches!(
+                attribute.attr.as_str(),
+                "setter" | "getter" | "deleter" | "cached_property"
+            )
+        }
+        _ => false,
+    })
+}
+
+/// Whether some decorator is one the engine does not recognize. The recognized ones are the property parts, `staticmethod`,
+/// `classmethod` and `overload`, by name or as an attribute.
+fn unknown_decorator(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|decorator| {
+        let name = match decorator {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            _ => return true,
+        };
+        !matches!(
+            name,
+            "property"
+                | "cached_property"
+                | "setter"
+                | "getter"
+                | "deleter"
+                | "staticmethod"
+                | "classmethod"
+                | "overload"
+        )
+    })
+}
+
+/// The dotted text of a name or an attribute chain, such as `pkg.Base`. Any other expression has none.
+fn dotted(expression: &Expr) -> Option<String> {
+    match expression {
+        Expr::Name(name) => Some(name.id.as_str().to_owned()),
+        Expr::Attribute(attribute) => {
+            dotted(&attribute.value).map(|head| format!("{head}.{}", attribute.attr.as_str()))
+        }
+        // A subscripted base, such as `Queue[int]`, is the base it subscripts.
+        Expr::Subscript(subscript) => dotted(&subscript.value),
+        _ => None,
+    }
+}
+
+/// Finds a call to `setattr` and a use of `__dict__`, which can give an instance attributes the scanner does not read.
+#[derive(Default)]
+struct DynamicFinder {
+    found: bool,
+}
+
+impl Visitor for DynamicFinder {
+    fn visit_expr(&mut self, node: Expr) {
+        match &node {
+            Expr::Call(call) if matches!(&*call.func, Expr::Name(name) if name.id.as_str() == "setattr") =>
+            {
+                self.found = true;
+            }
+            Expr::Attribute(attribute) if attribute.attr.as_str() == "__dict__" => {
+                self.found = true
+            }
+            _ => {}
+        }
+        self.generic_visit_expr(node);
+    }
+}
+
+/// Whether a method body calls `setattr` or uses `__dict__`, anywhere in it.
+fn uses_dynamic_attributes(body: &[Stmt]) -> bool {
+    let mut finder = DynamicFinder::default();
+    for statement in body {
+        finder.visit_stmt(statement.clone());
+    }
+    finder.found
+}
+
+/// The names assigned as `<receiver>.<name>` in a method body, including in its nested blocks and not in nested
+/// definitions.
+fn self_assignments(body: &[Stmt], receiver: &str, names: &mut BTreeSet<String>) {
+    for statement in body {
+        match statement {
+            Stmt::Assign(node) => {
+                for target in &node.targets {
+                    self_target(target, receiver, names);
+                }
+            }
+            Stmt::AugAssign(node) => self_target(&node.target, receiver, names),
+            Stmt::AnnAssign(node) => self_target(&node.target, receiver, names),
+            Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {}
+            Stmt::If(node) => {
+                self_assignments(&node.body, receiver, names);
+                self_assignments(&node.orelse, receiver, names);
+            }
+            other => {
+                for nested in nested_bodies(other) {
+                    self_assignments(nested, receiver, names);
+                }
+            }
+        }
+    }
+}
+
+/// Records `<receiver>.<name>` when it is an assignment target, and the names inside a tuple or list target.
+fn self_target(target: &Expr, receiver: &str, names: &mut BTreeSet<String>) {
+    match target {
+        Expr::Attribute(attribute) => {
+            if matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == receiver) {
+                names.insert(attribute.attr.as_str().to_owned());
+            }
+        }
+        Expr::Tuple(tuple) => tuple
+            .elts
+            .iter()
+            .for_each(|element| self_target(element, receiver, names)),
+        Expr::List(list) => list
+            .elts
+            .iter()
+            .for_each(|element| self_target(element, receiver, names)),
+        _ => {}
+    }
+}
+
 /// Whether the decorators make the definition a part of a property or overload chain, and whether one is `overload`.
 fn decorator_flags(decorators: &[Expr]) -> (bool, bool) {
     let mut chain = false;
@@ -351,6 +481,10 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         if !foldable {
             continue;
         }
+        let property = members.iter().any(|record| record.definition.property);
+        let unknown = members
+            .iter()
+            .any(|record| record.definition.unknown_decorator);
         let start = members
             .iter()
             .map(|record| record.definition.lines.start())
@@ -370,6 +504,8 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         }
         if let Some(record) = slots[first].as_mut() {
             record.definition.lines = lines;
+            record.definition.property = property;
+            record.definition.unknown_decorator = unknown;
             record.chain = true;
         }
     }
@@ -385,6 +521,7 @@ struct Scanner<'a> {
     records: Vec<Record>,
     bindings: Vec<Binding>,
     faults: Vec<FileFault>,
+    star_import_lines: Vec<u32>,
     depth: usize,
     too_deep_reported: bool,
 }
@@ -404,6 +541,11 @@ impl Scanner<'_> {
                     symbol: self.module.clone(),
                     kind: SymbolKind::Module,
                     asynchronous: false,
+                    property: false,
+                    bases: Vec::new(),
+                    instance_attributes: Vec::new(),
+                    unknown_decorator: false,
+                    dynamic_attributes: false,
                     path: self.path.clone(),
                     lines,
                 },
@@ -468,6 +610,7 @@ impl Scanner<'_> {
                         range: class.range(),
                     };
                     if let Some(symbol) = self.define(prefix, &head, SymbolKind::Class, flow) {
+                        self.describe_class(&symbol, class);
                         let inner = Flow {
                             conditional: false,
                             runtime: flow.runtime,
@@ -584,6 +727,11 @@ impl Scanner<'_> {
                 symbol: symbol.clone(),
                 kind,
                 asynchronous: head.asynchronous,
+                property: is_property(head.decorators),
+                bases: Vec::new(),
+                instance_attributes: Vec::new(),
+                unknown_decorator: unknown_decorator(head.decorators),
+                dynamic_attributes: false,
                 path: self.path.clone(),
                 lines,
             },
@@ -593,6 +741,42 @@ impl Scanner<'_> {
             runtime: flow.runtime,
         });
         Some(symbol)
+    }
+
+    /// Sets the bases and the instance attributes of a class that `define` has just recorded.
+    fn describe_class(&mut self, symbol: &Symbol, class: &ast::StmtClassDef) {
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .rev()
+            .find(|record| &record.definition.symbol == symbol)
+        {
+            record.definition.bases = class
+                .bases
+                .iter()
+                .map(|base| dotted(base).unwrap_or_default())
+                .collect();
+            let mut names = BTreeSet::new();
+            let mut dynamic = false;
+            for statement in &class.body {
+                let (arguments, body) = match statement {
+                    Stmt::FunctionDef(method) => (&method.args, &method.body),
+                    Stmt::AsyncFunctionDef(method) => (&method.args, &method.body),
+                    _ => continue,
+                };
+                // The receiver is the first parameter, whatever it is called.
+                let first = arguments
+                    .posonlyargs
+                    .first()
+                    .or_else(|| arguments.args.first());
+                if let Some(first) = first {
+                    self_assignments(body, first.def.arg.as_str(), &mut names);
+                }
+                dynamic |= uses_dynamic_attributes(body);
+            }
+            record.definition.instance_attributes = names.into_iter().collect();
+            record.definition.dynamic_attributes = dynamic;
+        }
     }
 
     /// The lines from the first decorator, or the keyword, through the statement's last line.
@@ -656,6 +840,9 @@ impl Scanner<'_> {
         line: u32,
         flow: Flow,
     ) {
+        if import.names.iter().any(|alias| alias.name.as_str() == "*") {
+            self.star_import_lines.push(line);
+        }
         let level = import.level.as_ref().map_or(0, |level| level.to_u32());
         let mut package: Vec<&str> = self.module.as_str().split('.').collect();
         if !self.is_package {
@@ -792,6 +979,7 @@ impl Scanner<'_> {
             definitions,
             bindings,
             faults: self.faults,
+            star_import_lines: self.star_import_lines,
         }
     }
 }

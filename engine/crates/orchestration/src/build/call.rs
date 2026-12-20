@@ -231,9 +231,18 @@ impl Run<'_> {
     ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
+        // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
+        // refusal of a label an earlier reply accepted is not recorded (see `earlier` below).
+        let mut accepted_labels: BTreeSet<String> = BTreeSet::new();
+        // The refusals of the first reply, kept until the repair answers them, each with the reply it came from. A refusal the
+        // repair neither accepts nor refuses is recorded from this list, so no first-reply refusal is lost.
+        let mut deferred: Vec<(String, String, Value)> = Vec::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
+            // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
+            // the same repair accepts: the snapshot is taken before this attempt's items are read.
+            let earlier = accepted_labels.clone();
             sent.push(request_key(&request)?);
             let reply = self.ask(stage, &request)?;
             let checked = match validate(&reply.value, &reply.info) {
@@ -251,30 +260,83 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
-            let mut refusals = Vec::new();
+            let mut refused: Vec<(String, String)> = Vec::new();
+            let mut accepted_now: BTreeSet<String> = BTreeSet::new();
             for (item, result) in checked {
                 match result {
                     Ok(value) => {
                         if keys.insert(value.key()) {
                             items.push(value);
                         }
+                        accepted_now.insert(item.clone());
+                        accepted_labels.insert(item);
                     }
-                    Err(reason) => {
-                        let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
-                        refusals.push(format!("{item}: {reason}"));
-                        out.rejected.push(Rejected {
-                            stage: stage.to_owned(),
-                            item,
-                            reason,
-                            record: Some(record.to_string()),
-                        });
-                    }
+                    Err(reason) => refused.push((item, reason)),
                 }
             }
-            if refusals.is_empty() || attempt == 1 {
-                break;
+            // A refusal is recorded only when the repair does not fix it. The refusals of the first reply wait for the repair
+            // (`deferred`). At the repair, a deferred refusal is written unless the repair accepts or refuses its label: an
+            // accepted label is fixed, and a refused one is written once, as the repair's own refusal. A reply-level refusal
+            // (`reply`) is answered by a well-formed repair.
+            if !refused.is_empty() && attempt == 0 {
+                deferred = refused
+                    .iter()
+                    .map(|(item, reason)| (item.clone(), reason.clone(), reply.value.clone()))
+                    .collect();
+                let refusals: Vec<String> = refused
+                    .iter()
+                    .map(|(item, reason)| format!("{item}: {reason}"))
+                    .collect();
+                request = prompt.repair_request(&refusals, self.next_call()?)?;
+                continue;
             }
-            request = prompt.repair_request(&refusals, self.next_call()?)?;
+            // The labels of the deferred refusals. A repair that refuses one of them again is recorded once, as the repair's
+            // own refusal below, and the deferred copy is not written.
+            let deferred_labels: BTreeSet<String> =
+                deferred.iter().map(|(item, _, _)| item.clone()).collect();
+            // Residual: a deferred refusal is matched to the repair by its label only. A first-reply `checks[i]` label names no
+            // obligation, so a repair that answers that obligation as `check N` does not clear the refusal recorded under
+            // `checks[i]`, which is written anyway.
+            if attempt == 1 {
+                let refused_now: BTreeSet<String> =
+                    refused.iter().map(|(item, _)| item.clone()).collect();
+                for (item, reason, value) in std::mem::take(&mut deferred) {
+                    if item == "reply"
+                        || accepted_now.contains(&item)
+                        || refused_now.contains(&item)
+                    {
+                        continue;
+                    }
+                    let record = self.refusal_record(stage, &item, &reason, &value)?;
+                    out.rejected.push(Rejected {
+                        stage: stage.to_owned(),
+                        item,
+                        reason,
+                        record: Some(record.to_string()),
+                    });
+                }
+            }
+            for (item, reason) in refused {
+                // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
+                // not recorded. Only a label that names a group is compared: a position such as `claims[2]` may name another
+                // item in the repair. A label the first reply also refused is not dropped here, since its deferred copy is
+                // not written: this refusal is its one record.
+                if attempt == 1
+                    && names_group(&item)
+                    && earlier.contains(&item)
+                    && !deferred_labels.contains(&item)
+                {
+                    continue;
+                }
+                let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                out.rejected.push(Rejected {
+                    stage: stage.to_owned(),
+                    item,
+                    reason,
+                    record: Some(record.to_string()),
+                });
+            }
+            break;
         }
         Ok(items)
     }
@@ -295,6 +357,12 @@ impl Run<'_> {
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
         Ok(self.store.put_rejected(&bytes)?)
     }
+}
+
+/// Whether an item label names a group of the checks stage (`check N`), which keeps its meaning across a repair. The record
+/// identifiers of the checks stage (`obligation <id>`) are not group numbers.
+fn names_group(label: &str) -> bool {
+    label.starts_with("check ")
 }
 
 /// The format name of a rejected-output record.

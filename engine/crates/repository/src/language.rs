@@ -27,6 +27,22 @@ pub struct Definition {
     pub kind: SymbolKind,
     /// Whether the definition is `async`.
     pub asynchronous: bool,
+    /// Whether the definition is a property: a method marked `@property`, or a part of a property chain (a setter, getter
+    /// or deleter). A property is read as an attribute, so no call names one.
+    pub property: bool,
+    /// The explicit base classes of a class, as dotted text, in order. A base that is not a dotted name is an empty
+    /// string. Empty for other kinds.
+    pub bases: Vec<String>,
+    /// The names a class's methods assign on their first parameter, as `<receiver>.<name>`, sorted and unique. Empty for
+    /// other kinds.
+    pub instance_attributes: Vec<String>,
+    /// Whether a decorator the engine does not recognize applies. Known decorators are `staticmethod`, `classmethod`,
+    /// `overload`, `property`, `cached_property`, and a setter, getter or deleter part of a chain. The decorator may
+    /// change what the name is, or, on a class, its constructor and bases.
+    pub unknown_decorator: bool,
+    /// Whether a method of a class calls `setattr` or uses `__dict__`, so that an instance may carry attributes the
+    /// scanner does not see. False for other kinds.
+    pub dynamic_attributes: bool,
     /// The file that defines it.
     pub path: RelPath,
     /// The lines the definition spans, decorators included, 1-based and inclusive. A definition built from several
@@ -98,6 +114,8 @@ pub struct Scan {
     pub bindings: Vec<Binding>,
     /// Places the language could not read. A fault does not stop the other definitions from being listed.
     pub faults: Vec<FileFault>,
+    /// The lines of the module's star imports. A star import binds names the scan does not read, from its line on.
+    pub star_import_lines: Vec<u32>,
 }
 
 /// A source language that the repository crate can index.

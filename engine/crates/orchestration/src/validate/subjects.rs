@@ -45,6 +45,10 @@ pub fn describe(reason: &Unresolved) -> String {
         }
         Unresolved::Ambiguous { reason, .. } => format!("it is ambiguous ({})", ambiguity(*reason)),
         Unresolved::ModuleDoesNotParse { path } => format!("{path} does not parse"),
+        Unresolved::DynamicModule { path } => {
+            format!("{path} may bind it through a star import or __getattr__")
+        }
+        Unresolved::TooManyHops => "its re-exports are too long or cyclic to follow".to_owned(),
         _ => "it does not resolve".to_owned(),
     }
 }

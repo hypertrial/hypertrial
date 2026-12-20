@@ -5,6 +5,7 @@
 //! and never writes the value.
 
 pub mod citations;
+pub mod contract;
 pub mod subjects;
 pub mod traces;
 

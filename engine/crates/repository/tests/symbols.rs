@@ -266,6 +266,7 @@ fn a_property_chain_and_an_overload_are_one_symbol_each() {
         .expect("range"),
         "the span covers every part"
     );
+    assert!(size[0].property, "a folded property chain is a property");
     let pick: Vec<_> = index
         .definitions()
         .filter(|d| d.symbol.as_str() == "demo.props.pick")
@@ -277,6 +278,7 @@ fn a_property_chain_and_an_overload_are_one_symbol_each() {
     );
     assert_eq!(pick[0].lines.start(), line_of(DEMO_PROPS, "@overload"));
     assert_eq!(pick[0].lines.end(), line_of(DEMO_PROPS, "return x"));
+    assert!(!pick[0].property, "an overload is not a property");
     assert!(matches!(
         index.resolve(&sym("demo.props.pick")),
         Resolution::Defined(_)
@@ -444,5 +446,393 @@ fn a_symbol_longer_than_the_contracts_limit_says_so() {
             .definitions()
             .any(|d| d.symbol.as_str() == format!("demo.m.{long}")),
         "the class itself is within the limit"
+    );
+}
+
+#[test]
+fn a_class_records_its_bases_and_the_attributes_its_methods_assign() {
+    let source = "from .base import Base\n\nclass Child(Base, pkg.Mixin, make()):\n    def __init__(self, n):\n        self.n = n\n        if n:\n            self.first, [self.second] = n, n\n    def grow(self):\n        self.third += 1\n        def inner(self):\n            self.hidden = 1\n\nclass Plain:\n    pass\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/child.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let child = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.child.Child")
+        .expect("the class is indexed");
+    assert_eq!(child.bases, ["Base", "pkg.Mixin", ""]);
+    assert_eq!(child.instance_attributes, ["first", "n", "second", "third"]);
+    let plain = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.child.Plain")
+        .expect("the class is indexed");
+    assert!(plain.bases.is_empty());
+    assert!(plain.instance_attributes.is_empty());
+}
+
+#[test]
+fn a_cached_property_is_a_property() {
+    let source = "import functools\n\nclass Box:\n    @functools.cached_property\n    def total(self):\n        return 1\n\n    @cached_property\n    def other(self):\n        return 2\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/cached.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    for name in ["total", "other"] {
+        let symbol = format!("demo.cached.Box.{name}");
+        let found = index
+            .definitions()
+            .find(|d| d.symbol.as_str() == symbol)
+            .expect("the method is indexed");
+        assert!(found.property, "{symbol} is a cached property");
+    }
+}
+
+#[test]
+fn a_class_records_its_receiver_subscripted_bases_and_unknown_decorators() {
+    let source = "from .base import Base\n\nclass Named(Base[int]):\n    def __init__(this, n):\n        this.n = n\n\n    @staticmethod\n    def make():\n        return 1\n\n    @plugin.register\n    def hooked(self):\n        return 2\n\nclass Dynamic:\n    def __init__(self):\n        setattr(self, 'x', 1)\n\nclass Mapped:\n    def __init__(self):\n        self.__dict__['y'] = 1\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/named.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let find = |name: &str| {
+        index
+            .definitions()
+            .find(|d| d.symbol.as_str() == name)
+            .expect("the definition is indexed")
+            .clone()
+    };
+    let named = find("demo.named.Named");
+    assert_eq!(
+        named.bases,
+        ["Base"],
+        "a subscripted base is the base it subscripts"
+    );
+    assert_eq!(
+        named.instance_attributes,
+        ["n"],
+        "the first parameter is the receiver"
+    );
+    assert!(!named.unknown_decorator && !named.dynamic_attributes);
+    assert!(
+        !find("demo.named.Named.make").unknown_decorator,
+        "staticmethod is known"
+    );
+    assert!(
+        find("demo.named.Named.hooked").unknown_decorator,
+        "an unknown decorator is recorded"
+    );
+    assert!(
+        find("demo.named.Dynamic").dynamic_attributes,
+        "setattr is dynamic"
+    );
+    assert!(
+        find("demo.named.Mapped").dynamic_attributes,
+        "__dict__ is dynamic"
+    );
+}
+
+#[test]
+fn a_name_a_star_import_may_bind_is_not_reported_as_missing() {
+    // The package re-exports `Queue` with a star import, which binds names this scan cannot read. The name may be
+    // bound there, so it is not reported as missing.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", "from ._impl import *\n"),
+        ("src/pkg/_impl.py", "class Queue:\n    pass\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.Queue")) {
+        Resolution::Unresolved(Unresolved::DynamicModule { path }) => {
+            assert_eq!(path.as_str(), "src/pkg/__init__.py");
+        }
+        other => panic!("expected a dynamic module, got {other:?}"),
+    }
+    match index.resolve(&sym("pkg.Queue.put")) {
+        Resolution::Unresolved(Unresolved::DynamicModule { .. }) => {}
+        other => panic!("expected a dynamic module for a member, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_of_a_class_in_a_star_importing_module_is_missing() {
+    // The star import binds names in the module, not members of its classes, so the member is missing.
+    let (_dir, snapshot) = snapshot_of(&[(
+        "src/pkg/__init__.py",
+        "from ._impl import *\n\n\nclass Local:\n    def go(self):\n        return 1\n",
+    )]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.Local.missing")),
+        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+    );
+}
+
+#[test]
+fn a_module_level_getattr_makes_its_missing_names_unknown() {
+    let (_dir, snapshot) = snapshot_of(&[(
+        "src/pkg/__init__.py",
+        "def __getattr__(name):\n    raise AttributeError(name)\n",
+    )]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.Anything")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_name_missing_from_a_module_without_a_star_import_is_still_missing() {
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", "from ._impl import Queue\n"),
+        ("src/pkg/_impl.py", "class Queue:\n    pass\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.Other")),
+        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+    );
+}
+
+#[test]
+fn a_re_export_cycle_is_too_many_hops_not_a_missing_name() {
+    // `a.X` and `b.Y` re-export each other, so the hops run out. The name may resolve further, so it is not reported missing.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", ""),
+        ("src/pkg/a.py", "from .b import Y as X\n"),
+        ("src/pkg/b.py", "from .a import X as Y\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.a.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
+    );
+}
+
+#[test]
+fn a_binding_before_a_star_import_of_its_module_is_uncertain() {
+    // The star import comes after `helper`, so it may rebind the name, and the name is not settled by its binding.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "def helper():\n    return 1\n\n\nfrom ._impl import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_binding_after_a_star_import_of_its_module_is_settled() {
+    // The star import comes first, so the later definition is the one the name holds.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\n\n\ndef helper():\n    return 1\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.helper")) {
+        Resolution::Defined(definition) => assert_eq!(definition.symbol.as_str(), "pkg.helper"),
+        other => panic!("expected the definition, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_redefinition_after_a_star_import_settles_the_name() {
+    // The name is bound before and after the star import. The last binding comes after it, so the star cannot rebind it.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "def helper():\n    return 1\n\n\nfrom ._impl import *\n\n\ndef helper():\n    return 2\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_star_import_after_the_last_binding_leaves_the_name_uncertain() {
+    // The second star import follows the only binding, so it may rebind `helper` after it.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\n\n\ndef helper():\n    return 1\n\n\nfrom ._other import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+        ("src/pkg/_other.py", "def more():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn several_star_imports_before_the_last_binding_leave_the_name_settled() {
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\nfrom ._other import *\n\n\ndef helper():\n    return 1\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+        ("src/pkg/_other.py", "def more():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.helper")) {
+        Resolution::Defined(definition) => assert_eq!(definition.symbol.as_str(), "pkg.helper"),
+        other => panic!("expected the definition, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_of_a_container_that_a_star_import_may_rebind_is_uncertain() {
+    // `Queue` may be rebound by the star import after its definition, so `Queue.put` is not settled either.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "class Queue:\n    def put(self, item):\n        return item\n\n\nfrom ._impl import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.Queue.put")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_re_export_chain_within_the_hop_limit_resolves() {
+    // Eight modules re-export `X` in a chain, which is within the hops the engine follows.
+    let files: Vec<(String, String)> = (0..8)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.m7.X")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_re_export_chain_of_one_less_than_the_hop_limit_resolves() {
+    // Fifteen imports lead from `m15.X` to the definition in `m0`: the last name examined is the definition itself.
+    let files = chain_of(16);
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.m15.X")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_re_export_chain_of_the_hop_limit_is_too_many_hops() {
+    // Sixteen imports are one more than the engine follows, so the name is unsettled, not missing.
+    let files = chain_of(17);
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.m16.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
+    );
+}
+
+/// `count` modules in one package, each re-exporting `X` from the one before, and `m0` defining it.
+fn chain_of(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect()
+}
+
+#[test]
+fn a_module_named_by_two_files_leaves_its_names_uncertain() {
+    // `pkg.mod` is `mod.py` and `mod/__init__.py` together, so which file binds a name is not known. The index reports
+    // that as an ambiguity of the module, for every name under it.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", ""),
+        ("src/pkg/mod.py", "def helper():\n    return 1\n"),
+        ("src/pkg/mod/__init__.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    for name in ["pkg.mod.helper", "pkg.mod.absent"] {
+        assert!(
+            matches!(
+                index.resolve(&sym(name)),
+                Resolution::Unresolved(Unresolved::Ambiguous {
+                    reason: AmbiguityReason::SeveralFiles,
+                    ..
+                })
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_re_export_chain_longer_than_the_hop_limit_is_too_many_hops_not_missing() {
+    // Twenty modules re-export `X` in a chain with no cycle. The engine follows fewer hops than that, so the name is
+    // unsettled, not reported missing.
+    let files: Vec<(String, String)> = (0..20)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.m19.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
     );
 }

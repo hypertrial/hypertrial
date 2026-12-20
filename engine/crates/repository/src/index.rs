@@ -11,7 +11,8 @@ use crate::snapshot::Snapshot;
 use hypertrial_contracts::{RelPath, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How many re-export hops a resolution follows before it gives up. Re-export cycles end here.
+/// The most names one resolution examines, so the most imports it follows is `MAX_HOPS - 1`. The loop in `resolve` runs
+/// `MAX_HOPS` times, and a chain of `MAX_HOPS` imports, or a cycle, runs out and is `TooManyHops`.
 const MAX_HOPS: usize = 16;
 
 /// Identifies one definition in the index: its name, file and first line.
@@ -31,6 +32,16 @@ pub struct SymbolIndex {
     faults: Vec<FileFault>,
     faulted_paths: BTreeSet<RelPath>,
     faulted_modules: BTreeMap<String, RelPath>,
+    dynamic_modules: BTreeMap<String, DynamicModule>,
+}
+
+/// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
+#[derive(Debug, Clone)]
+struct DynamicModule {
+    /// The file of the module.
+    path: RelPath,
+    /// The lines of its star imports.
+    star_lines: Vec<u32>,
 }
 
 /// The outcome of resolving a symbol.
@@ -47,7 +58,8 @@ pub enum Resolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unresolved {
-    /// No runtime binding of the name exists, and no file that could bind it failed to parse.
+    /// No runtime binding of the name exists, no file that could bind it failed to parse, and no module that could
+    /// bind it has a star import or a module-level `__getattr__`.
     NoSuchSymbol,
     /// The name is bound by an assignment, which is not a definition. Its binding is named.
     NotADefinition {
@@ -69,6 +81,14 @@ pub enum Unresolved {
         /// The file that failed.
         path: RelPath,
     },
+    /// A module on the name's path has a star import or a module-level `__getattr__`, which may bind the name. Those
+    /// bindings are not read, so the name may be bound there.
+    DynamicModule {
+        /// The file of that module.
+        path: RelPath,
+    },
+    /// The name is re-exported through more imports than the engine follows, or through a cycle, so it may resolve further.
+    TooManyHops,
 }
 
 /// Why a name's bindings cannot be settled.
@@ -93,6 +113,9 @@ enum Effective {
     Import(Symbol),
     /// The name is an assignment, at this place.
     NotDefinition(RelPath, u32),
+    /// A star import of the name's module comes after one of its bindings, so the star import may rebind it. The module's
+    /// file is given.
+    Dynamic(RelPath),
     /// The name cannot be settled.
     Ambiguous(AmbiguityReason, Vec<Binding>),
 }
@@ -153,6 +176,23 @@ impl SymbolIndex {
             if let Some(module) = &scan.module {
                 self.faulted_modules
                     .insert(module.to_string(), path.clone());
+            }
+        }
+        if let Some(module) = &scan.module {
+            let getattr = format!("{module}.__getattr__");
+            let getattr_defined = scan.definitions.iter().any(|definition| {
+                definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
+            });
+            if !scan.star_import_lines.is_empty() || getattr_defined {
+                // The entry is the first file with a star import or a module-level `__getattr__`, in snapshot order. A module named
+                // by two files is `Ambiguous` for every name under it (`ambiguous_container`), so a second file's star lines are
+                // not needed.
+                self.dynamic_modules
+                    .entry(module.to_string())
+                    .or_insert_with(|| DynamicModule {
+                        path: path.clone(),
+                        star_lines: scan.star_import_lines.clone(),
+                    });
             }
         }
         self.faults.extend(scan.faults);
@@ -252,6 +292,8 @@ impl SymbolIndex {
     pub fn resolve(&self, symbol: &Symbol) -> Resolution {
         let mut current = symbol.to_string();
         let mut tried = vec![current.clone()];
+        // Still true when the hops run out, which is a chain longer than the engine follows, or a cycle.
+        let mut exhausted = true;
         for _ in 0..MAX_HOPS {
             if let Some(unresolved) = self.ambiguous_container(&current) {
                 return Resolution::Unresolved(unresolved);
@@ -265,10 +307,16 @@ impl SymbolIndex {
                 Effective::Ambiguous(reason, bindings) => {
                     return Resolution::Unresolved(Unresolved::Ambiguous { reason, bindings });
                 }
+                Effective::Dynamic(path) => {
+                    return Resolution::Unresolved(Unresolved::DynamicModule { path });
+                }
                 Effective::Missing => match self.through_prefix(&current) {
                     Prefix::Rewrite(next) => current = next,
                     Prefix::Stop(unresolved) => return Resolution::Unresolved(unresolved),
-                    Prefix::None => break,
+                    Prefix::None => {
+                        exhausted = false;
+                        break;
+                    }
                 },
             }
             tried.push(current.clone());
@@ -278,7 +326,16 @@ impl SymbolIndex {
                 return Resolution::Unresolved(Unresolved::ModuleDoesNotParse { path });
             }
         }
-        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+        for name in &tried {
+            if let Some(path) = self.dynamic_module_of(name) {
+                return Resolution::Unresolved(Unresolved::DynamicModule { path });
+            }
+        }
+        Resolution::Unresolved(if exhausted {
+            Unresolved::TooManyHops
+        } else {
+            Unresolved::NoSuchSymbol
+        })
     }
 
     /// The effective binding of `name`.
@@ -289,6 +346,9 @@ impl SymbolIndex {
         let Some(first) = bindings.first() else {
             return Effective::Missing;
         };
+        if let Some(path) = self.star_rebinds(name, bindings) {
+            return Effective::Dynamic(path);
+        }
         if bindings.iter().any(|binding| binding.path != first.path) {
             return Effective::Ambiguous(AmbiguityReason::SeveralFiles, bindings.clone());
         }
@@ -312,6 +372,26 @@ impl SymbolIndex {
         }
     }
 
+    /// The file of the module that binds `name` by a star import after one of its bindings, when there is one.
+    fn star_rebinds(&self, name: &str, bindings: &[Binding]) -> Option<RelPath> {
+        let (parent, _) = name.rsplit_once('.')?;
+        let module = self.dynamic_modules.get(parent)?;
+        let last = bindings.iter().map(|binding| binding.line).max()?;
+        module
+            .star_lines
+            .iter()
+            .any(|star| *star > last)
+            .then(|| module.path.clone())
+    }
+
+    /// The runtime bindings of `symbol` in file and line order, with the definitions among them. Empty when nothing binds
+    /// the name.
+    pub fn bindings_of(&self, symbol: &Symbol) -> &[Binding] {
+        self.bindings
+            .get(&symbol.to_string())
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The first proper prefix of `name` whose own binding is ambiguous. A member of an ambiguous class or function
     /// is ambiguous too, since the container it belongs to may be a different definition.
     fn ambiguous_container(&self, name: &str) -> Option<Unresolved> {
@@ -322,6 +402,8 @@ impl SymbolIndex {
                 Effective::Ambiguous(reason, bindings) => {
                     Some(Unresolved::Ambiguous { reason, bindings })
                 }
+                // A star import that may rebind a container leaves its members uncertain too.
+                Effective::Dynamic(path) => Some(Unresolved::DynamicModule { path }),
                 _ => None,
             }
         })
@@ -357,6 +439,9 @@ impl SymbolIndex {
             let prefix = parts[..count].join(".");
             match self.effective(&prefix) {
                 Effective::Missing => continue,
+                Effective::Dynamic(path) => {
+                    return Prefix::Stop(Unresolved::DynamicModule { path });
+                }
                 Effective::Import(target) => {
                     let rest = parts[count..].join(".");
                     return Prefix::Rewrite(format!("{target}.{rest}"));
@@ -368,6 +453,21 @@ impl SymbolIndex {
             }
         }
         Prefix::None
+    }
+
+    /// The file of a module that is a proper prefix of `name` and may bind it through a star import or `__getattr__`. Such a
+    /// module binds the name directly after it, so the prefix must be followed by a name nothing binds. A member of a class
+    /// in the module is not bound by it.
+    fn dynamic_module_of(&self, name: &str) -> Option<RelPath> {
+        let parts: Vec<&str> = name.split('.').collect();
+        (1..parts.len()).rev().find_map(|count| {
+            let module = self.dynamic_modules.get(&parts[..count].join("."))?;
+            matches!(
+                self.effective(&parts[..=count].join(".")),
+                Effective::Missing
+            )
+            .then(|| module.path.clone())
+        })
     }
 
     /// The file that fails to parse for a module that is a prefix of `name`, if any.
