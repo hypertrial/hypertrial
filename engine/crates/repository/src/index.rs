@@ -263,11 +263,6 @@ impl SymbolIndex {
         self.bindings.values().flatten()
     }
 
-    /// Whether a module of the index has a star import or a module-level `__getattr__`, whose names the index does not read.
-    pub fn has_dynamic_modules(&self) -> bool {
-        !self.dynamic_modules.is_empty()
-    }
-
     /// The places that could not be read, in path order.
     pub fn faults(&self) -> &[FileFault] {
         &self.faults

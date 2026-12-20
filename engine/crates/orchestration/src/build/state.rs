@@ -52,8 +52,8 @@ pub enum InconclusiveReason {
     NotReached,
     /// A stub run of a check ended with the stub not applicable to it.
     NotApplicable,
-    /// Every obligation of the claim is one no check can call directly under the strict subject rule (O75), or it is the
-    /// `__init__` of a class whose constructor is the package's, which the stub search cannot stub.
+    /// Every obligation of the claim is one no check can search (O75): its subject is skipped, or it is the `__init__` of a
+    /// class whose constructor is the package's, which the stub search cannot stub.
     CannotBeSearched,
     /// A stub run did not run: the runner refused it, or failed.
     RunnerError,
@@ -166,8 +166,8 @@ pub struct StageOut {
     pub counts: BTreeMap<String, u64>,
     /// Claims the stage listed as not covered by their obligations.
     pub uncovered: Vec<String>,
-    /// The obligations that no check can call directly under the strict subject rule, or whose check the stub search cannot
-    /// stub, with the rule that says so (O75).
+    /// The obligations that no check can search, with the rule that says so (O75): a subject the search cannot stub, a class
+    /// no class can construct under the strict subject rule, or an `__init__` the search cannot stub.
     pub unsearchable: Vec<(RecordId, Unsearchable)>,
     /// The search's verdicts, one per implementation and claim of its subject.
     pub search: Vec<SearchEntry>,
@@ -209,8 +209,7 @@ pub struct State {
     pub counts: BTreeMap<String, u64>,
     /// Claims listed as not covered.
     pub uncovered: Vec<String>,
-    /// The obligations that no check can call directly under the strict subject rule, or whose check the stub search cannot
-    /// stub, by identifier (O75).
+    /// The obligations that no check can search, by identifier (O75).
     pub unsearchable: BTreeMap<RecordId, Unsearchable>,
     /// The check runs that feed Sources Disagree.
     pub disagree: Vec<DisagreeInput>,

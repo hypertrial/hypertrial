@@ -67,27 +67,27 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                     == Some(&file)
             })
             .collect();
-        // An obligation whose subject the strict subject rule cannot reach directly is not asked (O75). It is listed with its
-        // rule and kept in the report as unchecked, and the search reads the rule. An `__init__` whose constructor is the package's is
+        // An obligation whose subject no check can search is not asked (O75 and the stub search). It is listed with its rule
+        // and kept in the report as unchecked, and the search reads the rule. An `__init__` whose constructor is the package's is
         // asked, and is marked, since the stub search cannot stub it. Every other obligation is asked.
         let mut owned = Vec::new();
         for obligation in candidates {
             let id = &obligation.common.id;
             match hierarchy.unsearchable(&obligation.statement().subject) {
-                Some(Unsearchable::Refused(reason)) => {
-                    out.rejected.push(Rejected {
-                        stage: prompt_checks::STAGE.to_owned(),
-                        item: format!("obligation {id}"),
-                        reason: format!("not checkable under the strict subject rule: {reason}"),
-                        record: None,
-                    });
-                    out.count("checks.not_checkable", 1);
-                    out.unsearchable
-                        .push((id.clone(), Unsearchable::Refused(reason)));
-                }
                 Some(Unsearchable::Init) => {
                     out.unsearchable.push((id.clone(), Unsearchable::Init));
                     owned.push(obligation);
+                }
+                Some(rule) => {
+                    let reason = rule.reason().unwrap_or_default().to_owned();
+                    out.rejected.push(Rejected {
+                        stage: prompt_checks::STAGE.to_owned(),
+                        item: format!("obligation {id}"),
+                        reason: format!("not checkable: {reason}"),
+                        record: None,
+                    });
+                    out.count("checks.not_checkable", 1);
+                    out.unsearchable.push((id.clone(), rule));
                 }
                 None => owned.push(obligation),
             }

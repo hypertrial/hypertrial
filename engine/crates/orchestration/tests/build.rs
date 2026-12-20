@@ -1874,6 +1874,29 @@ fn a_first_reply_refusal_the_repair_does_not_answer_is_recorded() {
     assert_eq!(report.checks.accepted, 2);
 }
 
+#[test]
+fn a_first_reply_refusal_the_repair_refuses_again_is_recorded_once() {
+    // The first reply accepts obligation 1 and refuses a second item of the same label: its body is its control. The label
+    // `check 1` is therefore accepted by an earlier reply, so L1 would drop a repair refusal for it. The repair refuses that
+    // label again, which is the refusal the first reply left unanswered, so it is recorded once, not dropped (LOW-2).
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(&[
+        json!({"checks": [
+            check_item(1, capacity_body(), capacity_control(), capacity_witness()),
+            check_item(1, capacity_control(), capacity_control(), capacity_witness()),
+        ]}),
+        json!({"checks": [
+            check_item(1, capacity_control(), capacity_control(), capacity_witness()),
+        ]}),
+        enqueue_reply(),
+    ]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("check 1:"), "{refused:?}");
+    assert_eq!(report.checks.accepted, 2);
+}
+
 /// A model that cannot price a call: its worst case is refused, so nothing is sent.
 struct Unpriced;
 
@@ -6094,7 +6117,7 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
     // QueueFull's 8 obligations are listed as not checkable with their rule, and stay unchecked (O75).
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the strict subject rule"))
+        .filter(|item| item.contains("not checkable: "))
         .collect();
     assert_eq!(not_checkable.len(), 8, "{not_checkable:?}");
     assert!(
@@ -6300,7 +6323,7 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
     // matches it. The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| !item.contains("not checkable under the strict subject rule"))
+        .filter(|item| !item.contains("not checkable: "))
         .collect();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].starts_with("check 0:"), "{refused:?}");
@@ -6334,7 +6357,7 @@ fn a_refusal_that_the_repair_keeps_is_recorded_once() {
     // The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| !item.contains("not checkable under the strict subject rule"))
+        .filter(|item| !item.contains("not checkable: "))
         .collect();
     let invented: Vec<&String> = refused
         .iter()
@@ -6599,13 +6622,13 @@ fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched()
     // The private method, the dunder and the class on `Exception` are not asked. Each is listed with its rule, twice.
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the strict subject rule"))
+        .filter(|item| item.contains("not checkable: "))
         .collect();
     assert_eq!(not_checkable.len(), 6, "{not_checkable:?}");
     assert_eq!(
         not_checkable
             .iter()
-            .filter(|item| item.contains("is a private name") || item.contains("is a dunder name"))
+            .filter(|item| item.contains("the search cannot stub a non-public name"))
             .count(),
         4,
         "{not_checkable:?}"
@@ -6683,7 +6706,7 @@ fn a_class_that_an_unknown_base_could_extend_is_asked_and_its_claim_is_not_canno
     );
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the strict subject rule"))
+        .filter(|item| item.contains("not checkable: "))
         .collect();
     assert_eq!(
         not_checkable.len(),

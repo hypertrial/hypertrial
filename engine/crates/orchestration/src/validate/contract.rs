@@ -446,8 +446,6 @@ pub struct Hierarchy<'a> {
     orders: BTreeMap<String, Option<Vec<Node>>>,
     /// Whether the computation in progress was cut at `MAX_DEPTH`.
     cut: bool,
-    /// The candidate operations of the package (`candidate_operations`), computed on first use.
-    operations: Option<Vec<String>>,
 }
 
 impl<'a> Hierarchy<'a> {
@@ -458,7 +456,6 @@ impl<'a> Hierarchy<'a> {
             package,
             orders: BTreeMap::new(),
             cut: false,
-            operations: None,
         }
     }
 
@@ -663,38 +660,41 @@ impl<'a> Hierarchy<'a> {
     }
 }
 
-/// Why no check can call an obligation's subject directly under the strict subject rule, or that its constructor is the
-/// package's (O75). The checks stage records each one, and the search reads them, so the reason and the search agree.
+/// Why an obligation's subject is not asked, or that its constructor is the package's (O75). The checks stage records each
+/// one, and the search reads them, so the reason and the search agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unsearchable {
-    /// The subject cannot be called directly under the strict subject rule, so the obligation is not asked. The reason names
-    /// the case. Only a direct call counts for such a subject, and the skip is the owner's policy (O75).
+    /// The subject is a class or method that no check can call directly, under the strict subject rule (O75, owner-confirmed
+    /// 2026-12-20): only a settled direct call counts for it, and the skip is that policy's cost.
     Refused(String),
+    /// The subject's last name is not a public name, so the stub search cannot stub it (`stub_owner`, harness.py 544) and no
+    /// survives or fails verdict is possible. This is certain, and needs no policy.
+    Unstubbable(String),
     /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
     /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.
     Init,
 }
 
-/// Whether a name is private: it begins with an underscore and is not a dunder.
-fn is_private(name: &str) -> bool {
-    name.starts_with('_') && !is_dunder(name)
-}
-
-/// Whether a name is a dunder: it begins and ends with two underscores.
-fn is_dunder(name: &str) -> bool {
-    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+impl Unsearchable {
+    /// The reason the obligation is not asked. `None` for an `__init__` that is asked.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Refused(reason) | Self::Unstubbable(reason) => Some(reason),
+            Self::Init => None,
+        }
+    }
 }
 
 impl<'a> Hierarchy<'a> {
-    /// The certain reason `subject` cannot be called directly under the strict subject rule (O75), or `Init`, or `None` when
-    /// the subject is asked. `None` is the answer for every subject the engine cannot place in one of the two shapes.
+    /// Why `subject` is not asked, or `Init`, or `None` when it is asked. The three shapes are: a method or class of a builtin
+    /// exception class that no class can construct (`Refused`, the strict rule, O75); a subject whose last name is not a
+    /// public name, which the stub search cannot stub (`Unstubbable`); and the `__init__` of a package constructor (`Init`).
+    /// The name tested is the subject's own, as the search stubs it, not the definition it resolves to.
     pub fn unsearchable(&mut self, subject: &Symbol) -> Option<Unsearchable> {
         let index = self.index;
         let Resolution::Defined(definition) = index.resolve(subject) else {
             return None;
         };
-        // The name the definition is known by. A private re-export (`pkg._helper` for `pkg.mod.helper`) is judged by the
-        // definition, which a public call reaches under its own name.
         let (_, last) = definition.symbol.as_str().rsplit_once('.')?;
         let owner = match definition.kind {
             SymbolKind::Class => Some(definition.clone()),
@@ -713,17 +713,13 @@ impl<'a> Hierarchy<'a> {
         {
             return Some(Unsearchable::Refused(reason));
         }
-        if (is_dunder(last) && last != "__init__") || is_private(last) {
-            if self.uncertain_public_import() || self.settled_route_to(definition.symbol.as_str()) {
-                return None;
-            }
-            let kind = if is_dunder(last) {
-                "a dunder name"
-            } else {
-                "a private name"
-            };
-            return Some(Unsearchable::Refused(format!(
-                "`{last}` is {kind}, so no check can call the subject directly under the strict subject rule"
+        // The stub is installed at the subject as written, and `stub_owner` raises for a last name that is not public
+        // (harness.py 544) before it looks at the package. `__init__` is the constructor case above, so it is not this one.
+        let stubbed = last_part(subject.as_str());
+        if stubbed != "__init__" && !is_public_name(&stubbed) {
+            return Some(Unsearchable::Unstubbable(format!(
+                "the search cannot stub a non-public name: `{stubbed}` is not a public name (harness.py 544), so no check can \
+                 give a survives or fails verdict for `{subject}`"
             )));
         }
         None
@@ -741,7 +737,8 @@ impl<'a> Hierarchy<'a> {
     }
 
     /// The reason no check can construct `owner`, or any instance of a class that has it in its order, so no check can call
-    /// its members. `None` when a class that may have `owner` in its order might be constructed, or the engine cannot tell.
+    /// its members directly. `None` when a class that may have `owner` in its order might be constructed, or the engine
+    /// cannot tell.
     fn certainly_unconstructed(&mut self, owner: &Definition) -> Option<String> {
         let Member::Outside(exception) = self.member(owner, "__init__") else {
             return None;
@@ -800,56 +797,6 @@ impl<'a> Hierarchy<'a> {
         }
         true
     }
-
-    /// Whether some operation the harness could run reaches `subject`, or a member of it, by a settled step, under the strict
-    /// subject rule. The candidates are `candidate_operations`, and the test is `names_subject` on the resolution that
-    /// `resolve_call_in` gives, the same one `calls` reads. An unsettled resolution does not count (O75).
-    fn settled_route_to(&mut self, subject: &str) -> bool {
-        if self.operations.is_none() {
-            self.operations = Some(candidate_operations(self.index, self.package));
-        }
-        let count = self.operations.as_ref().map_or(0, Vec::len);
-        for position in 0..count {
-            let Some(operation) = self
-                .operations
-                .as_ref()
-                .and_then(|all| all.get(position))
-                .cloned()
-            else {
-                continue;
-            };
-            if resolve_call_in(self, &operation)
-                .is_ok_and(|named| !named.unsettled && names_subject(&named, subject))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Whether a public name of the package may bind something the candidates cannot see, so a route through it is not
-    /// ruled out: a public import that does not resolve, a binding form the engine does not know, a star import or a
-    /// module-level `__getattr__` in the package, or a file that does not parse. Such a name is not a candidate, so the
-    /// subject is asked.
-    fn uncertain_public_import(&self) -> bool {
-        if self.index.has_dynamic_modules() || !self.index.faults().is_empty() {
-            return true;
-        }
-        self.index.bindings().any(|binding| {
-            if last_part(binding.symbol.as_str()).starts_with('_') {
-                return false;
-            }
-            match &binding.role {
-                BindingRole::Import { .. } => matches!(
-                    self.index.resolve(&binding.symbol),
-                    Resolution::Unresolved(_)
-                ),
-                BindingRole::Definition | BindingRole::Assignment => false,
-                // A binding form the engine does not know may bind anything.
-                _ => true,
-            }
-        })
-    }
 }
 
 /// The last part of a dotted name.
@@ -858,68 +805,12 @@ fn last_part(name: &str) -> String {
 }
 
 /// Whether the settled `named` names `subject`, or a member of it, by its symbols: the rule the subject rule applies to a
-/// settled step under the strict subject rule (`traces::calls`), and the skip of a shape (2) subject (`settled_route_to`).
+/// settled step (`traces::calls`).
 pub fn names_subject(named: &Named, subject: &str) -> bool {
     named
         .symbols
         .iter()
         .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
-}
-
-/// The candidate operations of the package: every definition and binding name of the index, joined with every member name
-/// of the index (a definition's last part, an instance attribute, a binding's last part, and `__init__`), keeping the
-/// operations the harness's name rule accepts (every part public, or `__init__` last). Inherited members are members of
-/// the index, so they are included. An operation is given relative to the package, which is the form `resolve_call_in`
-/// reads: the package-prefixed form resolves the same, since one leading package part is dropped. One function serves the
-/// skip of a shape (2) subject and the test that enumerates the bodies.
-pub fn candidate_operations(index: &SymbolIndex, package: &str) -> Vec<String> {
-    // A name that a member can follow: a class, a module, or a binding (an alias may be a class). A function or a method
-    // cannot be followed, since `reached` stops at it.
-    let mut names: BTreeSet<String> = BTreeSet::new();
-    let mut followed: BTreeSet<String> = BTreeSet::new();
-    let mut members: BTreeSet<String> = BTreeSet::new();
-    members.insert("__init__".to_owned());
-    for definition in index.definitions() {
-        names.insert(definition.symbol.as_str().to_owned());
-        members.insert(last_part(definition.symbol.as_str()));
-        members.extend(definition.instance_attributes.iter().cloned());
-        if matches!(definition.kind, SymbolKind::Class | SymbolKind::Module) {
-            followed.insert(definition.symbol.as_str().to_owned());
-        }
-    }
-    for binding in index.bindings() {
-        names.insert(binding.symbol.as_str().to_owned());
-        followed.insert(binding.symbol.as_str().to_owned());
-        members.insert(last_part(binding.symbol.as_str()));
-    }
-    let accepted =
-        |operation: &str| refused_part(&relative_parts(package, operation), true).is_none();
-    let mut operations: BTreeSet<String> = BTreeSet::new();
-    for name in &names {
-        // The package itself is the empty relative name, so its members are operations of their own.
-        let relative = if name == package {
-            String::new()
-        } else {
-            relative_parts(package, name).join(".")
-        };
-        if !relative.is_empty() && accepted(&relative) {
-            operations.insert(relative.clone());
-        }
-        if !followed.contains(name) {
-            continue;
-        }
-        for member in &members {
-            let operation = if relative.is_empty() {
-                member.clone()
-            } else {
-                format!("{relative}.{member}")
-            };
-            if accepted(&operation) {
-                operations.insert(operation);
-            }
-        }
-    }
-    operations.into_iter().collect()
 }
 
 /// The enclosing scopes of a class, from its own parent outward to the package's module.
@@ -1180,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn a_private_or_dunder_name_is_unsearchable_and_a_public_one_is_asked() {
+    fn a_non_public_last_name_is_unstubbable_and_a_public_one_is_asked() {
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1190,7 +1081,7 @@ mod tests {
         ]);
         for name in ["pkg.mod.Quiet._tick", "pkg.mod.Quiet.__len__"] {
             assert!(
-                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("can call the subject directly")),
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Unstubbable(ref reason)) if reason.contains("the search cannot stub a non-public name")),
                 "{name}"
             );
         }
@@ -1199,24 +1090,34 @@ mod tests {
     }
 
     #[test]
-    fn a_public_import_that_may_reach_a_private_name_keeps_it_asked() {
-        let assigned = index_of(&[
+    fn the_name_the_search_stubs_decides_not_the_definition_it_resolves_to() {
+        // `pkg._helper` is a private re-export of the public `pkg.mod.helper`. The search stubs the subject as written, so
+        // `pkg._helper` is unstubbable, while the definition `pkg.mod.helper` is stubbable and asked.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper as _helper\n"),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        assert!(matches!(
+            unsearchable_of(&index, "pkg._helper"),
+            Some(Unsearchable::Unstubbable(_))
+        ));
+        assert_eq!(unsearchable_of(&index, "pkg.mod.helper"), None);
+    }
+
+    #[test]
+    fn a_class_body_alias_of_a_private_method_is_unstubbable_as_its_own_name() {
+        let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
                 "pkg/mod.py",
                 "class Quiet:\n    def _tick(self):\n        return 1\n\n\nclass Other:\n    tick = Quiet._tick\n",
             ),
         ]);
-        // A class-body alias is not a settled step, so a check through it is refused by the stage: the subject is still skipped.
         assert!(matches!(
-            unsearchable_of(&assigned, "pkg.mod.Quiet._tick"),
-            Some(Unsearchable::Refused(_))
+            unsearchable_of(&index, "pkg.mod.Quiet._tick"),
+            Some(Unsearchable::Unstubbable(_))
         ));
-        let reexported = index_of(&[
-            ("pkg/__init__.py", "from .mod import _helper as helper\n"),
-            ("pkg/mod.py", "def _helper():\n    return 1\n"),
-        ]);
-        assert_eq!(unsearchable_of(&reexported, "pkg.mod._helper"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Other"), None);
     }
 
     #[test]

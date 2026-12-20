@@ -288,6 +288,9 @@ impl Run<'_> {
                 request = prompt.repair_request(&refusals, self.next_call()?)?;
                 continue;
             }
+            // The labels of the deferred refusals. A repair that refuses one of them again is its own refusal, written below.
+            let deferred_labels: BTreeSet<String> =
+                deferred.iter().map(|(item, _, _)| item.clone()).collect();
             if attempt == 1 {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();
@@ -310,8 +313,13 @@ impl Run<'_> {
             for (item, reason) in refused {
                 // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
                 // not recorded (L1). Only a label that names a group is compared: a position such as `claims[2]` may name
-                // another item in the repair.
-                if attempt == 1 && names_group(&item) && earlier.contains(&item) {
+                // another item in the repair. A label the first reply refused as well is not dropped here (LOW-1 of round 12):
+                // its record is this refusal, written once.
+                if attempt == 1
+                    && names_group(&item)
+                    && earlier.contains(&item)
+                    && !deferred_labels.contains(&item)
+                {
                     continue;
                 }
                 let record = self.refusal_record(stage, &item, &reason, &reply.value)?;

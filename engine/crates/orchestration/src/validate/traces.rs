@@ -2,7 +2,7 @@
 //! symbol index and the subject.
 
 use super::contract::{
-    Hierarchy, Unsearchable, harness_contract_in, names_subject, resolve_call_in,
+    Hierarchy, Named, Unsearchable, harness_contract_in, names_subject, resolve_call_in,
 };
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
@@ -171,8 +171,8 @@ pub fn check_rules(
         }
     }
     let resolved = resolved_subject(index, subject);
-    // The subject the engine skips as unsearchable (O75) is reached only by a settled step that calls it. The same predicate
-    // decides the skip, so a skipped subject's every check is refused here.
+    // A subject the strict subject rule skips (O75, `Refused`) is reached only by a settled step that calls it. The same
+    // predicate decides the skip, so such a subject's every check is refused here.
     let strict = matches!(
         hierarchy.unsearchable(subject),
         Some(Unsearchable::Refused(_))
@@ -205,13 +205,23 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
 }
 
 /// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. `subject` is the
-/// resolved symbol's text. An operation the engine cannot settle may stand for the subject, so it counts, unless `strict`
-/// (O75): for a subject the engine skips, only a settled step counts.
+/// resolved symbol's text.
 fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str, strict: bool) -> bool {
     trace.steps().iter().any(|step| {
         resolve_call_in(hierarchy, step.call.operation.as_str())
-            .is_ok_and(|named| (named.unsettled && !strict) || names_subject(&named, subject))
+            .is_ok_and(|named| counts_as_call(&named, subject, strict))
     })
+}
+
+/// Whether a resolved step counts as a call of `subject`. An unsettled step may stand for the subject, so it counts, unless
+/// `strict` (O75): for a subject the strict rule skips, only a settled step counts. A settled step counts when its symbols
+/// name the subject.
+fn counts_as_call(named: &Named, subject: &str, strict: bool) -> bool {
+    if named.unsettled {
+        !strict
+    } else {
+        names_subject(named, subject)
+    }
 }
 
 #[cfg(test)]
@@ -1399,20 +1409,21 @@ class D(B, C):
     }
 }
 
-/// The strict subject rule for a skipped subject (O75, owner-confirmed 2026-12-20): only a direct call counts as reaching it,
-/// so a check through a public alias (an instance attribute, a class-body alias, a module-level alias) is refused. The skip
-/// and the strict rule read one predicate, `Hierarchy::unsearchable`.
+/// The strict subject rule for a subject that shape (1) skips (O75, owner-confirmed 2026-12-20): only a settled direct call
+/// counts as reaching it, so a check through a public alias is refused. The skip and the rule read one predicate,
+/// `Hierarchy::unsearchable`. A subject whose last name is not public is skipped by that name alone, as the stub search
+/// cannot stub it (`Unstubbable`), so no reach is read for it.
 #[cfg(test)]
 mod strict_subject_tests {
-    use super::{check_rules, parse_check};
-    use crate::validate::contract::{Hierarchy, Unsearchable, candidate_operations, resolve_call};
+    use super::{check_rules, counts_as_call, parse_check};
+    use crate::validate::contract::{Hierarchy, Named, Unsearchable};
     use hypertrial_contracts::{Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
 
     /// An exception class with a method (shape 1) and a subclass that inherits it, a private method reached by an instance
-    /// attribute (shape 2), a class-body alias of the exception method, a normal method with an instance attribute to reach
-    /// it by, and a module-level function with a private re-export.
+    /// attribute, a class-body alias of the exception method, a normal method with an instance attribute to reach it by, a
+    /// module-level function with a private re-export, and a private class with a public subclass.
     const MODULE: &str = "class Stale(Exception):
     def refresh(self):
         return 1
@@ -1444,10 +1455,6 @@ def helper():
     return 3
 
 
-def _h():
-    return 5
-
-
 class _Hidden:
     def run(self):
         return 4
@@ -1463,12 +1470,10 @@ class Pub(_Hidden):
         std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
         std::fs::write(
             source.join("pkg/__init__.py"),
-            "from .mod import Other, Pub, Quiet, Stale\nfrom .mod import helper as _helper\nfrom glue import h\n",
+            "from .mod import Other, Pub, Quiet, Stale\nfrom .mod import helper as _helper\n",
         )
         .expect("__init__.py");
         std::fs::write(source.join("pkg/mod.py"), MODULE).expect("mod.py");
-        // A root-level module outside the package re-exports a private function under a public name (MUST-1).
-        std::fs::write(source.join("glue.py"), "from pkg.mod import _h as h\n").expect("glue.py");
         let snapshot =
             Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
         SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
@@ -1518,33 +1523,53 @@ class Pub(_Hidden):
     }
 
     #[test]
-    fn a_public_alias_of_a_skipped_subject_does_not_count_as_a_call() {
+    fn a_public_alias_of_a_strict_subject_does_not_count_as_a_call() {
         let index = index();
-        // Each skipped subject with an unsettled step that reaches it by a public alias: a class-body alias (shape 1), an
-        // instance attribute (shape 2). The strict rule refuses such a check, by policy and not by the harness alone.
-        for (subject, class, operation) in [
-            ("pkg.mod.Stale.refresh", "Other", "Other.refresh_alias"),
-            ("pkg.mod.Quiet._tick", "Quiet", "Quiet.tick"),
-        ] {
-            let skipped = unsearchable(&index, subject);
-            assert!(
-                matches!(skipped, Some(Unsearchable::Refused(_))),
-                "{subject} is skipped: {skipped:?}"
-            );
-            let construct = step(&format!("{class}.__init__"));
-            let error = rules(
-                &index,
-                subject,
-                vec![construct.clone(), step(operation)],
-                vec![construct.clone(), step(operation), step(operation)],
-                vec![construct.clone(), step(operation)],
-            )
-            .expect_err("a skipped subject's check is refused");
-            assert!(
-                error.contains("does not call the subject"),
-                "{subject}: {error}"
-            );
-        }
+        // A shape (1) subject with an unsettled step that reaches it by a class-body alias. The strict rule refuses such a
+        // check, by policy and not by the harness alone.
+        let subject = "pkg.mod.Stale.refresh";
+        assert!(
+            matches!(
+                unsearchable(&index, subject),
+                Some(Unsearchable::Refused(_))
+            ),
+            "{subject} is skipped by the strict rule"
+        );
+        let construct = step("Other.__init__");
+        let error = rules(
+            &index,
+            subject,
+            vec![construct.clone(), step("Other.refresh_alias")],
+            vec![
+                construct.clone(),
+                step("Other.refresh_alias"),
+                step("Other.refresh_alias"),
+            ],
+            vec![construct.clone(), step("Other.refresh_alias")],
+        )
+        .expect_err("a strict subject's check through an alias is refused");
+        assert!(
+            error.contains("does not call the subject"),
+            "{subject}: {error}"
+        );
+    }
+
+    #[test]
+    fn an_unsettled_step_with_symbols_reaching_a_strict_subject_is_not_counted() {
+        // The resolver gives an unsettled step no symbols of its own, but a constructor with an unsettled `__new__` keeps the
+        // symbols of its `__init__`. The strict rule reads only a settled step, so such a step never counts (MUST-3).
+        let subject = "pkg.mod.Stale.refresh";
+        let reaching = Named {
+            symbols: vec![subject.to_owned()],
+            unsettled: true,
+        };
+        assert!(!counts_as_call(&reaching, subject, true));
+        assert!(counts_as_call(&reaching, subject, false));
+        let settled = Named {
+            symbols: vec![subject.to_owned()],
+            unsettled: false,
+        };
+        assert!(counts_as_call(&settled, subject, true));
     }
 
     #[test]
@@ -1568,7 +1593,7 @@ class Pub(_Hidden):
     #[test]
     fn an_unsettled_step_does_not_excuse_the_construction_of_a_builtin_exception_class() {
         // `Quiet.tick` is unsettled and does not construct `Stale`. The harness refuses a construction of `Stale` from outside
-        // the package, so no unsettled step builds it, and the method's instance is missing (MUST-3).
+        // the package, so no unsettled step builds it, and the method's instance is missing (MUST-3 of round 10).
         let index = index();
         let subject = "pkg.mod.Stale.refresh";
         assert!(matches!(
@@ -1594,126 +1619,65 @@ class Pub(_Hidden):
     }
 
     #[test]
-    fn a_private_re_export_is_asked_and_its_public_call_counts() {
-        // `pkg._helper` is a private re-export of `pkg.mod.helper`. The definition is public, so the subject is asked, and the
-        // public call `mod.helper` reaches it (MUST-1).
+    fn a_private_re_export_is_skipped_by_its_own_name_and_its_definition_is_asked() {
+        // `pkg._helper` is a private re-export of `pkg.mod.helper`. The search stubs the subject as written, `pkg._helper`,
+        // which is not a public name, so it is skipped. The stub of `pkg.mod.helper` can be installed, so that is asked.
         let index = index();
-        let subject = "pkg._helper";
+        assert!(
+            matches!(
+                unsearchable(&index, "pkg._helper"),
+                Some(Unsearchable::Unstubbable(_))
+            ),
+            "pkg._helper is skipped by its own name"
+        );
+        let subject = "pkg.mod.helper";
         assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
         let body = vec![step("mod.helper")];
         let traced = with_construction(&body);
         assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
     }
 
-    /// Deepest body the enumeration tries for a small alphabet.
-    const SMALL_ALPHABET: usize = 24;
-
     #[test]
-    fn a_private_re_export_through_a_root_module_is_asked() {
-        // `pkg.h` is a public name that a root-level module re-exports from `pkg.mod._h`. The subject `pkg.mod._h` is reached by
-        // the public call `h`, so it is asked (MUST-1).
+    fn a_private_class_is_skipped_whatever_public_name_reaches_it() {
+        // `Pub` is a public subclass of the private `_Hidden`, so `Pub.run` reaches `_Hidden.run`. The class is still skipped
+        // by its own name, since the stub search cannot stub `pkg.mod._Hidden`. Its public method is stubbable, so it is asked.
         let index = index();
-        let subject = "pkg.mod._h";
-        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
-        let body = vec![step("h")];
-        let traced = with_construction(&body);
-        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
+        assert!(
+            matches!(
+                unsearchable(&index, "pkg.mod._Hidden"),
+                Some(Unsearchable::Unstubbable(_))
+            ),
+            "pkg.mod._Hidden is skipped by its own name"
+        );
+        assert_eq!(unsearchable(&index, "pkg.mod._Hidden.run"), None);
     }
 
     #[test]
-    fn a_private_class_with_a_public_subclass_is_asked() {
-        // `Pub` is a public subclass of the private `_Hidden`, so `Pub.run` is `_Hidden.run`, a settled call of a member of
-        // `_Hidden`. The subject `_Hidden` is asked, and the call through `Pub` counts (MUST-2).
+    fn every_non_public_subject_of_the_fixture_is_skipped_and_every_public_one_is_asked() {
+        // The name the search stubs is the subject as written, so the skip is decided by that last name alone. Every definition
+        // of the fixture, with its own name, is checked against the rule `stub_owner` applies (harness.py 544).
         let index = index();
-        let subject = "pkg.mod._Hidden";
-        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
-        let body = vec![step("Pub.__init__"), step("Pub.run")];
-        let traced = with_construction(&body);
-        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
-    }
-
-    #[test]
-    fn the_package_prefixed_operation_resolves_as_the_relative_one() {
-        // `resolve_call_in` drops one leading package part, so every candidate resolves the same with or without it.
-        let index = index();
-        for operation in candidate_operations(&index, "pkg") {
-            let relative = resolve_call(&index, "pkg", &operation)
-                .map(|named| (named.symbols, named.unsettled));
-            let prefixed = resolve_call(&index, "pkg", &format!("pkg.{operation}"))
-                .map(|named| (named.symbols, named.unsettled));
-            assert_eq!(relative.is_ok(), prefixed.is_ok(), "{operation}");
-            if let (Ok(relative), Ok(prefixed)) = (relative, prefixed) {
-                assert_eq!(relative, prefixed, "{operation}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_skipped_subject_of_the_fixture_is_refused_by_its_body_for_bounded_bodies() {
-        // A bounded check of the invariant over the fixture, with the subjects taken from the index: every definition the
-        // predicate reports as refused, and every body of up to `depth` steps over the candidate operations that resolve.
-        // An operation that does not resolve is refused by every trace, so it is left out of the alphabet. The depth is three
-        // for a small alphabet and two for a large one. This is evidence for this package, not a proof, and observations are
-        // not enumerated.
-        let index = index();
-        let alphabet: Vec<String> = candidate_operations(&index, "pkg")
-            .into_iter()
-            .filter(|operation| resolve_call(&index, "pkg", operation).is_ok())
-            .collect();
-        let depth = if alphabet.len() <= SMALL_ALPHABET {
-            3
-        } else {
-            2
-        };
-        let subjects: Vec<String> = index
-            .definitions()
-            .filter(|definition| {
-                matches!(
-                    definition.kind,
-                    hypertrial_repository::SymbolKind::Class
-                        | hypertrial_repository::SymbolKind::Function
-                        | hypertrial_repository::SymbolKind::Method
-                )
-            })
-            .map(|definition| definition.symbol.as_str().to_owned())
-            .collect();
-        let mut skipped = 0;
-        for subject in &subjects {
-            if !matches!(
-                unsearchable(&index, subject),
-                Some(Unsearchable::Refused(_))
-            ) {
-                continue;
-            }
-            skipped += 1;
-            let mut bodies: Vec<Vec<&str>> = Vec::new();
-            let mut frontier: Vec<Vec<&str>> = vec![Vec::new()];
-            for _ in 0..depth {
-                frontier = frontier
-                    .into_iter()
-                    .flat_map(|prefix| {
-                        alphabet.iter().map(move |operation| {
-                            let mut body = prefix.clone();
-                            body.push(operation.as_str());
-                            body
-                        })
-                    })
-                    .collect();
-                bodies.extend(frontier.iter().cloned());
-            }
-            for body in &bodies {
-                let steps: Vec<Value> = body.iter().map(|operation| step(operation)).collect();
-                let traced = with_construction(&steps);
-                let error = match rules(&index, subject, steps, traced.clone(), traced) {
-                    Err(error) => error,
-                    Ok(()) => panic!("{subject} is accepted through {body:?}"),
-                };
+        let mut skipped = Vec::new();
+        for definition in index.definitions() {
+            let subject = definition.symbol.as_str();
+            let last = subject.rsplit('.').next().unwrap_or_default();
+            let public = last != "__init__"
+                && last.starts_with(|c: char| c.is_ascii_alphabetic())
+                && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let verdict = unsearchable(&index, subject);
+            if matches!(verdict, Some(Unsearchable::Unstubbable(_))) {
+                skipped.push(subject.to_owned());
+                assert!(!public, "{subject} is public and skipped");
+            } else if public {
                 assert!(
-                    error.starts_with("the body"),
-                    "{subject} is not refused by its body through {body:?}: {error}"
+                    matches!(verdict, None | Some(Unsearchable::Refused(_))),
+                    "{subject} is public and not asked: {verdict:?}"
                 );
             }
         }
-        assert!(skipped >= 3, "the fixture skips {skipped} subjects");
+        assert!(
+            skipped.contains(&"pkg.mod._Hidden".to_owned()),
+            "the fixture skips {skipped:?}"
+        );
     }
 }
