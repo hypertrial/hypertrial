@@ -41,7 +41,7 @@ fn is_store_record(id: &RecordId) -> bool {
 }
 
 /// The gateway's request for `request`, sent as `model`. The worst case and the call are both computed from this one
-/// value, so the amount priced is the amount sent. A part that is not UTF-8 text is refused before anything is sent.
+/// value, so the amount priced is the amount sent. A part that is not UTF-8 text is not sent: the call is `NotSent`.
 pub fn to_request(
     request: &ModelRequest,
     model: &Text,
@@ -53,7 +53,10 @@ pub fn to_request(
             Part::Instruction(text) => ModelPart::Text(text.clone()),
             Part::Included(included) => {
                 let bytes =
-                    std::str::from_utf8(included.bytes()).map_err(|_| refused(&request.call))?;
+                    std::str::from_utf8(included.bytes()).map_err(|_| ModelCallError::NotSent {
+                        call: request.call.clone(),
+                        reason: "a source is not UTF-8 text",
+                    })?;
                 ModelPart::Source {
                     source: ModelIncluded::Path(included.path().as_str().to_owned()),
                     bytes: bytes.to_owned(),
@@ -85,6 +88,22 @@ fn refused(call: &RecordId) -> ModelCallError {
     ModelCallError::Refused {
         call: call.clone(),
         charged: Cost::from_micro_dollars(0),
+    }
+}
+
+/// The fixed phrase that says why the gateway refused a request before anything was sent, for the refusals that
+/// `Gateway::worst_case` can return. A phrase holds no path, record id, price, key or request text. `None` for any other
+/// error, which [`map_call_error`] maps.
+fn refusal_reason(error: &CallError) -> Option<&'static str> {
+    match error {
+        CallError::InvalidRequest(invalid) => Some(invalid.reason()),
+        CallError::NotAllowed(_) => Some("the allow rule does not permit a source of this call"),
+        CallError::UnknownModel(_) => Some("the model has no price"),
+        CallError::Pricing(_) => Some("the call cannot be priced"),
+        CallError::Provider { attempts: 0, .. } => {
+            Some("the request cannot be encoded for the provider")
+        }
+        _ => None,
     }
 }
 
@@ -233,13 +252,20 @@ impl LiveModels {
 
 impl ModelCalls for LiveModels {
     /// The gateway's worst case for the request. It is a budget stop when that amount is more than the budget has left.
-    /// Nothing is sent, logged or reserved.
+    /// A request the gateway refuses before the send is `NotSent`, with the gateway's fixed reason for it. Nothing is
+    /// sent, logged or reserved.
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         let built = self.request(request)?;
-        let cost = self
-            .gateway
-            .worst_case(&built)
-            .map_err(|error| map_call_error(error, &request.call, || self.spent()))?;
+        let cost =
+            self.gateway
+                .worst_case(&built)
+                .map_err(|error| match refusal_reason(&error) {
+                    Some(reason) => ModelCallError::NotSent {
+                        call: request.call.clone(),
+                        reason,
+                    },
+                    None => map_call_error(error, &request.call, || self.spent()),
+                })?;
         if cost.micro_dollars() > self.gateway.budget().remaining().micro_dollars() {
             return Err(ModelCallError::BudgetStop {
                 spent: self.spent(),
@@ -593,6 +619,113 @@ mod tests {
         }
     }
 
+    /// A request as a stage sends it: an instruction, one included code file and one obligation record.
+    fn stage_request(stage: &str, schema: serde_json::Value) -> ModelRequest {
+        ModelRequest {
+            call: call("call-run-0001-1"),
+            stage: Text::new(stage).expect("stage"),
+            prompt_version: Text::new(&format!("{stage}/1")).expect("prompt"),
+            parts: vec![
+                Part::Instruction("Reply with JSON only.".to_owned()),
+                Part::Included(Included::new(
+                    RelPath::new("src/waiting_queue/queue.py").expect("path"),
+                    None,
+                    b"class WaitingQueue:\n    pass\n".to_vec(),
+                )),
+                Part::Record {
+                    id: RecordId::new("obl-0033").expect("record"),
+                    json: "{}".to_owned(),
+                },
+            ],
+            schema,
+            max_output_tokens: 8_192,
+        }
+    }
+
+    #[test]
+    fn every_stage_schema_is_sent_within_the_supported_subset() {
+        use hypertrial_orchestration::prompt::{
+            checks, claims_inferred, claims_stated, edges, fidelity, missing_claim, obligations,
+            sources_disagree,
+        };
+        let stages = [
+            (claims_stated::STAGE, claims_stated::schema()),
+            (claims_inferred::STAGE, claims_inferred::schema()),
+            (edges::STAGE, edges::schema()),
+            (fidelity::STAGE, fidelity::schema()),
+            (obligations::STAGE, obligations::schema()),
+            (checks::STAGE, checks::schema()),
+            (sources_disagree::STAGE, sources_disagree::schema()),
+            (missing_claim::STAGE, missing_claim::schema()),
+        ];
+        for (stage, schema) in stages {
+            let built = to_request(
+                &stage_request(stage, schema),
+                &Text::new("claude-opus-5-5").expect("model"),
+                "2026-12-20T00:00:00Z",
+            )
+            .expect("the request converts");
+            let gw = gateway(
+                FakeProvider::new("fake"),
+                5_000_000,
+                Arc::new(MemorySink::new()),
+            );
+            if let Err(error) = gw.worst_case(&built) {
+                panic!("the {stage} request is refused before the send: {error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_the_gateway_refuses_before_the_send_is_not_sent_with_its_reason() {
+        let models = live(
+            gateway(
+                FakeProvider::new("fake"),
+                5_000_000,
+                Arc::new(MemorySink::new()),
+            ),
+            MODEL,
+        );
+        let mut bad_schema = request("call-run-0001-1");
+        bad_schema.schema = json!({"type": "number"});
+        assert_eq!(
+            models.worst_case(&bad_schema),
+            Err(ModelCallError::NotSent {
+                call: call("call-run-0001-1"),
+                reason: "the schema uses a keyword outside the supported subset",
+            })
+        );
+
+        let mut refused_source = request("call-run-0001-1");
+        refused_source.parts.push(Part::Included(Included::new(
+            RelPath::new("secret.env").expect("path"),
+            None,
+            b"TOKEN=1\n".to_vec(),
+        )));
+        assert_eq!(
+            models.worst_case(&refused_source),
+            Err(ModelCallError::NotSent {
+                call: call("call-run-0001-1"),
+                reason: "the allow rule does not permit a source of this call",
+            }),
+            "the reason is fixed text, so it does not name the path"
+        );
+
+        let mut not_text = request("call-run-0001-1");
+        not_text.parts = vec![Part::Included(Included::new(
+            RelPath::new("README.md").expect("path"),
+            None,
+            vec![0xff, 0xfe],
+        ))];
+        assert_eq!(
+            models.worst_case(&not_text),
+            Err(ModelCallError::NotSent {
+                call: call("call-run-0001-1"),
+                reason: "a source is not UTF-8 text",
+            })
+        );
+    }
+
     #[test]
     fn an_over_budget_call_is_a_budget_stop_and_nothing_is_charged() {
         let models = live(
@@ -929,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_that_is_not_text_is_refused_without_a_call() {
+    fn a_part_that_is_not_text_is_not_sent_with_its_reason() {
         let mut bad = request("call-run-0001-1");
         bad.parts = vec![Part::Included(Included::new(
             RelPath::new("README.md").expect("path"),
@@ -942,9 +1075,9 @@ mod tests {
                 &Text::new(MODEL).expect("model"),
                 "2026-12-19T00:00:00Z"
             ),
-            Err(ModelCallError::Refused {
+            Err(ModelCallError::NotSent {
                 call: call("call-run-0001-1"),
-                charged: Cost::from_micro_dollars(0),
+                reason: "a source is not UTF-8 text",
             })
         );
     }

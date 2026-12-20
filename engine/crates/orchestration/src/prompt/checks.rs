@@ -9,14 +9,18 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/1";
+pub const PROMPT_VERSION: &str = "checks/2";
 
-/// A scalar: null, a boolean, an integer, or a string.
+/// A scalar: null, a boolean, an integer, or a string. The schema leaves the type open, because the supported subset has no
+/// union of types and no `null` (see `engine/crates/model/README.md`). The contracts parser still refuses any other value,
+/// so the engine checks the type of every scalar after the reply.
 fn scalar() -> Value {
-    json!({"type": ["null", "boolean", "integer", "string"]})
+    json!({})
 }
 
-/// A trace: one or more steps, each a call with its expected outcome and the observations expected after it.
+/// A trace: one or more steps, each a call with its expected outcome and the observations expected after it. The schema
+/// does not say that `expect` holds exactly one of `returns` and `raises`, since the supported subset has no `oneOf`. The
+/// contracts parser refuses an expectation with neither or both.
 fn trace() -> Value {
     json!({
         "type": "object",
@@ -43,10 +47,6 @@ fn trace() -> Value {
                         "expect": {
                             "type": "object",
                             "additionalProperties": false,
-                            "oneOf": [
-                                {"required": ["returns"]},
-                                {"required": ["raises"]}
-                            ],
                             "properties": {
                                 "returns": scalar(),
                                 "raises": {"type": "string"}

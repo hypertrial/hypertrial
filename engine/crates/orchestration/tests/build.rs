@@ -1718,6 +1718,40 @@ fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
     assert_verifies(fixture);
 }
 
+/// A model that refuses every request before the send, and gives the gateway's fixed reason for it.
+struct RefusedBeforeSend;
+
+impl ModelCalls for RefusedBeforeSend {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        Err(ModelCallError::NotSent {
+            call: request.call.clone(),
+            reason: "the schema uses a keyword outside the supported subset",
+        })
+    }
+
+    fn call(&self, _request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        panic!("a call the port refuses before the send is never sent")
+    }
+}
+
+#[test]
+fn a_call_refused_before_the_send_stops_the_stage_with_the_reason() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let report = build(&fixture.input(&RefusedBeforeSend, &Runner::default(), &nonces))
+        .expect("a stop is a report");
+    let stop = report.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "claims-stated");
+    assert_eq!(
+        stop.reason,
+        "a call was refused before it was sent: the schema uses a keyword outside the supported subset",
+        "the stop says the call was refused before its send, and why"
+    );
+    assert_eq!(report.model_cost.to_string(), "0.000000");
+    assert_eq!(report.calls.billed, 0);
+    assert_verifies(fixture);
+}
+
 #[test]
 fn a_call_that_was_not_sent_is_journaled_as_not_sent_with_no_charge_and_stops_the_stage() {
     let fixture = Fixture::new(&[]);
@@ -2057,8 +2091,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/1",
-            "98760731b20dcfc6a29a7f7f7e749bb5aa1178570032e0ef3f9bda054ec279bf",
+            "checks/2",
+            "f62fd78b567dc2289c2c54014fb20d404e230b5debf41ed4773d600f8707d894",
         ),
     ),
     (

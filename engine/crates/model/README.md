@@ -217,13 +217,18 @@ contain. The adapter maps the port to this crate as follows.
 - **`ModelCalls::worst_case`** calls `Gateway::worst_case(&request)`. It returns the cost when the request is allowed, and
   it returns `ModelCallError::BudgetStop { spent }` when the cost is more than `gateway.budget().remaining()`, with `spent`
   from `gateway.budget().spent()`. A refusal from `Gateway::worst_case`, including an encode failure, is nothing sent.
-  The adapter returns it as `ModelCallError::Refused { call, charged: Cost::from_micro_dollars(0) }`.
+  The adapter returns it as `ModelCallError::NotSent { call, reason }`, where `reason` is the fixed phrase for that refusal
+  (the request's own fixed reason for `InvalidRequest`, and one phrase each for the allow rule, an unknown model, a price
+  that cannot be computed and an encode failure). A part that is not UTF-8 text is `NotSent` with the reason
+  "a source is not UTF-8 text". No phrase holds a path, a record, a price or request text.
 - **`ModelCalls::call`** calls `Gateway::call(&request)`. On `Ok(completion)`, it returns a `ModelReply` with
   `value` set to `completion.response.json` (present for a structured request), `call` set to `completion.call_id`,
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
   set to `completion.cost`.
 - **Each `CallError`** becomes one `ModelCallError`. The charge is the total the error carries across every attempt the
   call made. `Failed` and `Refused` with a charge mean the call was sent. `NotSent` and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
+
+The table is the mapping for `ModelCalls::call`. For `ModelCalls::worst_case`, `InvalidRequest`, `NotAllowed`, `UnknownModel`, `Pricing` and an encode failure are `NotSent` with a reason, as the bullet above says.
 
 | `CallError` | `ModelCallError` | `charged` |
 | --- | --- | --- |
