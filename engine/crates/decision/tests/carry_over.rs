@@ -2,9 +2,11 @@
 
 mod support;
 
+use hypertrial_contracts::RelPath;
 use hypertrial_decision::{
-    CarryClass, CheckRun, DecisionError, Finding, MatchFailure, MatchJudgement, OrphanReason,
-    ProposedMatch, RevisionFacts, Verdict, carry_findings, carry_over, judge_proposals,
+    Ambiguity, CarryClass, CheckRun, DecisionError, Finding, MatchFailure, MatchJudgement,
+    OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_findings, carry_over,
+    judge_proposals,
 };
 use hypertrial_evidence::RecordChanges;
 use serde_json::json;
@@ -178,6 +180,81 @@ fn a_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
         );
         assert!(carry_findings(&report).is_empty());
     }
+}
+
+/// The carry-over of `previous` to `current`, where the subjects in `ambiguous` are the ones the index cannot settle at the new
+/// revision. The symbols that resolve are `DEQUEUE` and `WAITING_QUEUE`, and the check passes.
+fn carry_with_ambiguity(
+    previous: &[serde_json::Value],
+    current: &[serde_json::Value],
+    ambiguous: Vec<(&str, Ambiguity)>,
+) -> hypertrial_decision::CarryoverReport {
+    let facts = RevisionFacts::new(
+        revision(REV),
+        revision(NEW_REV),
+        symbols(&[DEQUEUE, WAITING_QUEUE]),
+        runs(&[(CHECK, passing())]),
+    )
+    .with_ambiguous(
+        ambiguous
+            .into_iter()
+            .map(|(name, cause)| (symbol(name), cause))
+            .collect(),
+    );
+    carry_over(
+        &network_of(previous),
+        &network_of(current),
+        &same_symbols(REV, NEW_REV),
+        &facts,
+    )
+    .expect("carried")
+}
+
+#[test]
+fn a_subject_the_index_cannot_settle_orphans_the_claim_with_its_cause() {
+    // A star import may bind the subject's name, so the index does not settle it: the orphan names the module.
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let path = RelPath::new("waiting_queue/queue.py").expect("a path");
+    let report = carry_with_ambiguity(
+        &previous,
+        &current,
+        vec![(ENQUEUE, Ambiguity::DynamicModule { path: path.clone() })],
+    );
+    assert_eq!(
+        class_of(&report, FULL),
+        CarryClass::Orphaned(vec![OrphanReason::SubjectAmbiguous(
+            Ambiguity::DynamicModule { path }
+        )])
+    );
+    assert_eq!(report.orphans().len(), 1);
+}
+
+#[test]
+fn a_subject_whose_re_exports_are_too_long_orphans_the_claim_as_ambiguous() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry_with_ambiguity(&previous, &current, vec![(ENQUEUE, Ambiguity::TooManyHops)]);
+    assert_eq!(
+        class_of(&report, FULL),
+        CarryClass::Orphaned(vec![OrphanReason::SubjectAmbiguous(Ambiguity::TooManyHops)])
+    );
+}
+
+#[test]
+fn a_miss_is_unresolved_even_when_another_subject_is_ambiguous() {
+    // The ambiguity names a different symbol, so the claim's subject is a real miss.
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry_with_ambiguity(
+        &previous,
+        &current,
+        vec![("waiting_queue.Gone", Ambiguity::TooManyHops)],
+    );
+    assert_eq!(
+        class_of(&report, FULL),
+        CarryClass::Orphaned(vec![OrphanReason::SubjectUnresolved])
+    );
 }
 
 #[test]

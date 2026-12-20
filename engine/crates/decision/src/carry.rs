@@ -6,7 +6,7 @@
 use crate::error::DecisionError;
 use crate::index::Chains;
 use hypertrial_contracts::{
-    Basis, CheckResult, Network, Record, RecordId, Revision, RunOutcome, Symbol,
+    Basis, CheckResult, Network, Record, RecordId, RelPath, Revision, RunOutcome, Symbol,
 };
 use hypertrial_evidence::{EvidenceError, SymbolChanges};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,12 +50,30 @@ pub struct CheckVerdict {
     pub now: CheckRun,
 }
 
+/// Why a claim's subject cannot be settled at a revision, although it is not a definition the index can name: the index
+/// cannot tell which definition it is, so it is not missing either.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Ambiguity {
+    /// A module on the subject's path has a star import or a module-level `__getattr__`, which may bind the name. `path` is
+    /// the file of that module.
+    DynamicModule {
+        /// The file of the module that may bind the name.
+        path: RelPath,
+    },
+    /// The subject is re-exported through more imports than the engine follows, or through a cycle, so it may resolve further.
+    TooManyHops,
+}
+
 /// Why a claim did not carry over.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum OrphanReason {
-    /// The claim's subject does not resolve at the new revision.
+    /// The claim's subject does not resolve at the new revision, and the index does not report it as ambiguous: a real miss,
+    /// such as a removed or renamed symbol.
     SubjectUnresolved,
+    /// The claim's subject does not resolve at the new revision because the index cannot settle it, and `Ambiguity` says why.
+    SubjectAmbiguous(Ambiguity),
     /// A check has no run.
     NotRun(RecordId),
     /// A check's run ended in an error, which is reported here with the orphan.
@@ -157,6 +175,7 @@ pub struct RevisionFacts {
     from: Revision,
     to: Revision,
     resolving: BTreeSet<Symbol>,
+    ambiguous: BTreeMap<Symbol, Ambiguity>,
     runs: BTreeMap<RecordId, CheckResult>,
 }
 
@@ -173,8 +192,16 @@ impl RevisionFacts {
             from,
             to,
             resolving,
+            ambiguous: BTreeMap::new(),
             runs,
         }
+    }
+
+    /// The subjects the index cannot settle at the new revision, with the reason. A subject that resolves, or is missing, is
+    /// not here. Set with [`RevisionFacts::with_ambiguous`].
+    pub fn with_ambiguous(mut self, ambiguous: BTreeMap<Symbol, Ambiguity>) -> Self {
+        self.ambiguous = ambiguous;
+        self
     }
 
     /// The revision the previous network is at.
@@ -190,6 +217,11 @@ impl RevisionFacts {
     /// The symbols that resolve at the new revision.
     pub fn resolving(&self) -> &BTreeSet<Symbol> {
         &self.resolving
+    }
+
+    /// The subjects the index cannot settle at the new revision, with the reason.
+    pub fn ambiguous(&self) -> &BTreeMap<Symbol, Ambiguity> {
+        &self.ambiguous
     }
 
     /// The run of each check, keyed by the check's identifier.
@@ -465,6 +497,7 @@ pub(crate) fn judge_identity(
     for (&claim_id, &claim) in &chains.claims {
         let reasons = orphan_reasons(
             facts.resolving().contains(claim.subject()),
+            facts.ambiguous().get(claim.subject()),
             chains
                 .checks_of_claim(claim_id)
                 .into_iter()
@@ -518,15 +551,19 @@ fn check_revisions(
     })
 }
 
-/// Why a claim does not carry over, sorted: its subject does not resolve, or one of its checks has no run or an errored
-/// run.
+/// Why a claim does not carry over, sorted: its subject does not resolve (ambiguous, when the index cannot settle it, and
+/// missing otherwise), or one of its checks has no run or an errored run.
 fn orphan_reasons<'a>(
     resolves: bool,
+    ambiguity: Option<&Ambiguity>,
     checks: impl IntoIterator<Item = (&'a RecordId, CheckRun)>,
 ) -> Vec<OrphanReason> {
     let mut reasons = Vec::new();
     if !resolves {
-        reasons.push(OrphanReason::SubjectUnresolved);
+        reasons.push(match ambiguity {
+            Some(cause) => OrphanReason::SubjectAmbiguous(cause.clone()),
+            None => OrphanReason::SubjectUnresolved,
+        });
     }
     for (check, now) in checks {
         match now {

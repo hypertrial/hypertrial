@@ -1,7 +1,7 @@
 //! The reports of the loops. Every list is sorted, and the types serialise to a fixed field order, so two runs over the
 //! same inputs give the same bytes.
 
-use hypertrial_contracts::{Cost, Digest, RecordId, Revision, Symbol};
+use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
 
 /// The report of one `revise` run.
@@ -110,12 +110,30 @@ pub struct OrphanEntry {
     pub check_errors: Vec<CheckError>,
 }
 
+/// Why a claim's subject cannot be settled at the new revision, as the report states it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AmbiguityEntry {
+    /// A module on the subject's path has a star import or a module-level `__getattr__`, which may bind the name.
+    DynamicModule {
+        /// The file of that module.
+        path: RelPath,
+    },
+    /// The name is re-exported through more imports than the engine follows, or through a cycle.
+    TooManyHops,
+}
+
 /// One reason a claim did not carry over.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OrphanReasonEntry {
-    /// The claim's subject does not resolve at the new revision.
+    /// The claim's subject does not resolve at the new revision, and the index does not report it as ambiguous.
     SubjectUnresolved,
+    /// The claim's subject does not resolve at the new revision because the index cannot settle it. `cause` says why.
+    SubjectAmbiguous {
+        /// Why the subject cannot be settled.
+        cause: AmbiguityEntry,
+    },
     /// A check of the claim has no run: the check did not run, so it has no result.
     NotRun {
         /// The check.
@@ -201,4 +219,32 @@ pub struct CheckReport {
     /// Source records whose file is gone, or whose cited lines are not in it. The status rule decides their claims; decision
     /// has no hold for a missing source (open decision O24).
     pub missing_sources: Vec<MissingSourceEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn too_many_hops_serializes_as_its_kind() {
+        assert_eq!(
+            serde_json::to_value(AmbiguityEntry::TooManyHops).expect("json"),
+            json!({"kind": "too_many_hops"})
+        );
+    }
+
+    #[test]
+    fn a_star_import_cause_serializes_with_its_path() {
+        let cause = AmbiguityEntry::DynamicModule {
+            path: RelPath::new("pkg/__init__.py").expect("a path"),
+        };
+        assert_eq!(
+            serde_json::to_value(OrphanReasonEntry::SubjectAmbiguous { cause }).expect("json"),
+            json!({
+                "kind": "subject_ambiguous",
+                "cause": {"kind": "dynamic_module", "path": "pkg/__init__.py"},
+            })
+        );
+    }
 }

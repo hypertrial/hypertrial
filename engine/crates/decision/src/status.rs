@@ -6,7 +6,7 @@
 //! [`corroborate_all`] judges a change from a previous revision, and takes its orphans from carry-over.
 
 use crate::carry::{
-    CheckRun, OrphanReason, RevisionFacts, check_run_results, judge_identity, run_of,
+    Ambiguity, CheckRun, OrphanReason, RevisionFacts, check_run_results, judge_identity, run_of,
 };
 use crate::error::DecisionError;
 use crate::index::Chains;
@@ -78,8 +78,11 @@ pub enum Hold {
         /// The check that failed.
         check: RecordId,
     },
-    /// The claim's subject does not resolve at the judged revision.
+    /// The claim's subject does not resolve at the judged revision, and the index does not report it as ambiguous.
     SubjectUnresolved,
+    /// The claim's subject does not resolve at the judged revision because the index cannot settle it, and `Ambiguity` says
+    /// why. Only a revise can hold a claim so, since a build parses its subjects first.
+    SubjectAmbiguous(Ambiguity),
 }
 
 /// The outcome of the status rule for one claim. Every claim returned carries the judged revision, so it can be written into
@@ -169,6 +172,7 @@ pub fn corroborate_all(
                 claim_evidence.obligations.as_slice(),
                 &failed,
                 facts.resolving().contains(claim.subject()),
+                facts.ambiguous().get(claim.subject()),
                 revision,
             )?
         } else {
@@ -219,6 +223,7 @@ pub fn corroborate_built(
             claim_evidence.obligations.as_slice(),
             &failed_checks(claim_evidence),
             resolving.contains(claim.subject()),
+            None,
             revision,
         )?;
         outcomes.push((claim_evidence.claim.clone(), outcome));
@@ -305,12 +310,14 @@ fn with_status(
     )
 }
 
-/// The status rule for one claim that is not an orphan, judged at `revision`.
+/// The status rule for one claim that is not an orphan, judged at `revision`. `ambiguity` is the reason its subject does not
+/// resolve, when the index cannot settle it.
 fn corroborate_claim(
     claim: &Claim,
     obligations: &[ObligationEvidence],
     failed: &BTreeSet<RecordId>,
     resolves: bool,
+    ambiguity: Option<&Ambiguity>,
     revision: &Revision,
 ) -> Result<Corroboration, DecisionError> {
     if claim.status() == ClaimStatus::Proposed {
@@ -323,7 +330,10 @@ fn corroborate_claim(
         check: check.clone(),
     }));
     if !resolves {
-        holds.push(Hold::SubjectUnresolved);
+        holds.push(match ambiguity {
+            Some(cause) => Hold::SubjectAmbiguous(cause.clone()),
+            None => Hold::SubjectUnresolved,
+        });
     }
     if holds.is_empty() {
         let moved = with_status(claim, ClaimStatus::Corroborated, revision)?;

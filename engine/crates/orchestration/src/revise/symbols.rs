@@ -13,8 +13,11 @@
 //! `Same` when it resolves and `Changed` when it does not (see [`same_at`]).
 
 use hypertrial_contracts::{Record, Revision, Symbol};
+use hypertrial_decision::Ambiguity;
 use hypertrial_evidence::{SymbolChange as State, SymbolChanges};
-use hypertrial_repository::{Resolution, SymbolChange, SymbolChangeKind, SymbolIndex, SymbolKind};
+use hypertrial_repository::{
+    Resolution, SymbolChange, SymbolChangeKind, SymbolIndex, SymbolKind, Unresolved,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The symbols a snapshot defines, without modules: a module's range is its whole file, so it names no code.
@@ -99,6 +102,27 @@ pub(super) fn resolving<'a>(
         .collect()
 }
 
+/// The symbols of `subjects` that `index` cannot settle, with why: a star import or `__getattr__` may bind the name, or its
+/// re-exports are too long or cyclic to follow. A symbol that is missing is not here.
+pub(super) fn ambiguous<'a>(
+    index: &SymbolIndex,
+    subjects: impl IntoIterator<Item = &'a Symbol>,
+) -> BTreeMap<Symbol, Ambiguity> {
+    subjects
+        .into_iter()
+        .filter_map(|subject| {
+            let cause = match index.resolve(subject) {
+                Resolution::Unresolved(Unresolved::DynamicModule { path }) => {
+                    Ambiguity::DynamicModule { path }
+                }
+                Resolution::Unresolved(Unresolved::TooManyHops) => Ambiguity::TooManyHops,
+                _ => return None,
+            };
+            Some((subject.clone(), cause))
+        })
+        .collect()
+}
+
 /// Every symbol the rules may read at a revision: the inventory, the subject of each claim, and each symbol a result
 /// reached.
 pub(super) fn universe(records: &[Record], inventory: &BTreeSet<Symbol>) -> BTreeSet<Symbol> {
@@ -113,4 +137,71 @@ pub(super) fn universe(records: &[Record], inventory: &BTreeSet<Symbol>) -> BTre
         }
     }
     all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypertrial_contracts::RelPath;
+    use hypertrial_repository::{Python, Snapshot};
+
+    /// An index of the given files, each a path under the source directory.
+    fn index_of(files: &[(&str, &str)]) -> SymbolIndex {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in files {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    fn symbol(text: &str) -> Symbol {
+        Symbol::new(text).expect("a symbol")
+    }
+
+    #[test]
+    fn a_star_import_after_a_binding_makes_its_subject_ambiguous_with_the_module() {
+        let index = index_of(&[
+            (
+                "pkg/__init__.py",
+                "class Queue:\n    pass\n\nfrom .other import *\n",
+            ),
+            ("pkg/other.py", "VALUE = 1\n"),
+        ]);
+        let subjects = [symbol("pkg.Queue")];
+        assert!(resolving(&index, subjects.iter()).is_empty());
+        assert_eq!(
+            ambiguous(&index, subjects.iter()),
+            BTreeMap::from([(
+                symbol("pkg.Queue"),
+                Ambiguity::DynamicModule {
+                    path: RelPath::new("pkg/__init__.py").expect("a path"),
+                },
+            )])
+        );
+    }
+
+    #[test]
+    fn a_re_export_cycle_makes_its_subject_ambiguous_as_too_many_hops() {
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .a import helper\n"),
+            ("pkg/a.py", "from . import helper\n"),
+        ]);
+        let subjects = [symbol("pkg.helper")];
+        assert_eq!(
+            ambiguous(&index, subjects.iter()),
+            BTreeMap::from([(symbol("pkg.helper"), Ambiguity::TooManyHops)])
+        );
+    }
+
+    #[test]
+    fn a_missing_subject_is_not_ambiguous() {
+        let index = index_of(&[("pkg/__init__.py", "class Queue:\n    pass\n")]);
+        let subjects = [symbol("pkg.Gone")];
+        assert!(ambiguous(&index, subjects.iter()).is_empty());
+    }
 }

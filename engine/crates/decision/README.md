@@ -61,7 +61,7 @@ A claim is **corroborated** at the judged revision only when all of these hold. 
    for the owner.** The brief's V2-003 row (`docs/v2-prototype.md`, line 37) says a claim is corroborated only by a passing
    executable check, and the Claim identity section (line 97) says a carried-over claim whose check passed before and fails
    now is Behavior Changed. It does not say what a claim with one failing and one passing check is.
-3. Its subject resolves at the judged revision. Hold: `SubjectUnresolved`. A claim of the previous network whose subject does
+3. Its subject resolves at the judged revision. Hold: `SubjectUnresolved`, or `SubjectAmbiguous` when the index reports `DynamicModule` (a star import or `__getattr__` may bind it) or `TooManyHops` (its re-export chain is too long or cyclic). Other index ambiguities (a name bound in branches, a rebound name, a module named by two files) stay `SubjectUnresolved`: a known limit of decision 10. A claim of the previous network whose subject does
    not resolve is an orphan instead. **Decided by the build, for the owner** for a claim that is new in the change, a claim
    in a fresh build, and a carried claim whose subject was renamed, since the brief does not say whether such a claim may
    be corroborated.

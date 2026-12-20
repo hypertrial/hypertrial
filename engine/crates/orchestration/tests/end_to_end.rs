@@ -157,8 +157,7 @@ enum Plan {
     WrongId,
 }
 
-/// A check runner that plans each run by the number of steps in its body. The fixture's enqueue check has three steps,
-/// and its capacity check has two.
+/// A check runner that plans each run by the number of steps in its body. The fixture's enqueue check has three steps.
 #[derive(Debug, Default)]
 
 struct Runner {
@@ -173,7 +172,7 @@ impl Runner {
     }
 }
 
-/// The enqueue checks have three body steps. The capacity check has two.
+/// The enqueue checks have three body steps.
 const ENQUEUE_STEPS: usize = 3;
 
 impl CheckRunner for Runner {
@@ -379,45 +378,14 @@ fn enqueue_witness() -> Value {
     ])
 }
 
-fn capacity_body() -> Value {
-    trace(vec![
-        step(INIT, json!([2]), returns(Value::Null), json!([])),
-        step(ENQUEUE, json!(["a"]), returns(Value::Null), size(1)),
-    ])
-}
-
-fn capacity_control() -> Value {
-    trace(vec![
-        step(INIT, json!([2]), returns(Value::Null), json!([])),
-        step(
-            ENQUEUE,
-            json!(["a"]),
-            raises("waiting_queue.QueueFull"),
-            json!([]),
-        ),
-    ])
-}
-
-fn capacity_witness() -> Value {
-    trace(vec![
-        step(INIT, json!([2]), returns(Value::Null), json!([])),
-        step(ENQUEUE, json!(["a"]), returns(Value::Null), json!([])),
-    ])
-}
-
-/// The check of the capacity obligation: the first `checks` call of the happy fixture. A file's obligations are asked by
-/// subject, and `waiting_queue.WaitingQueue` sorts before `waiting_queue.WaitingQueue.enqueue`, so it is asked first.
-fn capacity_reply() -> Value {
-    json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]})
-}
-
-/// The check of the enqueue guard: the second `checks` call of the happy fixture.
+/// The check of the enqueue guard: the one `checks` call of the happy fixture. The class's capacity obligation is not asked
+/// (O75, shape 4).
 fn enqueue_reply() -> Value {
     json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
 }
 
 /// The model's replies for the whole happy path, except the stated stage. Each stage's reply has a call identifier and a
-/// cost in micro-dollars: the total is 42,000 micro-dollars over eight calls.
+/// cost in micro-dollars: the total is 37,000 micro-dollars over seven calls.
 fn happy_rest(model: &FakeModel) {
     model.script(
         "claims-inferred",
@@ -444,7 +412,7 @@ fn happy_rest(model: &FakeModel) {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    model.script("checks", ok("call-checks", 5_000, capacity_reply()));
+    // One checks call: the enqueue group. The class's obligation is not asked (O75, shape 4).
     model.script("checks", ok("call-checks", 5_000, enqueue_reply()));
 }
 
@@ -702,7 +670,8 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         languages: &languages,
     };
     let checked = check(&fixture.store, &fixture.revision(), &base, &ports).expect("check");
-    assert_eq!(checked.check_runs, 2, "every check runs once");
+    // One check: the class's claim has no accepted check, since its obligation is not asked (O75, shape 4).
+    assert_eq!(checked.check_runs, 1, "every check runs once");
     assert!(checked.check_errors.is_empty());
     let bytes = EngineReport::from_check(&checked)
         .expect("report")
@@ -780,7 +749,7 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         &ports,
     )
     .expect("unrelated revise");
-    assert_eq!(unrelated.check_runs, 2, "every check of the base runs once");
+    assert_eq!(unrelated.check_runs, 1, "every check of the base runs once");
     assert_eq!(unrelated.identity.carried, unrelated.identity.previous);
     assert!(unrelated.identity.orphans.is_empty());
     assert!(unrelated.findings.is_empty(), "{:?}", unrelated.findings);
@@ -834,7 +803,11 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         vec![RecordId::new("clm-0001").expect("claim")]
     );
     assert_eq!(bars::findings(&defected).total(), 1);
-    assert_eq!(bars::recheck(&defected).check_runs, 2);
+    assert_eq!(
+        bars::recheck(&defected).check_runs,
+        1,
+        "the enqueue check only"
+    );
     let bytes = EngineReport::from_revise(&defected)
         .expect("report")
         .canonical_json()

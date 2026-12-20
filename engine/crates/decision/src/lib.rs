@@ -19,8 +19,9 @@ mod status;
 mod succeeds;
 
 pub use carry::{
-    CarryClass, CarryoverReport, CheckRun, CheckVerdict, ClaimCarry, MatchFailure, MatchJudgement,
-    MatchOutcome, OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_over, judge_proposals,
+    Ambiguity, CarryClass, CarryoverReport, CheckRun, CheckVerdict, ClaimCarry, MatchFailure,
+    MatchJudgement, MatchOutcome, OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_over,
+    judge_proposals,
 };
 pub use error::DecisionError;
 pub use finding::{Candidate, Finding, carry_findings, source_candidates, survivor_findings};

@@ -50,8 +50,8 @@ mod symbols;
 pub use error::ReviseError;
 pub use ledger::Ledger;
 pub use report::{
-    CheckError, CheckReport, FaultEntry, FindingEntry, GapEntry, Identity, MissingReason,
-    MissingSourceEntry, OrphanEntry, OrphanReasonEntry, ReviseReport,
+    AmbiguityEntry, CheckError, CheckReport, FaultEntry, FindingEntry, GapEntry, Identity,
+    MissingReason, MissingSourceEntry, OrphanEntry, OrphanReasonEntry, ReviseReport,
 };
 
 use crate::ports::{CheckRunner, NonceSource};
@@ -61,8 +61,8 @@ use hypertrial_contracts::{
     Check, CheckResult, Claim, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
 };
 use hypertrial_decision::{
-    CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings, carry_over,
-    check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
+    Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings,
+    carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
 };
 use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
@@ -404,7 +404,14 @@ fn assemble(
             .iter()
             .chain(claim_subjects(&records).iter()),
     );
-    let facts = RevisionFacts::new(change.from.clone(), change.to.clone(), resolving, runs);
+    let ambiguous = symbols::ambiguous(
+        change.index,
+        claim_subjects(&base_records)
+            .iter()
+            .chain(claim_subjects(&records).iter()),
+    );
+    let facts = RevisionFacts::new(change.from.clone(), change.to.clone(), resolving, runs)
+        .with_ambiguous(ambiguous);
     let candidate = network_of(&records)?;
     let carry = carry_over(
         change.base_network,
@@ -751,9 +758,24 @@ fn gap_entry(gap: &Gap) -> Result<GapEntry, ReviseError> {
     })
 }
 
+fn ambiguity(cause: &Ambiguity) -> Result<AmbiguityEntry, ReviseError> {
+    Ok(match cause {
+        Ambiguity::DynamicModule { path } => AmbiguityEntry::DynamicModule { path: path.clone() },
+        Ambiguity::TooManyHops => AmbiguityEntry::TooManyHops,
+        _ => {
+            return Err(ReviseError::Internal(
+                "an ambiguity this loop does not know".to_owned(),
+            ));
+        }
+    })
+}
+
 fn orphan_reason(reason: &OrphanReason) -> Result<OrphanReasonEntry, ReviseError> {
     Ok(match reason {
         OrphanReason::SubjectUnresolved => OrphanReasonEntry::SubjectUnresolved,
+        OrphanReason::SubjectAmbiguous(cause) => OrphanReasonEntry::SubjectAmbiguous {
+            cause: ambiguity(cause)?,
+        },
         OrphanReason::NotRun(check) => OrphanReasonEntry::NotRun {
             check: check.clone(),
         },
@@ -860,5 +882,38 @@ fn origin_of(snapshot: &Snapshot) -> Result<NetworkOrigin, ReviseError> {
         _ => Err(ReviseError::Internal(
             "a snapshot origin this loop does not know".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypertrial_contracts::RelPath;
+
+    #[test]
+    fn a_subject_too_many_hops_to_settle_is_a_subject_ambiguous_orphan_reason() {
+        let reason = orphan_reason(&OrphanReason::SubjectAmbiguous(Ambiguity::TooManyHops))
+            .expect("the reason is mapped");
+        assert_eq!(
+            reason,
+            OrphanReasonEntry::SubjectAmbiguous {
+                cause: AmbiguityEntry::TooManyHops
+            }
+        );
+    }
+
+    #[test]
+    fn a_star_import_subject_is_a_subject_ambiguous_orphan_reason_naming_its_module() {
+        let path = RelPath::new("waiting_queue/queue.py").expect("a path");
+        let reason = orphan_reason(&OrphanReason::SubjectAmbiguous(Ambiguity::DynamicModule {
+            path: path.clone(),
+        }))
+        .expect("the reason is mapped");
+        assert_eq!(
+            reason,
+            OrphanReasonEntry::SubjectAmbiguous {
+                cause: AmbiguityEntry::DynamicModule { path }
+            }
+        );
     }
 }
