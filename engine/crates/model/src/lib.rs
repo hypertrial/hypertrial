@@ -33,6 +33,8 @@ pub use credentials::{
     AntProfile, ApiKey, Credential, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
     SecretSource, SecretStore, SystemStore, load_api_key, load_api_key_from_any,
 };
+#[cfg(feature = "fake")]
+pub use gateway::take_synced_directories;
 pub use gateway::{CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper};
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};

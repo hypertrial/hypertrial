@@ -7,7 +7,7 @@ use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
     AllowRule, CallError, Gateway, Included, OpenError, Part, PriceTable, ProviderError, Request,
-    Usage, read_log,
+    Usage, read_log, take_synced_directories,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -354,4 +354,28 @@ fn a_symbolic_link_to_the_log_is_refused_without_creating_its_target() {
         Err(OpenError::Replaced)
     ));
     assert!(!file.exists(), "the target was created through the link");
+}
+
+#[test]
+fn opening_a_log_syncs_its_directory_before_any_record_and_again_on_reopen() {
+    let _serial = serial();
+    let file = log_file("dirsync");
+    let directory = file.parent().expect("a directory").to_path_buf();
+    take_synced_directories();
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open creates the log");
+    assert!(file.exists(), "the open created the log");
+    assert_eq!(lines(&file), 0, "the open wrote no record");
+    assert_eq!(
+        take_synced_directories(),
+        vec![directory.clone()],
+        "the open synced the log's directory before it returned"
+    );
+    gateway
+        .call(&request_with("call-1"))
+        .expect("the first call writes its records to the synced log");
+    assert!(lines(&file) > 0);
+    drop(gateway);
+
+    open(&file, 10 * ONE_DOLLAR, vec![]).expect("reopen");
+    assert_eq!(take_synced_directories(), vec![directory]);
 }

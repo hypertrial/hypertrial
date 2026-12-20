@@ -311,6 +311,13 @@ fn live_port(
     let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
         fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        // The entry of the log's directory in the state directory must be durable before the log's first record, so the
+        // state directory is synced here. The store was opened first, so the state directory exists.
+        if let Some(state) = dir.parent() {
+            fs::File::open(state)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| format!("{}: {error}", state.display()))?;
+        }
     }
     let gateway = Gateway::open(
         provider,

@@ -210,6 +210,32 @@ fn still_named(path: &Path, identity: (u64, u64)) -> bool {
     }
 }
 
+#[cfg(feature = "fake")]
+thread_local! {
+    static SYNCED_DIRECTORIES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The directories this thread has synced since the last call, in order. Only with the `fake` feature, for tests: it lets
+/// a test see that opening a log synced the log's directory, without a crash.
+#[cfg(feature = "fake")]
+pub fn take_synced_directories() -> Vec<PathBuf> {
+    SYNCED_DIRECTORIES.with(|synced| std::mem::take(&mut *synced.borrow_mut()))
+}
+
+/// Syncs the directory that holds `path`, so the entry of the file in it is durable. A bare file name is in the current
+/// directory.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(parent)?.sync_all()?;
+    #[cfg(feature = "fake")]
+    SYNCED_DIRECTORIES.with(|synced| synced.borrow_mut().push(parent.to_path_buf()));
+    Ok(())
+}
+
 /// The log file as the gateway holds it. Every write and every sync first checks that the path still names the locked
 /// file, so a log moved or replaced while the gateway runs fails the write, and the gateway refuses later calls.
 struct LockedLog {
@@ -287,11 +313,13 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// A gateway over the transfer log at `path`, created when it does not exist. The file is locked for the life of the
-    /// gateway: another open of the same log, in this process or another, is refused with [`OpenError::Locked`] and makes
-    /// no call. The path must name the locked file: a symbolic link, or a path that names another file once the lock is
-    /// taken, is refused with [`OpenError::Replaced`]. Every write checks the path again, and a log that has been moved or
-    /// replaced stops the gateway before anything is sent. The log is read with the strict reader. The budget starts with
+    /// A gateway over the transfer log at `path`, created when it does not exist. The directory that holds the log must
+    /// already exist. Before this returns, the open syncs that directory, so a log it created keeps its entry through a
+    /// crash. The file is locked for the life of the gateway: another open of the same log, in this process or another,
+    /// is refused with [`OpenError::Locked`] and makes no call. The path must name the locked file: a symbolic link, or a
+    /// path that names another file once the lock is taken, is refused with [`OpenError::Replaced`]. Every write checks
+    /// the path again, and a log that has been moved or replaced stops the gateway before anything is sent. The log is
+    /// read with the strict reader. The budget starts with
     /// the spend it records, its call ids are refused, and every event is appended to the same file. An exhausted log
     /// leaves the gateway exhausted until [`Gateway::override_cap`] is called. The cap given here applies until the first
     /// override in the log.
@@ -328,6 +356,9 @@ impl Gateway {
         if !still_named(path, identity) {
             return Err(OpenError::Replaced);
         }
+        // Every open syncs the directory, not only one that created the log: a sync that failed after the file was
+        // created is then retried by the next open, which a "created" check would not do.
+        sync_parent(path).map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
         let mut text = String::new();
         std::io::Read::read_to_string(&mut &file, &mut text)
             .map_err(|_| OpenError::Ledger(LedgerError::unreadable()))?;
