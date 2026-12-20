@@ -490,7 +490,7 @@ class Lazy:
 ";
 
     /// The bases and decorators the engine cannot see into, and the shapes it can: an `ABC` base, a subscripted package
-    /// base, an external base, an exception base, a class with an external base before a package base, a decorator the
+    /// base, an external base, an exception base, a class whose first package base has an unknown base, a decorator the
     /// engine does not know, a class that sets attributes dynamically, and an instance attribute named by a first
     /// parameter that is not `self`.
     const BASES: &str = "\
@@ -1313,7 +1313,7 @@ class D(B, C):
     }
 
     #[test]
-    fn an_external_base_before_a_package_base_makes_the_inherited_member_unsettled() {
+    fn an_unknown_base_of_a_package_base_makes_the_inherited_member_unsettled() {
         let steps = vec![
             step("bases.Mixed.__init__", json!([]), returns(), json!([])),
             step("bases.Mixed.enqueue", json!(["a"]), returns(), json!([])),
