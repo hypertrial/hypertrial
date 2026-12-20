@@ -734,6 +734,80 @@ fn a_re_export_chain_within_the_hop_limit_resolves() {
 }
 
 #[test]
+fn a_re_export_chain_of_one_less_than_the_hop_limit_resolves() {
+    // Fifteen imports lead from `m15.X` to the definition in `m0`: the last name examined is the definition itself.
+    let files = chain_of(16);
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.m15.X")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_re_export_chain_of_the_hop_limit_is_too_many_hops() {
+    // Sixteen imports are one more than the engine follows, so the name is unsettled, not missing.
+    let files = chain_of(17);
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.m16.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
+    );
+}
+
+/// `count` modules in one package, each re-exporting `X` from the one before, and `m0` defining it.
+fn chain_of(count: usize) -> Vec<(String, String)> {
+    (0..count)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect()
+}
+
+#[test]
+fn a_module_named_by_two_files_leaves_its_names_uncertain() {
+    // `pkg.mod` is `mod.py` and `mod/__init__.py` together, so which file binds a name is not known. The index reports
+    // that as an ambiguity of the module, for every name under it.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", ""),
+        ("src/pkg/mod.py", "def helper():\n    return 1\n"),
+        ("src/pkg/mod/__init__.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    for name in ["pkg.mod.helper", "pkg.mod.absent"] {
+        assert!(
+            matches!(
+                index.resolve(&sym(name)),
+                Resolution::Unresolved(Unresolved::Ambiguous {
+                    reason: AmbiguityReason::SeveralFiles,
+                    ..
+                })
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn a_re_export_chain_longer_than_the_hop_limit_is_too_many_hops_not_missing() {
     // Twenty modules re-export `X` in a chain with no cycle. The engine follows fewer hops than that, so the name is
     // unsettled, not reported missing.

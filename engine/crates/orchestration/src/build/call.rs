@@ -251,7 +251,7 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
-            let mut refusals = Vec::new();
+            let mut refused: Vec<(String, String)> = Vec::new();
             for (item, result) in checked {
                 match result {
                     Ok(value) => {
@@ -259,21 +259,27 @@ impl Run<'_> {
                             items.push(value);
                         }
                     }
-                    Err(reason) => {
-                        let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
-                        refusals.push(format!("{item}: {reason}"));
-                        out.rejected.push(Rejected {
-                            stage: stage.to_owned(),
-                            item,
-                            reason,
-                            record: Some(record.to_string()),
-                        });
-                    }
+                    Err(reason) => refused.push((item, reason)),
                 }
             }
-            if refusals.is_empty() || attempt == 1 {
+            // A refusal is recorded only when the repair does not fix it. The refusals of the first reply wait for the repair,
+            // and the repair's refusals are the ones written, against the repair's own reply.
+            if refused.is_empty() || attempt == 1 {
+                for (item, reason) in refused {
+                    let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                    out.rejected.push(Rejected {
+                        stage: stage.to_owned(),
+                        item,
+                        reason,
+                        record: Some(record.to_string()),
+                    });
+                }
                 break;
             }
+            let refusals: Vec<String> = refused
+                .iter()
+                .map(|(item, reason)| format!("{item}: {reason}"))
+                .collect();
             request = prompt.repair_request(&refusals, self.next_call()?)?;
         }
         Ok(items)

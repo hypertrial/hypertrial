@@ -11,7 +11,8 @@ use crate::snapshot::Snapshot;
 use hypertrial_contracts::{RelPath, Symbol};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// How many re-export hops a resolution follows before it gives up. Re-export cycles end here.
+/// The most names one resolution examines, so the most imports it follows is `MAX_HOPS - 1`. The loop in `resolve` runs
+/// `MAX_HOPS` times, and a chain of `MAX_HOPS` imports, or a cycle, runs out and is `TooManyHops`.
 const MAX_HOPS: usize = 16;
 
 /// Identifies one definition in the index: its name, file and first line.
@@ -37,9 +38,9 @@ pub struct SymbolIndex {
 /// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
 #[derive(Debug, Clone)]
 struct DynamicModule {
-    /// The file of the module. When several files name it, the first one is given.
+    /// The file of the module.
     path: RelPath,
-    /// The lines of its star imports, from every file that names it.
+    /// The lines of its star imports.
     star_lines: Vec<u32>,
 }
 
@@ -183,17 +184,14 @@ impl SymbolIndex {
                 definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
             });
             if !scan.star_import_lines.is_empty() || getattr_defined {
-                // Two files that name one module share its entry, and the star lines of both are kept.
-                let entry = self
-                    .dynamic_modules
+                // A module named by two files is `Ambiguous` (SeveralFiles) for every name under it, so its entry is the
+                // first file's, and the star lines of a second file are not merged into it.
+                self.dynamic_modules
                     .entry(module.to_string())
                     .or_insert_with(|| DynamicModule {
                         path: path.clone(),
-                        star_lines: Vec::new(),
+                        star_lines: scan.star_import_lines.clone(),
                     });
-                entry
-                    .star_lines
-                    .extend(scan.star_import_lines.iter().copied());
             }
         }
         self.faults.extend(scan.faults);

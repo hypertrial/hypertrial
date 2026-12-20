@@ -16,6 +16,7 @@ use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
 use crate::Error as StoreError;
 use crate::store::{IndexRules, JournalEntry, RunDir, TransferOutcome};
+use crate::validate::contract::Unsearchable;
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -392,6 +393,27 @@ pub fn transfer(
 }
 
 /// A list a stage log holds under `name`, which is empty when the log has none.
+/// The unsearchable obligations of a stage log. A log written before O75 has none.
+fn unsearchable_from(entry: &Value) -> Step<Vec<(RecordId, Unsearchable)>> {
+    let Some(Value::Array(items)) = entry.get("unsearchable") else {
+        return Ok(Vec::new());
+    };
+    items
+        .iter()
+        .map(|item| {
+            let id = item
+                .get("obligation")
+                .and_then(Value::as_str)
+                .ok_or_else(|| corrupt("an unsearchable obligation is not text"))?;
+            let id = RecordId::new(id)
+                .map_err(|_| corrupt("an unsearchable obligation is not an identifier"))?;
+            let rule = serde_json::from_value(item.get("rule").cloned().unwrap_or(Value::Null))
+                .map_err(|_| corrupt("an unsearchable rule is not valid"))?;
+            Ok((id, rule))
+        })
+        .collect()
+}
+
 fn list_from<T: serde::de::DeserializeOwned>(entry: &Value, name: &str) -> Step<Vec<T>> {
     serde_json::from_value(entry.get(name).cloned().unwrap_or_else(|| json!([])))
         .map_err(|_| corrupt(&format!("a stage's {name} is not valid")))
@@ -463,6 +485,15 @@ pub fn stage_to_json(stage: &str, out: &StageOut) -> Step<Value> {
         serde_json::to_value(&out.counts).map_err(|_| corrupt("a count cannot be encoded"))?,
     );
     entry.insert("uncovered".to_owned(), json!(out.uncovered));
+    entry.insert(
+        "unsearchable".to_owned(),
+        Value::Array(
+            out.unsearchable
+                .iter()
+                .map(|(id, rule)| json!({"obligation": id.to_string(), "rule": rule}))
+                .collect(),
+        ),
+    );
     entry.insert("search".to_owned(), json_value(&out.search)?);
     entry.insert("survivors".to_owned(), json_value(&out.survivors)?);
     entry.insert(
@@ -500,6 +531,7 @@ pub fn stage_from_json(bytes: &[u8]) -> Step<StageOut> {
         rejected,
         counts,
         uncovered,
+        unsearchable: unsearchable_from(&entry)?,
         search: list_from(&entry, "search")?,
         survivors: list_from(&entry, "survivors")?,
         search_object,

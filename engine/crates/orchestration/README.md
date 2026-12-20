@@ -15,10 +15,10 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   `BuildError::Unstarted` (exit 1); over a journal with entries it is a store fault (exit 5). The checks stage (S4) asks one
   call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
-  a contract violation is repaired in the stage rather than errored in the runner. Every obligation is asked, whatever its
-  subject: nothing is dropped (O74, O75). A check the static rules refuse (for example, a constructor from a builtin
+  a contract violation is repaired in the stage rather than errored in the runner. Obligations are not dropped from the report. An obligation whose subject is certainly unsearchable is not asked and is
+  listed as not checkable (O75); every other obligation is asked, whatever its subject. A check the static rules refuse (for example, a constructor from a builtin
   exception base) is repaired once in its group, and a refusal the repair does not fix is recorded in the rejected list
-  while the stage goes on. Private, dunder and property subjects are asked too. Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
+  while the stage goes on. Property subjects are asked too, and so is an uncertain private or dunder subject (O75). Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction. `validate::traces::check_rules` compares a check's subject and operations by
   the definitions they resolve to, so a call through a re-export or an inherited method counts (O74). It also applies the

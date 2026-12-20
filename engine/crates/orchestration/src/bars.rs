@@ -214,6 +214,7 @@ fn reason_name(reason: InconclusiveReason) -> &'static str {
         InconclusiveReason::NotApplicable => "not_applicable",
         InconclusiveReason::RunnerError => "runner_error",
         InconclusiveReason::HeldByGate => "held_by_gate",
+        InconclusiveReason::CannotBeSearched => "cannot_be_searched",
     }
 }
 
@@ -320,6 +321,14 @@ mod tests {
             error: None,
             limits: LIMITS,
         }
+    }
+
+    #[test]
+    fn cannot_be_searched_has_its_report_name() {
+        assert_eq!(
+            reason_name(InconclusiveReason::CannotBeSearched),
+            "cannot_be_searched"
+        );
     }
 
     #[test]

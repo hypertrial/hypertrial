@@ -10,6 +10,7 @@ use super::state::{Rejected, StageOut, State};
 use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::checks as prompt_checks;
+use crate::validate::contract::{Hierarchy, Unsearchable};
 use crate::validate::traces::{check_rules, decode_trace, parse_check};
 use crate::validate::{array, exact_keys, integer};
 use hypertrial_contracts::{
@@ -48,6 +49,8 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
     let mut out = StageOut::default();
     let subjects = subjects_of_obligations(state);
     let mut proposals = Vec::new();
+    // One hierarchy for the stage, so each class's order is computed once (O75).
+    let mut hierarchy = Hierarchy::new(&inventory.index, &inventory.package);
     for file in inventory.code_files() {
         let candidates: Vec<&Obligation> = state
             .records
@@ -64,9 +67,31 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                     == Some(&file)
             })
             .collect();
-        // Every obligation is asked. A check the static rules refuse is repaired once by its group, and a refusal the repair
-        // does not fix is recorded in the rejected list, and the stage goes on (O74, O75).
-        let owned = candidates;
+        // An obligation whose subject is certainly not searched is not asked. It is listed with its rule (O75) and kept in the
+        // report as unchecked, and the search reads the rule. An `__init__` whose constructor is the package's is
+        // asked, and is marked, since the stub search cannot stub it. Every other obligation is asked.
+        let mut owned = Vec::new();
+        for obligation in candidates {
+            let id = &obligation.common.id;
+            match hierarchy.unsearchable(&obligation.statement().subject) {
+                Some(Unsearchable::Refused(reason)) => {
+                    out.rejected.push(Rejected {
+                        stage: prompt_checks::STAGE.to_owned(),
+                        item: format!("obligation {id}"),
+                        reason: format!("not checkable under the harness contract: {reason}"),
+                        record: None,
+                    });
+                    out.count("checks.not_checkable", 1);
+                    out.unsearchable
+                        .push((id.clone(), Unsearchable::Refused(reason)));
+                }
+                Some(Unsearchable::Init) => {
+                    out.unsearchable.push((id.clone(), Unsearchable::Init));
+                    owned.push(obligation);
+                }
+                None => owned.push(obligation),
+            }
+        }
         if owned.is_empty() {
             continue;
         }
@@ -175,7 +200,7 @@ fn validate_reply(
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(object, &["checks"], "the reply")?;
     let checks = array(object, "checks")?;
-    Ok(checks
+    let mut items: Vec<(String, Result<Proposal, String>)> = checks
         .iter()
         .enumerate()
         .map(|(index, item)| {
@@ -184,7 +209,22 @@ fn validate_reply(
                 check_item(inventory, numbered, item, info),
             )
         })
-        .collect())
+        .collect();
+    // An obligation the reply does not number gets no check. It is refused, so the repair asks for it (LOW 4).
+    let named: BTreeSet<i64> = checks
+        .iter()
+        .filter_map(|item| item.get("obligation").and_then(Value::as_i64))
+        .collect();
+    for index in 0..numbered.len() {
+        let number = i64::try_from(index + 1).unwrap_or(i64::MAX);
+        if !named.contains(&number) {
+            items.push((
+                format!("obligation {number}"),
+                Err(format!("no check for obligation {number}")),
+            ));
+        }
+    }
+    Ok(items)
 }
 
 fn check_item(

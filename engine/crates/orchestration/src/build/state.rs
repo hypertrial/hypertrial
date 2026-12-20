@@ -2,6 +2,7 @@
 //! counts and lists the report needs. A stage returns a [`StageOut`]; the build journals it and then absorbs it.
 
 use super::BuildError;
+use crate::validate::contract::Unsearchable;
 use hypertrial_contracts::{Claim, Digest, Record, RecordId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +52,9 @@ pub enum InconclusiveReason {
     NotReached,
     /// A stub run of a check ended with the stub not applicable to it.
     NotApplicable,
+    /// Every obligation of the claim is one no check can search (O75): its subject is certainly not called under the harness
+    /// contract, or it is the `__init__` of a class whose constructor is the package's, which the stub search cannot stub.
+    CannotBeSearched,
     /// A stub run did not run: the runner refused it, or failed.
     RunnerError,
     /// The implementation survives the claim, but the V2-004 gate raises no survivor for it.
@@ -162,6 +166,8 @@ pub struct StageOut {
     pub counts: BTreeMap<String, u64>,
     /// Claims the stage listed as not covered by their obligations.
     pub uncovered: Vec<String>,
+    /// The obligations that no check can search, or whose check the stub search cannot stub, with the rule that says so (O75).
+    pub unsearchable: Vec<(RecordId, Unsearchable)>,
     /// The search's verdicts, one per implementation and claim of its subject.
     pub search: Vec<SearchEntry>,
     /// The survivors the V2-004 gate raises.
@@ -202,6 +208,8 @@ pub struct State {
     pub counts: BTreeMap<String, u64>,
     /// Claims listed as not covered.
     pub uncovered: Vec<String>,
+    /// The obligations that no check can search, or whose check the stub search cannot stub, by identifier (O75).
+    pub unsearchable: BTreeMap<RecordId, Unsearchable>,
     /// The check runs that feed Sources Disagree.
     pub disagree: Vec<DisagreeInput>,
     /// Claims the status rule holds back, with the reasons, in claim order.
@@ -262,6 +270,7 @@ impl State {
             self.count(&name, count);
         }
         self.uncovered.extend(out.uncovered);
+        self.unsearchable.extend(out.unsearchable);
         self.search.extend(out.search);
         self.survivors.extend(out.survivors);
         if out.search_object.is_some() {

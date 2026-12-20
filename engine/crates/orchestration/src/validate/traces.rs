@@ -1189,8 +1189,8 @@ class D(B, C):
     }
 
     #[test]
-    fn a_subject_the_static_rules_refuse_is_still_asked() {
-        // Nothing is dropped. A check on `QueueFull` that calls the class is refused by the rules, and the repair round may fix it.
+    fn a_check_on_a_class_that_the_static_rules_refuse_is_refused_with_its_reason() {
+        // A check on `QueueFull` that calls the class is refused by the static rules, with the reason, so the repair round can fix it.
         let body = vec![step("queue.QueueFull", json!(["a"]), returns(), json!([]))];
         let control = vec![step("queue.QueueFull", json!(["b"]), returns(), json!([]))];
         let refused =

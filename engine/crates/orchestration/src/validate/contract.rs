@@ -13,6 +13,7 @@ use hypertrial_contracts::{Symbol, Trace};
 use hypertrial_repository::{
     Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most steps a trace may have (harness.py 47, MAX_STEPS), counted from one (harness.py 155-156).
@@ -644,6 +645,172 @@ impl<'a> Hierarchy<'a> {
 }
 
 /// The enclosing scopes of a class, from its own parent outward to the package's module.
+/// Why an obligation's subject is certainly not searched, or that its constructor is the package's (O75). The checks stage
+/// records each one, and the search reads them, so the reason and the search agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unsearchable {
+    /// No check can call the subject under the harness contract, so the obligation is not asked. The reason names the rule.
+    Refused(String),
+    /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
+    /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.
+    Init,
+}
+
+/// Whether a name is private: it begins with an underscore and is not a dunder.
+fn is_private(name: &str) -> bool {
+    name.starts_with('_') && !is_dunder(name)
+}
+
+/// Whether a name is a dunder: it begins and ends with two underscores.
+fn is_dunder(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
+impl<'a> Hierarchy<'a> {
+    /// The certain reason no check can call `subject` under the harness contract, or `Init`, or `None` when the engine cannot
+    /// be sure. `None` means the obligation is asked, as it is for every subject the engine cannot settle (O75).
+    pub fn unsearchable(&mut self, subject: &Symbol) -> Option<Unsearchable> {
+        let index = self.index;
+        let Resolution::Defined(definition) = index.resolve(subject) else {
+            return None;
+        };
+        let (_, last) = subject.as_str().rsplit_once('.')?;
+        let owner = match definition.kind {
+            SymbolKind::Class => Some(definition.clone()),
+            SymbolKind::Method => self.class_of(&definition),
+            _ => None,
+        };
+        if definition.kind == SymbolKind::Method
+            && last == "__init__"
+            && let Some(owner) = &owner
+            && matches!(self.member(owner, "__init__"), Member::Defined(ref found) if found.symbol == definition.symbol)
+        {
+            return Some(Unsearchable::Init);
+        }
+        if let Some(owner) = &owner
+            && let Some(reason) = self.certainly_unconstructed(owner)
+        {
+            return Some(Unsearchable::Refused(reason));
+        }
+        if (is_dunder(last) && last != "__init__") || is_private(last) {
+            if self.public_alias_may_reach(subject) {
+                return None;
+            }
+            let kind = if is_dunder(last) {
+                "a dunder name"
+            } else {
+                "a private name"
+            };
+            return Some(Unsearchable::Refused(format!(
+                "`{last}` is {kind}, which the harness refuses by name in every trace"
+            )));
+        }
+        None
+    }
+
+    /// The class that defines `method`, when its parent is a class of the package.
+    fn class_of(&self, method: &Definition) -> Option<Definition> {
+        let (parent, _) = method.symbol.as_str().rsplit_once('.')?;
+        match self.index.resolve(&Symbol::new(parent).ok()?) {
+            Resolution::Defined(definition) if definition.kind == SymbolKind::Class => {
+                Some(definition)
+            }
+            _ => None,
+        }
+    }
+
+    /// The reason no check can construct `owner`, or any instance of a class that has it in its order, so no check can call
+    /// its members. `None` when a class that may have `owner` in its order might be constructed, or the engine cannot tell.
+    fn certainly_unconstructed(&mut self, owner: &Definition) -> Option<String> {
+        let Member::Outside(exception) = self.member(owner, "__init__") else {
+            return None;
+        };
+        let index = self.index;
+        for class in index.definitions() {
+            if class.kind != SymbolKind::Class || !self.in_package(class.symbol.as_str()) {
+                continue;
+            }
+            let nodes = self.order(class, 0)?;
+            let may_contain = nodes.iter().any(|node| match node {
+                Node::Package(found) => found.symbol == owner.symbol,
+                Node::Unknown(_) => true,
+                Node::Object | Node::Exception(_) => false,
+            });
+            if may_contain && !self.constructs_nothing(class) {
+                return None;
+            }
+        }
+        Some(format!(
+            "`{}` is constructed by code outside the package: its `__init__` comes from {}, a builtin exception class, and no \
+             class of the package that has `{}` in its order can be constructed",
+            owner.symbol,
+            echo(&exception),
+            owner.symbol,
+        ))
+    }
+
+    /// Whether no instance of `class` can be made by the trace: its order is settled, a builtin exception class gives its
+    /// constructor, and no class of its order defines or binds `__init__` or `__new__`, so the harness refuses it.
+    fn constructs_nothing(&mut self, class: &Definition) -> bool {
+        let Some(nodes) = self.order(class, 0) else {
+            return false;
+        };
+        if nodes.iter().any(|node| matches!(node, Node::Unknown(_))) {
+            return false;
+        }
+        if !nodes.iter().any(|node| matches!(node, Node::Exception(_))) {
+            return false;
+        }
+        if !matches!(self.member(class, "__init__"), Member::Outside(_)) {
+            return false;
+        }
+        for node in &nodes {
+            if let Node::Package(owner) = node {
+                if owner.unknown_decorator {
+                    return false;
+                }
+                for name in ["__init__", "__new__"] {
+                    if !matches!(self.own(owner, name), Own::Missing) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a name that is public in the package may reach `subject`, so a check can call it by that name. A public
+    /// assignment may bind anything, and a public import reaches the subject when it resolves to it or cannot be resolved.
+    fn public_alias_may_reach(&self, subject: &Symbol) -> bool {
+        self.index.bindings().any(|binding| {
+            let name = binding
+                .symbol
+                .as_str()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default();
+            if name.starts_with('_') {
+                return false;
+            }
+            match &binding.role {
+                BindingRole::Definition => false,
+                BindingRole::Assignment => true,
+                BindingRole::Import { target } => {
+                    if !self.in_package(target.as_str()) {
+                        return false;
+                    }
+                    match self.index.resolve(&binding.symbol) {
+                        Resolution::Defined(definition) => definition.symbol == *subject,
+                        _ => true,
+                    }
+                }
+                // A binding form the engine does not know may bind anything.
+                _ => true,
+            }
+        })
+    }
+}
+
 fn scopes_of(class: &Definition) -> Vec<String> {
     let mut scopes = Vec::new();
     let mut scope = class.symbol.as_str();
@@ -893,6 +1060,124 @@ mod tests {
         let q = class(&index, "pkg.z.Q");
         let mut hierarchy = Hierarchy::new(&index, "pkg");
         assert!(matches!(hierarchy.member(&q, "put"), Member::Unsettled));
+    }
+
+    fn unsearchable_of(index: &SymbolIndex, text: &str) -> Option<Unsearchable> {
+        let mut hierarchy = Hierarchy::new(index, "pkg");
+        hierarchy.unsearchable(&Symbol::new(text).expect("a symbol"))
+    }
+
+    #[test]
+    fn a_private_or_dunder_name_is_unsearchable_and_a_public_one_is_asked() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Quiet:\n    def _tick(self):\n        return 1\n\n    def __len__(self):\n        return 0\n\n    def run(self):\n        return 2\n",
+            ),
+        ]);
+        for name in ["pkg.mod.Quiet._tick", "pkg.mod.Quiet.__len__"] {
+            assert!(
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("refuses by name")),
+                "{name}"
+            );
+        }
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet.run"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet"), None);
+    }
+
+    #[test]
+    fn a_public_assignment_or_import_that_may_reach_a_private_name_keeps_it_asked() {
+        let assigned = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Quiet:\n    def _tick(self):\n        return 1\n\n\nclass Other:\n    tick = Quiet._tick\n",
+            ),
+        ]);
+        assert_eq!(unsearchable_of(&assigned, "pkg.mod.Quiet._tick"), None);
+        let reexported = index_of(&[
+            ("pkg/__init__.py", "from .mod import _helper as helper\n"),
+            ("pkg/mod.py", "def _helper():\n    return 1\n"),
+        ]);
+        assert_eq!(unsearchable_of(&reexported, "pkg.mod._helper"), None);
+    }
+
+    #[test]
+    fn a_class_whose_constructor_is_an_exception_base_is_unsearchable_with_its_members() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Frozen(Exception):\n    pass\n\n\nclass Stale(Frozen):\n    def refresh(self):\n        return 1\n",
+            ),
+        ]);
+        for name in ["pkg.mod.Frozen", "pkg.mod.Stale", "pkg.mod.Stale.refresh"] {
+            assert!(
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("constructed by code outside")),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subclass_the_package_constructs_keeps_its_base_and_its_members_asked() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Frozen(Exception):\n    pass\n\n\nclass Stale(Frozen):\n    def refresh(self):\n        return 1\n\n\nclass Sub(Stale):\n    def __init__(self):\n        self.ready = True\n",
+            ),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Frozen"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Stale.refresh"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Stale"), None);
+        assert_eq!(
+            unsearchable_of(&index, "pkg.mod.Sub.__init__"),
+            Some(Unsearchable::Init)
+        );
+    }
+
+    #[test]
+    fn an_init_bound_in_a_class_body_keeps_the_exception_class_asked() {
+        // The alias is an assignment the index reads as a binding, so the constructor is not settled.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Frozen(Exception):\n    __init__ = make()\n",
+            ),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Frozen"), None);
+    }
+
+    #[test]
+    fn a_class_with_an_unknown_base_is_asked_with_its_members() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Lazy(make_base()):\n    def run(self):\n        return 1\n",
+            ),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy.run"), None);
+    }
+
+    #[test]
+    fn an_init_of_a_class_with_a_package_constructor_is_init() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Queue:\n    def __init__(self, size):\n        self.size = size\n",
+            ),
+        ]);
+        assert_eq!(
+            unsearchable_of(&index, "pkg.mod.Queue.__init__"),
+            Some(Unsearchable::Init)
+        );
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Queue"), None);
     }
 
     #[test]
