@@ -13,7 +13,7 @@ use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
     AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, Provider, SecretSource,
-    SecretStore, SystemStore, load_api_key,
+    SecretStore, SystemStore, create_dir_durably, load_api_key, sync_dir,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
@@ -295,6 +295,19 @@ fn live_preflight_with(
     }
 }
 
+/// The directory that holds the entry of the state directory, as `--state` names it. A link's entry is in the link's
+/// own parent, so a link is not resolved. A trailing `..` is resolved, since its entry is in the parent of the
+/// directory it names. A trailing `.` is dropped lexically, as `Path::components` drops it, so `.` is held by the
+/// parent of the current directory. `None` for the root, which has no entry.
+fn state_entry_holder(state: &Path) -> io::Result<Option<PathBuf>> {
+    let absolute = std::path::absolute(state)?;
+    let resolved = match absolute.components().next_back() {
+        Some(std::path::Component::ParentDir) => absolute.canonicalize()?,
+        _ => absolute,
+    };
+    Ok(resolved.parent().map(Path::to_path_buf))
+}
+
 /// The live model port, for the credential the preflight returned. The budget is the transfer log of the target, so the
 /// spend it records counts against `max_cost` on every run. It reads no secret.
 pub fn live_models(
@@ -315,9 +328,28 @@ fn live_port(
 ) -> Result<Box<dyn ModelCalls>, String> {
     let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
+    // Every entry on the path from the directory that holds the state directory's entry down to the transfer log is
+    // synced before the first call, on every live build. An earlier build may have created one of these and failed
+    // before syncing its parent, so this does not depend on what this build creates.
+    let sync_entry =
+        |dir: &Path| sync_dir(dir).map_err(|error| format!("{}: {error}", dir.display()));
+    let holder = state_entry_holder(setup.state)
+        .map_err(|error| format!("{}: {error}", setup.state.display()))?;
+    if let Some(holder) = holder {
+        sync_entry(&holder)?;
+    }
+    sync_entry(setup.state)?;
+    let targets = setup.state.join("targets");
+    if targets.is_dir() {
+        sync_entry(&targets)?;
+        let target_dir = targets.join(setup.target);
+        if target_dir.is_dir() {
+            sync_entry(&target_dir)?;
+        }
+    }
     let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
-        fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        create_dir_durably(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
     let gateway = Gateway::open(
         provider,
@@ -419,7 +451,11 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     }
     let store = match args.resume {
         Some(_) => Store::open(&args.state, &args.target),
-        None => Store::create(&args.state, &args.target),
+        None => {
+            create_dir_durably(&args.state)
+                .map_err(|error| cannot_run(format!("{}: {error}", args.state.display())))?;
+            Store::create(&args.state, &args.target)
+        }
     }
     .map_err(store_failure)?;
     let models = env.models(&setup, credential).map_err(cannot_run)?;
@@ -656,8 +692,8 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        Failure, cannot_run, live_models, live_preflight_with, resolve, store_failure, usage,
-        valid_target,
+        Failure, cannot_run, live_models, live_preflight_with, resolve, state_entry_holder,
+        store_failure, usage, valid_target,
     };
     use crate::args::{Credentials, ModelMode};
     use crate::env::ModelSetup;
@@ -670,6 +706,7 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use tempfile::TempDir;
 
     /// A fake key of the shape the model crate accepts. No test reads a real one.
     const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
@@ -839,6 +876,64 @@ mod tests {
         ] {
             assert_eq!(valid_target(bad).map_err(|f| f.code), Err(2), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_state_entry_holder_follows_how_the_state_is_named() {
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("cwd");
+        let parent = cwd.parent().expect("a parent").to_path_buf();
+        let grandparent = parent.parent().expect("a grandparent").to_path_buf();
+        let holder = |name: &str| state_entry_holder(std::path::Path::new(name)).expect("a holder");
+        assert_eq!(holder("state"), Some(cwd.clone()));
+        assert_eq!(holder("./state"), Some(cwd.clone()));
+        assert_eq!(holder("state/"), Some(cwd.clone()));
+        assert_eq!(holder("."), Some(parent));
+        assert_eq!(holder(".."), Some(grandparent));
+        assert_eq!(holder("/x"), Some(PathBuf::from("/")));
+        assert_eq!(holder("/"), None);
+    }
+
+    #[test]
+    fn a_link_to_the_state_directory_is_held_by_the_link_not_by_its_target() {
+        let dir = TempDir::new().expect("temp dir");
+        // The target sits in a sibling of the link's directory, so resolving the link would name `other`, not `dir`.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).expect("other");
+        let real = other.join("real");
+        std::fs::create_dir(&real).expect("real");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        assert_eq!(
+            state_entry_holder(&link).expect("a holder"),
+            Some(dir.path().to_path_buf())
+        );
+    }
+
+    #[test]
+    fn a_parent_reached_through_a_link_is_held_by_the_directory_it_resolves_to() {
+        let dir = TempDir::new().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).expect("real/sub");
+        std::os::unix::fs::symlink(real.join("sub"), dir.path().join("a")).expect("link");
+        // `a/..` resolves through the link to `real`, which is where the entry of `real/state` lives.
+        let holder = state_entry_holder(&dir.path().join("a").join("..").join("state"))
+            .expect("a holder")
+            .expect("a holder path");
+        assert_eq!(
+            holder.canonicalize().expect("the holder"),
+            real.canonicalize().expect("real")
+        );
+        // A trailing `..` through the link names `real`, whose entry is in `dir`.
+        let trailing = state_entry_holder(&dir.path().join("a").join(".."))
+            .expect("a holder")
+            .expect("a holder path");
+        assert_eq!(
+            trailing.canonicalize().expect("the holder"),
+            dir.path().canonicalize().expect("dir")
+        );
     }
 
     #[test]

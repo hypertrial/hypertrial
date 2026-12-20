@@ -17,7 +17,7 @@ use hypertrial_contracts::{
     Method, Provenance, RecordId, RunOutcome, Text,
 };
 use hypertrial_model::fake::FakeStore;
-use hypertrial_model::{AntProfile, ClaudeProvider, Credential};
+use hypertrial_model::{AntProfile, ClaudeProvider, Credential, take_synced_directories};
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
@@ -3112,6 +3112,73 @@ fn a_runner_outage_during_the_search_exits_4_and_a_resume_completes_with_the_uni
         Some(1)
     );
     assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_new_store_under_a_fresh_nested_state_syncs_each_parent_it_creates() {
+    let sandbox = Sandbox::new();
+    let nested = sandbox.root.join("nested").join("a").join("b");
+    let mut words = sandbox.build_args(&[]);
+    let at = words
+        .iter()
+        .position(|word| word == "--state")
+        .expect("--state")
+        + 1;
+    words[at] = path(&nested).to_owned();
+    take_synced_directories();
+    let stopped = call(&words, &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    assert!(nested.join("targets").is_dir(), "the store was created");
+    assert_eq!(
+        take_synced_directories(),
+        vec![
+            sandbox.root.clone(),
+            sandbox.root.join("nested"),
+            sandbox.root.join("nested").join("a"),
+        ],
+        "each directory the build created had its parent synced, outermost first"
+    );
+}
+
+#[test]
+fn a_live_build_over_an_existing_state_syncs_its_path_as_the_log_opens() {
+    let sandbox = Sandbox::new();
+    // A state directory an earlier run created, with no store under it: this build creates the target's store and log.
+    fs::create_dir(&sandbox.state).expect("state");
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    take_synced_directories();
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    // The stub's calls reach the gateway, so the build got past the sync block and opened the log. The stub's stop is
+    // the same one the live ant test above checks.
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    let state = &sandbox.state;
+    assert_eq!(
+        take_synced_directories(),
+        vec![
+            sandbox.root.clone(),
+            state.clone(),
+            state.join("targets"),
+            state.join("targets").join(TARGET),
+            state.clone(),
+            state.join("transfer-logs"),
+        ],
+        "the state's parent, the state, the store's directories, the state again when the log directory is created, \
+         and the log directory when the log is opened"
+    );
 }
 
 /// `verify` on the built store exits 5 with a fault on the run's index that names `reason`.

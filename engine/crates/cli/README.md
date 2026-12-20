@@ -197,6 +197,15 @@ run, which the search records as an error.
   the spend a target has already recorded counts against `--max-dollars` on every run. A `BoundExceeded` reply is charged
   its actual cost, which can take the spend past the cap; the budget then refuses later calls. The CLI never calls `Gateway::override_cap`: the cap is the invocation's `--max-dollars`, so a resume with a larger value raises the cumulative cap, unless the log holds a `BoundExceeded` reply: after one, the budget stays exhausted in every later invocation, and only a cap override clears it, which the CLI never makes. The CLI enforces no phase cap: the operator or driver must pass a `--max-dollars` within it. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
+- Durability. A build that creates a new store creates a missing `--state`, and each missing directory above it, with
+  `create_dir_durably`, which syncs the parent of each directory it creates. Every live build then syncs, before it opens
+  the log: the directory that holds `--state`'s entry (a link's entry is in the link's own parent; for a bare relative name, the
+  current directory; for `.` and `..`, the parent of the directory they name, after resolving it); `--state` itself; `state/targets` and
+  `state/targets/<target>` (where they exist); and `transfer-logs/`, which it creates with `create_dir_durably`. The open
+  then syncs the log's own entry. So the entries on the path to the transfer log are synced before the first billed call,
+  whatever an earlier run did. Store entries below `state/targets/<target>`, such as `runs/<id>`, are synced only when the
+  store creates them; that is a follow-up. A replay build bills nothing, so it does not do this sync. The guarantee is
+  only as strong as the operating system's sync.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
 - The CLI does not print the key, the `ant` token or any request body. It prints the error messages that the model crate
@@ -251,16 +260,18 @@ branch. Each constructs the port and sends nothing. No end-to-end test builds it
 `AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
-The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
+The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Four commands
 check this, and each exits 0 when the check passes:
 
 ```
 ! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-orchestration feature "fake"'
 cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestration feature "fake"'
+! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-model feature "fake"'
+cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-model feature "fake"'
 ```
 
-The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
-dev-dependency does, so the first is not vacuous. The `loopback-test` and `test-seam` features are checked the same way, with the count each command prints:
+The first of each pair shows that the normal dependency graph of the binary does not enable `fake` for that crate. The
+second shows that the dev-dependency does, so the first is not vacuous. The `loopback-test` and `test-seam` features are checked the same way, with the count each command prints:
 
 ```
 cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-model feature "loopback-test"'   # 0
