@@ -79,7 +79,7 @@ pub struct BuildInput<'a> {
     pub target: &'a str,
     /// The run to resume, from an earlier build of this revision and package. `None` starts a new run. A resumed run
     /// keeps its completed calls, stages and checks, and an interrupted call is charged its worst case. A run that
-    /// completed is not run or written again. The CLI is to expose this as `--resume RUN`; no build command exists yet.
+    /// completed is not run or written again. The CLI exposes this as `--resume RUN`.
     pub resume: Option<&'a RecordId>,
     /// The model port.
     pub models: &'a dyn ModelCalls,
@@ -118,6 +118,12 @@ pub enum BuildError {
         recorded: (String, String),
         /// The harness digest and the image of this invocation's runner.
         current: (String, String),
+    },
+    /// A resume of a run whose first index line is torn. The run never recorded its start, so no call was made and nothing
+    /// in it can be resumed. A new build starts over the revision.
+    Unstarted {
+        /// The run.
+        run: RecordId,
     },
     /// A resume of a run whose `run` line records no environment, which is a run started before the environment was
     /// recorded. Such runs are not supported. A fresh build of a revision that already has a head is refused
@@ -182,6 +188,10 @@ impl fmt::Display for BuildError {
                 f,
                 "run {run} was started under harness {harness} and image {image}, and this runner is {} and {}: resume it under the recorded environment to finish it",
                 current.0, current.1
+            ),
+            Self::Unstarted { run } => write!(
+                f,
+                "run {run} never recorded its first line, so no call was made and the run cannot be resumed: start a new build"
             ),
             Self::LegacyRun { run } => write!(
                 f,
@@ -335,7 +345,11 @@ fn manifest_of(
     let mut models = BTreeSet::new();
     // Only a replied transfer names a model that answered. A refused, failed or not-sent call is journaled as `none` or
     // `unknown`, which are not models.
-    for entry in run.dir.journal_entries().map_err(BuildError::Store)? {
+    for entry in run
+        .dir
+        .journal_entries_tolerant()
+        .map_err(BuildError::Store)?
+    {
         if let JournalEntry::Transfer {
             model,
             outcome: TransferOutcome::Replied,
@@ -417,6 +431,34 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     if let Some(run) = input.resume {
         let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
         let index = Index::open(&dir).map_err(into_error)?;
+        // The run line of a directory names that run. Another run's line is a fault in the store, not a bad argument.
+        if let Some((named, _)) = index.build()
+            && named != run
+        {
+            return Err(BuildError::Store(crate::Error::Corrupt {
+                path: dir.index_path(),
+                reason: format!("the run line names run {named}, not {run}"),
+            }));
+        }
+        if index.build().is_none() {
+            // A journal with entries was written by a call, so the run started: an index without a run line is a fault. An
+            // index with complete lines and no run line was not written by a build either.
+            let journaled = !dir
+                .journal_entries_tolerant()
+                .map_err(BuildError::Store)?
+                .is_empty();
+            if journaled || !index.is_empty() {
+                return Err(BuildError::Store(crate::Error::Corrupt {
+                    path: dir.index_path(),
+                    reason: if index.is_empty() {
+                        "the journal has entries and the index has no run line".to_owned()
+                    } else {
+                        "the index has entries and no run line".to_owned()
+                    },
+                }));
+            }
+            return Err(BuildError::Unstarted { run: run.clone() });
+        }
         if index.environment().is_none() {
             return Err(BuildError::LegacyRun { run: run.clone() });
         }
@@ -628,7 +670,7 @@ impl<'a> Run<'a> {
 
     /// The ledger of the run's calls, as its journal holds them now.
     pub(crate) fn ledger(&self) -> Step<Ledger> {
-        Ledger::read(&self.dir.journal_entries()?)
+        Ledger::read(&self.dir.journal_entries_tolerant()?)
     }
 
     /// Stores records. Storing a record again writes nothing, so a restored stage may store its records again.

@@ -11,6 +11,9 @@ use hypertrial_orchestration::store::{JournalEntry, RunDir, Store, TransferOutco
 use std::fs;
 
 /// Allocates run 1 from the store's counter, as a loop does, and returns its directory.
+/// A run's first line, which the index rules admit.
+const RUN_LINE: &str = r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#;
+
 fn run_on(store: &Store) -> RunDir<'_> {
     assert_eq!(
         store.allocate_id(IdKind::Run).expect("run id").as_str(),
@@ -74,8 +77,9 @@ fn index_lines_round_trip_in_order() {
     let (_dir, _state, store) = fresh();
     let run = run_on(&store);
     for line in ["{\"a\":1}", "stage record", "{\"b\":[2,3]}"] {
-        assert!(run.append_index(line).expect("append").is_none());
+        run.append_index(line).expect("append");
     }
+    assert!(store.take_repairs().is_empty(), "no torn line was removed");
     assert_eq!(
         run.index_lines().expect("lines"),
         vec!["{\"a\":1}", "stage record", "{\"b\":[2,3]}"]
@@ -99,9 +103,11 @@ fn an_index_line_that_is_empty_or_breaks_a_line_is_refused() {
 fn a_torn_index_line_is_a_notice_to_verify_and_an_error_to_read_until_an_append_removes_it() {
     let (_dir, state, store) = fresh();
     let run = run_on(&store);
-    run.append_index("first").expect("append");
+    run.append_index(RUN_LINE).expect("append");
     let index = run_dir_of(&state, "run-0001").join("index.jsonl");
-    fs::write(&index, b"first\nsec").expect("tear");
+    let mut torn = format!("{RUN_LINE}\n").into_bytes();
+    torn.extend_from_slice(b"{\"kind\":\"void\",\"ke");
+    fs::write(&index, torn).expect("tear");
 
     let report = store.verify();
     assert!(report.ok(), "faults: {:?}", report.faults);
@@ -113,13 +119,21 @@ fn a_torn_index_line_is_a_notice_to_verify_and_an_error_to_read_until_an_append_
         report.notices
     );
     assert!(matches!(run.index_lines(), Err(Error::Corrupt { .. })));
+    assert_eq!(
+        run.index_lines_tolerant().expect("lines"),
+        (vec![RUN_LINE.to_owned()], true),
+        "a resume reads the lines before the tear"
+    );
 
-    let notice = run
-        .append_index("second")
-        .expect("append after the tear")
-        .expect("a notice");
-    assert_eq!(notice.path, "runs/run-0001/index.jsonl");
-    assert_eq!(run.index_lines().expect("lines"), vec!["first", "second"]);
+    run.append_index(r#"{"kind":"void","key":"a"}"#)
+        .expect("append after the tear");
+    let notices = store.take_repairs();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].path, "runs/run-0001/index.jsonl");
+    assert_eq!(
+        run.index_lines().expect("lines"),
+        vec![RUN_LINE, r#"{"kind":"void","key":"a"}"#]
+    );
 }
 
 #[test]
@@ -145,7 +159,7 @@ fn a_journal_and_an_index_in_a_run_directory_verify_clean() {
     let run = run_on(&store);
     run.append_journal(&intent()).expect("intent");
     run.append_journal(&transfer()).expect("transfer");
-    run.append_index("{\"reply\":1}").expect("index");
+    run.append_index(RUN_LINE).expect("index");
     drop(run);
 
     let report = store.verify();
@@ -176,6 +190,7 @@ fn a_malformed_journal_line_is_a_fault_and_a_torn_one_is_a_notice() {
 
     plant(&journal, b"");
     run.append_journal(&intent()).expect("intent");
+    run.append_index(RUN_LINE).expect("the run line");
     let mut torn = fs::read(&journal).expect("read");
     torn.extend_from_slice(b"{\"ki");
     fs::write(&journal, torn).expect("tear");
@@ -195,7 +210,7 @@ fn a_malformed_journal_line_is_a_fault_and_a_torn_one_is_a_notice() {
 #[test]
 fn other_files_in_a_run_directory_are_notices_not_faults() {
     let (_dir, state, store) = fresh();
-    run_on(&store).append_index("{}").expect("index");
+    run_on(&store).append_index(RUN_LINE).expect("index");
     let run = run_dir_of(&state, "run-0001");
     plant(&run.join("run.json"), b"{}");
     plant(&run.join("notes").join("a.txt"), b"x");
@@ -333,6 +348,189 @@ fn run_names_the_allocator_never_issues_are_faults_and_refused_by_run_dir() {
         assert!(
             matches!(store.run_dir(&id), Err(Error::Corrupt { .. })),
             "{name} is accepted"
+        );
+    }
+}
+
+#[test]
+fn verify_faults_an_index_line_that_is_not_a_json_object() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    run.append_index(RUN_LINE).expect("append");
+    run.append_index("[1,2]").expect("append");
+    run.append_index("not json").expect("append");
+
+    let report = store.verify();
+    for number in [2, 3] {
+        let reason = format!("line {number}: an index line is not a JSON object");
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
+            "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_stage_named_twice_a_stage_with_no_name_and_a_stage_with_no_log() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    let log = store.put_log(b"{}").expect("a log");
+    run.append_index(&format!(
+        r#"{{"kind":"stage","stage":"claims","log":"{log}"}}"#
+    ))
+    .expect("append");
+    run.append_index(&format!(
+        r#"{{"kind":"stage","stage":"claims","log":"{log}"}}"#
+    ))
+    .expect("append");
+    run.append_index(&format!(r#"{{"kind":"stage","log":"{log}"}}"#))
+        .expect("append");
+    run.append_index(r#"{"kind":"stage","stage":"edges"}"#)
+        .expect("append");
+
+    let report = store.verify();
+    for reason in [
+        "line 2: stage claims is complete twice",
+        "line 3: an entry lacks the text field `stage`",
+        "line 4: an entry lacks the text field `log`",
+    ] {
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
+            "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_second_complete_entry() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    let complete = format!(
+        r#"{{"kind":"complete","network":"{}","manifest":"{}"}}"#,
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    run.append_index(&complete).expect("append");
+    run.append_index(&complete).expect("append");
+
+    let report = store.verify();
+    assert!(
+        report.faults.iter().any(|fault| {
+            fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 2: the run is complete twice"
+        }),
+        "{:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn verify_faults_a_run_line_that_names_another_run_than_its_directory() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    run.append_index(r#"{"kind":"run","run":"run-0002","build":"b","search":"off"}"#)
+        .expect("the run line");
+    drop(run);
+    let report = store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 1: the run line names another run"),
+        "{:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn verify_faults_an_index_with_entries_and_no_run_line() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    run.append_index(r#"{"kind":"void","key":"a"}"#)
+        .expect("a line");
+    drop(run);
+    let report = store.verify();
+    assert!(
+        report
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "the index has entries but no run line"),
+        "{:?}",
+        report.faults
+    );
+}
+
+#[test]
+fn verify_faults_four_index_lines_that_build_resume_would_refuse() {
+    let digest = "0".repeat(64);
+    let cases = [
+        (
+            r#"{"kind":"other"}"#.to_owned(),
+            r#"an index entry has the kind "other""#.to_owned(),
+        ),
+        (
+            format!(r#"{{"kind":"reply","call":"call-run-0001-1","log":"{digest}"}}"#),
+            "an entry lacks the text field `key`".to_owned(),
+        ),
+        (
+            r#"{"kind":"check_begun","check":"c","result":"call-run-0001-1","nonce":"n"}"#
+                .to_owned(),
+            "check c began twice".to_owned(),
+        ),
+        (RUN_LINE.to_owned(), "the index names two runs".to_owned()),
+    ];
+    for (line, reason) in cases {
+        let (_dir, _state, store) = fresh();
+        let run = run_on(&store);
+        run.append_index(RUN_LINE).expect("the run line");
+        run.append_index(&line).expect("the line");
+        if line.contains("check_begun") {
+            run.append_index(&line).expect("the second begin");
+        }
+        drop(run);
+        let report = store.verify();
+        let number = if line.contains("check_begun") { 3 } else { 2 };
+        let reason = format!("line {number}: {reason}");
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
+            "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_journal_with_entries_and_no_index_run_line() {
+    for index in [None, Some("")] {
+        let (_dir, state, store) = fresh();
+        let run = run_on(&store);
+        run.append_journal(&intent()).expect("the intent");
+        if let Some(text) = index {
+            fs::write(run_dir_of(&state, "run-0001").join("index.jsonl"), text).expect("the index");
+        }
+        drop(run);
+        let report = store.verify();
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                    && fault.reason == "the journal has entries and the index has no run line"),
+            "index {index:?}: {:?}",
+            report.faults
         );
     }
 }

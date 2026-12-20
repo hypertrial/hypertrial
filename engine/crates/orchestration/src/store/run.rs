@@ -6,12 +6,13 @@
 //!
 //! A run directory holds two files, and the store checks only those. `journal.jsonl` is the run's model calls, read
 //! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
-//! check record per line. The store checks its lines for size and shape, reads the logs they name, and reads its
-//! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
-//! fault. Both files are only ever appended to. A torn last line of the journal is removed by its next append, which
-//! says so in a notice. A torn last line of an index is not repaired by a build: `build --resume` refuses the run until
-//! the line is repaired by hand. `RunDir::append_index` does remove a torn index tail, but a build never reaches it,
-//! because `build --resume` refuses the torn index first.
+//! check record per line. The store checks its lines for size and shape, that each is a JSON object, reads the logs
+//! they name, and reads its `complete` entry; other fields of a line are opaque to it. Any other file or directory in a
+//! run directory is a notice, not a fault, except a symbolic link, which is a fault. Both files are only appended to, after a
+//! torn last line is truncated. A torn last line of the journal or the
+//! index is not an entry: the next append removes it, and the removal is recorded as a repair. A build's resume reads its
+//! index through [`RunDir::index_lines_tolerant`], which leaves the torn line out, so the resumed build's first index
+//! append repairs it.
 
 use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};
@@ -20,8 +21,8 @@ use super::manifest::{
     str_field, text_of,
 };
 use super::{
-    MAX_INDEX_BYTES, MAX_INDEX_LINE_BYTES, Notice, Store, StoreReport, Walk, complete_lines,
-    corrupt, io_error, prepare_append, refuse_non_file,
+    MAX_INDEX_BYTES, MAX_INDEX_LINE_BYTES, Store, StoreReport, Walk, complete_lines, corrupt,
+    io_error, prepare_append, refuse_non_file,
 };
 use crate::Error;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision, Text};
@@ -238,40 +239,19 @@ impl RunDir<'_> {
         &self.id
     }
 
-    /// Appends one entry to the run's journal and syncs it. Returns a notice when a torn last line was removed first.
+    /// Appends one entry to the run's journal and syncs it. A torn last line is removed first, and the removal is recorded
+    /// as a repair (see [`Store::take_repairs`]).
     ///
     /// Fails when the entry is not valid, when its line is over the journal line limit, or when the file would pass the
     /// journal limit. Each is refused before the run directory or anything in it is written. Requires the exclusive
     /// lock.
-    pub fn append_journal(&self, entry: &JournalEntry) -> Result<Option<Notice>, Error> {
+    pub fn append_journal(&self, entry: &JournalEntry) -> Result<(), Error> {
         self.store.require_exclusive()?;
         let line = journal::encode(entry)?;
         let journal = Journal::new(self.store.root(), self.file(JOURNAL_FILE)?);
         journal.check_next(entry)?;
         self.make_dir()?;
-        journal.append(entry, &line)
-    }
-
-    /// The intents of this run that have no transfer: calls that were started and whose outcome was never written. A
-    /// loop charges these their worst case when it resumes. A torn last line is not an intent, so it is left out. An
-    /// intent with no transfer is valid, so this is not an error.
-    pub fn unsettled(&self) -> Result<Vec<JournalEntry>, Error> {
-        let path = self.file(JOURNAL_FILE)?;
-        let entries = Journal::new(self.store.root(), path).read()?.entries;
-        let settled: BTreeSet<&RecordId> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                JournalEntry::Transfer { call, .. } => Some(call),
-                JournalEntry::Intent { .. } => None,
-            })
-            .collect();
-        Ok(entries
-            .iter()
-            .filter(|entry| {
-                matches!(entry, JournalEntry::Intent { call, .. } if !settled.contains(call))
-            })
-            .cloned()
-            .collect())
+        journal.append(entry, &line, |notice| self.store.record_repair(notice))
     }
 
     /// The run's journal entries, read with the strict reader. A torn last line is an error here. [`Store::verify`]
@@ -281,12 +261,21 @@ impl RunDir<'_> {
         Journal::new(self.store.root(), path).entries()
     }
 
-    /// Appends one line to the run's index and syncs it. Returns a notice when a torn last line was removed first.
+    /// The run's journal entries, left out a torn last line. A resume reads its calls through this: a torn last line is not
+    /// an entry, and the next append removes it (see [`RunDir::append_journal`]). Unlike [`RunDir::journal_entries`], it
+    /// is not an error.
+    pub fn journal_entries_tolerant(&self) -> Result<Vec<JournalEntry>, Error> {
+        let path = self.file(JOURNAL_FILE)?;
+        Ok(Journal::new(self.store.root(), path).read()?.entries)
+    }
+
+    /// Appends one line to the run's index and syncs it. A torn last line is removed first, and the removal is recorded as
+    /// a repair (see [`Store::take_repairs`]).
     ///
     /// The line must be non-empty, have no line break or carriage return, and be at most [`MAX_INDEX_LINE_BYTES`]. An
     /// append that would take the index over [`MAX_INDEX_BYTES`] is refused before anything is written. Requires the
     /// exclusive lock.
-    pub fn append_index(&self, line: &str) -> Result<Option<Notice>, Error> {
+    pub fn append_index(&self, line: &str) -> Result<(), Error> {
         check_index_line(line).map_err(|reason| Error::Encode { reason })?;
         let directory = self.make_dir()?;
         let path = directory.join(INDEX_FILE);
@@ -295,11 +284,12 @@ impl RunDir<'_> {
         let existed = path.exists();
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
-        let notice = prepare_append(
+        prepare_append(
             self.store.root(),
             &path,
             bytes.len() as u64,
             MAX_INDEX_BYTES,
+            |notice| self.store.record_repair(notice),
         )?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -314,7 +304,7 @@ impl RunDir<'_> {
                 .and_then(|dir| dir.sync_all())
                 .map_err(|source| io_error(&directory, source))?;
         }
-        Ok(notice)
+        Ok(())
     }
 
     /// The file of the run's index, whether or not it exists.
@@ -323,10 +313,8 @@ impl RunDir<'_> {
     }
 
     /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
-    /// skipped, because it is torn: `verify` reports it as a notice, and `build --resume` refuses the run until the
-    /// line is repaired by hand. Any other line that is not a JSON object is corrupt at the index, the last line
-    /// included. A missing index has no entries. This is the reader of the report's lookups only:
-    /// [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
+    /// skipped, because it is torn: `verify` reports it as a notice, and the next append removes it. Any other line that
+    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries.
     pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
@@ -347,17 +335,24 @@ impl RunDir<'_> {
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
     /// return, a line over the limit, or an index over [`MAX_INDEX_BYTES`] is an error. Nothing is repaired.
     pub fn index_lines(&self) -> Result<Vec<String>, Error> {
+        match self.index_lines_tolerant()? {
+            (_, true) => Err(corrupt(&self.file(INDEX_FILE)?, "the last line is torn")),
+            (lines, false) => Ok(lines),
+        }
+    }
+
+    /// The index lines, in order, and whether a torn last line was left out of them. A missing index has none. Unlike
+    /// [`RunDir::index_lines`], a torn last line is not an error: it is not an entry, and the next
+    /// [`RunDir::append_index`] removes it and records a repair. A build's resume reads through this. Any other fault
+    /// (an empty line, a carriage return, a line over the limit, an index over [`MAX_INDEX_BYTES`]) is an error.
+    pub fn index_lines_tolerant(&self) -> Result<(Vec<String>, bool), Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
             Ok(bytes) => bytes,
-            Err(Error::Missing { .. }) => return Ok(Vec::new()),
+            Err(Error::Missing { .. }) => return Ok((Vec::new(), false)),
             Err(error) => return Err(error),
         };
-        match parse_index(&bytes) {
-            Ok((_, true)) => Err(corrupt(&path, "the last line is torn")),
-            Ok((lines, false)) => Ok(lines),
-            Err(reason) => Err(corrupt(&path, reason)),
-        }
+        parse_index(&bytes).map_err(|reason| corrupt(&path, reason))
     }
 
     /// Creates the run directory when it is missing, under the exclusive lock, and returns it.
@@ -408,7 +403,9 @@ impl Store {
                 continue;
             };
             walk.ids.push(id.clone());
-            for child in self.entries(&run.path, report) {
+            let children = self.entries(&run.path, report);
+            let index_seen = children.iter().any(|child| child.name == INDEX_FILE);
+            for child in children {
                 match child.name.as_str() {
                     JOURNAL_FILE | INDEX_FILE if !child.kind.is_file() => {
                         report.fault(self.rel(&child.path), "not a regular file");
@@ -421,14 +418,29 @@ impl Store {
                     ),
                 }
             }
+            // A journal with entries was written by a call, so its run started, and its run line is in the index.
+            if !index_seen && self.journal_started(&run.path) {
+                report.fault(
+                    self.rel(&run.path.join(INDEX_FILE)),
+                    "the journal has entries and the index has no run line",
+                );
+            }
         }
+    }
+
+    /// Whether the run's journal holds entries. A journal that cannot be read is faulted by its own check, so it counts
+    /// as holding none here.
+    fn journal_started(&self, dir: &Path) -> bool {
+        Journal::new(self.root(), dir.join(JOURNAL_FILE))
+            .read()
+            .is_ok_and(|contents| !contents.entries.is_empty())
     }
 
     fn verify_journal(&self, path: &Path, report: &mut StoreReport) {
         match Journal::new(self.root(), path.to_owned()).read() {
             Ok(contents) if contents.torn => report.notice(
                 self.rel(path),
-                "a torn last line: the next append removes it",
+                "a torn last line: the next append removes it, unless the run has no complete index line, which a resume refuses without appending",
             ),
             Ok(_) => {}
             Err(error) => report.push_error(self.root(), &error),
@@ -448,7 +460,13 @@ impl Store {
                 if torn {
                     report.notice(
                         self.rel(&path),
-                        "a torn last line: build --resume refuses this run until the line is repaired by hand",
+                        "a torn last line: the next append removes it, unless the run has no complete index line, which a resume refuses without appending",
+                    );
+                }
+                if lines.is_empty() && self.journal_started(dir) {
+                    report.fault(
+                        self.rel(&path),
+                        "the journal has entries and the index has no run line",
                     );
                 }
                 self.verify_references(run, dir, &lines, report, walk);
@@ -456,11 +474,12 @@ impl Store {
         }
     }
 
-    /// Reads the lines of an index that the store interprets. Each log a line names (a reply's, a stage's, a check's and a
-    /// check's outcome) and each record a check line names must be stored and hold up, and is referenced, so it is not a
-    /// notice. The `complete` entry names the network, which must be stored, and the run manifest, which must be stored, be
-    /// a manifest of this run and network, and agree with the journal's spend. A line the store does not interpret is left
-    /// alone.
+    /// Reads the lines of an index that the store interprets. Each line must be a JSON object that [`IndexRules`] admits,
+    /// in order: that is what `build --resume` reads, so a store `verify` passes is one a resume reads. Each log a line
+    /// names (a reply's, a stage's, a check's and a check's outcome) and each record a check line names must be stored and
+    /// hold up, and is referenced, so it is not a notice. The first `complete` entry names the network, which must be
+    /// stored, and its run manifest, which must be stored, be a manifest of this run and of that network's revision, and
+    /// agree with the journal's spend. Other lines are left alone.
     fn verify_references(
         &self,
         run: &RecordId,
@@ -471,13 +490,38 @@ impl Store {
     ) {
         let path = dir.join(INDEX_FILE);
         let mut complete: Option<Map<String, Value>> = None;
-        for line in lines {
-            let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
+        let mut rules = IndexRules::default();
+        for (position, line) in lines.iter().enumerate() {
+            let number = position + 1;
+            let value = match serde_json::from_str::<Value>(line) {
+                Ok(value @ Value::Object(_)) => value,
+                _ => {
+                    report.fault(
+                        self.rel(&path),
+                        format!("line {number}: an index line is not a JSON object"),
+                    );
+                    continue;
+                }
+            };
+            if let Err(reason) = rules.admit(&value) {
+                report.fault(self.rel(&path), format!("line {number}: {reason}"));
+                continue;
+            }
+            let Value::Object(entry) = value else {
                 continue;
             };
-            let kind = entry.get("kind").and_then(Value::as_str);
+            // The run line names the run of its directory: a run line of another run is not this run's start.
+            if entry.get("kind").and_then(Value::as_str) == Some("run")
+                && entry.get("run").and_then(Value::as_str) != Some(run.as_str())
+            {
+                report.fault(
+                    self.rel(&path),
+                    format!("line {number}: the run line names another run"),
+                );
+                continue;
+            }
             let mut logs = Vec::new();
-            match kind {
+            match entry.get("kind").and_then(Value::as_str) {
                 Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),
                 Some("check") => {
                     logs.extend(digest_entry(&entry, "log"));
@@ -490,7 +534,9 @@ impl Store {
                     }
                 }
                 Some("complete") => {
-                    complete = Some(entry);
+                    if complete.is_none() {
+                        complete = Some(entry);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -502,6 +548,9 @@ impl Store {
                 walk.index_logs.insert(log);
             }
         }
+        if !lines.is_empty() && !rules.started() {
+            report.fault(self.rel(&path), "the index has entries but no run line");
+        }
         let Some(entry) = complete else {
             return;
         };
@@ -512,8 +561,8 @@ impl Store {
             );
         };
         walk.index_logs.insert(manifest);
-        let named_network = entry.get("network").and_then(Value::as_str);
-        match digest_entry(&entry, "network") {
+        let named_network = digest_entry(&entry, "network");
+        match named_network {
             Some(network) if self.network_path(&network).is_file() => {}
             Some(_) => report.fault(
                 self.rel(&path),
@@ -541,10 +590,19 @@ impl Store {
         if &stored.run != run {
             report.fault(log.clone(), "the run manifest names another run");
         }
-        if named_network != Some(stored.network.to_string().as_str()) {
+        if named_network != Some(stored.network) {
             report.fault(
                 log.clone(),
                 "the run manifest names another network than the run's complete entry",
+            );
+        }
+        if let Some(network) = named_network
+            && let Some(network_manifest) = self.audit_by_digest(&network).manifest
+            && network_manifest.revision != stored.revision
+        {
+            report.fault(
+                log.clone(),
+                "the run manifest names another revision than its network",
             );
         }
         if let Ok(contents) = Journal::new(self.root(), dir.join(JOURNAL_FILE)).read()
@@ -556,6 +614,109 @@ impl Store {
             );
         }
     }
+}
+
+/// The rules a run's index is read by. `build --resume` admits each line with them as it loads the index, and `verify`
+/// admits each line the same way, so the two cannot disagree: a store `verify` passes is one a resume reads. A line is
+/// admitted when its kind is known and its fields are of the types the resume reads, and when it does not repeat an
+/// entry the index may name only once. A `void` takes back a reply, so the request may be answered again.
+#[derive(Debug, Default)]
+pub(crate) struct IndexRules {
+    runs: usize,
+    replies: BTreeSet<String>,
+    stages: BTreeSet<String>,
+    begun: BTreeSet<String>,
+    checks: BTreeSet<String>,
+    stubs: BTreeSet<String>,
+    complete: bool,
+}
+
+impl IndexRules {
+    /// Whether a run line has been admitted. A resume reads an index with no run line as a run that never started.
+    pub(crate) fn started(&self) -> bool {
+        self.runs > 0
+    }
+
+    /// Admits the next line of the index, or says why the resume cannot read it. The reason is the text after the
+    /// line's number.
+    pub(crate) fn admit(&mut self, entry: &Value) -> Result<(), String> {
+        match text(entry, "kind")? {
+            "run" => {
+                RecordId::new(text(entry, "run")?)
+                    .map_err(|_| "a run identifier is not valid".to_owned())?;
+                text(entry, "build")?;
+                text(entry, "search")?;
+                self.runs += 1;
+                if self.runs > 1 {
+                    return Err("the index names two runs".to_owned());
+                }
+            }
+            "reply" => {
+                let key = text(entry, "key")?;
+                RecordId::new(text(entry, "call")?)
+                    .map_err(|_| "a call identifier is not valid".to_owned())?;
+                digest(entry, "log")?;
+                if !self.replies.insert(key.to_owned()) {
+                    return Err(format!("request {key} has two replies"));
+                }
+            }
+            "stage" => {
+                let stage = text(entry, "stage")?;
+                digest(entry, "log")?;
+                if !self.stages.insert(stage.to_owned()) {
+                    return Err(format!("stage {stage} is complete twice"));
+                }
+            }
+            "void" => {
+                self.replies.remove(text(entry, "key")?);
+            }
+            "check_begun" => {
+                let check = text(entry, "check")?;
+                RecordId::new(text(entry, "result")?)
+                    .map_err(|_| "a result identifier is not valid".to_owned())?;
+                text(entry, "nonce")?;
+                if !self.begun.insert(check.to_owned()) {
+                    return Err(format!("check {check} began twice"));
+                }
+            }
+            "stub" => {
+                let key = text(entry, "key")?;
+                text(entry, "outcome")?;
+                if !self.stubs.insert(key.to_owned()) {
+                    return Err(format!("stub run {key} is complete twice"));
+                }
+            }
+            "check" => {
+                let check = text(entry, "check")?;
+                digest(entry, "log")?;
+                if !self.checks.insert(check.to_owned()) {
+                    return Err(format!("check {check} is complete twice"));
+                }
+            }
+            "complete" => {
+                digest(entry, "network")?;
+                if self.complete {
+                    return Err("the run is complete twice".to_owned());
+                }
+                self.complete = true;
+            }
+            other => return Err(format!("an index entry has the kind {other:?}")),
+        }
+        Ok(())
+    }
+}
+
+/// A text field of an index line. A line without it is one the resume cannot read.
+fn text<'a>(entry: &'a Value, name: &str) -> Result<&'a str, String> {
+    entry
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("an entry lacks the text field `{name}`"))
+}
+
+/// A digest field of an index line.
+fn digest(entry: &Value, name: &str) -> Result<Digest, String> {
+    Digest::from_hex(text(entry, name)?).map_err(|_| "a digest is not valid".to_owned())
 }
 
 /// The digest in a JSON object's field, when the field is a digest.
