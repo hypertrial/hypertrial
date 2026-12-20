@@ -81,12 +81,17 @@ impl std::fmt::Debug for Attempt<'_> {
 /// is assumed to have cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
-    /// The request could not be encoded, or the provider rejected it (HTTP 400, 404, 413 or 422). Never retried. It is
-    /// also what a credential that could not be read gives, before anything was sent (`status` is `None`).
+    /// The request could not be encoded, or the provider rejected it (HTTP 400, 404, 413 or 422). Never retried.
     InvalidRequest {
         /// The HTTP status, when the provider answered.
         status: Option<u16>,
         /// The provider's message, scrubbed of the API key and shortened.
+        message: String,
+    },
+    /// The attempt's credential could not be read, so nothing was sent for this attempt. Never retried, and charged
+    /// nothing. The message names the cause and holds no secret.
+    CredentialUnreadable {
+        /// Why the credential could not be read. It names the source or the cause, and holds no secret.
         message: String,
     },
     /// The credential was refused (HTTP 401 or 403). Never retried.
@@ -191,6 +196,7 @@ impl ProviderError {
         use crate::transfer::FailureClass as C;
         match self {
             Self::InvalidRequest { .. } => C::InvalidRequest,
+            Self::CredentialUnreadable { .. } => C::CredentialUnreadable,
             Self::Auth { .. } => C::Auth,
             Self::RateLimited { .. } => C::RateLimited,
             Self::Overloaded { .. } => C::Overloaded,
@@ -206,11 +212,13 @@ impl ProviderError {
     /// What a failed attempt may have cost. Only an HTTP error status or a connection that never opened is assumed
     /// unbilled; anything else that may have reached the provider is charged the worst case unless it reported usage.
     /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
-    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), and a connection that
-    /// was refused before any byte was written. Every other failure is charged the worst case, unless it reported usage.
+    /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a connection that
+    /// was refused before any byte was written, and a credential that could not be read, which sent nothing. Every
+    /// other failure is charged the worst case, unless it reported usage.
     pub(crate) fn billing(&self) -> Billing {
         match self {
             Self::InvalidRequest { .. }
+            | Self::CredentialUnreadable { .. }
             | Self::Auth { .. }
             | Self::RateLimited { .. }
             | Self::Overloaded { .. }
@@ -277,6 +285,10 @@ impl fmt::Display for ProviderError {
                 ),
                 None => write!(f, "the request cannot be sent: {message}"),
             },
+            Self::CredentialUnreadable { message } => write!(
+                f,
+                "the credential could not be read, so nothing was sent for this attempt: {message}"
+            ),
             Self::Auth { status, message } => {
                 write!(
                     f,

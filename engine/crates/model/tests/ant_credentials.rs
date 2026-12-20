@@ -171,17 +171,15 @@ fn a_sign_in_that_fails_sends_nothing_is_not_retried_and_is_logged_without_the_t
         }
         other => panic!("expected a provider error, got {other:?}"),
     };
-    assert!(matches!(
-        error,
-        ProviderError::InvalidRequest { status: None, .. }
-    ));
+    assert!(matches!(error, ProviderError::CredentialUnreadable { .. }));
     let text = format!("{error:?} {error}");
     assert!(text.contains("ant auth login"), "{text}");
+    assert!(text.contains("nothing was sent"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
     assert!(!text.contains("FAKE-STDERR"), "{text}");
     assert_eq!(stub.received().len(), 0, "no request reached the stub");
 
-    // The transfer log records one refused attempt, with the invalid-request class and no cost, and no line holds the token.
+    // The transfer log records one failed attempt, with the credential-unreadable class and no cost, and no line holds the token.
     let outcomes: Vec<_> = sink
         .events()
         .into_iter()
@@ -193,10 +191,75 @@ fn a_sign_in_that_fails_sends_nothing_is_not_retried_and_is_logged_without_the_t
     assert_eq!(outcomes.len(), 1);
     assert_eq!(
         outcomes[0].outcome,
-        Outcome::Failed(FailureClass::InvalidRequest)
+        Outcome::Failed(FailureClass::CredentialUnreadable)
     );
     assert_eq!(outcomes[0].cost, Cost::from_micro_dollars(0));
+    assert_eq!(
+        serde_json::to_string(&FailureClass::CredentialUnreadable).expect("the class serializes"),
+        "\"credential_unreadable\""
+    );
     assert!(!logged_text(&sink).contains(TOKEN));
+}
+
+#[test]
+fn a_sign_in_that_fails_after_a_rate_limit_keeps_the_charge_of_the_sent_attempt() {
+    // The first attempt is rate-limited, so it was sent and is charged the worst case. The retry's sign-in fails, so the
+    // retry is not sent. The first run of the stand-in prints the token, and its second run exits without one.
+    let dir = std::env::temp_dir().join(format!("hypertrial-model-ant-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create the test directory");
+    let counter = dir.join("after-429.counter");
+    let _ = fs::remove_file(&counter);
+    let program = stand_in(
+        "after-429",
+        &format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0)\nn=$((n + 1))\necho $n > '{0}'\nif [ $n -gt 1 ]; then exit 1; fi\nprintf '{TOKEN}\\n'",
+            counter.display()
+        ),
+    );
+    let stub = Stub::start(vec![Reply::json(
+        429,
+        r#"{"error":{"message":"slow down"}}"#,
+    )]);
+    let (gateway, _, sink) = gateway(ant_provider(&stub, &program));
+    let (error, attempts, cost) = match gateway.call(&request()) {
+        Err(CallError::Provider {
+            error,
+            attempts,
+            cost,
+            ..
+        }) => (error, attempts, cost),
+        other => panic!("expected a provider error, got {other:?}"),
+    };
+    assert!(matches!(error, ProviderError::CredentialUnreadable { .. }));
+    assert_eq!(attempts, 2, "the retry was started and its sign-in failed");
+    assert!(
+        cost > Cost::from_micro_dollars(0),
+        "the sent attempt is charged"
+    );
+    assert_eq!(stub.received().len(), 1, "only the first attempt was sent");
+
+    let outcomes: Vec<_> = sink
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            LogEvent::Outcome(entry) => Some(entry),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(
+        outcomes[0].outcome,
+        Outcome::Failed(FailureClass::RateLimited)
+    );
+    assert_eq!(
+        outcomes[1].outcome,
+        Outcome::Failed(FailureClass::CredentialUnreadable)
+    );
+    assert_eq!(outcomes[1].cost, Cost::from_micro_dollars(0));
+    assert_eq!(
+        outcomes[0].cost, cost,
+        "the call's charge is the sent attempt's charge"
+    );
 }
 
 #[test]

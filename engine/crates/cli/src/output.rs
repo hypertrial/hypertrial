@@ -35,6 +35,12 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) ->
     )
 }
 
+/// The stderr line that gives the cause of a live build's stop when a call could not read its `ant` sign-in. The message is
+/// the credential error's own, which names the cause and holds no secret.
+pub fn sign_in_cause(message: &str) -> String {
+    format!("cause: {message}")
+}
+
 /// The stderr line after a live build stopped because a call could not read its `ant` sign-in on its last attempt. That
 /// attempt was not sent. The line is fixed apart from the run and the profile, so the operator always sees what to check and run.
 pub fn sign_in_hint(run: &RecordId, profile: Option<&str>) -> String {

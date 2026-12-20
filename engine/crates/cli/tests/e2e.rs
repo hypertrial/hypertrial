@@ -246,7 +246,7 @@ impl Environment for Fakes {
         }
     }
 
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
         if setup.mode != ModelMode::Live || setup.credentials != Some(Credentials::Ant) {
             return Ok(None);
         }
@@ -255,7 +255,7 @@ impl Environment for Fakes {
                 "the ant sign-in cannot be used: the ant program was not found on PATH".to_owned(),
             ),
             Ant::At(program) => AntProfile::at(program.clone(), setup.ant_profile)
-                .map(Some)
+                .map(|profile| Some(Credential::Ant(profile)))
                 .map_err(|error| error.to_string()),
         }
     }
@@ -263,12 +263,12 @@ impl Environment for Fakes {
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        sign_in: Option<AntProfile>,
+        credential: Option<Credential>,
     ) -> Result<Box<dyn ModelCalls>, String> {
-        match sign_in {
+        match credential {
             // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
             // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
-            Some(profile) => {
+            Some(Credential::Ant(profile)) => {
                 let url = self.stub_url.as_deref().unwrap_or(NOTHING_LISTENS);
                 let provider = ClaudeProvider::with_loopback_credential_for_tests(
                     Credential::Ant(profile),
@@ -278,7 +278,7 @@ impl Environment for Fakes {
                 live_port_for_tests(setup, Box::new(provider))
             }
             // A keychain key is never read here: the scripted model answers.
-            None => Ok(Box::new(self.model())),
+            Some(Credential::ApiKey(_)) | None => Ok(Box::new(self.model())),
         }
     }
 
@@ -2188,7 +2188,7 @@ fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_a
     );
 
     assert_eq!(run.code, 3, "{:?}", run.stderr);
-    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
     assert!(
         run.stderr[0].starts_with("stopped claims-stated: ")
             && run.stderr[0].ends_with(
@@ -2198,8 +2198,14 @@ fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_a
         run.stderr
     );
     assert!(
-        run.stderr[1].starts_with("hint: could not read the ant sign-in: run `ant auth login`")
-            && run.stderr[1].ends_with(
+        run.stderr[1]
+            .starts_with("cause: `ant auth print-credentials --access-token` exited with status 1"),
+        "the cause is the credential error's own message: {:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[2].starts_with("hint: could not read the ant sign-in: run `ant auth login`")
+            && run.stderr[2].ends_with(
                 "then resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
             ),
         "{:?}",
@@ -2249,7 +2255,7 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
     assert_eq!(
         run.stderr.len(),
         1,
-        "no sign-in hint, since the sign-in worked: {:?}",
+        "no cause or sign-in hint, since the sign-in worked: {:?}",
         run.stderr
     );
     let report = &stdout_of(&run)["report"];
@@ -2307,7 +2313,7 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
     );
 
     assert_eq!(run.code, 3, "{:?}", run.stderr);
-    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
     assert!(
         run.stderr[0].starts_with("stopped claims-stated: ")
             && run.stderr[0]
@@ -2316,7 +2322,13 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
         run.stderr
     );
     assert!(
-        run.stderr[1].starts_with("hint: could not read the ant sign-in"),
+        run.stderr[1]
+            .starts_with("cause: `ant auth print-credentials --access-token` exited with status 1"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[2].starts_with("hint: could not read the ant sign-in"),
         "{:?}",
         run.stderr
     );

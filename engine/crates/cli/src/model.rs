@@ -12,7 +12,7 @@ use hypertrial_model::{
 use hypertrial_orchestration::ports::{
     Clock, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, Part,
 };
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 /// The globs of the files the build may send: documents, and Python files, wherever they are. The stage that picks the
@@ -113,6 +113,16 @@ pub fn map_call_error(
             call: call.clone(),
             charged: cost,
         },
+        // The only attempt was the one whose credential could not be read, so nothing was sent and nothing was charged.
+        CallError::Provider {
+            error: ProviderError::CredentialUnreadable { .. },
+            attempts: 1,
+            cost,
+            ..
+        } => ModelCallError::Refused {
+            call: call.clone(),
+            charged: cost,
+        },
         CallError::Provider {
             error: ProviderError::Refused { .. },
             cost,
@@ -132,20 +142,17 @@ pub fn map_call_error(
     }
 }
 
-/// Whether the last attempt of a failed call could not read its `ant` sign-in, so that attempt was not sent. The provider
-/// reports it as an invalid request with no status, after one or more attempts. Earlier attempts of the same call may have
-/// been sent and charged, for example a rate-limited attempt, which the gateway charges the worst case until the price table
-/// confirms a status costs nothing. So this does not require a zero charge. A request that did not encode also reports no
-/// status, but it makes no attempt, so it is not this.
-pub fn is_sign_in_failure(error: &CallError) -> bool {
-    matches!(
-        error,
+/// The message of the credential error, when the last attempt of a failed call could not read its `ant` sign-in, so that
+/// attempt was not sent. The message names the cause and holds no secret. Earlier attempts of the same call may have been
+/// sent and charged, for example a rate-limited attempt, so this does not require a zero charge.
+pub fn sign_in_failure(error: &CallError) -> Option<&str> {
+    match error {
         CallError::Provider {
-            error: ProviderError::InvalidRequest { status: None, .. },
-            attempts,
+            error: ProviderError::CredentialUnreadable { message },
             ..
-        } if *attempts >= 1
-    )
+        } => Some(message),
+        _ => None,
+    }
 }
 
 /// The port's reply for a completed call. The reply must answer `call`, carry its structured answer and name a model the
@@ -169,22 +176,23 @@ pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, M
     })
 }
 
-/// The live port: the gateway, with the model it sends to, the clock that stamps its transfer log, and the flag that
-/// records a call whose sign-in could not be read.
+/// The live port: the gateway, with the model it sends to, the clock that stamps its transfer log, and the slot that
+/// holds the message of a call whose sign-in could not be read.
 pub struct LiveModels {
     gateway: Gateway,
     model: Text,
     clock: Box<dyn Clock>,
-    sign_in_failed: Rc<Cell<bool>>,
+    sign_in_failed: Rc<RefCell<Option<String>>>,
 }
 
 impl LiveModels {
-    /// A port over `gateway`, which sends every call to `model`. A call that fails on its sign-in sets `sign_in_failed`.
+    /// A port over `gateway`, which sends every call to `model`. A call that fails on its sign-in stores the message of
+    /// that failure in `sign_in_failed`.
     pub fn new(
         gateway: Gateway,
         model: Text,
         clock: Box<dyn Clock>,
-        sign_in_failed: Rc<Cell<bool>>,
+        sign_in_failed: Rc<RefCell<Option<String>>>,
     ) -> Self {
         Self {
             gateway,
@@ -221,8 +229,8 @@ impl ModelCalls for LiveModels {
         match self.gateway.call(&built) {
             Ok(completion) => reply_of(completion, &request.call),
             Err(error) => {
-                if is_sign_in_failure(&error) {
-                    self.sign_in_failed.set(true);
+                if let Some(message) = sign_in_failure(&error) {
+                    *self.sign_in_failed.borrow_mut() = Some(message.to_owned());
                 }
                 Err(map_call_error(error, &request.call, || self.spent()))
             }
@@ -253,8 +261,7 @@ impl ModelCalls for ReplayModels {
 #[cfg(test)]
 mod tests {
     use super::{
-        LiveModels, ReplayModels, allow_rule, is_sign_in_failure, map_call_error, reply_of,
-        to_request,
+        LiveModels, ReplayModels, allow_rule, map_call_error, reply_of, sign_in_failure, to_request,
     };
     use hypertrial_contracts::{Cost, RecordId, RelPath, Text};
     use hypertrial_model::fake::{FakeProvider, Step};
@@ -266,7 +273,7 @@ mod tests {
         Clock, Included, ModelCallError, ModelCalls, ModelRequest, Part, Timestamp,
     };
     use serde_json::json;
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::io;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -450,6 +457,30 @@ mod tests {
                     17,
                 ),
                 Mapped::Refused(17),
+            ),
+            (
+                "a credential that could not be read before any send",
+                attempts(
+                    ProviderError::CredentialUnreadable {
+                        message: "no sign-in".to_owned(),
+                    },
+                    1,
+                    Vec::new(),
+                    0,
+                ),
+                Mapped::Refused(0),
+            ),
+            (
+                "a credential that could not be read after a rate-limited send",
+                attempts(
+                    ProviderError::CredentialUnreadable {
+                        message: "no sign-in".to_owned(),
+                    },
+                    2,
+                    vec![Duration::from_secs(1)],
+                    5_508,
+                ),
+                Mapped::Failed(5_508),
             ),
             (
                 "a provider failure after retries",
@@ -638,30 +669,34 @@ mod tests {
     }
 
     #[test]
-    fn a_sign_in_that_cannot_be_read_sets_the_flag_and_charges_nothing() {
+    fn a_sign_in_that_cannot_be_read_keeps_its_message_and_charges_nothing() {
         let provider = FakeProvider::new("fake");
-        provider.push(Step::Fail(ProviderError::InvalidRequest {
-            status: None,
-            message: "the ant sign-in cannot be used".to_owned(),
+        provider.push(Step::Fail(ProviderError::CredentialUnreadable {
+            message: "the ant sign-in cannot be used: the ant output is empty".to_owned(),
         }));
-        let flag: Rc<Cell<bool>> = Rc::default();
+        let failed: Rc<RefCell<Option<String>>> = Rc::default();
         let models = LiveModels::new(
             gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
             Text::new(MODEL).expect("model"),
             Box::new(Fixed),
-            Rc::clone(&flag),
+            Rc::clone(&failed),
         );
         let error = models
             .call(&request("call-run-0001-1"))
             .expect_err("the sign-in fails");
         assert_eq!(
             error,
-            ModelCallError::Failed {
+            ModelCallError::Refused {
                 call: call("call-run-0001-1"),
                 charged: Cost::from_micro_dollars(0),
-            }
+            },
+            "nothing was sent for the attempt, so the call is not a failed send"
         );
-        assert!(flag.get(), "the stop names the sign-in to run");
+        assert_eq!(
+            failed.borrow().as_deref(),
+            Some("the ant sign-in cannot be used: the ant output is empty"),
+            "the stop names the cause and the sign-in to run"
+        );
     }
 
     #[test]
@@ -671,51 +706,77 @@ mod tests {
             status: Some(400),
             message: "bad request".to_owned(),
         }));
-        let flag: Rc<Cell<bool>> = Rc::default();
+        let failed: Rc<RefCell<Option<String>>> = Rc::default();
         let models = LiveModels::new(
             gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
             Text::new(MODEL).expect("model"),
             Box::new(Fixed),
-            Rc::clone(&flag),
+            Rc::clone(&failed),
         );
         assert!(models.call(&request("call-run-0001-1")).is_err());
-        assert!(!flag.get());
+        assert!(failed.borrow().is_none());
     }
 
     #[test]
-    fn a_sign_in_failure_after_an_attempt_is_classed_as_one_whatever_was_charged() {
-        let failure = |status, attempts, micro| CallError::Provider {
+    fn a_sign_in_failure_is_a_credential_error_whatever_was_charged() {
+        let failure = |attempts, micro| CallError::Provider {
+            error: ProviderError::CredentialUnreadable {
+                message: "the ant sign-in cannot be used".to_owned(),
+            },
+            attempts,
+            waits: Vec::new(),
+            cost: Cost::from_micro_dollars(micro),
+        };
+        assert!(sign_in_failure(&failure(1, 0)).is_some());
+        assert!(
+            sign_in_failure(&failure(2, 0)).is_some(),
+            "a sign-in that fails after a retry is still a sign-in failure"
+        );
+        assert!(
+            sign_in_failure(&failure(2, 5_508)).is_some(),
+            "an earlier attempt that was charged does not hide the sign-in failure"
+        );
+        assert_eq!(
+            sign_in_failure(&failure(1, 0)),
+            Some("the ant sign-in cannot be used"),
+            "the message is passed on"
+        );
+    }
+
+    #[test]
+    fn a_request_that_is_invalid_with_no_status_is_not_a_sign_in_failure() {
+        // A request that did not encode, or a provider rejection with no status, has the shape the sign-in failure used
+        // to be matched by. It is not one.
+        let invalid = |status, attempts| CallError::Provider {
             error: ProviderError::InvalidRequest {
                 status,
                 message: String::new(),
             },
             attempts,
             waits: Vec::new(),
-            cost: Cost::from_micro_dollars(micro),
+            cost: Cost::from_micro_dollars(0),
         };
-        assert!(is_sign_in_failure(&failure(None, 1, 0)));
         assert!(
-            is_sign_in_failure(&failure(None, 2, 0)),
-            "a sign-in that fails after a retry is still a sign-in failure"
-        );
-        assert!(
-            is_sign_in_failure(&failure(None, 2, 5_508)),
-            "an earlier attempt that was charged does not hide the sign-in failure"
-        );
-        assert!(
-            !is_sign_in_failure(&failure(None, 0, 0)),
+            sign_in_failure(&invalid(None, 0)).is_none(),
             "an encode failure"
         );
         assert!(
-            !is_sign_in_failure(&failure(Some(400), 1, 0)),
+            sign_in_failure(&invalid(None, 1)).is_none(),
+            "a request with no status"
+        );
+        assert!(
+            sign_in_failure(&invalid(Some(400), 1)).is_none(),
             "a rejection"
         );
-        assert!(!is_sign_in_failure(&CallError::Provider {
-            error: ProviderError::Timeout,
-            attempts: 1,
-            waits: Vec::new(),
-            cost: Cost::from_micro_dollars(0),
-        }));
+        assert!(
+            sign_in_failure(&CallError::Provider {
+                error: ProviderError::Timeout,
+                attempts: 1,
+                waits: Vec::new(),
+                cost: Cost::from_micro_dollars(0),
+            })
+            .is_none()
+        );
     }
 
     #[test]

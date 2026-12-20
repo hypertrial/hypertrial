@@ -7,10 +7,10 @@ use crate::checks::DockerChecks;
 use crate::commands;
 use crate::model::ReplayModels;
 use hypertrial_contracts::Cost;
-use hypertrial_model::AntProfile;
+use hypertrial_model::Credential;
 use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
 use hypertrial_runner::{DockerRunner, Runner};
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -30,9 +30,10 @@ pub struct ModelSetup<'a> {
     pub credentials: Option<Credentials>,
     /// The `ant` profile, when the credential is `ant` and one is named.
     pub ant_profile: Option<&'a str>,
-    /// Set by the live port when the last attempt of a call could not read its `ant` sign-in, so that attempt was not sent. The command reads it after
-    /// the build stops, and prints the hint to run `ant auth login`.
-    pub sign_in_failed: Rc<Cell<bool>>,
+    /// Set by the live port to the message of a call's credential error, when the last attempt of that call could not read
+    /// its `ant` sign-in, so that attempt was not sent. The command reads it after the build stops, and prints the message
+    /// and the hint to run `ant auth login`.
+    pub sign_in_failed: Rc<RefCell<Option<String>>>,
 }
 
 /// The ports a command calls.
@@ -40,18 +41,18 @@ pub trait Environment {
     /// Whether the check runner is available: the reason when it is not. A command asks before it writes anything.
     fn runner_gate(&self) -> Result<(), String>;
 
-    /// Whether the model port of a build can be made, without writing anything. A live build reads its key here, before
-    /// the store is created, so a missing key leaves nothing behind. An `ant` sign-in is found here too, once, and the
-    /// result is returned for `models`, so `ant` is looked up only before anything is written. A build calls this after
+    /// Whether the model port of a build can be made, without writing anything. A live build reads its key here, once,
+    /// before the store is created, so a missing key leaves nothing behind. An `ant` sign-in is found here too. The
+    /// credential is returned for `models`, so neither is looked up after anything is written. A build calls this after
     /// the runner gate.
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String>;
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String>;
 
-    /// The model port of a build, with the `ant` sign-in that `model_preflight` found, if any. Called once the store is
-    /// open, so a live transfer log can sit in the target directory.
+    /// The model port of a build, with the credential that `model_preflight` returned, if any. Called once the store is
+    /// open, so a live transfer log can sit in the target directory. It reads no secret.
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        sign_in: Option<AntProfile>,
+        credential: Option<Credential>,
     ) -> Result<Box<dyn ModelCalls>, String>;
 
     /// The check runner of a command, with the scratch directory it may use for work.
@@ -73,7 +74,7 @@ impl Environment for Production {
             .map_err(|error| error.to_string())
     }
 
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
         match setup.mode {
             ModelMode::Replay => Ok(None),
             ModelMode::Live => commands::live_preflight(setup),
@@ -83,11 +84,11 @@ impl Environment for Production {
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        sign_in: Option<AntProfile>,
+        credential: Option<Credential>,
     ) -> Result<Box<dyn ModelCalls>, String> {
         match setup.mode {
             ModelMode::Replay => Ok(Box::new(ReplayModels)),
-            ModelMode::Live => commands::live_models(setup, sign_in),
+            ModelMode::Live => commands::live_models(setup, credential),
         }
     }
 
