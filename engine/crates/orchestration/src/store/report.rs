@@ -12,8 +12,9 @@ pub struct Fault {
     pub reason: String,
 }
 
-/// Something verification saw that is not a fault: a temp file, an object or log that no network names, a revision
-/// directory without a HEAD, or a missing lock file.
+/// Something verification or a write saw that is not a fault: a temp file, an object, log or report that nothing names, a
+/// revision directory without a HEAD, a missing lock file, a torn last line, a file in a run directory that the store
+/// does not check, or a repair a write made.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Notice {
     /// The path relative to the target directory.
