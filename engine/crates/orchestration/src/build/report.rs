@@ -149,7 +149,7 @@ pub struct Stopped {
     pub stage: String,
     /// What had been spent when the build stopped.
     pub spent: Cost,
-    /// Why it stopped: the budget, or a call that was refused or failed.
+    /// Why it stopped: the budget, or a call that was not sent, refused or failed.
     pub reason: String,
 }
 

@@ -7,13 +7,13 @@
 use crate::args::{Build, Change, Check, Credentials, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{LiveModels, allow_rule};
+use crate::model::{CredentialFailure, LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
     AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, Provider, SecretSource,
-    SystemStore, load_api_key,
+    SecretStore, SystemStore, load_api_key,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
@@ -25,7 +25,7 @@ use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
 };
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -245,8 +245,11 @@ fn export(
     repository.export(revision, dir).map_err(repository_failure)
 }
 
-/// The model setup of a build, from its arguments. `sign_in_failed` is the flag the live port sets.
-fn model_setup(args: &Build, sign_in_failed: Rc<Cell<bool>>) -> ModelSetup<'_> {
+/// The model setup of a build, from its arguments. `sign_in_failed` is the slot the live port fills with a credential failure.
+fn model_setup(
+    args: &Build,
+    sign_in_failed: Rc<RefCell<Option<CredentialFailure>>>,
+) -> ModelSetup<'_> {
     ModelSetup {
         mode: args.mode,
         model: &args.model,
@@ -259,42 +262,48 @@ fn model_setup(args: &Build, sign_in_failed: Rc<Cell<bool>>) -> ModelSetup<'_> {
     }
 }
 
-/// The live model's preflight: the prices load, and the credential is checked before anything is written. A key is read
-/// from the Keychain and nothing is kept. An `ant` sign-in is found on `PATH` once, and the profile is returned for the
-/// port. Nothing is sent.
-pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
+/// The live model's preflight: the prices load, and the credential is found before anything is written. A key is read from
+/// the Keychain here, once, and the credential is returned for the port, so the port never reads it again. An `ant`
+/// sign-in is found on `PATH` once. Nothing is sent.
+pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
+    live_preflight_with(&SystemStore::new(), setup)
+}
+
+/// The preflight over `store`, which holds the key. Production passes the Keychain store. Tests pass a fake, so no test
+/// reads the Keychain.
+#[cfg(feature = "test-seam")]
+pub fn live_preflight_for_tests(
+    store: &dyn SecretStore,
+    setup: &ModelSetup<'_>,
+) -> Result<Option<Credential>, String> {
+    live_preflight_with(store, setup)
+}
+
+fn live_preflight_with(
+    store: &dyn SecretStore,
+    setup: &ModelSetup<'_>,
+) -> Result<Option<Credential>, String> {
     PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
     match setup.credentials {
-        Some(Credentials::Keychain) => {
-            load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-                .map_err(|error| format!("the API key: {error}"))?;
-            Ok(None)
-        }
+        Some(Credentials::Keychain) => load_api_key(store, &SecretSource::anthropic_keychain())
+            .map(|key| Some(Credential::ApiKey(key)))
+            .map_err(|error| format!("the API key: {error}")),
         Some(Credentials::Ant) => AntProfile::on_path(setup.ant_profile)
-            .map(Some)
+            .map(|profile| Some(Credential::Ant(profile)))
             .map_err(|error| error.to_string()),
         None => Err("a live build needs --credentials keychain or ant".to_owned()),
     }
 }
 
-/// The live model port. The credential is the Keychain key, or the `ant` sign-in that the preflight found. The budget is
-/// the transfer log of the target, so the spend it records counts against `max_cost` on every run.
+/// The live model port, for the credential the preflight returned. The budget is the transfer log of the target, so the
+/// spend it records counts against `max_cost` on every run. It reads no secret.
 pub fn live_models(
     setup: &ModelSetup<'_>,
-    sign_in: Option<AntProfile>,
+    credential: Option<Credential>,
 ) -> Result<Box<dyn ModelCalls>, String> {
-    let provider = match (setup.credentials, sign_in) {
-        (Some(Credentials::Keychain), _) => {
-            let key = load_api_key(&SystemStore::new(), &SecretSource::anthropic_keychain())
-                .map_err(|error| format!("the API key: {error}"))?;
-            ClaudeProvider::new(key)
-        }
-        (Some(Credentials::Ant), Some(profile)) => {
-            ClaudeProvider::with_credential(Credential::Ant(profile))
-        }
-        _ => return Err("the live model's sign-in was not resolved at preflight".to_owned()),
-    };
-    live_port(setup, Box::new(provider))
+    let credential = credential
+        .ok_or_else(|| "the live model's credential was not resolved at preflight".to_owned())?;
+    live_port(setup, Box::new(ClaudeProvider::with_credential(credential)))
 }
 
 /// The live model port over `provider`, with the model, the budget, the transfer log and the clock of a build. The
@@ -395,9 +404,9 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         )));
     }
     env.runner_gate().map_err(unavailable)?;
-    let sign_in_failed: Rc<Cell<bool>> = Rc::default();
+    let sign_in_failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
     let setup = model_setup(args, Rc::clone(&sign_in_failed));
-    let sign_in = env.model_preflight(&setup).map_err(cannot_run)?;
+    let credential = env.model_preflight(&setup).map_err(cannot_run)?;
     let log = transfer_log(&args.state, &args.target);
     if args.mode == ModelMode::Live
         && !args.state.join("targets").join(&args.target).exists()
@@ -413,7 +422,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         None => Store::create(&args.state, &args.target),
     }
     .map_err(store_failure)?;
-    let models = env.models(&setup, sign_in).map_err(cannot_run)?;
+    let models = env.models(&setup, credential).map_err(cannot_run)?;
     let scratch = scratch_dir(&args.state, &args.target);
     let _scratch = ScratchGuard::new(&args.state, &args.target);
     let checks = env
@@ -473,11 +482,20 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 &report.run,
                 &resume_flags(args),
             )];
-            if sign_in_failed.get() && args.credentials == Some(Credentials::Ant) {
-                stderr.push(output::sign_in_hint(
-                    &report.run,
-                    args.ant_profile.as_deref(),
-                ));
+            let failure = sign_in_failed.borrow().clone();
+            if let Some(failure) = failure {
+                // The cause line is printed for every credential failure. The hint is for `ant` only: a keychain key that
+                // the provider rejected has no sign-in to run `ant auth login` for.
+                let sign_in = args.credentials == Some(Credentials::Ant);
+                stderr.push(output::sign_in_cause(&failure.cause(sign_in)));
+                if sign_in {
+                    let rejected = matches!(failure, CredentialFailure::Rejected(_));
+                    stderr.push(output::sign_in_hint(
+                        &report.run,
+                        args.ant_profile.as_deref(),
+                        rejected,
+                    ));
+                }
             }
             stderr.extend(notices);
             Ok(Finish {
@@ -634,16 +652,24 @@ pub fn verify(args: &Verify) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{Failure, cannot_run, live_models, resolve, store_failure, usage, valid_target};
+    use super::{
+        Failure, cannot_run, live_models, live_preflight_with, resolve, store_failure, usage,
+        valid_target,
+    };
     use crate::args::{Credentials, ModelMode};
     use crate::env::ModelSetup;
     use hypertrial_contracts::{Cost, RecordId, Revision};
-    use hypertrial_model::AntProfile;
+    use hypertrial_model::fake::FakeStore;
+    use hypertrial_model::{AntProfile, Credential};
     use hypertrial_orchestration::Error as StoreError;
     use hypertrial_orchestration::ports::IdKind;
+    use std::cell::RefCell;
     use std::io;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    /// A fake key of the shape the model crate accepts. No test reads a real one.
+    const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
 
     #[test]
     fn the_production_ant_branch_builds_its_port_and_sends_nothing() {
@@ -662,7 +688,72 @@ mod tests {
             ant_profile: Some("console"),
             sign_in_failed: Rc::default(),
         };
-        assert!(live_models(&setup, Some(profile)).is_ok());
+        assert!(live_models(&setup, Some(Credential::Ant(profile))).is_ok());
+    }
+
+    /// A live keychain setup for a fresh state directory. The state holds nothing, so a test can see what was written.
+    fn keychain_setup(state: &std::path::Path) -> ModelSetup<'_> {
+        ModelSetup {
+            mode: ModelMode::Live,
+            model: "claude-haiku-5-5",
+            max_cost: Cost::from_micro_dollars(1_000_000),
+            state,
+            target: "waiting-queue",
+            credentials: Some(Credentials::Keychain),
+            ant_profile: None,
+            sign_in_failed: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    #[test]
+    fn the_key_is_read_once_at_preflight_and_the_port_takes_that_credential() {
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let store = FakeStore::holding(FAKE_KEY);
+        let setup = keychain_setup(state.path());
+        let credential = live_preflight_with(&store, &setup)
+            .expect("the key is found")
+            .expect("a keychain build carries the key");
+        assert!(matches!(credential, Credential::ApiKey(_)));
+        assert_eq!(store.reads(), 1, "the key is read once, at preflight");
+        // The port takes the credential as an argument and has no store to read, so it cannot read the key again.
+        assert!(live_models(&setup, Some(credential)).is_ok());
+    }
+
+    #[test]
+    fn a_missing_key_is_refused_at_preflight_after_one_read_and_names_no_value() {
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let store = FakeStore::empty();
+        let error =
+            live_preflight_with(&store, &keychain_setup(state.path())).expect_err("no key is set");
+        assert_eq!(
+            error,
+            "the API key: no API key is set in the macOS Keychain item org.hypertrial.anthropic / api-key"
+        );
+        assert_eq!(store.reads(), 1);
+    }
+
+    #[test]
+    fn a_key_that_is_not_in_the_expected_form_is_refused_without_echoing_it() {
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let store = FakeStore::holding("not-a-key-but-a-secret-anyway");
+        let error = live_preflight_with(&store, &keychain_setup(state.path()))
+            .expect_err("the value is not a key");
+        assert!(error.starts_with("the API key: "), "{error}");
+        assert!(!error.contains("not-a-key-but-a-secret-anyway"), "{error}");
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_refused_at_preflight() {
+        let state = tempfile::TempDir::new().expect("temp dir");
+        let store =
+            FakeStore::unreadable("macOS Keychain access failed; unlock your login keychain");
+        let error = live_preflight_with(&store, &keychain_setup(state.path()))
+            .expect_err("the store cannot be read");
+        assert_eq!(
+            error,
+            "the API key: the secret store could not be read: macOS Keychain access failed; unlock your login keychain"
+        );
+        assert_eq!(store.reads(), 1);
     }
 
     #[test]

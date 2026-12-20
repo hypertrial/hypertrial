@@ -128,7 +128,8 @@ pub enum CallError {
     /// The provider failed after `attempts` attempts, with the `waits` before its retries. `cost` is what the billed
     /// attempts were charged.
     Provider {
-        /// The error of the last attempt.
+        /// The error of the last attempt. A [`ProviderError::CredentialUnreadable`] means that attempt was not sent, and
+        /// it is charged nothing. Earlier attempts of the call may have been sent.
         error: ProviderError,
         /// Attempts made, including the first. `0` when the request could not be encoded.
         attempts: u32,

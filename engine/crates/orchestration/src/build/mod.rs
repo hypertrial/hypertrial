@@ -32,7 +32,7 @@ pub use state::{
 use crate::Error as StoreError;
 use crate::ports::{CheckRunner, IdKind, ModelCalls, NonceSource};
 use crate::prompt::{self, PromptError};
-use crate::store::{JournalEntry, RunCalls, RunDir, RunManifest, Store};
+use crate::store::{JournalEntry, RunCalls, RunDir, RunManifest, Store, TransferOutcome};
 use hypertrial_contracts::{
     Digest, InvalidValue, NetworkError, RecordError, RecordId, Revision, Symbol, Text,
 };
@@ -322,7 +322,7 @@ fn search_setting(search: Search) -> String {
 }
 
 /// The manifest of a run that completed with `network`: what it was made with, what it spent, and the statuses its
-/// search-dependent stages reached. The models are the ones its journal names.
+/// search-dependent stages reached. It records the models that answered its calls.
 fn manifest_of(
     run: &Run<'_>,
     key: &str,
@@ -343,12 +343,19 @@ fn manifest_of(
     let harness_sha256 =
         Digest::from_hex(harness).map_err(|error| BuildError::Invariant(error.to_string()))?;
     let mut models = BTreeSet::new();
+    // Only a replied transfer names a model that answered. A refused, failed or not-sent call is journaled as `none` or
+    // `unknown`, which are not models.
     for entry in run
         .dir
         .journal_entries_tolerant()
         .map_err(BuildError::Store)?
     {
-        if let JournalEntry::Transfer { model, .. } = entry {
+        if let JournalEntry::Transfer {
+            model,
+            outcome: TransferOutcome::Replied,
+            ..
+        } = entry
+        {
             models.insert(model);
         }
     }

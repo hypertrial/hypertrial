@@ -76,7 +76,8 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   or a refusal) is charged nothing. So is a request the provider rejected (400, 401, 403, 404, 413, 422), a rate limit
   (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
   are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
-  reply reported usage. A reply that reports usage is charged that usage.
+  reply reported usage. A reply that reports usage is charged that usage. A credential that cannot be read is charged
+  nothing, because that attempt sends nothing (see "Secret handling").
 - **Retries.** Only rate limits, overload and connections that cannot be opened before any byte is sent are retried. An invalid
   request is never retried. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
   half and all of its base, from the call id and attempt, so it is the same on every run. The overall deadline counts
@@ -132,7 +133,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
   fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
   300-second attempt limit plus the sign-in limit of about 32 seconds: the 30-second command limit and the 2-second reap
-  wait, plus spawn retries and poll intervals. Every scrubbing rule in the reply and error sections applies
+  wait. Spawn retries and poll intervals are not in that figure. Every scrubbing rule in the reply and error sections applies
   to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
   the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
   refused.
@@ -155,7 +156,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
   pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
   64 KiB is refused. Stderr is kept up to 64 KiB + 1 byte, and the rest is read and discarded so the command never blocks.
-  Stderr is never a refusal. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
+  Stderr is never a refusal for its size, and the Keychain's stderr marker is a failure, as above. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
   child is killed with SIGKILL and reaped, with a wait of at most 2 seconds. A child still alive 2 seconds after the
   kill is left unreaped. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread
   and file descriptor, until it exits, and the crate does not claim that a grandchild is stopped. After the command
@@ -179,10 +180,11 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
   JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
   what `ant` prints, and no live call has confirmed it. A non-zero exit, or a signal, gives `CredentialError::AntExit`,
-  which names the status and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
+  which names the exit status when there is one. The crate never runs `ant` without `--access-token`, and it
   never reads `~/.config/anthropic`.
-- A credential that cannot be read sends nothing. The attempt fails with `ProviderError::InvalidRequest` and `status`
-  `None`, which is charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret.
+- A credential that cannot be read sends nothing. The attempt fails with `ProviderError::CredentialUnreadable`, which is
+  charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret. The attempt's intent is
+  written first, as for every attempt, and its outcome is written as `failed` with the class `credential_unreadable`.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
   set the `x-api-key` header and to scrub replies and errors. `Credential` prints `ApiKey(<redacted>)` for a key. The
   `ant` token, `AccessToken`, is handled the same way: its `Debug` prints `AccessToken(<redacted>)`, and its text is used
@@ -221,7 +223,7 @@ contain. The adapter maps the port to this crate as follows.
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
   set to `completion.cost`.
 - **Each `CallError`** becomes one `ModelCallError`. The charge is the total the error carries across every attempt the
-  call made. `Failed` and `Refused` with a charge mean the call was sent, and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
+  call made. `Failed` and `Refused` with a charge mean the call was sent. `NotSent` and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
 
 | `CallError` | `ModelCallError` | `charged` |
 | --- | --- | --- |
@@ -230,7 +232,9 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
-| `Provider { error: ProviderError::InvalidRequest { status: None, .. }, attempts: 1, cost: 0 }`, a credential that could not be read, so nothing was sent | `Failed { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `invalid_request`. The CLI reports it only as "call X failed", and drops the message. That is a follow-up outside this crate. As for the `Log` row below, `ports.rs` defines `Failed` as a call that failed after it was sent, and this credential failure is recorded as `Failed` though nothing was sent. The mismatch is open. |
+| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: 1, cost: 0 }`, a credential that could not be read on the only attempt, so nothing was sent | `NotSent { call, reason }`, with the reason "its sign-in could not be read" | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `credential_unreadable`. `NotSent` is the port's variant for a call that was not sent, so `Failed`, which says the call was sent, is not claimed. The orchestration journals it as `not_sent` with no charge, and the stop says why. |
+| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after one or more earlier attempts | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. It is `0` when every earlier attempt failed before its send, and then `Failed` does not say a request was sent; the rule is one attempt for `NotSent` and more for `Failed`. |
+| `Provider { error: ProviderError::Auth { .. }, cost }`, a credential the provider rejected (401 or 403) | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The rejected attempt was sent. |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 
@@ -311,7 +315,7 @@ only with `ant`, and it must be a valid profile name. Before anything is sent, t
 worst-case check, and on an `ant` that is not found on `PATH`, or a profile that is not valid. `ant` is found on `PATH`
 before the call. A sign-in that fails in the first attempt is not caught by the guard. It happens after the intent is
 written. This covers `ant` exiting non-zero, and `ant` printing output that is not a usable token. The probe then prints
-the call error JSON, with the variant `Provider (InvalidRequest)` and a charge of 0, and the test panics. `ant` runs
+the call error JSON, with the variant `Provider (CredentialUnreadable)` and a charge of 0, and the test panics. `ant` runs
 only when the first attempt needs its token.
 
 The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request

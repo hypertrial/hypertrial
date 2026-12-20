@@ -89,7 +89,7 @@ pub struct RunManifest {
     pub harness_sha256: Digest,
     /// The identifier of the container image the checks ran in.
     pub image_id: String,
-    /// The models the run's calls named, sorted, without repeats.
+    /// The models that answered the run's calls, sorted, without repeats.
     pub models: Vec<Text>,
     /// The total spend: each call's charge, or its worst case when it was interrupted.
     pub spent: Cost,

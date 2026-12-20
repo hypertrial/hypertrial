@@ -8,11 +8,15 @@
 //! runner or the model, because they are refused while the arguments are checked.
 
 use hypertrial_cli::args::{Credentials, ModelMode};
-use hypertrial_cli::{Environment, Failure, Finish, ModelSetup, execute_with, live_port_for_tests};
+use hypertrial_cli::{
+    Environment, Failure, Finish, ModelSetup, execute_with, live_port_for_tests,
+    live_preflight_for_tests,
+};
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, Provenance, RecordId, RunOutcome, Text,
 };
+use hypertrial_model::fake::FakeStore;
 use hypertrial_model::{AntProfile, ClaudeProvider, Credential};
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
@@ -104,7 +108,15 @@ struct Fakes {
     /// The loopback stub a live `ant` call is sent to. `None` is a port nothing listens on, which no test reaches, since
     /// the calls that use it are refused before a request is made.
     stub_url: Option<String>,
+    /// The secret store a live keychain build reads its key from at preflight. `None` is a store that holds a fake key,
+    /// which no test inspects. A test that needs the reads or a missing key names its own store.
+    secrets: Option<Arc<FakeStore>>,
+    /// Whether the target's store existed when the keychain key was read, so a test can see that the read came first.
+    store_existed_at_read: Arc<Mutex<Option<bool>>>,
 }
+
+/// A fake API key of the shape the model crate accepts. No test reads a real key.
+const FAKE_KEY: &str = "sk-ant-api03-0123456789abcdefghij";
 
 /// The address of nothing: a loopback port with no listener. A live `ant` call in a test is sent here unless a test names a
 /// stub, so the production endpoint is never reached.
@@ -246,29 +258,45 @@ impl Environment for Fakes {
         }
     }
 
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<AntProfile>, String> {
-        if setup.mode != ModelMode::Live || setup.credentials != Some(Credentials::Ant) {
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
+        if setup.mode != ModelMode::Live {
             return Ok(None);
         }
-        match &self.ant {
-            Ant::Missing => Err(
-                "the ant sign-in cannot be used: the ant program was not found on PATH".to_owned(),
-            ),
-            Ant::At(program) => AntProfile::at(program.clone(), setup.ant_profile)
-                .map(Some)
-                .map_err(|error| error.to_string()),
+        match setup.credentials {
+            // The key is read from the fake store, through the production preflight. The target's store is not yet
+            // created, which is recorded at the read.
+            Some(Credentials::Keychain) => {
+                let fallback = FakeStore::holding(FAKE_KEY);
+                let store: &FakeStore = self.secrets.as_deref().unwrap_or(&fallback);
+                let existed = setup.state.join("targets").join(setup.target).exists();
+                *self
+                    .store_existed_at_read
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(existed);
+                live_preflight_for_tests(store, setup)
+            }
+            Some(Credentials::Ant) => match &self.ant {
+                Ant::Missing => Err(
+                    "the ant sign-in cannot be used: the ant program was not found on PATH"
+                        .to_owned(),
+                ),
+                Ant::At(program) => AntProfile::at(program.clone(), setup.ant_profile)
+                    .map(|profile| Some(Credential::Ant(profile)))
+                    .map_err(|error| error.to_string()),
+            },
+            None => Ok(None),
         }
     }
 
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        sign_in: Option<AntProfile>,
+        credential: Option<Credential>,
     ) -> Result<Box<dyn ModelCalls>, String> {
-        match sign_in {
+        match credential {
             // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
             // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
-            Some(profile) => {
+            Some(Credential::Ant(profile)) => {
                 let url = self.stub_url.as_deref().unwrap_or(NOTHING_LISTENS);
                 let provider = ClaudeProvider::with_loopback_credential_for_tests(
                     Credential::Ant(profile),
@@ -277,8 +305,14 @@ impl Environment for Fakes {
                 .map_err(|error| format!("the loopback stub: {error}"))?;
                 live_port_for_tests(setup, Box::new(provider))
             }
-            // A keychain key is never read here: the scripted model answers.
-            None => Ok(Box::new(self.model())),
+            // A keychain key is sent to the loopback stub only when a test names one, so the scripted model answers otherwise.
+            Some(key @ Credential::ApiKey(_)) if self.stub_url.is_some() => {
+                let url = self.stub_url.as_deref().unwrap_or(NOTHING_LISTENS);
+                let provider = ClaudeProvider::with_loopback_credential_for_tests(key, url)
+                    .map_err(|error| format!("the loopback stub: {error}"))?;
+                live_port_for_tests(setup, Box::new(provider))
+            }
+            Some(Credential::ApiKey(_)) | None => Ok(Box::new(self.model())),
         }
     }
 
@@ -2194,18 +2228,21 @@ fn a_live_build_whose_ant_cannot_sign_in_stops_at_its_first_call_with_the_hint_a
     );
 
     assert_eq!(run.code, 3, "{:?}", run.stderr);
-    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
+    assert_eq!(
+        run.stderr[0],
+        "stopped claims-stated: call call-run-0001-1 was not sent: its sign-in could not be read; resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console",
+        "the stop names the call as not sent, and says why"
+    );
     assert!(
-        run.stderr[0].starts_with("stopped claims-stated: ")
-            && run.stderr[0].ends_with(
-                "; resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
-            ),
-        "{:?}",
+        run.stderr[1]
+            .starts_with("cause: `ant auth print-credentials --access-token` exited with status 1"),
+        "the cause is the credential error's own message: {:?}",
         run.stderr
     );
     assert!(
-        run.stderr[1].starts_with("hint: could not read the ant sign-in: run `ant auth login`")
-            && run.stderr[1].ends_with(
+        run.stderr[2].starts_with("hint: could not read the ant sign-in: run `ant auth login`")
+            && run.stderr[2].ends_with(
                 "then resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
             ),
         "{:?}",
@@ -2255,7 +2292,7 @@ fn a_live_ant_build_sends_the_token_as_a_bearer_header_and_its_first_reply_is_ac
     assert_eq!(
         run.stderr.len(),
         1,
-        "no sign-in hint, since the sign-in worked: {:?}",
+        "no cause or sign-in hint, since the sign-in worked: {:?}",
         run.stderr
     );
     let report = &stdout_of(&run)["report"];
@@ -2313,7 +2350,7 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
     );
 
     assert_eq!(run.code, 3, "{:?}", run.stderr);
-    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
     assert!(
         run.stderr[0].starts_with("stopped claims-stated: ")
             && run.stderr[0]
@@ -2322,7 +2359,13 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
         run.stderr
     );
     assert!(
-        run.stderr[1].starts_with("hint: could not read the ant sign-in"),
+        run.stderr[1]
+            .starts_with("cause: `ant auth print-credentials --access-token` exited with status 1"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[2].starts_with("hint: could not read the ant sign-in"),
         "{:?}",
         run.stderr
     );
@@ -2340,6 +2383,210 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
         stand_in_runs(&sandbox.root).len(),
         2,
         "the sign-in ran for each attempt"
+    );
+}
+
+#[test]
+fn a_sign_in_stop_resumed_with_a_working_sign_in_sends_the_call_and_goes_past_the_stop() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[]);
+    let ant = stand_in_ant(&sandbox.root, 1);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let first = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+    assert_eq!(first.code, 3, "{:?}", first.stderr);
+    assert!(stub.authorizations().is_empty(), "no request was sent");
+
+    // The sign-in works now. The resume asks the stage again, under a new call identifier.
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let resumed = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &[
+                "--resume",
+                "run-0001",
+                "--credentials",
+                "ant",
+                "--ant-profile",
+                "console",
+            ],
+        ),
+        &env,
+    );
+
+    assert!(
+        !resumed
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("cause:") || line.starts_with("hint:")),
+        "a resume with a working sign-in prints no sign-in cause or hint: {:?}",
+        resumed.stderr
+    );
+    let authorizations = stub.authorizations();
+    assert!(
+        !authorizations.is_empty(),
+        "the resumed build sent a request"
+    );
+    assert!(
+        authorizations
+            .iter()
+            .all(|header| header == &format!("Bearer {TOKEN}")),
+        "every request the resumed build sent carried the token: {authorizations:?}"
+    );
+    let report = &stdout_of(&resumed)["report"];
+    assert_ne!(
+        report["error"]["stage"], "claims-stated",
+        "the resumed build went past the sign-in stop: {report}"
+    );
+}
+
+#[test]
+fn a_live_ant_build_whose_sign_in_is_rejected_prints_the_cause_and_the_hint_and_the_call_was_sent()
+{
+    let sandbox = Sandbox::new();
+    // The stub refuses the first request with 401. That request was sent, so the call is charged for it.
+    let stub = StubAnthropic::start(&stated_reply(), &[401]);
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode(
+            "live",
+            &["--credentials", "ant", "--ant-profile", "console"],
+        ),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 3, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0]
+            .starts_with("stopped claims-stated: call call-run-0001-1 failed; resume with"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stderr[1],
+        "cause: the API rejected the sign-in (status 401)"
+    );
+    assert!(
+        run.stderr[2].starts_with("hint: the API rejected the ant sign-in: run `ant auth login`, then resume with")
+            && run.stderr[2].ends_with(
+                "then resume with --resume run-0001 --model-mode live --credentials ant --ant-profile console"
+            ),
+        "{:?}",
+        run.stderr
+    );
+    let report = &stdout_of(&run)["report"];
+    assert_eq!(report["error"]["stage"], "claims-stated");
+    assert_ne!(
+        report["error"]["spent"], "0.000000",
+        "the rejected request was sent, so it is charged"
+    );
+    assert_eq!(
+        stub.authorizations(),
+        [format!("Bearer {TOKEN}")],
+        "the rejected request was sent once"
+    );
+}
+
+#[test]
+fn a_live_keychain_build_whose_key_is_rejected_prints_the_cause_without_the_ant_hint() {
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start(&stated_reply(), &[401]);
+    let env = Fakes {
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0]
+            .starts_with("stopped claims-stated: call call-run-0001-1 failed; resume with")
+            && run.stderr[0].ends_with("--model-mode live --credentials keychain"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stderr[1],
+        "cause: the API rejected the key (status 401)"
+    );
+}
+
+#[test]
+fn a_live_keychain_build_reads_its_key_once_before_the_store_is_created() {
+    let sandbox = Sandbox::new();
+    let secrets = Arc::new(FakeStore::holding(FAKE_KEY));
+    let env = Fakes {
+        secrets: Some(Arc::clone(&secrets)),
+        ..Fakes::first_run()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 3, "{:?}", run.stderr);
+    assert_eq!(secrets.reads(), 1, "the key is read once, at preflight");
+    assert_eq!(
+        *env.store_existed_at_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        Some(false),
+        "the key is read before the target's store is created"
+    );
+}
+
+#[test]
+fn a_missing_keychain_key_is_refused_at_preflight_and_leaves_nothing_behind() {
+    let sandbox = Sandbox::new();
+    let secrets = Arc::new(FakeStore::empty());
+    let env = Fakes {
+        secrets: Some(Arc::clone(&secrets)),
+        ..Fakes::first_run()
+    };
+
+    let run = call(
+        &sandbox.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &env,
+    );
+
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert_eq!(
+        run.stderr,
+        vec![
+            "error: the API key: no API key is set in the macOS Keychain item org.hypertrial.anthropic / api-key"
+        ]
+    );
+    assert_eq!(secrets.reads(), 1, "the key is read once, at preflight");
+    assert!(
+        !sandbox.state.exists(),
+        "a missing key leaves nothing behind"
     );
 }
 

@@ -22,6 +22,8 @@ use std::sync::{Mutex, PoisonError};
 pub enum FailureClass {
     /// The request was rejected or could not be encoded.
     InvalidRequest,
+    /// The attempt's credential could not be read, so the attempt was not sent.
+    CredentialUnreadable,
     /// The key was refused.
     Auth,
     /// The provider rate-limited the call.
