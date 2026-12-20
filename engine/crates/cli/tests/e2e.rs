@@ -3129,7 +3129,7 @@ fn micro_dollars(spent: &Value) -> u64 {
 }
 
 #[test]
-fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_stays_within_the_cap() {
+fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_keeps_the_ledger_within_the_cap() {
     let torn = resumed_over_a_journal(true);
     let untorn = resumed_over_a_journal(false);
     assert_eq!(torn.code, 0, "stderr: {:?}", torn.stderr);
@@ -3152,7 +3152,8 @@ fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_stays_within_the_cap
             .is_some_and(|reason| reason.contains("removed"))
     );
 
-    // The torn intent costs nothing: the spend is the untorn resume's, and within the one-dollar cap.
+    // The torn intent costs nothing: the spend is the untorn resume's, and within the one-dollar cap. Replay mode writes
+    // no gateway transfer log, so the cap is checked on the ledger here; the gateway log is authoritative (O72).
     let report = &stdout["report"];
     assert_eq!(
         report["spent_usd"],

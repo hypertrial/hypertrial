@@ -105,7 +105,7 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 - `Store::take_repairs() -> Vec<Notice>`: the torn lines that writes removed since the last call. The build reports them, and the CLI prints them even when the build fails.
 
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
-1 MiB. The append does not check the line's shape; `verify` and `build --resume` apply the same rules to each line
+1 MiB. The append checks that a line is non-empty, has no line break or carriage return, and is within the size limit, but not that it is a JSON object; `verify` and `build --resume` apply the same rules to each line
 (`IndexRules`), and `verify` faults a line the resume would refuse. A torn last line of the journal or of a run's index
 is removed by the next append, which returns a notice naming the file relative to the target. A build's resume reads its
 journal with `journal_entries_tolerant` and its index with `index_lines_tolerant`, so a torn last line does not stop it,

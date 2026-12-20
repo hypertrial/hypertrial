@@ -5198,3 +5198,48 @@ fn an_index_with_entries_and_no_run_line_is_a_store_fault_on_resume_not_an_unsta
         "{refused:?}"
     );
 }
+
+#[test]
+fn build_resume_and_verify_refuse_the_same_index_lines() {
+    let digest = "0".repeat(64);
+    let complete = format!(r#"{{"kind":"complete","network":"{digest}"}}"#);
+    let stage = format!(r#"{{"kind":"stage","stage":"zz","log":"{digest}"}}"#);
+    let reply_without_key =
+        format!(r#"{{"kind":"reply","call":"call-run-0001-1","log":"{digest}"}}"#);
+    let check = r#"{"kind":"check_begun","check":"c","result":"call-run-0001-1","nonce":"n"}"#;
+    let run = r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#;
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        ("not a JSON object", vec!["not json at all".to_owned()]),
+        ("an unknown kind", vec![r#"{"kind":"other"}"#.to_owned()]),
+        ("a reply without its key", vec![reply_without_key]),
+        (
+            "a check begun twice",
+            vec![check.to_owned(), check.to_owned()],
+        ),
+        ("a second run line", vec![run.to_owned()]),
+        ("a stage named twice", vec![stage.clone(), stage]),
+        ("a second complete entry", vec![complete.clone(), complete]),
+    ];
+    for (name, lines) in cases {
+        let fixture = Fixture::new(&[]);
+        let run_id = stopped_build(&fixture);
+        let (path, mut existing) = index_of(&fixture);
+        existing.extend(lines);
+        write_index(&path, &existing);
+
+        let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id));
+        assert!(
+            matches!(&resumed, Err(BuildError::Store(StoreError::Corrupt { .. }))),
+            "the resume refuses {name}: {resumed:?}"
+        );
+        let Fixture { store, state, .. } = fixture;
+        drop(store);
+        let verified = open_read_only_after_release(&state).verify();
+        let index = format!("runs/{}/index.jsonl", run_id.as_str());
+        assert!(
+            verified.faults.iter().any(|fault| fault.path == index),
+            "verify faults {name}: {:?}",
+            verified.faults
+        );
+    }
+}

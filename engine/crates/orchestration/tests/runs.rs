@@ -469,7 +469,7 @@ fn verify_faults_an_index_with_entries_and_no_run_line() {
 }
 
 #[test]
-fn verify_faults_each_index_line_that_build_resume_would_refuse() {
+fn verify_faults_four_index_lines_that_build_resume_would_refuse() {
     let digest = "0".repeat(64);
     let cases = [
         (

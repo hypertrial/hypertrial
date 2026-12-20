@@ -150,7 +150,7 @@ pub fn verify_lines(report: &StoreReport) -> Vec<String> {
 }
 
 /// The stderr lines of a build's notices: what the store did while the build appended, such as removing a torn last line
-/// of its run's index. Each reads `notice build <path>: <reason>`.
+/// of its run's index or journal. Each reads `notice build <path>: <reason>`.
 pub fn build_notice_lines(notices: &[Notice]) -> Vec<String> {
     notices
         .iter()
