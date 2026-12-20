@@ -13,8 +13,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const IMAGE_REF: &str =
@@ -787,13 +788,16 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
     let cancel = CancelHandle::new();
     let runner = fake.runner().with_cancel(cancel.clone());
     let snapshot = scratch_dir("cancel-snapshot");
-    // Cancel only once the command has started, so the run is known to be past create and copy.
+    // Cancel only once the command has started, so the run is known to be past create and copy. The wait has no
+    // deadline: `run` queues at the run gate first, and that wait is not bounded here. It ends when the command starts,
+    // or when the run has returned without starting it.
+    let finished = Arc::new(AtomicBool::new(false));
     let canceller = {
         let cancel = cancel.clone();
         let log = fake.log.clone();
+        let finished = Arc::clone(&finished);
         std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
+            while !finished.load(Ordering::SeqCst) {
                 if fs::read_to_string(&log).is_ok_and(|calls| calls.contains("start --attach")) {
                     std::thread::sleep(Duration::from_millis(300));
                     cancel.cancel();
@@ -803,15 +807,21 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
             }
         })
     };
-    let started = Instant::now();
     let result = runner.run(&request(&["sleep", "30"], &snapshot));
+    finished.store(true, Ordering::SeqCst);
     canceller.join().expect("canceller finishes");
+    // A cancel that did not stop the target would let `exec sleep 30` finish and read as `Exited { 0 }`, so `Cancelled`
+    // is the proof that the cancel stopped it. No elapsed-time bound is asserted, for the same reason as the timeout test.
     assert_eq!(result, Err(RunError::Cancelled));
-    assert!(started.elapsed() < Duration::from_secs(20));
     let name = fake.container_name();
+    let calls = fake.calls();
     assert!(
-        fake.calls().contains(&format!("rm --force {name}")),
-        "the cancelled container is removed"
+        calls.contains(&format!("kill --signal KILL {name}")),
+        "the cancelled container is killed: {calls}"
+    );
+    assert!(
+        calls.contains(&format!("rm --force {name}")),
+        "the cancelled container is removed: {calls}"
     );
     assert_eq!(
         runner.run(&request(&["x"], &snapshot)),

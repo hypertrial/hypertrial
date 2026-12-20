@@ -395,16 +395,19 @@ fn a_sleep_is_stopped_by_the_timeout_and_its_container_is_gone() {
     let image = live_image("a_sleep_is_stopped_by_the_timeout");
     let limits =
         Limits::new(Duration::from_secs(2), 256, 1, 64, 64, 1024 * 1024).expect("valid limits");
-    let started = Instant::now();
     let result = run_checked(
         &runner(),
         &request(&image, &["sleep", "120"], &snapshot()).with_limits(limits),
     )
     .expect("timeout is a result");
+    // `sleep 120` would exit 0 on its own, so `TimedOut` means the timeout stopped it. The duration is supervised time,
+    // which starts after the run gate, so it has the timeout as a lower bound. No wall-clock upper bound is asserted:
+    // `run` queues at the gate and does the VM and image checks first. `run_checked` asserts no container is left.
     assert_eq!(result.outcome, Outcome::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "the sleep was not stopped promptly"
+        result.duration >= Duration::from_secs(2),
+        "the run was stopped before its timeout: {:?}",
+        result.duration
     );
 }
 
