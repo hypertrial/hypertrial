@@ -106,8 +106,9 @@ written, so its maintenance is a risk to watch.
   `__dict__`. The index resolves no base: the caller does. Fields other than `property` are empty or false for other kinds.
 - **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
   name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
-  followed; a module with a star import or a module-level `__getattr__` makes a name it does not bind
-  `Unresolved::DynamicModule`, not `NoSuchSymbol`. Imports and assignments inside a function do not bind a module-level name.
+  followed. A module with a star import or a module-level `__getattr__` makes a name it does not bind
+  `Unresolved::DynamicModule`, not `NoSuchSymbol`. A name whose binding comes before a star import of its module is also
+  `DynamicModule`, since the star import may rebind it. Imports and assignments inside a function do not bind a module-level name.
 
 ## Binding rules
 
@@ -162,7 +163,7 @@ a function is not followed; that is out of scope. A binding inside a block (`if`
 - **Object integrity.** Git's object contents are not re-hashed against their IDs. Git's own errors are the only check.
 - **Memory.** The size limits above bound each file and each snapshot. Each file is read once per index build.
 - **Empty directories** are not part of a snapshot, and so not of its digest.
-- **Re-export cycles and ambiguity** are reported as unresolved, not followed past a fixed number of hops.
+- **Re-export cycles and ambiguity** are reported as unresolved. A re-export chain that runs past the fixed number of hops, or cycles, is `Unresolved::TooManyHops`, not `NoSuchSymbol`.
 - **No language but Python** is implemented. Go is added by implementing `Language` (Phase 5). The `Language` trait
   scans one file at a time; it does not yet receive the package's file list.
 

@@ -585,3 +585,52 @@ fn a_name_missing_from_a_module_without_a_star_import_is_still_missing() {
         Resolution::Unresolved(Unresolved::NoSuchSymbol)
     );
 }
+
+#[test]
+fn a_re_export_cycle_is_too_many_hops_not_a_missing_name() {
+    // `a.X` and `b.Y` re-export each other, so the hops run out. The name may resolve further, so it is not reported missing.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", ""),
+        ("src/pkg/a.py", "from .b import Y as X\n"),
+        ("src/pkg/b.py", "from .a import X as Y\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.a.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
+    );
+}
+
+#[test]
+fn a_binding_before_a_star_import_of_its_module_is_uncertain() {
+    // The star import comes after `helper`, so it may rebind the name, and the name is not settled by its binding.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "def helper():\n    return 1\n\n\nfrom ._impl import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_binding_after_a_star_import_of_its_module_is_settled() {
+    // The star import comes first, so the later definition is the one the name holds.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\n\n\ndef helper():\n    return 1\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.helper")) {
+        Resolution::Defined(definition) => assert_eq!(definition.symbol.as_str(), "pkg.helper"),
+        other => panic!("expected the definition, got {other:?}"),
+    }
+}

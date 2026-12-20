@@ -48,6 +48,7 @@ pub fn describe(reason: &Unresolved) -> String {
         Unresolved::DynamicModule { path } => {
             format!("{path} may bind it through a star import or __getattr__")
         }
+        Unresolved::TooManyHops => "its re-exports are too long or cyclic to follow".to_owned(),
         _ => "it does not resolve".to_owned(),
     }
 }

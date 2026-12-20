@@ -472,7 +472,16 @@ class Plain(object):
 
 
 class Stale(QueueFull):
-    pass
+    def refresh(self):
+        return 1
+
+
+class Sub(Stale):
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    def __new__(cls, capacity):
+        return super().__new__(cls)
 
 
 class Shadow(Base):
@@ -1203,14 +1212,45 @@ class D(B, C):
     }
 
     #[test]
-    fn a_dunder_subject_is_uncallable() {
-        let reason = uncallable(
-            &index(),
-            "pkg",
-            &subject_of("pkg.queue.WaitingQueue.__len__"),
-        )
-        .expect("uncallable");
-        assert!(reason.contains("no public name reaches"), "{reason}");
+    fn a_dunder_subject_is_asked() {
+        // No check can call a dunder, so the model's check is refused and repaired. The subject is not dropped.
+        assert_eq!(
+            uncallable(
+                &index(),
+                "pkg",
+                &subject_of("pkg.queue.WaitingQueue.__len__")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_private_subject_is_asked() {
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.bases.Quiet._tick")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_method_of_a_class_whose_subclass_is_constructed_by_the_package_is_asked() {
+        // `Sub` defines its own constructors in the package, so `Stale.refresh` is reached through a constructed `Sub`. The
+        // classes whose constructor comes from `QueueFull` are still dropped.
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.derived.Stale.refresh")),
+            None
+        );
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.derived.Sub.__init__")),
+            None
+        );
+        for name in ["pkg.derived.Stale", "pkg.queue.QueueFull"] {
+            assert!(
+                uncallable(&index(), "pkg", &subject_of(name))
+                    .is_some_and(|reason| reason.contains("constructed by code outside")),
+                "{name}"
+            );
+        }
     }
 
     #[test]

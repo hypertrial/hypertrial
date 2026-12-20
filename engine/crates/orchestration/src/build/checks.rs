@@ -66,7 +66,8 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
             })
             .collect();
         // An obligation whose subject no check can call under the harness contract is not asked: the model could only
-        // write a check the rules refuse. It stays unchecked, and its reason is listed (O74, O75).
+        // write a check the rules refuse. It stays unchecked, and its reason is listed (O74, O75). Each `uncallable` call
+        // builds its own hierarchy, so the class-order memo spans one obligation; `check_rules` shares one per check.
         let mut owned = Vec::new();
         for obligation in candidates {
             match uncallable(

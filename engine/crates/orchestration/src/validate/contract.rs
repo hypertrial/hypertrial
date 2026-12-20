@@ -44,9 +44,6 @@ const BUILTIN_EXCEPTIONS: [&str; 14] = [
     "ValueError",
 ];
 
-/// How many imports a public name may be followed through to reach a definition (`public_path`).
-const PUBLIC_HOPS: usize = 8;
-
 /// The imported classes the engine knows define neither `__init__` nor `__new__`, so their constructor is the base object's.
 const IMPORTED_OBJECT_CLASSES: [&str; 1] = ["abc.ABC"];
 
@@ -233,72 +230,70 @@ fn method_of(
     }
 }
 
-/// Why no check can call `subject` under the harness contract, or `None` when a check could, or the engine cannot tell. The
-/// reasons are those that are certain: a private or dunder name that no public name reaches (the harness calls public names
-/// only, and a trailing `__init__` only for a constructor), and a class or method whose constructor a builtin exception class
-/// gives. A property is asked like any attribute: the harness reads it, and calls the value only when it is callable.
+/// Why no check can call `subject` under the harness contract, or `None` when a check could, or the engine cannot tell. Only
+/// one reason is certain, and it is the constructor a builtin exception class gives (lines 347-356). A class, or the
+/// `__init__` of a class, whose constructor comes from a builtin exception class is dropped. A method of such a class is
+/// dropped only when no class of the package that has the method's class in its order can be constructed by the package. A
+/// private or dunder name is asked, since a check that cannot call it is refused and repaired, not dropped. A property is
+/// asked like any attribute: the harness reads it, and calls the value only when it is callable.
 pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Option<String> {
     let Resolution::Defined(definition) = index.resolve(subject) else {
         return None;
     };
-    // A constructor is called as `Class.__init__`, so its subject may end in `__init__` (harness.py 160-169).
-    if let Some(part) = refused_part(&relative_parts(package, subject.as_str()), true)
-        && !index.has_dynamic_module_in(package)
-        && !public_path(
-            index,
-            package,
-            definition.symbol.as_str(),
-            subject.as_str(),
-            PUBLIC_HOPS,
-        )
-    {
-        return Some(format!(
-            "its name has {}, which the harness does not call, and no public name reaches its definition",
-            echo(part)
-        ));
-    }
     let mut hierarchy = Hierarchy::new(index, package);
     match definition.kind {
         SymbolKind::Class => constructor_outside(&mut hierarchy, &definition),
         SymbolKind::Method => {
-            let (owner, _) = subject.as_str().rsplit_once('.')?;
-            match index.resolve(&Symbol::new(owner).ok()?) {
-                Resolution::Defined(class) => constructor_outside(&mut hierarchy, &class),
-                _ => None,
+            let (owner, method) = subject.as_str().rsplit_once('.')?;
+            let Resolution::Defined(class) = index.resolve(&Symbol::new(owner).ok()?) else {
+                return None;
+            };
+            let reason = constructor_outside(&mut hierarchy, &class)?;
+            if method == "__init__" {
+                return Some(reason);
             }
+            if reachable_by_construction(&mut hierarchy, &class) {
+                return None;
+            }
+            Some(format!(
+                "{reason}, and no class of the package that has `{method}` in its order can be constructed"
+            ))
         }
         _ => None,
     }
 }
 
-/// Whether a public name reaches the definition `reaches`, by the name `written` as the imports of the package bind it. A
-/// name is public when every part after the package is public, a trailing `__init__` included (`refused_part`). The chain
-/// of re-exports is followed up to `hops` imports, and a public name counts only when it resolves to `reaches` itself.
-fn public_path(
-    index: &SymbolIndex,
-    package: &str,
-    reaches: &str,
-    written: &str,
-    hops: usize,
-) -> bool {
-    if refused_part(&relative_parts(package, written), true).is_none() {
-        return Symbol::new(written).is_ok_and(|symbol| {
-            matches!(index.resolve(&symbol), Resolution::Defined(found) if found.symbol.as_str() == reaches)
-        });
-    }
-    if hops == 0 {
-        return false;
-    }
-    index.bindings().any(|binding| match &binding.role {
-        BindingRole::Import { target } => match written.strip_prefix(target.as_str()) {
-            Some(rest) if rest.is_empty() || rest.starts_with('.') => {
-                let alias = format!("{}{rest}", binding.symbol);
-                public_path(index, package, reaches, &alias, hops - 1)
+/// Whether some class of the package that has `owner` in its order might be constructed, so that a method of `owner` may be
+/// called on an instance. A class whose constructor is certainly outside the package cannot be. A class whose order the engine
+/// cannot settle, or that has an unknown base, might have `owner` in its order, so it counts.
+fn reachable_by_construction(hierarchy: &mut Hierarchy<'_>, owner: &Definition) -> bool {
+    let classes: Vec<Definition> = hierarchy
+        .index
+        .definitions()
+        .filter(|definition| {
+            definition.kind == SymbolKind::Class && hierarchy.in_package(definition.symbol.as_str())
+        })
+        .cloned()
+        .collect();
+    for class in &classes {
+        if constructor_outside(hierarchy, class).is_some() {
+            continue;
+        }
+        match hierarchy.order(class, 0) {
+            None => return true,
+            Some(order) => {
+                let may_have_owner = order.iter().any(|node| match node {
+                    Node::Package(member) => member.symbol == owner.symbol,
+                    Node::Unknown(_) => true,
+                    Node::Object | Node::Exception(_) => false,
+                });
+                if may_have_owner {
+                    return true;
+                }
             }
-            _ => false,
-        },
-        _ => false,
-    })
+        }
+    }
+    false
 }
 
 /// The reason a class's constructor is a builtin exception's, when it is.
@@ -545,13 +540,17 @@ impl<'a> Hierarchy<'a> {
             Some((head, rest)) => (head, Some(rest)),
             None => (text, None),
         };
-        // A name bound by an import from outside the package is the imported class, if the engine knows it. A name bound
-        // more than once, one of the bindings an import, is not settled.
+        // A name bound by an import from outside the package is the imported class, if the engine knows it. The nearest
+        // scope that binds the head decides it, as Python looks a name up, so a nested name shadows an import of the same
+        // name further out. A name bound more than once, one of the bindings an import, is not settled.
         for scope in &scopes {
             let Ok(bound) = Symbol::new(&format!("{scope}.{head}")) else {
                 continue;
             };
             let bindings = self.index.bindings_of(&bound);
+            if bindings.is_empty() {
+                continue;
+            }
             if bindings.len() > 1
                 && bindings
                     .iter()
@@ -577,6 +576,7 @@ impl<'a> Hierarchy<'a> {
                     unknown()
                 };
             }
+            break;
         }
         let mut candidates: Vec<String> = scopes
             .iter()
@@ -909,7 +909,7 @@ mod tests {
 
     #[test]
     fn a_private_module_re_exported_by_name_keeps_its_subject_asked() {
-        // The definition is private, and a public name reaches it through the package's import.
+        // The definition is private, and a public name reaches it through the package's import. Asked, like every subject.
         let index = index_of(&[
             ("pkg/__init__.py", "from ._impl import Queue\n"),
             (
@@ -917,17 +917,18 @@ mod tests {
                 "class Queue:\n    def put(self, item):\n        return item\n\n    def __len__(self):\n        return 0\n",
             ),
         ]);
-        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
-        assert_eq!(uncallable(&index, "pkg", &put), None);
-        let class = Symbol::new("pkg._impl.Queue").expect("a symbol");
-        assert_eq!(uncallable(&index, "pkg", &class), None);
-        let dunder = Symbol::new("pkg._impl.Queue.__len__").expect("a symbol");
-        let reason = uncallable(&index, "pkg", &dunder).expect("uncallable");
-        assert!(reason.contains("no public name reaches"), "{reason}");
+        for name in [
+            "pkg._impl.Queue.put",
+            "pkg._impl.Queue",
+            "pkg._impl.Queue.__len__",
+        ] {
+            let subject = Symbol::new(name).expect("a symbol");
+            assert_eq!(uncallable(&index, "pkg", &subject), None, "{name}");
+        }
     }
 
     #[test]
-    fn a_private_name_that_no_public_name_reaches_is_not_asked() {
+    fn a_private_subject_is_asked_when_no_public_name_reaches_it() {
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -936,8 +937,65 @@ mod tests {
             ),
         ]);
         let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
-        let reason = uncallable(&index, "pkg", &put).expect("uncallable");
-        assert!(reason.contains("no public name reaches"), "{reason}");
+        assert_eq!(uncallable(&index, "pkg", &put), None);
+    }
+
+    #[test]
+    fn a_method_of_a_class_with_an_outside_constructor_is_dropped_when_no_subclass_is_constructible()
+     {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/q.py", "class QueueFull(Exception):\n    pass\n"),
+            (
+                "pkg/x.py",
+                "from .q import QueueFull\n\n\nclass Stale(QueueFull):\n    def refresh(self):\n        return 1\n",
+            ),
+        ]);
+        let refresh = Symbol::new("pkg.x.Stale.refresh").expect("a symbol");
+        let reason = uncallable(&index, "pkg", &refresh).expect("dropped");
+        assert!(
+            reason.contains(
+                "no class of the package that has `refresh` in its order can be constructed"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_nested_class_shadows_an_imported_name_of_the_same_head() {
+        // `ABC` is imported from `abc` at module level, and nested as a class of `Outer`. `Impl` is in `Outer`'s body, so its
+        // base is the nested class, which the package defines, and not the import.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "from abc import ABC\n\n\nclass Outer:\n    class ABC:\n        pass\n\n    class Impl(ABC):\n        pass\n",
+            ),
+        ]);
+        let inner = class(&index, "pkg.mod.Outer.Impl");
+        let hierarchy = Hierarchy::new(&index, "pkg");
+        assert!(
+            matches!(
+                hierarchy.classify(&inner, 0, "ABC"),
+                Node::Package(ref definition) if definition.symbol.as_str() == "pkg.mod.Outer.ABC"
+            ),
+            "the nested class is the base, not the import"
+        );
+    }
+
+    #[test]
+    fn a_re_export_cycle_is_unsettled_not_refused() {
+        // The re-exports run in a cycle, so the name may resolve further: the call is unsettled and accepted.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/a.py", "from .b import Y as X\n"),
+            ("pkg/b.py", "from .a import X as Y\n"),
+        ]);
+        assert!(
+            resolve_call(&index, "pkg", "a.X.put")
+                .expect("it resolves")
+                .unsettled
+        );
     }
 
     #[test]

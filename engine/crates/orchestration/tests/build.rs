@@ -6148,7 +6148,7 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     assert_eq!(
         resumed_asked,
         clean_reading.asked.borrow()[3..].to_vec(),
-        "the calls asked after the stop are the uninterrupted build's calls four to six, by identifier"
+        "the calls asked after the stop are the uninterrupted build's calls four to eight, by identifier"
     );
     assert_eq!(
         resumed.model_cost, clean.model_cost,

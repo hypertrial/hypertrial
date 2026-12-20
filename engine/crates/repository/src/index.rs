@@ -31,7 +31,16 @@ pub struct SymbolIndex {
     faults: Vec<FileFault>,
     faulted_paths: BTreeSet<RelPath>,
     faulted_modules: BTreeMap<String, RelPath>,
-    dynamic_modules: BTreeMap<String, RelPath>,
+    dynamic_modules: BTreeMap<String, DynamicModule>,
+}
+
+/// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
+#[derive(Debug, Clone)]
+struct DynamicModule {
+    /// The file of the module.
+    path: RelPath,
+    /// The lines of its star imports.
+    star_lines: Vec<u32>,
 }
 
 /// The outcome of resolving a symbol.
@@ -77,6 +86,8 @@ pub enum Unresolved {
         /// The file of that module.
         path: RelPath,
     },
+    /// The name is re-exported through more imports than the engine follows, or through a cycle, so it may resolve further.
+    TooManyHops,
 }
 
 /// Why a name's bindings cannot be settled.
@@ -101,6 +112,9 @@ enum Effective {
     Import(Symbol),
     /// The name is an assignment, at this place.
     NotDefinition(RelPath, u32),
+    /// A star import of the name's module comes after one of its bindings, so the star import may rebind it. The module's
+    /// file is given.
+    Dynamic(RelPath),
     /// The name cannot be settled.
     Ambiguous(AmbiguityReason, Vec<Binding>),
 }
@@ -168,9 +182,14 @@ impl SymbolIndex {
             let getattr_defined = scan.definitions.iter().any(|definition| {
                 definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
             });
-            if scan.star_import || getattr_defined {
-                self.dynamic_modules
-                    .insert(module.to_string(), path.clone());
+            if !scan.star_import_lines.is_empty() || getattr_defined {
+                self.dynamic_modules.insert(
+                    module.to_string(),
+                    DynamicModule {
+                        path: path.clone(),
+                        star_lines: scan.star_import_lines.clone(),
+                    },
+                );
             }
         }
         self.faults.extend(scan.faults);
@@ -270,6 +289,8 @@ impl SymbolIndex {
     pub fn resolve(&self, symbol: &Symbol) -> Resolution {
         let mut current = symbol.to_string();
         let mut tried = vec![current.clone()];
+        // Still true when the hops run out, which is a chain longer than the engine follows, or a cycle.
+        let mut exhausted = true;
         for _ in 0..MAX_HOPS {
             if let Some(unresolved) = self.ambiguous_container(&current) {
                 return Resolution::Unresolved(unresolved);
@@ -283,10 +304,16 @@ impl SymbolIndex {
                 Effective::Ambiguous(reason, bindings) => {
                     return Resolution::Unresolved(Unresolved::Ambiguous { reason, bindings });
                 }
+                Effective::Dynamic(path) => {
+                    return Resolution::Unresolved(Unresolved::DynamicModule { path });
+                }
                 Effective::Missing => match self.through_prefix(&current) {
                     Prefix::Rewrite(next) => current = next,
                     Prefix::Stop(unresolved) => return Resolution::Unresolved(unresolved),
-                    Prefix::None => break,
+                    Prefix::None => {
+                        exhausted = false;
+                        break;
+                    }
                 },
             }
             tried.push(current.clone());
@@ -301,7 +328,11 @@ impl SymbolIndex {
                 return Resolution::Unresolved(Unresolved::DynamicModule { path });
             }
         }
-        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+        Resolution::Unresolved(if exhausted {
+            Unresolved::TooManyHops
+        } else {
+            Unresolved::NoSuchSymbol
+        })
     }
 
     /// The effective binding of `name`.
@@ -312,6 +343,9 @@ impl SymbolIndex {
         let Some(first) = bindings.first() else {
             return Effective::Missing;
         };
+        if let Some(path) = self.star_rebinds(name, bindings) {
+            return Effective::Dynamic(path);
+        }
         if bindings.iter().any(|binding| binding.path != first.path) {
             return Effective::Ambiguous(AmbiguityReason::SeveralFiles, bindings.clone());
         }
@@ -335,12 +369,15 @@ impl SymbolIndex {
         }
     }
 
-    /// Whether a module of `package`, the package itself included, has a star import or a module-level `__getattr__`. Such a
-    /// module may bind names this index does not read, so no name under the package is settled by the index alone.
-    pub fn has_dynamic_module_in(&self, package: &str) -> bool {
-        self.dynamic_modules
-            .keys()
-            .any(|module| module == package || module.starts_with(&format!("{package}.")))
+    /// The file of the module that binds `name` by a star import after one of its bindings, when there is one.
+    fn star_rebinds(&self, name: &str, bindings: &[Binding]) -> Option<RelPath> {
+        let (parent, _) = name.rsplit_once('.')?;
+        let module = self.dynamic_modules.get(parent)?;
+        module
+            .star_lines
+            .iter()
+            .any(|star| bindings.iter().any(|binding| binding.line < *star))
+            .then(|| module.path.clone())
     }
 
     /// The runtime bindings of `symbol` in file and line order, with the definitions among them. Empty when nothing binds
@@ -396,6 +433,9 @@ impl SymbolIndex {
             let prefix = parts[..count].join(".");
             match self.effective(&prefix) {
                 Effective::Missing => continue,
+                Effective::Dynamic(path) => {
+                    return Prefix::Stop(Unresolved::DynamicModule { path });
+                }
                 Effective::Import(target) => {
                     let rest = parts[count..].join(".");
                     return Prefix::Rewrite(format!("{target}.{rest}"));
@@ -415,12 +455,12 @@ impl SymbolIndex {
     fn dynamic_module_of(&self, name: &str) -> Option<RelPath> {
         let parts: Vec<&str> = name.split('.').collect();
         (1..parts.len()).rev().find_map(|count| {
-            let path = self.dynamic_modules.get(&parts[..count].join("."))?;
+            let module = self.dynamic_modules.get(&parts[..count].join("."))?;
             matches!(
                 self.effective(&parts[..=count].join(".")),
                 Effective::Missing
             )
-            .then(|| path.clone())
+            .then(|| module.path.clone())
         })
     }
 
