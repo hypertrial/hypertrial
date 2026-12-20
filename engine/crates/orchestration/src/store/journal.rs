@@ -37,9 +37,10 @@ pub enum TransferOutcome {
     /// The call failed. Its charge is the total over its attempts, which is zero when every attempt failed before its
     /// send.
     Failed,
-    /// Nothing was sent, and the charge is zero: a budget stop, a refusal before any send, a credential that could not be
-    /// read on the only attempt, or a connection that could not be opened on the only attempt (a refused connection, or a
-    /// name that does not resolve). After an earlier attempt, such a call is `Failed`, charged for the attempts before it.
+    /// Nothing was sent, and the charge is zero. The cases are, for example: a budget stop, a refusal before any send, a
+    /// credential that could not be read on the only attempt, or a connection that could not be opened on the only attempt
+    /// (for example a refused connection, a name that does not resolve, a lookup that timed out, or a failed connection).
+    /// After an earlier attempt, such a call is `Failed`, charged for the attempts before it.
     NotSent,
 }
 

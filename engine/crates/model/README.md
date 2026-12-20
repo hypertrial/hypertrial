@@ -119,7 +119,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   | `Io` kind `HostUnreachable`, `NetworkUnreachable` or `NetworkDown` | the host or network was unreachable | false |
   | `Io` kind `TimedOut` or `WouldBlock` | the connection timed out | false |
   | `Io` kind `InvalidData`, and ureq's `Tls`, `Rustls` or `Pem` | the TLS handshake failed | false |
-  | `Io` kind `ConnectionReset`, `BrokenPipe`, `UnexpectedEof` or `ConnectionAborted` | the connection was reset or closed | false |
+  | `Io` kind `ConnectionReset`, `BrokenPipe`, `UnexpectedEof`, `ConnectionAborted` or `NotConnected` | the connection was reset or closed | false |
   | ureq's `Protocol` or `LargeResponseHeader` | the reply was not valid HTTP | false |
   | anything else, including `Io` kind `AddrNotAvailable`, which can come from a write, and an `Io` error from ureq's own lookup | the connection failed | false |
 
@@ -228,7 +228,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   never reads `~/.config/anthropic`.
 - A credential that cannot be read sends nothing. The attempt fails with `ProviderError::CredentialUnreadable`, which is
   charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret. The attempt's intent is
-  written first, as for every attempt, and its outcome is written as `failed` with the class `credential_unreadable`.
+  written first, as for every attempt, and its outcome is written as `"outcome":{"failed":"credential_unreadable"}`.
 - `ApiKey` prints `<redacted>` in `Debug` and `Display`. It has no serializer and is not `Clone`. Its text is used only to
   set the `x-api-key` header and to scrub replies and errors. `Credential` prints `ApiKey(<redacted>)` for a key. The
   `ant` token, `AccessToken`, is handled the same way: its `Debug` prints `AccessToken(<redacted>)`, and its text is used
