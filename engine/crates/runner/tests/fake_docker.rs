@@ -13,9 +13,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const IMAGE_REF: &str =
@@ -23,6 +23,23 @@ const IMAGE_REF: &str =
 const DIE: &str = r#"{"Action":"die","Actor":{"Attributes":{"exitCode":"0"}}}"#;
 const KILL: &str = r#"{"Action":"kill","Actor":{"Attributes":{"signal":"9"}}}"#;
 const STOP: &str = r#"{"Action":"stop"}"#;
+
+/// Tests that call `run` take this guard first. The run gate is per process and shared by every test of this binary, so
+/// without it a run's elapsed time includes the runs queued ahead of it. Holding the guard makes each run the only one.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets its flag when dropped, so a thread that polls the flag stops even if the code holding the guard panics.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 fn scratch_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -245,6 +262,7 @@ fn run_with(
 
 #[test]
 fn a_finished_command_reports_its_status_output_image_and_log_digest() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "printf 'hello\\n'; printf 'warn\\n' >&2; exit 0".to_owned(),
         ..Behaviour::healthy()
@@ -288,6 +306,7 @@ fn a_finished_command_reports_its_status_output_image_and_log_digest() {
 
 #[test]
 fn volumes_are_filled_before_the_target_is_created_and_the_target_starts_last() {
+    let _serial = serial();
     let (fake, result) = run_with(Behaviour::healthy(), "order", &["true"]);
     result.expect("run finishes");
     let calls = fake.calls();
@@ -309,6 +328,7 @@ fn volumes_are_filled_before_the_target_is_created_and_the_target_starts_last() 
 
 #[test]
 fn the_cli_gets_the_runner_context_and_no_ambient_docker_environment() {
+    let _serial = serial();
     let (fake, result) = run_with(Behaviour::healthy(), "env", &["true"]);
     result.expect("run finishes");
     let calls = fake.calls();
@@ -328,6 +348,7 @@ fn the_cli_gets_the_runner_context_and_no_ambient_docker_environment() {
 
 #[test]
 fn a_nonzero_status_is_the_targets_own_exit() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 3".to_owned(),
         state: "{\"Status\":\"exited\",\"ExitCode\":3,\"OOMKilled\":false,\"Error\":\"\"}"
@@ -343,6 +364,7 @@ fn a_nonzero_status_is_the_targets_own_exit() {
 
 #[test]
 fn a_plain_137_is_reported_as_an_exit_not_as_out_of_memory() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 137".to_owned(),
         state: "{\"Status\":\"exited\",\"ExitCode\":137,\"OOMKilled\":false,\"Error\":\"\"}"
@@ -358,6 +380,7 @@ fn a_plain_137_is_reported_as_an_exit_not_as_out_of_memory() {
 
 #[test]
 fn an_oom_killed_container_is_out_of_memory() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 137".to_owned(),
         state: "{\"Status\":\"exited\",\"ExitCode\":137,\"OOMKilled\":true,\"Error\":\"\"}"
@@ -370,6 +393,7 @@ fn an_oom_killed_container_is_out_of_memory() {
 
 #[test]
 fn an_external_kill_is_undetermined_not_an_exit_status() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 137".to_owned(),
         state: "{\"Status\":\"exited\",\"ExitCode\":137,\"OOMKilled\":false,\"Error\":\"\"}"
@@ -387,6 +411,7 @@ fn an_external_kill_is_undetermined_not_an_exit_status() {
 
 #[test]
 fn an_external_stop_of_a_target_that_exits_cleanly_is_undetermined_not_a_pass() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 0".to_owned(),
         events: format!("{KILL}\n{STOP}\n{DIE}"),
@@ -403,6 +428,7 @@ fn an_external_stop_of_a_target_that_exits_cleanly_is_undetermined_not_a_pass() 
 
 #[test]
 fn a_timeout_kills_the_container_and_removes_it() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exec sleep 30".to_owned(),
         ..Behaviour::healthy()
@@ -411,13 +437,18 @@ fn a_timeout_kills_the_container_and_removes_it() {
     let snapshot = scratch_dir("timeout-snapshot");
     let request =
         request(&["sleep", "30"], &snapshot).with_limits(limits(Duration::from_secs(1), 1024));
+    let started = Instant::now();
     let result = fake.runner().run(&request).expect("timeout is a result");
+    let elapsed = started.elapsed();
     // Without a runner-issued stop the target would run its full 30 s and exit 0, which reads as `Exited`. So `TimedOut`
-    // is the proof that the timeout stopped it. The duration is the runner's own supervised time, which starts after
-    // the run gate and so excludes time queued behind other runs of this process; the timeout is its lower bound.
-    // No wall-clock upper bound is asserted: `run` waits for the gate, and under load that wait alone can exceed any
-    // fixed bound.
+    // is the proof that the timeout stopped it. The bound covers the whole call: setup, the timeout, the stop and the
+    // cleanup. The serial guard leaves this run as the only one holding the run gate, so the bound measures this run
+    // alone. `duration` is taken before the stop, so it cannot show a slow stop; the bound does.
     assert_eq!(result.outcome, Outcome::TimedOut);
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the run was not stopped promptly: {elapsed:?}"
+    );
     assert!(
         result.duration >= Duration::from_secs(1),
         "the run was stopped before its timeout: {:?}",
@@ -438,6 +469,7 @@ fn a_timeout_kills_the_container_and_removes_it() {
 
 #[test]
 fn output_past_the_limit_stops_the_run_and_is_truncated() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exec head -c 100000 /dev/zero".to_owned(),
         ..Behaviour::healthy()
@@ -457,6 +489,7 @@ fn output_past_the_limit_stops_the_run_and_is_truncated() {
 
 #[test]
 fn standard_input_is_passed_to_the_command() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exec cat".to_owned(),
         ..Behaviour::healthy()
@@ -471,6 +504,7 @@ fn standard_input_is_passed_to_the_command() {
 
 #[test]
 fn a_client_killed_while_its_container_still_runs_is_undetermined() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "kill -9 $$".to_owned(),
         state: "{\"Status\":\"running\",\"ExitCode\":0,\"OOMKilled\":false,\"Error\":\"\"}"
@@ -489,6 +523,7 @@ fn a_client_killed_while_its_container_still_runs_is_undetermined() {
 
 #[test]
 fn a_program_that_cannot_start_is_never_started_not_an_exit() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 127".to_owned(),
         state: "{\"Status\":\"created\",\"ExitCode\":127,\"OOMKilled\":false,\"Error\":\"exec: no such file or directory\"}"
@@ -510,6 +545,7 @@ fn a_program_that_cannot_start_is_never_started_not_an_exit() {
 
 #[test]
 fn an_exited_container_with_a_runtime_error_is_undetermined_not_an_exit() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exit 0".to_owned(),
         state: "{\"Status\":\"exited\",\"ExitCode\":0,\"OOMKilled\":false,\"Error\":\"runc: cannot apply seccomp\"}".to_owned(),
@@ -524,6 +560,7 @@ fn an_exited_container_with_a_runtime_error_is_undetermined_not_an_exit() {
 
 #[test]
 fn a_refused_create_is_never_started_and_nothing_is_started() {
+    let _serial = serial();
     let behaviour = Behaviour {
         create: "echo 'Range of CPUs is from 0.01 to 8.00' >&2; exit 125".to_owned(),
         ..Behaviour::healthy()
@@ -542,6 +579,7 @@ fn a_refused_create_is_never_started_and_nothing_is_started() {
 
 #[test]
 fn a_refused_staging_is_never_started() {
+    let _serial = serial();
     let behaviour = Behaviour {
         cp: "echo 'no space' >&2; exit 1".to_owned(),
         ..Behaviour::healthy()
@@ -560,6 +598,7 @@ fn a_refused_staging_is_never_started() {
 
 #[test]
 fn a_volume_whose_name_already_exists_is_refused_before_anything_is_created() {
+    let _serial = serial();
     let behaviour = Behaviour {
         volume_always_exists: true,
         ..Behaviour::healthy()
@@ -584,6 +623,7 @@ fn a_volume_whose_name_already_exists_is_refused_before_anything_is_created() {
 
 #[test]
 fn a_container_that_stays_listed_is_a_cleanup_failure_that_keeps_the_verdict() {
+    let _serial = serial();
     let behaviour = Behaviour {
         ps: "echo deadbeef; exit 0".to_owned(),
         ..Behaviour::healthy()
@@ -612,6 +652,7 @@ fn a_container_that_stays_listed_is_a_cleanup_failure_that_keeps_the_verdict() {
 
 #[test]
 fn a_failed_volume_removal_keeps_the_verdict_attempts_every_removal_and_refuses_the_next_run() {
+    let _serial = serial();
     let behaviour = Behaviour {
         volume_rm_fails: true,
         ..Behaviour::healthy()
@@ -657,6 +698,7 @@ fn a_failed_volume_removal_keeps_the_verdict_attempts_every_removal_and_refuses_
 
 #[test]
 fn the_startup_sweep_removes_objects_of_dead_processes_and_keeps_live_ones() {
+    let _serial = serial();
     let dead = dead_pid();
     let live = std::process::id();
     let behaviour = Behaviour {
@@ -689,6 +731,7 @@ fn the_startup_sweep_removes_objects_of_dead_processes_and_keeps_live_ones() {
 
 #[test]
 fn a_missing_image_is_an_error_and_nothing_is_created() {
+    let _serial = serial();
     let behaviour = Behaviour {
         image: "echo 'Error: No such image: x' >&2; exit 1".to_owned(),
         ..Behaviour::healthy()
@@ -703,6 +746,7 @@ fn a_missing_image_is_an_error_and_nothing_is_created() {
 
 #[test]
 fn an_image_that_declares_volumes_is_refused() {
+    let _serial = serial();
     let behaviour = Behaviour {
         image: format!(
             "echo '{{\"Id\":\"{IMAGE_ID}\",\"Os\":\"linux\",\"Architecture\":\"arm64\",\"Config\":{{\"Volumes\":{{\"/data\":{{}}}}}}}}'; exit 0"
@@ -718,6 +762,7 @@ fn an_image_that_declares_volumes_is_refused() {
 
 #[test]
 fn an_image_that_is_not_arm64_is_refused() {
+    let _serial = serial();
     let behaviour = Behaviour {
         image: format!(
             "echo '{{\"Id\":\"{IMAGE_ID}\",\"Os\":\"linux\",\"Architecture\":\"amd64\",\"Config\":{{}}}}'; exit 0"
@@ -780,6 +825,7 @@ fn a_missing_cli_is_reported_as_not_installed() {
 
 #[test]
 fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
+    let _serial = serial();
     let behaviour = Behaviour {
         start: "exec sleep 30".to_owned(),
         ..Behaviour::healthy()
@@ -788,9 +834,9 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
     let cancel = CancelHandle::new();
     let runner = fake.runner().with_cancel(cancel.clone());
     let snapshot = scratch_dir("cancel-snapshot");
-    // Cancel only once the command has started, so the run is known to be past create and copy. The wait has no
-    // deadline: `run` queues at the run gate first, and that wait is not bounded here. It ends when the command starts,
-    // or when the run has returned without starting it.
+    // Cancel only once the command has started, so the run is known to be past create and copy. The canceller polls
+    // until the command starts, then cancels. It stops when `finished` is set: by `release` below, or by its drop if
+    // `run` panics, so a panic cannot leave it polling.
     let finished = Arc::new(AtomicBool::new(false));
     let canceller = {
         let cancel = cancel.clone();
@@ -807,12 +853,20 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
             }
         })
     };
+    let release = SetOnDrop(Arc::clone(&finished));
+    let started = Instant::now();
     let result = runner.run(&request(&["sleep", "30"], &snapshot));
-    finished.store(true, Ordering::SeqCst);
+    let elapsed = started.elapsed();
+    drop(release);
     canceller.join().expect("canceller finishes");
     // A cancel that did not stop the target would let `exec sleep 30` finish and read as `Exited { 0 }`, so `Cancelled`
-    // is the proof that the cancel stopped it. No elapsed-time bound is asserted, for the same reason as the timeout test.
+    // is the proof that the cancel stopped it. The bound covers the whole call, as in the timeout test, and the serial
+    // guard keeps the gate to this run.
     assert_eq!(result, Err(RunError::Cancelled));
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the run was not stopped promptly: {elapsed:?}"
+    );
     let name = fake.container_name();
     let calls = fake.calls();
     assert!(
@@ -832,6 +886,7 @@ fn a_cancelled_handle_refuses_runs_and_stops_the_running_one() {
 
 #[test]
 fn the_fake_runner_models_cancel_without_consuming_a_scripted_result() {
+    let _serial = serial();
     use hypertrial_runner::FakeRunner;
     let cancel = CancelHandle::new();
     let fake = FakeRunner::new()
