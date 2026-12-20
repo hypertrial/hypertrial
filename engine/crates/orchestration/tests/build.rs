@@ -740,7 +740,7 @@ fn a_quote_that_is_not_in_the_cited_lines_is_refused_and_the_repair_is_accepted(
     let report = run(&fixture, &model, &Runner::default()).expect("build");
 
     let refused = rejected_in(&report, "claims-stated");
-    // The repair fixes the refusal, so it is not recorded (LOW 2).
+    // The repair fixes the refusal, so it is not recorded.
     assert_eq!(refused.len(), 0, "{refused:?}");
     assert_eq!(
         report.claims.stated, 1,
@@ -813,7 +813,7 @@ fn an_unresolved_subject_and_an_ambiguous_subject_are_refused() {
     );
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    // The first claim's refusal is repaired into the second reply, which is refused as ambiguous. Only that survives (LOW 2).
+    // The first claim's refusal is repaired into the second reply, which is refused as ambiguous. Only that survives.
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(refused[0].contains("ambiguous"), "{refused:?}");
     assert_eq!(report.claims.stated, 0);
@@ -1010,7 +1010,7 @@ fn a_body_identical_to_its_control_is_refused() {
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
-    // The repair fixes the refusal, so it is not recorded (LOW 2).
+    // The repair fixes the refusal, so it is not recorded.
     assert_eq!(refused.len(), 0, "{refused:?}");
     assert_eq!(
         report.checks.accepted, 2,
@@ -1058,7 +1058,7 @@ fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "checks");
-    // The repair fixes the refusal, so it is not recorded (LOW 2).
+    // The repair fixes the refusal, so it is not recorded.
     assert_eq!(refused.len(), 0, "{refused:?}");
     assert_eq!(
         report.checks.accepted, 2,
@@ -1116,7 +1116,7 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
     script_checks(&model, &[capacity_reply(), json!({"checks": [bad]})]);
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
-    // The repair fixes the refusal, so it is not recorded (LOW 2).
+    // The repair fixes the refusal, so it is not recorded.
     let refused = rejected_in(&report, "checks");
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(
@@ -1426,7 +1426,7 @@ fn each_call_is_charged_once_including_refused_and_failed_attempts() {
     );
     assert_eq!(report.network, None);
     assert_eq!(report.claims.stated, 1, "the completed stage is kept");
-    // The first reply's refusal is repaired, so it is not recorded (LOW 2).
+    // The first reply's refusal is repaired, so it is not recorded.
     assert_eq!(report.claims.refused, 0);
     // The stated stage charged 10,000 and 20,000. The failed inferred call charged 3,000, once.
     assert_eq!(report.model_cost.to_string(), "0.033000");
@@ -1782,7 +1782,7 @@ fn unchecked_obligations_and_uncovered_claims_are_listed() {
 
 #[test]
 fn a_reply_that_leaves_out_an_obligation_is_repaired_and_nothing_is_recorded() {
-    // The capacity group's first reply has no check for its obligation (LOW 4). The repair supplies it, so the obligation is
+    // The capacity group's first reply has no check for its obligation. The repair supplies it, so the obligation is
     // discharged, and the omission is not recorded because the repair fixes it.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[json!({"checks": []}), capacity_reply(), enqueue_reply()]);
@@ -1806,7 +1806,7 @@ fn a_reply_that_leaves_out_an_obligation_is_repaired_and_nothing_is_recorded() {
 fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded() {
     // The first reply accepts obligation 1 and refuses obligation 2, which the group does not have, so a repair is asked. The
     // repair resends obligation 1 with a body equal to its control, which is refused, and obligation 2 again. Obligation 1's
-    // check stands, so its refusal is not recorded (L1). Obligation 2's is.
+    // check stands from the first reply, so the repair's refusal of its label is not recorded. Obligation 2's is.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
         json!({"checks": [
@@ -1829,8 +1829,8 @@ fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded()
 #[test]
 fn a_repair_refusal_for_a_label_only_the_same_repair_accepts_is_recorded() {
     // The first reply refuses obligation 1, whose body is its control, so a repair is asked. The repair accepts obligation 1
-    // and refuses it again in the same reply. No earlier reply accepted obligation 1, so the refusal is recorded: L1 drops
-    // only a label an earlier reply accepted.
+    // and refuses it again in the same reply. No earlier reply accepted obligation 1, so the refusal is recorded: the drop
+    // applies only to a label an earlier reply accepted.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
         json!({"checks": [
@@ -1852,7 +1852,7 @@ fn a_repair_refusal_for_a_label_only_the_same_repair_accepts_is_recorded() {
 fn a_first_reply_refusal_the_repair_does_not_answer_is_recorded() {
     // The first reply accepts obligation 1 and refuses obligation 2, which the group does not have, so a repair is asked. The
     // repair answers obligation 1 only: its check is accepted, and it does not mention obligation 2. Obligation 2's refusal
-    // from the first reply is unanswered, so it is recorded (LOW-1). Nothing is recorded for obligation 1, which the repair
+    // from the first reply is unanswered, so it is recorded. Nothing is recorded for obligation 1, which the repair
     // accepted.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
@@ -1877,8 +1877,9 @@ fn a_first_reply_refusal_the_repair_does_not_answer_is_recorded() {
 #[test]
 fn a_first_reply_refusal_the_repair_refuses_again_is_recorded_once() {
     // The first reply accepts obligation 1 and refuses a second item of the same label: its body is its control. The label
-    // `check 1` is therefore accepted by an earlier reply, so L1 would drop a repair refusal for it. The repair refuses that
-    // label again, which is the refusal the first reply left unanswered, so it is recorded once, not dropped (LOW-2).
+    // `check 1` is therefore accepted by an earlier reply, so a repair refusal for it would be dropped by that rule. The
+    // repair refuses that label again, which is the refusal the first reply left unanswered, so it is recorded once, not
+    // dropped.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
         json!({"checks": [
@@ -3158,7 +3159,7 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
     .expect("build");
 
     let refused = rejected_in(&report, "missing-claim");
-    // The repair fixes the refusal, so it is not recorded (LOW 2).
+    // The repair fixes the refusal, so it is not recorded.
     assert_eq!(refused.len(), 0, "{refused:?}");
     assert_eq!(report.gaps.len(), 1);
     assert_eq!(
@@ -3167,7 +3168,7 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
         "the repaired claim is proposed"
     );
     assert_eq!(report.claims.proposed, 1);
-    // The first reply's refusal is repaired, so it is not counted (LOW 2).
+    // The first reply's refusal is repaired, so it is not counted.
     assert_eq!(
         report.claims.refused, 0,
         "a refusal the repair fixes is not counted"
@@ -6319,7 +6320,7 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
 
     assert_eq!(report.stopped, None);
     // The first reply's refused item carries an obligation number the group does not have, so the repair, which answers the
-    // group's real obligations, does not answer its label. The refusal is written (LOW-1), since no label of the repair
+    // group's real obligations, does not answer its label. The refusal is written, since no label of the repair
     // matches it. The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
@@ -6364,7 +6365,7 @@ fn a_refusal_that_the_repair_keeps_is_recorded_once() {
         .filter(|item| item.contains("not in the list"))
         .collect();
     assert_eq!(invented.len(), 1, "{refused:?}");
-    // The refused obligation has no check, so the reply's missing check is refused as well (LOW 4). The other four of its
+    // The refused obligation has no check, so the reply's missing check is refused as well. The other four of its
     // group are accepted.
     assert_eq!(refused.len(), 2, "{refused:?}");
     assert!(

@@ -411,7 +411,7 @@ fn refused_part<'a>(parts: &[&'a str], constructor_allowed: bool) -> Option<&'a 
 }
 
 /// A public name, as the harness reads it (harness.py 65, PUBLIC_NAME): a letter, then letters, digits and underscores.
-fn is_public_name(part: &str) -> bool {
+pub fn is_public_name(part: &str) -> bool {
     let mut chars = part.chars();
     chars
         .next()
@@ -686,10 +686,11 @@ impl Unsearchable {
 }
 
 impl<'a> Hierarchy<'a> {
-    /// Why `subject` is not asked, or `Init`, or `None` when it is asked. The three shapes are: a method or class of a builtin
-    /// exception class that no class can construct (`Refused`, the strict rule, O75); a subject whose last name is not a
-    /// public name, which the stub search cannot stub (`Unstubbable`); and the `__init__` of a package constructor (`Init`).
-    /// The name tested is the subject's own, as the search stubs it, not the definition it resolves to.
+    /// Why `subject` is not asked, or `Init`, or `None` when it is asked. The shapes are: the `__init__` of a package
+    /// constructor (`Init`, tested first); a method or class of a builtin exception class that no class can construct
+    /// (`Refused`, the strict rule, O75); and any other subject whose last name is not a public name, which the stub search
+    /// cannot stub (`Unstubbable`). That includes every other `__init__`. The name tested is the subject's own, as the search
+    /// stubs it, not the definition it resolves to.
     pub fn unsearchable(&mut self, subject: &Symbol) -> Option<Unsearchable> {
         let index = self.index;
         let Resolution::Defined(definition) = index.resolve(subject) else {
@@ -714,9 +715,10 @@ impl<'a> Hierarchy<'a> {
             return Some(Unsearchable::Refused(reason));
         }
         // The stub is installed at the subject as written, and `stub_owner` raises for a last name that is not public
-        // (harness.py 544) before it looks at the package. `__init__` is the constructor case above, so it is not this one.
+        // (harness.py 544) before it looks at the package. This holds for `__init__` too, when it is not the package's
+        // constructor.
         let stubbed = last_part(subject.as_str());
-        if stubbed != "__init__" && !is_public_name(&stubbed) {
+        if !is_public_name(&stubbed) {
             return Some(Unsearchable::Unstubbable(format!(
                 "the search cannot stub a non-public name: `{stubbed}` is not a public name (harness.py 544), so no check can \
                  give a survives or fails verdict for `{subject}`"
@@ -1179,6 +1181,56 @@ mod tests {
         ]);
         assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy"), None);
         assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy.run"), None);
+    }
+
+    #[test]
+    fn a_module_level_init_is_unstubbable_and_a_package_constructor_is_init() {
+        // `__init__` is Init only as the package's constructor. Any other `__init__` cannot be stubbed, since its last name is
+        // not public (harness.py 544).
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "def __init__(value):\n    return value\n\n\nclass Queue:\n    def __init__(self, size):\n        self.size = size\n",
+            ),
+        ]);
+        assert!(
+            matches!(unsearchable_of(&index, "pkg.mod.__init__"), Some(Unsearchable::Unstubbable(ref reason)) if reason.contains("the search cannot stub a non-public name")),
+            "a module-level __init__ is unstubbable"
+        );
+        assert_eq!(
+            unsearchable_of(&index, "pkg.mod.Queue.__init__"),
+            Some(Unsearchable::Init)
+        );
+    }
+
+    #[test]
+    fn the_public_name_rule_is_the_harness_pattern() {
+        // harness.py 65 defines PUBLIC_NAME. `is_public_name` mirrors that pattern, so a change to the harness's pattern fails here.
+        let harness = include_str!("../../../adapters/harness/python/harness.py");
+        let line = harness
+            .lines()
+            .find(|line| line.starts_with("PUBLIC_NAME = re.compile("))
+            .expect("PUBLIC_NAME in harness.py");
+        let pattern = line
+            .split_once("r\"")
+            .and_then(|(_, rest)| rest.strip_suffix("\")"))
+            .expect("PUBLIC_NAME is a raw string");
+        assert_eq!(pattern, r"[A-Za-z][A-Za-z0-9_]*\Z");
+        for (name, public) in [
+            ("a", true),
+            ("Queue", true),
+            ("_helper", false),
+            ("__init__", false),
+            ("a1_b", true),
+            ("1a", false),
+            ("", false),
+            ("a-b", false),
+            ("é", false),
+            ("a\n", false),
+        ] {
+            assert_eq!(is_public_name(name), public, "{name:?}");
+        }
     }
 
     #[test]

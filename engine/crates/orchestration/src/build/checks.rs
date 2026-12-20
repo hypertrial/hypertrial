@@ -204,8 +204,9 @@ fn validate_reply(
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            // The label names the group number when the item gives one, so a repair's item keeps its label (L1). The
-            // group numbers are `check N`, distinct from the record identifiers of `obligation <id>`.
+            // The label names the group number when the item gives one, so a repair's item keeps its label, and a refusal of
+            // the same obligation is compared by that label. The group numbers are `check N`, distinct from the record
+            // identifiers of `obligation <id>`.
             let label = match item.get("obligation").and_then(Value::as_i64) {
                 Some(number) => format!("check {number}"),
                 None => format!("checks[{index}]"),
@@ -213,7 +214,7 @@ fn validate_reply(
             (label, check_item(inventory, numbered, item, info))
         })
         .collect();
-    // An obligation the reply does not number gets no check. It is refused, so the repair asks for it (LOW 4).
+    // An obligation the reply does not number gets no check. It is refused, so the repair asks for it.
     let named: BTreeSet<i64> = checks
         .iter()
         .filter_map(|item| item.get("obligation").and_then(Value::as_i64))

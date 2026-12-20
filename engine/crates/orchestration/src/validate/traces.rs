@@ -152,7 +152,8 @@ pub fn parse_check(
 /// resolves to a definition inside `package`, the body, the failing control and the witness all call `subject` or a
 /// member of it, and each trace meets the static part of the harness contract (`harness_contract`). The subject and the
 /// operations are compared by the definitions they resolve to, so a call through the package's re-export of the subject
-/// counts. The rule is the engine's, so it can refuse a check the model wrote; it does not make the check true.
+/// counts. A subject the search cannot stub is refused whatever the traces do, as the stage skips it (O75). The rule is the
+/// engine's, so it can refuse a check the model wrote; it does not make the check true.
 pub fn check_rules(
     index: &SymbolIndex,
     package: &str,
@@ -171,12 +172,14 @@ pub fn check_rules(
         }
     }
     let resolved = resolved_subject(index, subject);
-    // A subject the strict subject rule skips (O75, `Refused`) is reached only by a settled step that calls it. The same
-    // predicate decides the skip, so such a subject's every check is refused here.
-    let strict = matches!(
-        hierarchy.unsearchable(subject),
-        Some(Unsearchable::Refused(_))
-    );
+    // The same predicate decides the skip and the refusal here, so the stage and this rule agree. A subject the search cannot
+    // stub is refused outright, since no check of it can give a verdict. A subject the strict subject rule skips (`Refused`)
+    // is reached only by a settled step that calls it.
+    let verdict = hierarchy.unsearchable(subject);
+    if let Some(Unsearchable::Unstubbable(reason)) = &verdict {
+        return Err(format!("the subject {subject} is not checkable: {reason}"));
+    }
+    let strict = matches!(verdict, Some(Unsearchable::Refused(_)));
     for (name, trace) in traces(check) {
         if !calls(&mut hierarchy, trace, &resolved, strict) {
             return Err(format!("the {name} does not call the subject {subject}"));
@@ -1455,6 +1458,10 @@ def helper():
     return 3
 
 
+def _h():
+    return 5
+
+
 class _Hidden:
     def run(self):
         return 4
@@ -1470,7 +1477,7 @@ class Pub(_Hidden):
         std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
         std::fs::write(
             source.join("pkg/__init__.py"),
-            "from .mod import Other, Pub, Quiet, Stale\nfrom .mod import helper as _helper\n",
+            "from .mod import Other, Pub, Quiet, Stale\nfrom .mod import helper as _helper\nfrom .mod import _h as h\n",
         )
         .expect("__init__.py");
         std::fs::write(source.join("pkg/mod.py"), MODULE).expect("mod.py");
@@ -1557,7 +1564,7 @@ class Pub(_Hidden):
     #[test]
     fn an_unsettled_step_with_symbols_reaching_a_strict_subject_is_not_counted() {
         // The resolver gives an unsettled step no symbols of its own, but a constructor with an unsettled `__new__` keeps the
-        // symbols of its `__init__`. The strict rule reads only a settled step, so such a step never counts (MUST-3).
+        // symbols of its `__init__`. The strict rule reads only a settled step, so such a step never counts.
         let subject = "pkg.mod.Stale.refresh";
         let reaching = Named {
             symbols: vec![subject.to_owned()],
@@ -1593,7 +1600,7 @@ class Pub(_Hidden):
     #[test]
     fn an_unsettled_step_does_not_excuse_the_construction_of_a_builtin_exception_class() {
         // `Quiet.tick` is unsettled and does not construct `Stale`. The harness refuses a construction of `Stale` from outside
-        // the package, so no unsettled step builds it, and the method's instance is missing (MUST-3 of round 10).
+        // the package, so no unsettled step builds it, and the method's instance is missing.
         let index = index();
         let subject = "pkg.mod.Stale.refresh";
         assert!(matches!(
@@ -1653,31 +1660,59 @@ class Pub(_Hidden):
     }
 
     #[test]
-    fn every_non_public_subject_of_the_fixture_is_skipped_and_every_public_one_is_asked() {
-        // The name the search stubs is the subject as written, so the skip is decided by that last name alone. Every definition
-        // of the fixture, with its own name, is checked against the rule `stub_owner` applies (harness.py 544).
+    fn a_public_name_that_reaches_an_unstubbable_subject_is_refused_by_check_rules() {
+        // `pkg.h` is a public re-export of the private `pkg.mod._h`. The call `h` settles to `_h`, so a settled call would
+        // count. The search cannot stub `pkg.mod._h`, so no check of it can give a verdict, and the rule refuses it.
         let index = index();
-        let mut skipped = Vec::new();
+        let subject = "pkg.mod._h";
+        assert!(matches!(
+            unsearchable(&index, subject),
+            Some(Unsearchable::Unstubbable(_))
+        ));
+        let body = vec![step("h")];
+        let traced = with_construction(&body);
+        let error = rules(&index, subject, body, traced.clone(), traced)
+            .expect_err("a check of an unstubbable subject is refused");
+        assert!(error.contains("is not checkable"), "{error}");
+        assert!(
+            error.contains("the search cannot stub a non-public name"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn every_definition_of_the_fixture_is_skipped_or_asked_by_the_rule_the_stub_search_applies() {
+        // The name rule is the crate's `is_public_name`, which `contract`'s test ties to harness.py 65. Each definition is
+        // one of: asked (a public name that is not a strict subject), skipped as a strict subject (shape 1), or skipped as
+        // unstubbable (a name that is not public, including `__init__` when it is not the constructor).
+        let index = index();
+        let mut refused = Vec::new();
+        let mut unstubbable = Vec::new();
         for definition in index.definitions() {
             let subject = definition.symbol.as_str();
             let last = subject.rsplit('.').next().unwrap_or_default();
-            let public = last != "__init__"
-                && last.starts_with(|c: char| c.is_ascii_alphabetic())
-                && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            let verdict = unsearchable(&index, subject);
-            if matches!(verdict, Some(Unsearchable::Unstubbable(_))) {
-                skipped.push(subject.to_owned());
-                assert!(!public, "{subject} is public and skipped");
-            } else if public {
-                assert!(
-                    matches!(verdict, None | Some(Unsearchable::Refused(_))),
-                    "{subject} is public and not asked: {verdict:?}"
-                );
+            let public = crate::validate::contract::is_public_name(last);
+            match unsearchable(&index, subject) {
+                Some(Unsearchable::Unstubbable(_)) => {
+                    assert!(!public, "{subject} is public and skipped");
+                    unstubbable.push(subject.to_owned());
+                }
+                Some(Unsearchable::Refused(_)) => refused.push(subject.to_owned()),
+                Some(Unsearchable::Init) => assert_eq!(last, "__init__", "{subject}"),
+                None => assert!(public, "{subject} is not public and asked"),
             }
         }
-        assert!(
-            skipped.contains(&"pkg.mod._Hidden".to_owned()),
-            "the fixture skips {skipped:?}"
+        refused.sort();
+        unstubbable.sort();
+        assert_eq!(
+            refused,
+            ["pkg.mod.Stale", "pkg.mod.Stale.refresh", "pkg.mod.Sub"],
+            "the strict subjects of the fixture"
+        );
+        assert_eq!(
+            unstubbable,
+            ["pkg.mod.Quiet._tick", "pkg.mod._Hidden", "pkg.mod._h",],
+            "the unstubbable subjects of the fixture"
         );
     }
 }

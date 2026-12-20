@@ -16,14 +16,15 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
   a contract violation is repaired in the stage rather than errored in the runner. Obligations are not dropped from
-  the report. An obligation whose subject no check can search is not asked and is listed as not checkable (O75). Two
-  cases: a subject whose last name is not public, which the stub search cannot stub, so no verdict is possible (a certain
-  skip); and a class or method that no class of the package can construct, under the strict subject rule (a stated
-  policy, under which a check through a public alias is refused by rule). Every other obligation is asked, whatever its
-  subject, including a property and the `__init__` of a package class, which is asked and marked. A check the static rules
-  refuse (for example, a constructor from a builtin exception base) is repaired once in its group, and a refusal the repair
-  does not fix is recorded in the rejected list while the stage goes on. Its tests are in `tests/build.rs`, with a fixture
-  package in `tests/fixtures/build/`.
+  the report. An obligation whose subject no check can search is not asked and is listed as not checkable (O75). Three
+  cases, tested in this order: the `__init__` of a package class is asked and marked `cannot_be_searched`; a class or method
+  that no class of the package can construct is skipped under the strict subject rule, where only a settled direct call
+  counts (owner-confirmed 2026-12-20); and any other subject whose last name is not public is skipped, because the stub
+  search cannot stub it. That last skip is a decision under O75: no verdict is lost, but its claim gets no checks, so it is
+  held back from corroboration and never searched. Every other obligation is asked, whatever its subject, including a
+  property. A check the static rules refuse (for example, a constructor from a builtin exception base) is repaired once in
+  its group, and a refusal the repair does not fix is recorded in the rejected list while the stage goes on. Its tests are in
+  `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction. `validate::traces::check_rules` compares a check's subject and operations by
   the definitions they resolve to, so a call through a re-export or an inherited method counts (O74). It also applies the

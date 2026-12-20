@@ -231,15 +231,17 @@ impl Run<'_> {
     ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
-        // The labels of the accepted items. A label that names a group is the same group in a repair (L1).
+        // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
+        // refusal of a label an earlier reply accepted is not recorded (see `earlier` below).
         let mut accepted_labels: BTreeSet<String> = BTreeSet::new();
-        // The refusals of the first reply, kept until the repair answers them, each with the reply it came from (LOW-1).
+        // The refusals of the first reply, kept until the repair answers them, each with the reply it came from. A refusal the
+        // repair neither accepts nor refuses is recorded from this list, so no first-reply refusal is lost.
         let mut deferred: Vec<(String, String, Value)> = Vec::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
             // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
-            // the same repair accepts (L1).
+            // the same repair accepts: the snapshot is taken before this attempt's items are read.
             let earlier = accepted_labels.clone();
             sent.push(request_key(&request)?);
             let reply = self.ask(stage, &request)?;
@@ -288,7 +290,8 @@ impl Run<'_> {
                 request = prompt.repair_request(&refusals, self.next_call()?)?;
                 continue;
             }
-            // The labels of the deferred refusals. A repair that refuses one of them again is its own refusal, written below.
+            // The labels of the deferred refusals. A repair that refuses one of them again is recorded once, as the repair's
+            // own refusal below, and the deferred copy is not written.
             let deferred_labels: BTreeSet<String> =
                 deferred.iter().map(|(item, _, _)| item.clone()).collect();
             if attempt == 1 {
@@ -312,9 +315,9 @@ impl Run<'_> {
             }
             for (item, reason) in refused {
                 // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
-                // not recorded (L1). Only a label that names a group is compared: a position such as `claims[2]` may name
-                // another item in the repair. A label the first reply refused as well is not dropped here (LOW-1 of round 12):
-                // its record is this refusal, written once.
+                // not recorded. Only a label that names a group is compared: a position such as `claims[2]` may name another
+                // item in the repair. A label the first reply also refused is not dropped here, since its deferred copy is
+                // not written: this refusal is its one record.
                 if attempt == 1
                     && names_group(&item)
                     && earlier.contains(&item)
