@@ -524,3 +524,64 @@ fn a_class_records_its_receiver_subscripted_bases_and_unknown_decorators() {
         "__dict__ is dynamic"
     );
 }
+
+#[test]
+fn a_name_a_star_import_may_bind_is_not_reported_as_missing() {
+    // The package re-exports `Queue` with a star import, which binds names this scan cannot read. The name may be
+    // bound there, so it is not reported as missing.
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", "from ._impl import *\n"),
+        ("src/pkg/_impl.py", "class Queue:\n    pass\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.Queue")) {
+        Resolution::Unresolved(Unresolved::DynamicModule { path }) => {
+            assert_eq!(path.as_str(), "src/pkg/__init__.py");
+        }
+        other => panic!("expected a dynamic module, got {other:?}"),
+    }
+    match index.resolve(&sym("pkg.Queue.put")) {
+        Resolution::Unresolved(Unresolved::DynamicModule { .. }) => {}
+        other => panic!("expected a dynamic module for a member, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_of_a_class_in_a_star_importing_module_is_missing() {
+    // The star import binds names in the module, not members of its classes, so the member is missing.
+    let (_dir, snapshot) = snapshot_of(&[(
+        "src/pkg/__init__.py",
+        "from ._impl import *\n\n\nclass Local:\n    def go(self):\n        return 1\n",
+    )]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.Local.missing")),
+        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+    );
+}
+
+#[test]
+fn a_module_level_getattr_makes_its_missing_names_unknown() {
+    let (_dir, snapshot) = snapshot_of(&[(
+        "src/pkg/__init__.py",
+        "def __getattr__(name):\n    raise AttributeError(name)\n",
+    )]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.Anything")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_name_missing_from_a_module_without_a_star_import_is_still_missing() {
+    let (_dir, snapshot) = snapshot_of(&[
+        ("src/pkg/__init__.py", "from ._impl import Queue\n"),
+        ("src/pkg/_impl.py", "class Queue:\n    pass\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.Other")),
+        Resolution::Unresolved(Unresolved::NoSuchSymbol)
+    );
+}

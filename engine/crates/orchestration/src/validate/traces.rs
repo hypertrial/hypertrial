@@ -1,7 +1,7 @@
 //! Check traces: the model's body, failing control and witness, parsed by the contracts crate and then checked against the
 //! symbol index and the subject.
 
-use super::contract::{harness_contract, resolve_call};
+use super::contract::{Hierarchy, harness_contract_in, resolve_call_in};
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
 use hypertrial_repository::{Resolution, SymbolIndex};
@@ -160,18 +160,20 @@ pub fn check_rules(
     if check.body == check.failing_control {
         return Err("the body is the same trace as its failing control".to_owned());
     }
+    // One hierarchy serves every operation and trace of the check, so each class order is computed once.
+    let mut hierarchy = Hierarchy::new(index, package);
     for (name, trace) in traces(check) {
         for step in trace.steps() {
-            resolve_call(index, package, step.call.operation.as_str())
+            resolve_call_in(&mut hierarchy, step.call.operation.as_str())
                 .map_err(|reason| format!("the {name} {reason}"))?;
         }
     }
     let resolved = resolved_subject(index, subject);
     for (name, trace) in traces(check) {
-        if !calls(index, package, trace, &resolved) {
+        if !calls(&mut hierarchy, trace, &resolved) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }
-        harness_contract(index, package, name, trace)?;
+        harness_contract_in(&mut hierarchy, name, trace)?;
     }
     Ok(())
 }
@@ -197,9 +199,9 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
 /// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. An operation
 /// the engine cannot settle may stand for the subject, so it counts (the harness decides). `subject` is the resolved
 /// symbol's text.
-fn calls(index: &SymbolIndex, package: &str, trace: &Trace, subject: &str) -> bool {
+fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
     trace.steps().iter().any(|step| {
-        resolve_call(index, package, step.call.operation.as_str()).is_ok_and(|named| {
+        resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
             named.unsettled
                 || named
                     .symbols
@@ -408,6 +410,12 @@ def count_of(items):
     return len(items)
 
 
+def fill(item):
+    queue = WaitingQueue(1)
+    queue.enqueue(item)
+    return queue
+
+
 class WaitingQueue:
     def __init__(self, capacity):
         self._capacity = capacity
@@ -561,6 +569,26 @@ class Shadowed:
 
     def bump(me):
         return 1
+
+
+class Mixin:
+    def describe(self):
+        return 'm'
+
+
+class Err(ValueError, Mixin):
+    pass
+
+
+@register
+class Enrolled:
+    def __init__(self):
+        self.n = 0
+
+
+class Callback:
+    def __init__(self, fn):
+        self.handler = fn
 
 
 Alias = Queue
@@ -786,8 +814,25 @@ class D(B, C):
     }
 
     #[test]
-    fn a_property_is_read_as_an_observation_and_never_called() {
-        // The smoke run's failure: three checks called the property `capacity` as a method.
+    fn a_property_read_as_an_observation_is_accepted() {
+        // The smoke run's failure: three checks called the property `capacity` as a method. The harness reads a property as
+        // an attribute, so an observation of it is accepted.
+        let body = vec![
+            construct(),
+            step(
+                "WaitingQueue.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([observed("WaitingQueue.capacity", json!(2))]),
+            ),
+        ];
+        assert!(harness_contract(&index(), "pkg", "body", &check_with(body).body).is_ok());
+    }
+
+    #[test]
+    fn a_property_called_is_left_to_the_harness() {
+        // The harness calls a property's value only when it is callable, and reads it otherwise (harness.py 402-423), so the
+        // call is accepted here.
         let body = vec![
             construct(),
             step(
@@ -796,11 +841,8 @@ class D(B, C):
                 json!({"returns": 2}),
                 json!([]),
             ),
-            enqueue("a"),
         ];
-        let reason = refusal(body);
-        assert!(reason.contains("capacity"), "{reason}");
-        assert!(reason.contains("property"), "{reason}");
+        assert!(harness_contract(&index(), "pkg", "body", &check_with(body).body).is_ok());
     }
 
     #[test]
@@ -854,6 +896,17 @@ class D(B, C):
     #[test]
     fn a_trace_that_does_not_call_the_subject_is_refused() {
         let body = vec![step("queue.count_of", json!(["a"]), returns(), json!([]))];
+        assert_eq!(
+            refusal(body),
+            "the body does not call the subject pkg.queue.WaitingQueue.enqueue"
+        );
+    }
+
+    #[test]
+    fn a_subject_reached_only_through_a_package_function_is_refused() {
+        // The subject rule: a body calls the subject itself, so the stub search targets it. A package function that calls the
+        // subject inside does not count as a call of it.
+        let body = vec![step("queue.fill", json!(["a"]), returns(), json!([]))];
         assert_eq!(
             refusal(body),
             "the body does not call the subject pkg.queue.WaitingQueue.enqueue"
@@ -980,13 +1033,13 @@ class D(B, C):
     }
 
     #[test]
-    fn a_cached_property_is_read_as_an_observation_and_never_called() {
-        let call = contract_of(vec![
+    fn a_cached_property_is_read_as_an_observation_and_its_call_is_left_to_the_harness() {
+        // A cached property is a property too: read as an observation, and called only when its value is callable.
+        let call = vec![
             step("derived.Lazy.__init__", json!([]), returns(), json!([])),
             step("derived.Lazy.total", json!([]), returns(), json!([])),
-        ])
-        .expect_err("refused");
-        assert!(call.contains("is a property"), "{call}");
+        ];
+        assert_eq!(contract_of(call), Ok(()));
         let read = vec![step(
             "derived.Lazy.__init__",
             json!([]),
@@ -1052,10 +1105,78 @@ class D(B, C):
     }
 
     #[test]
-    fn a_property_subject_is_never_callable() {
-        let reason = uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue.size"))
-            .expect("uncallable");
-        assert!(reason.contains("property"), "{reason}");
+    fn a_method_past_a_builtin_exception_base_is_unsettled_and_accepted() {
+        // The order past a builtin exception is approximate, so `describe`, which `Mixin` defines, is unsettled and accepted.
+        // The constructor is certain: `ValueError` comes first, and the harness refuses the exception's `__init__`.
+        assert_eq!(
+            contract_of(vec![step(
+                "bases.Err.describe",
+                json!([]),
+                returns(),
+                json!([])
+            )]),
+            Ok(())
+        );
+        let refused = contract_of(vec![step(
+            "bases.Err.__init__",
+            json!([]),
+            returns(),
+            json!([]),
+        )])
+        .expect_err("refused");
+        assert!(refused.contains("ValueError"), "{refused}");
+    }
+
+    #[test]
+    fn a_bare_class_with_an_unknown_decorator_is_accepted() {
+        // The decorator may return something other than the class, so the bare name is not refused.
+        assert_eq!(
+            contract_of(vec![step(
+                "bases.Enrolled",
+                json!([]),
+                returns(),
+                json!([])
+            )]),
+            Ok(())
+        );
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.bases.Enrolled")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_that_may_be_a_callable_instance_attribute_is_accepted_and_a_missing_one_refused() {
+        // `handler` is not a method, but an instance attribute of that name may be callable, and the harness calls it.
+        let read = vec![
+            step(
+                "bases.Callback.__init__",
+                json!(["f"]),
+                returns(),
+                json!([]),
+            ),
+            step("bases.Callback.handler", json!([]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(read), Ok(()));
+        let refused = contract_of(vec![step(
+            "bases.Callback.missing",
+            json!([]),
+            returns(),
+            json!([]),
+        )])
+        .expect_err("refused");
+        assert!(
+            refused.contains("is not a definition of the package"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_property_subject_is_asked() {
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue.size")),
+            None
+        );
         assert_eq!(
             uncallable(
                 &index(),
@@ -1089,7 +1210,7 @@ class D(B, C):
             &subject_of("pkg.queue.WaitingQueue.__len__"),
         )
         .expect("uncallable");
-        assert!(reason.contains("calls public names only"), "{reason}");
+        assert!(reason.contains("no public name reaches"), "{reason}");
     }
 
     #[test]

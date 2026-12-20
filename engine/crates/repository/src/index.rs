@@ -31,6 +31,7 @@ pub struct SymbolIndex {
     faults: Vec<FileFault>,
     faulted_paths: BTreeSet<RelPath>,
     faulted_modules: BTreeMap<String, RelPath>,
+    dynamic_modules: BTreeMap<String, RelPath>,
 }
 
 /// The outcome of resolving a symbol.
@@ -47,7 +48,8 @@ pub enum Resolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unresolved {
-    /// No runtime binding of the name exists, and no file that could bind it failed to parse.
+    /// No runtime binding of the name exists, no file that could bind it failed to parse, and no module that could
+    /// bind it has a star import or a module-level `__getattr__`.
     NoSuchSymbol,
     /// The name is bound by an assignment, which is not a definition. Its binding is named.
     NotADefinition {
@@ -67,6 +69,12 @@ pub enum Unresolved {
     /// the name may be among the names that were not read.
     ModuleDoesNotParse {
         /// The file that failed.
+        path: RelPath,
+    },
+    /// A module on the name's path has a star import or a module-level `__getattr__`, which may bind the name. Those
+    /// bindings are not read, so the name may be bound there.
+    DynamicModule {
+        /// The file of that module.
         path: RelPath,
     },
 }
@@ -152,6 +160,16 @@ impl SymbolIndex {
             // A faulted file may have names it did not read, so a name it would define is not reported as missing.
             if let Some(module) = &scan.module {
                 self.faulted_modules
+                    .insert(module.to_string(), path.clone());
+            }
+        }
+        if let Some(module) = &scan.module {
+            let getattr = format!("{module}.__getattr__");
+            let getattr_defined = scan.definitions.iter().any(|definition| {
+                definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
+            });
+            if scan.star_import || getattr_defined {
+                self.dynamic_modules
                     .insert(module.to_string(), path.clone());
             }
         }
@@ -278,6 +296,11 @@ impl SymbolIndex {
                 return Resolution::Unresolved(Unresolved::ModuleDoesNotParse { path });
             }
         }
+        for name in &tried {
+            if let Some(path) = self.dynamic_module_of(name) {
+                return Resolution::Unresolved(Unresolved::DynamicModule { path });
+            }
+        }
         Resolution::Unresolved(Unresolved::NoSuchSymbol)
     }
 
@@ -310,6 +333,22 @@ impl SymbolIndex {
             Some(last) => self.single(last),
             None => Effective::Missing,
         }
+    }
+
+    /// Whether a module of `package`, the package itself included, has a star import or a module-level `__getattr__`. Such a
+    /// module may bind names this index does not read, so no name under the package is settled by the index alone.
+    pub fn has_dynamic_module_in(&self, package: &str) -> bool {
+        self.dynamic_modules
+            .keys()
+            .any(|module| module == package || module.starts_with(&format!("{package}.")))
+    }
+
+    /// The runtime bindings of `symbol` in file and line order, with the definitions among them. Empty when nothing binds
+    /// the name.
+    pub fn bindings_of(&self, symbol: &Symbol) -> &[Binding] {
+        self.bindings
+            .get(&symbol.to_string())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The first proper prefix of `name` whose own binding is ambiguous. A member of an ambiguous class or function
@@ -368,6 +407,21 @@ impl SymbolIndex {
             }
         }
         Prefix::None
+    }
+
+    /// The file of a module that is a proper prefix of `name` and may bind it through a star import or `__getattr__`. Such a
+    /// module binds the name directly after it, so the prefix must be followed by a name nothing binds. A member of a class
+    /// in the module is not bound by it.
+    fn dynamic_module_of(&self, name: &str) -> Option<RelPath> {
+        let parts: Vec<&str> = name.split('.').collect();
+        (1..parts.len()).rev().find_map(|count| {
+            let path = self.dynamic_modules.get(&parts[..count].join("."))?;
+            matches!(
+                self.effective(&parts[..=count].join(".")),
+                Effective::Missing
+            )
+            .then(|| path.clone())
+        })
     }
 
     /// The file that fails to parse for a module that is a prefix of `name`, if any.

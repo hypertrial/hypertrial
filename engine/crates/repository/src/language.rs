@@ -114,6 +114,8 @@ pub struct Scan {
     pub bindings: Vec<Binding>,
     /// Places the language could not read. A fault does not stop the other definitions from being listed.
     pub faults: Vec<FileFault>,
+    /// Whether the module has a star import, which binds names the scan does not read.
+    pub star_import: bool,
 }
 
 /// A source language that the repository crate can index.

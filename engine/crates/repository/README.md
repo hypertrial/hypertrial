@@ -106,7 +106,8 @@ written, so its maintenance is a risk to watch.
   `__dict__`. The index resolves no base: the caller does. Fields other than `property` are empty or false for other kinds.
 - **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
   name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
-  followed. Imports and assignments inside a function do not bind a module-level name.
+  followed; a module with a star import or a module-level `__getattr__` makes a name it does not bind
+  `Unresolved::DynamicModule`, not `NoSuchSymbol`. Imports and assignments inside a function do not bind a module-level name.
 
 ## Binding rules
 

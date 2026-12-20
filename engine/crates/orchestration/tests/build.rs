@@ -5679,13 +5679,14 @@ const SUBJECTS: [(&str, usize); 6] = [
 ];
 
 /// The subjects that no check can call under the harness contract: `QueueFull` is constructed by `Exception.__init__`, which
-/// the package does not own, and `WaitingQueue.size` is a property. The stage does not ask their obligations (O74, O75).
-const UNCALLABLE: [&str; 2] = ["waiting_queue.QueueFull", "waiting_queue.WaitingQueue.size"];
+/// the package does not own. The stage does not ask their obligations (O74, O75). A property is asked: `WaitingQueue.size`
+/// is read by the harness, so its obligations are asked like any other subject's.
+const UNCALLABLE: [&str; 1] = ["waiting_queue.QueueFull"];
 
-/// The obligations each checks call carries, in the order the calls are made. The 21 obligations of the four callable
-/// subjects are split into groups of at most five: 7 into 5 and 2, 6 into 5 and 1, and 4 and 4. No call is refused, so no
-/// call is a repair.
-const ASKED_SIZES: [usize; 6] = [5, 2, 5, 1, 4, 4];
+/// The obligations each checks call carries, in the order the calls are made. The 27 obligations of the five callable
+/// subjects are split into groups of at most five: 7 into 5 and 2, 6 into 5 and 1, 4, 4, and 6 into 5 and 1. No call is
+/// refused, so no call is a repair.
+const ASKED_SIZES: [usize; 8] = [5, 2, 5, 1, 4, 4, 5, 1];
 
 /// A model for the 35-obligation fixture. Its claims-stated, claims-inferred and edges stages are scripted on `inner`. Its
 /// obligation, fidelity and checks stages are answered here. It records every checks request as the obligations it carries
@@ -5961,8 +5962,8 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
 
     assert_eq!(report.stopped, None);
     assert_eq!(report.obligations.written, 35);
-    // The 14 obligations of the two uncallable groups are refused, and the other 21 are accepted.
-    assert_eq!(report.checks.accepted, 21);
+    // The 8 obligations of the uncallable subject are refused, and the other 27 are accepted.
+    assert_eq!(report.checks.accepted, 27);
     let asked = reading.asked.borrow();
     let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
     assert_eq!(
@@ -5978,14 +5979,14 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
     }
 
     let calls = reading.checks_calls.borrow();
-    // The 14 obligations of the uncallable subjects are never asked. Each is listed as not checkable, and is unchecked.
+    // The 8 obligations of the uncallable subject are never asked. Each is listed as not checkable, and is unchecked.
     let asked_ids: Vec<RecordId> = asked
         .iter()
         .flat_map(|call| call.iter().map(|(id, _)| id.clone()))
         .collect();
     let checkable: BTreeSet<RecordId> = asked_ids.iter().cloned().collect();
-    assert_eq!(asked_ids.len(), 21);
-    assert_eq!(checkable.len(), 21, "no obligation is asked twice");
+    assert_eq!(asked_ids.len(), 27);
+    assert_eq!(checkable.len(), 27, "no obligation is asked twice");
     assert!(
         asked
             .iter()
@@ -6001,8 +6002,8 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
         .into_iter()
         .filter(|item| item.contains("not checkable under the harness contract"))
         .collect();
-    assert_eq!(not_checkable.len(), 14, "{not_checkable:?}");
-    assert_eq!(report.obligations.unchecked.len(), 14);
+    assert_eq!(not_checkable.len(), 8, "{not_checkable:?}");
+    assert_eq!(report.obligations.unchecked.len(), 8);
     for id in &report.obligations.unchecked {
         assert!(
             not_checkable.iter().any(|item| item.contains(id.as_str())),
@@ -6012,7 +6013,7 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
 
     // Each check names the obligation it was asked for: its body carries that identifier, and its discharge points at it.
     let discharged = check_discharges(&fixture);
-    assert_eq!(discharged.len(), 21);
+    assert_eq!(discharged.len(), 27);
     for (check, obligation, body) in &discharged {
         assert!(
             body.contains(&format!("\"{obligation}\"")),
@@ -6020,15 +6021,15 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
         );
     }
     let distinct: BTreeSet<&String> = discharged.iter().map(|(_, _, body)| body).collect();
-    assert_eq!(distinct.len(), 21, "each obligation has its own traces");
+    assert_eq!(distinct.len(), 27, "each obligation has its own traces");
     let named: BTreeSet<RecordId> = discharged
         .iter()
         .map(|(_, obligation, _)| RecordId::new(obligation).expect("an obligation identifier"))
         .collect();
     assert_eq!(named, checkable);
 
-    // The stated, inferred, edges and obligations calls (one each), six fidelity calls, and six checks calls.
-    assert_eq!(report.calls.attempted, 16);
+    // The stated, inferred, edges and obligations calls (one each), six fidelity calls, and eight checks calls.
+    assert_eq!(report.calls.attempted, 18);
 }
 
 /// Each check of a network, with the obligation its discharge points at and its body as canonical JSON.
@@ -6120,8 +6121,8 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     let resumed_sizes: Vec<usize> = resumed_asked.iter().map(Vec::len).collect();
     assert_eq!(
         resumed_sizes,
-        [1, 4, 4],
-        "the three calls with a reply are replayed, and the other three are asked"
+        [1, 4, 4, 5, 1],
+        "the three calls with a reply are replayed, and the other five are asked"
     );
     assert_eq!(
         resumed_asked[0], stopped_asked[3],
@@ -6184,16 +6185,16 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
         .filter(|item| item.contains("not in the list"))
         .collect();
     assert_eq!(invented.len(), 1, "{refused:?}");
-    // Fourteen obligations are listed as not checkable, and the one refusal.
-    assert_eq!(refused.len(), 15, "{refused:?}");
-    assert_eq!(report.checks.accepted, 21);
+    // Eight obligations are listed as not checkable, and the one refusal.
+    assert_eq!(refused.len(), 9, "{refused:?}");
+    assert_eq!(report.checks.accepted, 27);
     let asked = reading.asked.borrow();
-    assert_eq!(asked.len(), 7, "the repair is one more call");
+    assert_eq!(asked.len(), 9, "the repair is one more call");
     assert_eq!(
         asked[3], asked[2],
         "the repair asks the group that was refused, with the same records"
     );
-    assert_eq!(report.calls.attempted, 17);
+    assert_eq!(report.calls.attempted, 19);
 }
 
 #[test]

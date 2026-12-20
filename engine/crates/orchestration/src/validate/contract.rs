@@ -44,6 +44,9 @@ const BUILTIN_EXCEPTIONS: [&str; 14] = [
     "ValueError",
 ];
 
+/// How many imports a public name may be followed through to reach a definition (`public_path`).
+const PUBLIC_HOPS: usize = 8;
+
 /// The imported classes the engine knows define neither `__init__` nor `__new__`, so their constructor is the base object's.
 const IMPORTED_OBJECT_CLASSES: [&str; 1] = ["abc.ABC"];
 
@@ -53,8 +56,6 @@ pub struct Named {
     /// The symbols the name counts as calling, for the subject rule: the member as its class is written, and the
     /// definition it reaches, which is a base's when the member is inherited.
     pub symbols: Vec<String>,
-    /// Whether the member is a property, which the harness reads as an attribute and never calls.
-    pub property: bool,
     /// Whether the name cannot be settled statically, so it may stand for any definition. It may call the subject.
     pub unsettled: bool,
 }
@@ -135,27 +136,27 @@ pub fn relative_parts<'a>(package: &str, name: &'a str) -> Vec<&'a str> {
 /// What a call's operation stands for, when it names a class or a function of the package, or a method of a package
 /// class (inherited methods included). The reason is the refusal, and it shows the operation as the model wrote it.
 pub fn resolve_call(index: &SymbolIndex, package: &str, operation: &str) -> Result<Named, String> {
+    resolve_call_in(&mut Hierarchy::new(index, package), operation)
+}
+
+/// `resolve_call`, reading the classes through a hierarchy that the caller shares across the operations of one check.
+pub fn resolve_call_in(hierarchy: &mut Hierarchy<'_>, operation: &str) -> Result<Named, String> {
     let shown = echo(operation);
-    let parts = relative_parts(package, operation);
-    let mut hierarchy = Hierarchy::new(index, package);
-    match reached(index, package, &parts) {
+    let parts = relative_parts(hierarchy.package, operation);
+    match reached(hierarchy.index, hierarchy.package, &parts) {
         Reached::Missing => Err(format!(
             "calls {shown}, which is not a definition of the package"
         )),
         Reached::Unsettled => Ok(Named::unsettled()),
+        // A decorator may replace the definition with anything it returns, so no part of the name after it is settled.
+        Reached::Found(definition, _) if definition.unknown_decorator => Ok(Named::unsettled()),
         Reached::Found(definition, count) => match (definition.kind, &parts[count..]) {
-            (SymbolKind::Function, []) | (SymbolKind::Class, [])
-                if definition.unknown_decorator =>
-            {
-                Ok(Named::unsettled())
-            }
             (SymbolKind::Function, []) | (SymbolKind::Class, []) => Ok(Named {
                 symbols: vec![definition.symbol.as_str().to_owned()],
-                property: false,
                 unsettled: false,
             }),
-            (SymbolKind::Class, ["__init__"]) => constructor(&mut hierarchy, &definition, &shown),
-            (SymbolKind::Class, [method]) => method_of(&mut hierarchy, &definition, method, &shown),
+            (SymbolKind::Class, ["__init__"]) => constructor(hierarchy, &definition, &shown),
+            (SymbolKind::Class, [method]) => method_of(hierarchy, &definition, method, &shown),
             (SymbolKind::Class, _) => {
                 Err(format!("calls {shown}, which names no method of a class"))
             }
@@ -170,7 +171,6 @@ impl Named {
     fn unsettled() -> Self {
         Named {
             symbols: Vec::new(),
-            property: false,
             unsettled: true,
         }
     }
@@ -201,11 +201,7 @@ fn constructor(
             Member::Defined(_) | Member::Missing => {}
         }
     }
-    Ok(Named {
-        symbols,
-        property: false,
-        unsettled,
-    })
+    Ok(Named { symbols, unsettled })
 }
 
 /// The method `method` of a class, as the harness calls it on the instance (harness.py 379-392).
@@ -221,7 +217,6 @@ fn method_of(
                 format!("{}.{method}", class.symbol),
                 definition.symbol.as_str().to_owned(),
             ],
-            property: definition.property,
             unsettled: false,
         }),
         Member::Defined(_) => Err(format!("calls {shown}, which is not a method of a class")),
@@ -230,6 +225,8 @@ fn method_of(
             echo(&exception)
         )),
         Member::Unsettled => Ok(Named::unsettled()),
+        // An instance attribute of the same name may be callable, and the harness calls it (harness.py 402-423).
+        Member::Missing if hierarchy.may_shadow(class, method) => Ok(Named::unsettled()),
         Member::Missing => Err(format!(
             "calls {shown}, which is not a definition of the package"
         )),
@@ -237,26 +234,32 @@ fn method_of(
 }
 
 /// Why no check can call `subject` under the harness contract, or `None` when a check could, or the engine cannot tell. The
-/// reasons are those that are certain: a name the harness does not call (a private or a dunder part, other than a trailing
-/// `__init__`), a property (never called), and a class or method whose constructor a builtin exception class gives.
+/// reasons are those that are certain: a private or dunder name that no public name reaches (the harness calls public names
+/// only, and a trailing `__init__` only for a constructor), and a class or method whose constructor a builtin exception class
+/// gives. A property is asked like any attribute: the harness reads it, and calls the value only when it is callable.
 pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Option<String> {
     let Resolution::Defined(definition) = index.resolve(subject) else {
         return None;
     };
     // A constructor is called as `Class.__init__`, so its subject may end in `__init__` (harness.py 160-169).
-    if let Some(part) = refused_part(&relative_parts(package, subject.as_str()), true) {
+    if let Some(part) = refused_part(&relative_parts(package, subject.as_str()), true)
+        && !index.has_dynamic_module_in(package)
+        && !public_path(
+            index,
+            package,
+            definition.symbol.as_str(),
+            subject.as_str(),
+            PUBLIC_HOPS,
+        )
+    {
         return Some(format!(
-            "its name has {}, which the harness does not call: it calls public names only",
+            "its name has {}, which the harness does not call, and no public name reaches its definition",
             echo(part)
         ));
     }
     let mut hierarchy = Hierarchy::new(index, package);
     match definition.kind {
-        SymbolKind::Function => None,
         SymbolKind::Class => constructor_outside(&mut hierarchy, &definition),
-        SymbolKind::Method if definition.property => Some(
-            "it is a property, which the harness reads as an attribute and never calls".to_owned(),
-        ),
         SymbolKind::Method => {
             let (owner, _) = subject.as_str().rsplit_once('.')?;
             match index.resolve(&Symbol::new(owner).ok()?) {
@@ -266,6 +269,36 @@ pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Optio
         }
         _ => None,
     }
+}
+
+/// Whether a public name reaches the definition `reaches`, by the name `written` as the imports of the package bind it. A
+/// name is public when every part after the package is public, a trailing `__init__` included (`refused_part`). The chain
+/// of re-exports is followed up to `hops` imports, and a public name counts only when it resolves to `reaches` itself.
+fn public_path(
+    index: &SymbolIndex,
+    package: &str,
+    reaches: &str,
+    written: &str,
+    hops: usize,
+) -> bool {
+    if refused_part(&relative_parts(package, written), true).is_none() {
+        return Symbol::new(written).is_ok_and(|symbol| {
+            matches!(index.resolve(&symbol), Resolution::Defined(found) if found.symbol.as_str() == reaches)
+        });
+    }
+    if hops == 0 {
+        return false;
+    }
+    index.bindings().any(|binding| match &binding.role {
+        BindingRole::Import { target } => match written.strip_prefix(target.as_str()) {
+            Some(rest) if rest.is_empty() || rest.starts_with('.') => {
+                let alias = format!("{}{rest}", binding.symbol);
+                public_path(index, package, reaches, &alias, hops - 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 /// The reason a class's constructor is a builtin exception's, when it is.
@@ -290,6 +323,17 @@ pub fn harness_contract(
     name: &str,
     trace: &Trace,
 ) -> Result<(), String> {
+    harness_contract_in(&mut Hierarchy::new(index, package), name, trace)
+}
+
+/// `harness_contract`, reading the classes through a hierarchy that the caller shares across the traces of one check.
+pub fn harness_contract_in(
+    hierarchy: &mut Hierarchy<'_>,
+    name: &str,
+    trace: &Trace,
+) -> Result<(), String> {
+    let index = hierarchy.index;
+    let package = hierarchy.package;
     let steps = trace.steps();
     if steps.len() > MAX_STEPS {
         return Err(format!(
@@ -297,7 +341,6 @@ pub fn harness_contract(
             steps.len()
         ));
     }
-    let mut hierarchy = Hierarchy::new(index, package);
     // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
     // and a trace starts with none (harness.py 641, bound[obj] at 376).
     let mut constructed: BTreeSet<String> = BTreeSet::new();
@@ -308,7 +351,7 @@ pub fn harness_contract(
         let written = step.call.operation.as_str();
         let shown = echo(written);
         let named =
-            resolve_call(index, package, written).map_err(|reason| format!("{at} {reason}"))?;
+            resolve_call_in(hierarchy, written).map_err(|reason| format!("{at} {reason}"))?;
         // A call's names are public, except `Class.__init__` (harness.py 160-169 through operation_name_ok, 118-128).
         let parts = relative_parts(package, written);
         if let Some(part) = refused_part(&parts, true) {
@@ -317,8 +360,12 @@ pub fn harness_contract(
                 echo(part)
             ));
         }
-        // What the first class or function on the path is (harness.py 315-344 locate, 369-399 invoke).
-        if let Reached::Found(class, count) = reached(index, package, &parts) {
+        // What the first class or function on the path is (harness.py 315-344 locate, 369-399 invoke). A step whose name is
+        // unsettled is not refused on its shape: the definition it reaches may be replaced by a decorator, or the member
+        // may be an instance attribute.
+        if let Reached::Found(class, count) = reached(index, package, &parts)
+            && !named.unsettled
+        {
             let class_name = echo(parts[count - 1]);
             match (class.kind, &parts[count..]) {
                 (SymbolKind::Class, ["__init__"]) => {
@@ -330,12 +377,6 @@ pub fn harness_contract(
                     if !maybe_constructed && !constructed.contains(class.symbol.as_str()) {
                         return Err(format!(
                             "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
-                        ));
-                    }
-                    // A property is read as an attribute, and the harness does not call it (harness.py 386-389).
-                    if named.property {
-                        return Err(format!(
-                            "{at} calls {shown}, which is a property: read it as an observation, not as a call"
                         ));
                     }
                 }
@@ -390,6 +431,10 @@ pub fn harness_contract(
                 Reached::Missing => return Err(not_a_class()),
                 Reached::Unsettled => continue,
             };
+            // A decorator may replace the class, so what the observation reads is not settled.
+            if class.unknown_decorator {
+                continue;
+            }
             if class.kind != SymbolKind::Class || count != prefix.len() {
                 return Err(not_a_class());
             }
@@ -459,22 +504,26 @@ fn reached(index: &SymbolIndex, package: &str, parts: &[&str]) -> Reached {
     Reached::Missing
 }
 
-/// The method resolution orders of the package's classes, for one lookup. Each class's order is computed once, so a
-/// lookup over a diamond costs one pass per class.
-struct Hierarchy<'a> {
+/// The method resolution orders of the package's classes, shared by the operations and traces of one check. Each class's
+/// order is computed once, so a lookup over a diamond costs one pass per class.
+pub struct Hierarchy<'a> {
     index: &'a SymbolIndex,
     package: &'a str,
     /// The order of each class by symbol. `None` is unsettled. A class is unsettled while its own order is being computed,
-    /// which makes a cycle unsettled rather than endless.
+    /// which makes a cycle unsettled rather than endless. An order cut at `MAX_DEPTH` is not kept.
     orders: BTreeMap<String, Option<Vec<Node>>>,
+    /// Whether the computation in progress was cut at `MAX_DEPTH`.
+    cut: bool,
 }
 
 impl<'a> Hierarchy<'a> {
-    fn new(index: &'a SymbolIndex, package: &'a str) -> Self {
+    /// The hierarchy of the package's classes in `index`.
+    pub fn new(index: &'a SymbolIndex, package: &'a str) -> Self {
         Self {
             index,
             package,
             orders: BTreeMap::new(),
+            cut: false,
         }
     }
 
@@ -482,19 +531,6 @@ impl<'a> Hierarchy<'a> {
         symbol
             .strip_prefix(self.package)
             .is_some_and(|rest| rest.starts_with('.'))
-    }
-
-    /// The import that binds `symbol` to another symbol, when there is one.
-    fn import_target(&self, symbol: &str) -> Option<String> {
-        let symbol = Symbol::new(symbol).ok()?;
-        self.index
-            .bindings()
-            .find_map(|binding: &Binding| match &binding.role {
-                BindingRole::Import { target } if binding.symbol == symbol => {
-                    Some(target.as_str().to_owned())
-                }
-                _ => None,
-            })
     }
 
     /// What the base at `position` of `class` is. The base is looked up where the class is written, from its enclosing
@@ -509,16 +545,31 @@ impl<'a> Hierarchy<'a> {
             Some((head, rest)) => (head, Some(rest)),
             None => (text, None),
         };
-        // A name bound by an import from outside the package is the imported class, if the engine knows it.
+        // A name bound by an import from outside the package is the imported class, if the engine knows it. A name bound
+        // more than once, one of the bindings an import, is not settled.
         for scope in &scopes {
-            let bound = format!("{scope}.{head}");
-            if let Some(target) = self
-                .import_target(&bound)
-                .filter(|target| !self.in_package(target))
+            let Ok(bound) = Symbol::new(&format!("{scope}.{head}")) else {
+                continue;
+            };
+            let bindings = self.index.bindings_of(&bound);
+            if bindings.len() > 1
+                && bindings
+                    .iter()
+                    .any(|binding| matches!(binding.role, BindingRole::Import { .. }))
+            {
+                return unknown();
+            }
+            if let [
+                Binding {
+                    role: BindingRole::Import { target },
+                    ..
+                },
+            ] = bindings
+                && !self.in_package(target.as_str())
             {
                 let full = match rest {
                     Some(rest) => format!("{target}.{rest}"),
-                    None => target,
+                    None => target.as_str().to_owned(),
                 };
                 return if IMPORTED_OBJECT_CLASSES.contains(&full.as_str()) {
                     Node::Object
@@ -557,7 +608,11 @@ impl<'a> Hierarchy<'a> {
 
     /// The method resolution order of a class (C3, as Python computes it), or `None` when it cannot be settled.
     fn order(&mut self, class: &Definition, depth: usize) -> Option<Vec<Node>> {
-        if class.unknown_decorator || depth > MAX_DEPTH {
+        if class.unknown_decorator {
+            return None;
+        }
+        if depth > MAX_DEPTH {
+            self.cut = true;
             return None;
         }
         let key = class.symbol.as_str().to_owned();
@@ -565,8 +620,16 @@ impl<'a> Hierarchy<'a> {
             return known.clone();
         }
         self.orders.insert(key.clone(), None);
+        let outer = std::mem::replace(&mut self.cut, false);
         let order = self.linearize(class, depth);
-        self.orders.insert(key, order.clone());
+        let cut = self.cut;
+        self.cut = outer || cut;
+        if cut {
+            // An order cut at the depth limit depends on where the lookup began, so it is recomputed, not kept.
+            self.orders.remove(&key);
+        } else {
+            self.orders.insert(key, order.clone());
+        }
         order
     }
 
@@ -612,7 +675,15 @@ impl<'a> Hierarchy<'a> {
                     Own::Missing => {}
                 },
                 Node::Object => {}
-                Node::Exception(exception) => return Member::Outside(exception),
+                // Only the constructor is certain on a builtin exception class: `constructor_owned` refuses its `__init__` and
+                // `__new__` (harness.py 347-356). The order past it is approximate, so any other name is unsettled.
+                Node::Exception(exception) => {
+                    return if name == "__init__" || name == "__new__" {
+                        Member::Outside(exception)
+                    } else {
+                        Member::Unsettled
+                    };
+                }
                 Node::Unknown(_) => return Member::Unsettled,
             }
         }
@@ -834,5 +905,87 @@ mod tests {
         let multi = echo(&"é".repeat(200));
         assert_eq!(multi.len(), 255);
         assert!(multi.ends_with("..."));
+    }
+
+    #[test]
+    fn a_private_module_re_exported_by_name_keeps_its_subject_asked() {
+        // The definition is private, and a public name reaches it through the package's import.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from ._impl import Queue\n"),
+            (
+                "pkg/_impl.py",
+                "class Queue:\n    def put(self, item):\n        return item\n\n    def __len__(self):\n        return 0\n",
+            ),
+        ]);
+        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
+        assert_eq!(uncallable(&index, "pkg", &put), None);
+        let class = Symbol::new("pkg._impl.Queue").expect("a symbol");
+        assert_eq!(uncallable(&index, "pkg", &class), None);
+        let dunder = Symbol::new("pkg._impl.Queue.__len__").expect("a symbol");
+        let reason = uncallable(&index, "pkg", &dunder).expect("uncallable");
+        assert!(reason.contains("no public name reaches"), "{reason}");
+    }
+
+    #[test]
+    fn a_private_name_that_no_public_name_reaches_is_not_asked() {
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/_impl.py",
+                "class Queue:\n    def put(self, item):\n        return item\n",
+            ),
+        ]);
+        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
+        let reason = uncallable(&index, "pkg", &put).expect("uncallable");
+        assert!(reason.contains("no public name reaches"), "{reason}");
+    }
+
+    #[test]
+    fn a_star_import_in_the_package_leaves_a_private_subject_asked() {
+        // A star import may bind a public name to the subject, which the index does not read. So the subject is asked, and a
+        // call through the name the star import may bind is unsettled.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from ._impl import *\n"),
+            (
+                "pkg/_impl.py",
+                "class Queue:\n    def put(self, item):\n        return item\n",
+            ),
+        ]);
+        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
+        assert_eq!(uncallable(&index, "pkg", &put), None);
+        let named = resolve_call(&index, "pkg", "Queue.put").expect("it resolves");
+        assert!(named.unsettled);
+    }
+
+    #[test]
+    fn a_name_bound_by_two_imports_is_not_read_as_either_of_them() {
+        // `ABC` is imported from `abc` and from `other`. The engine does not know which one the runtime binds, so the class
+        // is not settled as `abc.ABC`, and its member is unsettled.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/z.py",
+                "from abc import ABC\nfrom other import ABC\n\n\nclass Q(ABC):\n    def __init__(self):\n        pass\n",
+            ),
+        ]);
+        let q = class(&index, "pkg.z.Q");
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        assert!(matches!(hierarchy.member(&q, "put"), Member::Unsettled));
+    }
+
+    #[test]
+    fn an_order_cut_at_the_depth_limit_is_not_remembered() {
+        // The chain is longer than the depth limit. A lookup from the far end is cut, and that cut must not answer a later
+        // lookup from a nearer class, whose order is settled.
+        let mut source = String::from("class C0:\n    def m(self):\n        return 1\n");
+        for depth in 1..=300 {
+            source.push_str(&format!("\n\nclass C{depth}(C{}):\n    pass\n", depth - 1));
+        }
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/chain.py", &source)]);
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        let far = class(&index, "pkg.chain.C300");
+        assert!(matches!(hierarchy.member(&far, "m"), Member::Unsettled));
+        let near = class(&index, "pkg.chain.C44");
+        assert!(matches!(hierarchy.member(&near, "m"), Member::Defined(_)));
     }
 }

@@ -16,7 +16,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   call per group of at most five obligations of one subject in a code file (O73), and a resume asks only the groups it has
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
   a contract violation is repaired in the stage rather than errored in the runner. A subject that no check can call under
-  the contract (a property, a constructor from a base outside the package, or a name the harness does not call) is not
+  the contract (a constructor from a base outside the package, or a private or dunder name no public name reaches) is not
   asked, and is listed as not checkable with its reason (O74, O75). Its tests are in `tests/build.rs`, with a fixture
   package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage

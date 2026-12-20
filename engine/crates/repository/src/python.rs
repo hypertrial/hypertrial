@@ -63,6 +63,7 @@ impl Language for Python {
                     definitions: Vec::new(),
                     bindings: Vec::new(),
                     faults: vec![fault(path, None, &reason)],
+                    star_import: false,
                 };
             }
         };
@@ -164,6 +165,7 @@ fn scan_module(path: &RelPath, module: &Symbol, is_package: bool, text: &str) ->
         records: Vec::new(),
         bindings: Vec::new(),
         faults: Vec::new(),
+        star_import: false,
         depth: 0,
         too_deep_reported: false,
     };
@@ -228,6 +230,7 @@ fn faulted(path: &RelPath, module: Option<&Symbol>, line: Option<u32>, message: 
         definitions: Vec::new(),
         bindings: Vec::new(),
         faults: vec![fault(path, line, message)],
+        star_import: false,
     }
 }
 
@@ -518,6 +521,7 @@ struct Scanner<'a> {
     records: Vec<Record>,
     bindings: Vec<Binding>,
     faults: Vec<FileFault>,
+    star_import: bool,
     depth: usize,
     too_deep_reported: bool,
 }
@@ -836,6 +840,9 @@ impl Scanner<'_> {
         line: u32,
         flow: Flow,
     ) {
+        if import.names.iter().any(|alias| alias.name.as_str() == "*") {
+            self.star_import = true;
+        }
         let level = import.level.as_ref().map_or(0, |level| level.to_u32());
         let mut package: Vec<&str> = self.module.as_str().split('.').collect();
         if !self.is_package {
@@ -972,6 +979,7 @@ impl Scanner<'_> {
             definitions,
             bindings,
             faults: self.faults,
+            star_import: self.star_import,
         }
     }
 }
