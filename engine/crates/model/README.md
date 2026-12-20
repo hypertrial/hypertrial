@@ -133,7 +133,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
   fetches a new token. The time an attempt may take includes the sign-in: with the `ant` sign-in, `time_limit` is the
   300-second attempt limit plus the sign-in limit of about 32 seconds: the 30-second command limit and the 2-second reap
-  wait, plus spawn retries and poll intervals. Every scrubbing rule in the reply and error sections applies
+  wait. Spawn retries and poll intervals are not in that figure. Every scrubbing rule in the reply and error sections applies
   to the secret the attempt was signed with, which is the key or the token fetched for that attempt. Known and not fixed:
   the scrub uses only that attempt's secret, so a reply to a later attempt that echoes an earlier attempt's token is not
   refused.
@@ -156,7 +156,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
   pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
   64 KiB is refused. Stderr is kept up to 64 KiB + 1 byte, and the rest is read and discarded so the command never blocks.
-  Stderr is never a refusal. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
+  Stderr is never a refusal for its size, and the Keychain's stderr marker is a failure, as above. The 30-second limit bounds the wait for the command to exit. When it passes, the direct
   child is killed with SIGKILL and reaped, with a wait of at most 2 seconds. A child still alive 2 seconds after the
   kill is left unreaped. A grandchild that the command started is not killed. It keeps its pipe, and its reader thread
   and file descriptor, until it exits, and the crate does not claim that a grandchild is stopped. After the command
@@ -180,7 +180,7 @@ checked. An encoded or transformed key, such as base64, in a reply is not detect
   output, output with whitespace or a control character inside, output that starts with `{` (the whole credentials
   JSON), and any other shape are refused. The output is never shown in an error. The shape rule is the crate's guess at
   what `ant` prints, and no live call has confirmed it. A non-zero exit, or a signal, gives `CredentialError::AntExit`,
-  which names the status and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
+  which names the exit status when there is one, and says to run `ant auth login`. The crate never runs `ant` without `--access-token`, and it
   never reads `~/.config/anthropic`.
 - A credential that cannot be read sends nothing. The attempt fails with `ProviderError::CredentialUnreadable`, which is
   charged nothing and is never retried. Its message is the `CredentialError`, which holds no secret. The attempt's intent is

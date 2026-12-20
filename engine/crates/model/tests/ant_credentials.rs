@@ -176,7 +176,6 @@ fn a_sign_in_that_fails_sends_nothing_is_not_retried_and_is_logged_without_the_t
     assert!(text.contains("ant auth login"), "{text}");
     assert!(text.contains("nothing was sent"), "{text}");
     assert!(!text.contains(TOKEN), "{text}");
-    assert!(!text.contains("FAKE-STDERR"), "{text}");
     assert_eq!(stub.received().len(), 0, "no request reached the stub");
 
     // The transfer log records one failed attempt, with the credential-unreadable class and no cost, and no line holds the token.

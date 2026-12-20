@@ -242,9 +242,9 @@ model crate's `loopback-test` feature, which this crate's dev-dependency enables
 `live_port_for_tests`, which exists only with this crate's `test-seam` feature. That feature is enabled only by the crate's
 dev-dependency on itself, so the shipped binary and the normal build do not have it. That constructor accepts only
 `127.0.0.1`, `::1` or `localhost`, so a test's `ant` call can reach only loopback: a stub the test starts, or a port with no
-listener when the test names none. The one test that
-builds the production Anthropic provider is a unit test of the `ant` branch of `live_models`, which constructs the port and
-sends nothing. No end-to-end test builds it, and no test in the default run resolves `ant` from `PATH`, so the production lookup,
+listener when the test names none. Two unit tests build
+the production Anthropic provider through `live_models` in `commands.rs`: one for the `ant` branch and one for the API-key
+branch. Each constructs the port and sends nothing. No end-to-end test builds it, and no test in the default run resolves `ant` from `PATH`, so the production lookup,
 `AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
@@ -343,5 +343,5 @@ Before live mode is used, one supervised call must confirm each of these. None o
 - The `ant` sign-in: that `ant auth print-credentials --access-token` prints one bare token of the shape the model crate
   accepts. The crate's shape rule is a guess, and no live call has confirmed it.
 - The prices in `PriceTable::builtin()`.
-- Which provider statuses are unbilled. The CLI charges a refused or failed call whatever the gateway records for it, so
-  a status wrongly taken as billed or unbilled changes the recorded spend.
+- Which provider statuses are unbilled. The CLI charges a refused, failed or not-sent call the cost the gateway records for
+  it. A not-sent call is charged 0. So a status wrongly taken as billed or unbilled changes the recorded spend.

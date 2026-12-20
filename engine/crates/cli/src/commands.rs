@@ -469,6 +469,8 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             )];
             let failure = sign_in_failed.borrow().clone();
             if let Some(failure) = failure {
+                // The cause line is printed for every credential failure. The hint is for `ant` only: a keychain key that
+                // the provider rejected has no sign-in to run `ant auth login` for.
                 let sign_in = args.credentials == Some(Credentials::Ant);
                 stderr.push(output::sign_in_cause(&failure.cause(sign_in)));
                 if sign_in {

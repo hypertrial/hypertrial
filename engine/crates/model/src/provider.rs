@@ -209,8 +209,6 @@ impl ProviderError {
         }
     }
 
-    /// What a failed attempt may have cost. Only an HTTP error status or a connection that never opened is assumed
-    /// unbilled; anything else that may have reached the provider is charged the worst case unless it reported usage.
     /// What the attempt is charged. Only the explicit zero-charge cases cost nothing: a request the provider rejected
     /// before any work (400, 401, 403, 404, 413, 422), a rate limit (429), an overload (503, 529), a connection that
     /// was refused before any byte was written, and a credential that could not be read, which sent nothing. Every
