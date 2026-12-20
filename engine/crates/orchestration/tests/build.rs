@@ -446,7 +446,12 @@ fn capacity_control() -> Value {
 fn capacity_witness() -> Value {
     trace(vec![
         step(INIT, json!([2]), returns(Value::Null), json!([])),
-        step(ENQUEUE, json!(["a"]), returns(Value::Null), json!([])),
+        step(
+            ENQUEUE,
+            json!(["a"]),
+            returns(Value::Null),
+            json!([{"name": "WaitingQueue.is_empty", "value": node(json!(false))}]),
+        ),
     ])
 }
 
@@ -999,6 +1004,71 @@ fn a_body_identical_to_its_control_is_refused() {
         "{refused:?}"
     );
     assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
+    // The first reply's check for obligation 1 has the integer node "007", which is not canonical decimal. That check is
+    // refused and the stage repairs it. The other check of the reply is kept, and the repair supplies the corrected one.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    let mut bad_body = enqueue_body();
+    bad_body["steps"][0]["call"]["args"][0] = json!({"kind": "integer", "value": "007"});
+    let bad = check_item(1, bad_body, enqueue_control(), enqueue_witness());
+    let good = check_item(2, capacity_body(), capacity_control(), capacity_witness());
+    model.script(
+        "checks",
+        ok("call-checks", 5_000, json!({"checks": [bad, good]})),
+    );
+    let fixed = check_item(1, enqueue_body(), enqueue_control(), enqueue_witness());
+    model.script(
+        "checks",
+        ok("call-repair", 5_000, json!({"checks": [fixed]})),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("an integer scalar is canonical decimal within 2^53 - 1"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        report.checks.accepted, 2,
+        "the repaired check and the kept one"
+    );
+    assert_eq!(report.stopped, None);
+    let checks_requests = model
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == "checks")
+        .count();
+    assert_eq!(checks_requests, 2, "the repair is a second checks call");
 }
 
 #[test]
@@ -2109,8 +2179,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/3",
-            "87853dde26f3a215138701b0f23efe76cf37b6fcc70f4d41dbab086ab8809f10",
+            "checks/4",
+            "1b14f310a365d177feb278649994f4a860fe43037988dd1f59e152c375698cd3",
         ),
     ),
     (

@@ -3,17 +3,14 @@
 
 use super::subjects::qualify;
 use super::{array, exact_keys, string};
-use hypertrial_contracts::{Check, Method, Provenance, Record, Revision, Symbol, Trace};
+use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
 use hypertrial_repository::{Resolution, SymbolIndex};
 use serde_json::{Map, Value, json};
 
-/// The largest integer a scalar may carry: 2^53 - 1, the largest that every JSON reader holds exactly.
-const MAX_INTEGER: u64 = 9_007_199_254_740_991;
-
 /// Decodes a trace as the model writes it into the trace [`parse_check`] reads. Every scalar is a node with a `kind` and
 /// a `value` of text, decoded by [`decode_scalar`]. Each expectation has a `kind` of `returns` or `raises`, and becomes
-/// the `returns` or `raises` field the contracts parser reads. Any other shape or text is refused, and the refusal names
-/// no model text.
+/// the `returns` or `raises` field the contracts parser reads. Any other shape or text is refused. The refusal names no
+/// model value text; `exact_keys` names unexpected keys.
 pub fn decode_trace(trace: &Value) -> Result<Value, String> {
     let object = object_of(trace, "a trace")?;
     exact_keys(object, &["steps"], "a trace")?;
@@ -69,7 +66,9 @@ fn decode_observation(observation: &Value) -> Result<Value, String> {
 
 /// Decodes one scalar node. The node has `kind` and `value`, and `value` is text. A `null` has the empty text. A
 /// `boolean` has `true` or `false`. An `integer` has canonical decimal digits within ±(2^53 - 1): no plus sign, no leading
-/// zeros, and no `-0`. A `string` is its text, verbatim. Any other kind, or text that the kind does not allow, is refused.
+/// zeros, and no `-0`. A `string` is its text, verbatim. Text that the kind does not allow is refused for this item, and
+/// the repair path runs. An unknown kind never reaches this function: the schema's `enum` on `kind` refuses the whole
+/// reply as malformed first, so no repair runs.
 pub fn decode_scalar(node: &Value) -> Result<Value, String> {
     let object = object_of(node, "a scalar")?;
     exact_keys(object, &["kind", "value"], "a scalar")?;
@@ -101,7 +100,7 @@ fn integer_text(text: &str) -> Option<i64> {
         return None;
     }
     let value: i64 = text.parse().ok()?;
-    (value.unsigned_abs() <= MAX_INTEGER).then_some(value)
+    Integer::new(value).ok().map(Integer::value)
 }
 
 fn object_of<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/3";
+pub const PROMPT_VERSION: &str = "checks/4";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
@@ -147,7 +147,8 @@ it.\n\
 \n\
 Write every scalar as an object with two fields, `kind` and `value`, where `value` is text. A null has kind `null` and \
 value `\"\"`. A boolean has kind `boolean` and value `\"true\"` or `\"false\"`. An integer has kind `integer` and value its \
-decimal digits, with a minus sign for a negative number and no plus sign or leading zeros. A string has kind `string` and \
+decimal digits: zero is `\"0\"`, a negative number has a minus sign, and there is no plus sign, no leading zero and no \
+`-0`. The integer lies within ±(2^53 − 1). A string has kind `string` and \
 value the string itself. An expectation has kind `returns` with a scalar, or kind `raises` with a scalar of kind `string` \
 that names the exception. Reply with JSON only, matching the schema, with obligation given as the number above.\n"
     )
