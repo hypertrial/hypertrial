@@ -1402,8 +1402,9 @@ class D(B, C):
     }
 }
 
-/// The skip of an unsearchable subject (O75) and the subject rule use one predicate, so a skipped subject's every check is
-/// refused through an unsettled step, and a normal subject's is not.
+/// The strict subject rule for a skipped subject (O75, owner-confirmed 2026-12-20): only a direct call counts as reaching it,
+/// so a check through a public alias (an instance attribute, a class-body alias, a module-level alias) is refused. The skip
+/// and the strict rule read one predicate, `Hierarchy::unsearchable`.
 #[cfg(test)]
 mod strict_subject_tests {
     use super::{check_rules, parse_check};
@@ -1412,11 +1413,16 @@ mod strict_subject_tests {
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
 
-    /// An exception class with a method (shape 1), a private method reached by an instance attribute (shape 2), a class-body
-    /// alias of the exception method, and a normal method with an instance attribute to reach it by.
+    /// An exception class with a method (shape 1) and a subclass that inherits it, a private method reached by an instance
+    /// attribute (shape 2), a class-body alias of the exception method, a normal method with an instance attribute to reach
+    /// it by, and a module-level function with a private re-export.
     const MODULE: &str = "class Stale(Exception):
     def refresh(self):
         return 1
+
+
+class Sub(Stale):
+    pass
 
 
 class Quiet:
@@ -1435,6 +1441,10 @@ class Other:
 
     def __init__(self):
         pass
+
+
+def helper():
+    return 3
 ";
 
     fn index() -> SymbolIndex {
@@ -1443,7 +1453,7 @@ class Other:
         std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
         std::fs::write(
             source.join("pkg/__init__.py"),
-            "from .mod import Other, Quiet, Stale\n",
+            "from .mod import Other, Quiet, Stale\nfrom .mod import helper as _helper\n",
         )
         .expect("__init__.py");
         std::fs::write(source.join("pkg/mod.py"), MODULE).expect("mod.py");
@@ -1483,16 +1493,28 @@ class Other:
         )
     }
 
+    /// A trace of `steps` with a last step that constructs `Quiet`. A check's control must differ from its body, and this
+    /// step lets each test judge its body alone: `check_rules` judges the body first, and names it in the refusal.
+    fn with_construction(steps: &[Value]) -> Vec<Value> {
+        let mut traced = steps.to_vec();
+        traced.push(step("Quiet.__init__"));
+        traced
+    }
+
+    fn unsearchable(index: &SymbolIndex, subject: &str) -> Option<Unsearchable> {
+        Hierarchy::new(index, "pkg").unsearchable(&Symbol::new(subject).expect("a symbol"))
+    }
+
     #[test]
-    fn every_skipped_subject_is_refused_through_an_unsettled_step() {
+    fn a_public_alias_of_a_skipped_subject_does_not_count_as_a_call() {
         let index = index();
-        // Each skipped subject with the unsettled step that reaches it: a class-body alias (shape 1), an instance attribute (shape 2).
+        // Each skipped subject with an unsettled step that reaches it by a public alias: a class-body alias (shape 1), an
+        // instance attribute (shape 2). The strict rule refuses such a check, by policy and not by the harness alone.
         for (subject, class, operation) in [
             ("pkg.mod.Stale.refresh", "Other", "Other.refresh_alias"),
             ("pkg.mod.Quiet._tick", "Quiet", "Quiet.tick"),
         ] {
-            let skipped = Hierarchy::new(&index, "pkg")
-                .unsearchable(&Symbol::new(subject).expect("a symbol"));
+            let skipped = unsearchable(&index, subject);
             assert!(
                 matches!(skipped, Some(Unsearchable::Refused(_))),
                 "{subject} is skipped: {skipped:?}"
@@ -1517,9 +1539,7 @@ class Other:
     fn the_same_unsettled_step_for_a_normal_subject_is_accepted() {
         let index = index();
         let subject = "pkg.mod.Quiet.run";
-        let skipped =
-            Hierarchy::new(&index, "pkg").unsearchable(&Symbol::new(subject).expect("a symbol"));
-        assert_eq!(skipped, None, "{subject} is asked");
+        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
         let construct = step("Quiet.__init__");
         assert_eq!(
             rules(
@@ -1531,5 +1551,99 @@ class Other:
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn an_unsettled_step_does_not_excuse_the_construction_of_a_builtin_exception_class() {
+        // `Quiet.tick` is unsettled and does not construct `Stale`. The harness refuses a construction of `Stale` from outside
+        // the package, so no unsettled step builds it, and the method's instance is missing (MUST-3).
+        let index = index();
+        let subject = "pkg.mod.Stale.refresh";
+        assert!(matches!(
+            unsearchable(&index, subject),
+            Some(Unsearchable::Refused(_))
+        ));
+        let body = vec![step("Quiet.tick"), step("Stale.refresh")];
+        let traced = with_construction(&body);
+        let error =
+            rules(&index, subject, body, traced.clone(), traced).expect_err("the check is refused");
+        assert!(error.starts_with("the body"), "{error}");
+        assert!(error.contains("before any Stale is constructed"), "{error}");
+    }
+
+    #[test]
+    fn an_unsettled_step_still_excuses_the_construction_of_a_constructible_class() {
+        // `Quiet` has a package `__init__`, so an unsettled step may have built it, and `Quiet.run` is asked and accepted.
+        let index = index();
+        let subject = "pkg.mod.Quiet.run";
+        let body = vec![step("Quiet.tick"), step("Quiet.run")];
+        let traced = with_construction(&body);
+        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
+    }
+
+    #[test]
+    fn a_private_re_export_is_asked_and_its_public_call_counts() {
+        // `pkg._helper` is a private re-export of `pkg.mod.helper`. The definition is public, so the subject is asked, and the
+        // public call `mod.helper` reaches it (MUST-1).
+        let index = index();
+        let subject = "pkg._helper";
+        assert_eq!(unsearchable(&index, subject), None, "{subject} is asked");
+        let body = vec![step("mod.helper")];
+        let traced = with_construction(&body);
+        assert_eq!(rules(&index, subject, body, traced.clone(), traced), Ok(()));
+    }
+
+    /// Every operation a body of the bounded check may use.
+    const ALPHABET: [&str; 8] = [
+        "Stale.__init__",
+        "Stale.refresh",
+        "Sub.refresh",
+        "Other.__init__",
+        "Other.refresh_alias",
+        "Quiet.__init__",
+        "Quiet.tick",
+        "Quiet.run",
+    ];
+
+    #[test]
+    fn no_body_of_up_to_three_steps_is_accepted_for_a_skipped_subject() {
+        // A bounded check of the invariant: every check of a skipped subject is refused by its body. It enumerates each body of
+        // one to three steps over `ALPHABET` (584 bodies) for each subject and asserts that the body alone is refused. It is
+        // evidence for bodies up to three steps in this package, not a proof, and observations are not enumerated.
+        let index = index();
+        let mut bodies: Vec<Vec<&str>> = Vec::new();
+        for first in ALPHABET {
+            bodies.push(vec![first]);
+            for second in ALPHABET {
+                bodies.push(vec![first, second]);
+                for third in ALPHABET {
+                    bodies.push(vec![first, second, third]);
+                }
+            }
+        }
+        // `Sub` inherits `Stale.refresh`, so the subject is the definition `pkg.mod.Stale.refresh`, which is listed.
+        for subject in [
+            "pkg.mod.Stale",
+            "pkg.mod.Stale.refresh",
+            "pkg.mod.Quiet._tick",
+        ] {
+            assert!(
+                matches!(
+                    unsearchable(&index, subject),
+                    Some(Unsearchable::Refused(_))
+                ),
+                "{subject} is skipped"
+            );
+            for body in &bodies {
+                let steps: Vec<Value> = body.iter().map(|operation| step(operation)).collect();
+                let traced = with_construction(&steps);
+                let error = rules(&index, subject, steps, traced.clone(), traced)
+                    .expect_err("the check is refused");
+                assert!(
+                    error.starts_with("the body"),
+                    "{subject} is not refused by its body through {body:?}: {error}"
+                );
+            }
+        }
     }
 }

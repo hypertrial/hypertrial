@@ -236,6 +236,9 @@ impl Run<'_> {
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
+            // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
+            // the same repair accepts (L1).
+            let earlier = accepted_labels.clone();
             sent.push(request_key(&request)?);
             let reply = self.ask(stage, &request)?;
             let checked = match validate(&reply.value, &reply.info) {
@@ -272,7 +275,7 @@ impl Run<'_> {
                     // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
                     // not recorded (L1). Only a label that names a group is compared: a position such as `claims[2]`
                     // may name another item in the repair.
-                    if attempt == 1 && names_group(&item) && accepted_labels.contains(&item) {
+                    if attempt == 1 && names_group(&item) && earlier.contains(&item) {
                         continue;
                     }
                     let record = self.refusal_record(stage, &item, &reason, &reply.value)?;

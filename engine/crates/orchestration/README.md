@@ -17,7 +17,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
   a contract violation is repaired in the stage rather than errored in the runner. Obligations are not dropped from
   the report. An obligation whose subject is certainly unsearchable is not asked and is listed as not checkable (O75):
-  a subject the stage would refuse for every check, under the strict subject rule. Every other obligation is asked,
+  a subject that no direct call reaches under the strict subject rule, a stated policy (a check through a public alias is
+  refused by rule). Every other obligation is asked,
   whatever its subject. A check the static rules refuse (for example, a constructor from a builtin exception base) is
   repaired once in its group, and a refusal the repair does not fix is recorded in the rejected list while the stage
   goes on. Property subjects are asked too, and so is an uncertain private or dunder subject (O75). Its tests are in

@@ -164,8 +164,8 @@ impl Facts {
         }
     }
 
-    /// Whether every obligation of a claim is one no check can search (O75). Such a claim cannot be searched, whatever its
-    /// checks say.
+    /// Whether every obligation of a claim is one the strict subject rule cannot reach directly (O75). Such a claim cannot be
+    /// searched, whatever its checks say.
     fn cannot_be_searched(&self, claim: &RecordId) -> bool {
         self.derives.get(claim).is_some_and(|obligations| {
             !obligations.is_empty()

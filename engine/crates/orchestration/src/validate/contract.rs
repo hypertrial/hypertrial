@@ -231,6 +231,17 @@ fn method_of(
     }
 }
 
+/// Whether an earlier unsettled step may have constructed `class`, so that a method or observation of it is not refused for
+/// want of an instance. Only a class the harness can construct is excused: a constructor or `__new__` that comes from a
+/// builtin exception class is refused by the harness whatever the trace does (harness.py 347-356, 369-373), so no unsettled
+/// step builds it.
+fn maybe_built(hierarchy: &mut Hierarchy<'_>, class: &Definition, maybe_constructed: bool) -> bool {
+    maybe_constructed
+        && !["__init__", "__new__"]
+            .iter()
+            .any(|name| matches!(hierarchy.member(class, name), Member::Outside(_)))
+}
+
 /// The static part of the harness contract, for one trace. `name` is the trace's name in the refusals. Each rule names
 /// the harness lines it mirrors. A refusal names the step and the reason, so the repair round can fix the step.
 pub fn harness_contract(
@@ -260,7 +271,8 @@ pub fn harness_contract_in(
     // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
     // and a trace starts with none (harness.py 641, bound[obj] at 376).
     let mut constructed: BTreeSet<String> = BTreeSet::new();
-    // A step whose name is unsettled may construct any class, so after one, a construction is not known to be missing.
+    // A step whose name is unsettled may construct a class, so after one, a construction is not known to be missing. Only a
+    // class the harness can construct is excused (see `maybe_built`).
     let mut maybe_constructed = false;
     for (number, step) in steps.iter().enumerate() {
         let at = format!("the {name} step {}", number + 1);
@@ -290,7 +302,9 @@ pub fn harness_contract_in(
                 }
                 (SymbolKind::Class, [_]) => {
                     // A method needs an instance of its class, bound by an earlier step (harness.py 379-381).
-                    if !maybe_constructed && !constructed.contains(class.symbol.as_str()) {
+                    if !constructed.contains(class.symbol.as_str())
+                        && !maybe_built(hierarchy, &class, maybe_constructed)
+                    {
                         return Err(format!(
                             "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
                         ));
@@ -357,7 +371,9 @@ pub fn harness_contract_in(
             let class_name = echo(prefix[count - 1]);
             // The instance must be bound by a construction in this trace, which this step's call may be (harness.py
             // 412-413).
-            if !maybe_constructed && !constructed.contains(class.symbol.as_str()) {
+            if !constructed.contains(class.symbol.as_str())
+                && !maybe_built(hierarchy, &class, maybe_constructed)
+            {
                 return Err(format!(
                     "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
                 ));
@@ -649,7 +665,8 @@ impl<'a> Hierarchy<'a> {
 /// records each one, and the search reads them, so the reason and the search agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unsearchable {
-    /// No check can call the subject under the harness contract, so the obligation is not asked. The reason names the rule.
+    /// The subject cannot be called directly under the strict subject rule, so the obligation is not asked. The reason names
+    /// the case. Only a direct call counts for such a subject, and the skip is the owner's policy (O75).
     Refused(String),
     /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
     /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.
@@ -667,14 +684,16 @@ fn is_dunder(name: &str) -> bool {
 }
 
 impl<'a> Hierarchy<'a> {
-    /// The certain reason no check can call `subject` under the harness contract, or `Init`, or `None` when the engine cannot
-    /// be sure. `None` means the obligation is asked, as it is for every subject the engine cannot settle (O75).
+    /// The certain reason `subject` cannot be called directly under the strict subject rule (O75), or `Init`, or `None` when
+    /// the subject is asked. `None` is the answer for every subject the engine cannot place in one of the two shapes.
     pub fn unsearchable(&mut self, subject: &Symbol) -> Option<Unsearchable> {
         let index = self.index;
         let Resolution::Defined(definition) = index.resolve(subject) else {
             return None;
         };
-        let (_, last) = subject.as_str().rsplit_once('.')?;
+        // The name the definition is known by. A private re-export (`pkg._helper` for `pkg.mod.helper`) is judged by the
+        // definition, which a public call reaches under its own name.
+        let (_, last) = definition.symbol.as_str().rsplit_once('.')?;
         let owner = match definition.kind {
             SymbolKind::Class => Some(definition.clone()),
             SymbolKind::Method => self.class_of(&definition),
@@ -693,7 +712,7 @@ impl<'a> Hierarchy<'a> {
             return Some(Unsearchable::Refused(reason));
         }
         if (is_dunder(last) && last != "__init__") || is_private(last) {
-            if self.public_alias_may_reach(subject) {
+            if self.public_alias_may_reach(&definition.symbol) {
                 return None;
             }
             let kind = if is_dunder(last) {
@@ -702,7 +721,7 @@ impl<'a> Hierarchy<'a> {
                 "a private name"
             };
             return Some(Unsearchable::Refused(format!(
-                "`{last}` is {kind}, which the harness refuses by name in every trace"
+                "`{last}` is {kind}, so the subject cannot be called directly under the strict subject rule"
             )));
         }
         None
@@ -742,7 +761,8 @@ impl<'a> Hierarchy<'a> {
         }
         Some(format!(
             "`{}` is constructed by code outside the package: its `__init__` comes from {}, a builtin exception class, and no \
-             class of the package that has `{}` in its order can be constructed",
+             class of the package that has `{}` in its order can be constructed, so the subject cannot be called directly under \
+             the strict subject rule",
             owner.symbol,
             echo(&exception),
             owner.symbol,
@@ -750,7 +770,7 @@ impl<'a> Hierarchy<'a> {
     }
 
     /// Whether no instance of `class` can be made by the trace: its order is settled, a builtin exception class gives its
-    /// constructor, and no class of its order defines or binds `__init__` or `__new__`, so the harness refuses it.
+    /// constructor, and no class of its order defines or binds `__init__` or `__new__`, so the harness refuses its construction.
     fn constructs_nothing(&mut self, class: &Definition) -> bool {
         let Some(nodes) = self.order(class, 0) else {
             return false;
@@ -1079,7 +1099,7 @@ mod tests {
         ]);
         for name in ["pkg.mod.Quiet._tick", "pkg.mod.Quiet.__len__"] {
             assert!(
-                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("refuses by name")),
+                matches!(unsearchable_of(&index, name), Some(Unsearchable::Refused(ref reason)) if reason.contains("cannot be called directly")),
                 "{name}"
             );
         }

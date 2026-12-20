@@ -184,8 +184,9 @@ impl SymbolIndex {
                 definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
             });
             if !scan.star_import_lines.is_empty() || getattr_defined {
-                // The entry is the first file's in snapshot order. A module named by two files is `Ambiguous` for every name
-                // under it (`ambiguous_container`), so the second file's star lines are not needed.
+                // The entry is the first file with a star import or a module-level `__getattr__`, in snapshot order. A module named
+                // by two files is `Ambiguous` for every name under it (`ambiguous_container`), so a second file's star lines are
+                // not needed.
                 self.dynamic_modules
                     .entry(module.to_string())
                     .or_insert_with(|| DynamicModule {

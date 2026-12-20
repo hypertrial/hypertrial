@@ -67,8 +67,8 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                     == Some(&file)
             })
             .collect();
-        // An obligation whose subject is certainly not searched is not asked. It is listed with its rule (O75) and kept in the
-        // report as unchecked, and the search reads the rule. An `__init__` whose constructor is the package's is
+        // An obligation whose subject the strict subject rule cannot reach directly is not asked (O75). It is listed with its
+        // rule and kept in the report as unchecked, and the search reads the rule. An `__init__` whose constructor is the package's is
         // asked, and is marked, since the stub search cannot stub it. Every other obligation is asked.
         let mut owned = Vec::new();
         for obligation in candidates {
@@ -78,7 +78,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                     out.rejected.push(Rejected {
                         stage: prompt_checks::STAGE.to_owned(),
                         item: format!("obligation {id}"),
-                        reason: format!("not checkable under the harness contract: {reason}"),
+                        reason: format!("not checkable under the strict subject rule: {reason}"),
                         record: None,
                     });
                     out.count("checks.not_checkable", 1);

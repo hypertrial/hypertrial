@@ -1826,6 +1826,28 @@ fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded()
     assert_eq!(report.checks.accepted, 2);
 }
 
+#[test]
+fn a_repair_refusal_for_a_label_only_the_same_repair_accepts_is_recorded() {
+    // The first reply refuses obligation 1, whose body is its control, so a repair is asked. The repair accepts obligation 1
+    // and refuses it again in the same reply. No earlier reply accepted obligation 1, so the refusal is recorded: L1 drops
+    // only a label an earlier reply accepted.
+    let fixture = Fixture::new(&[]);
+    let model = model_with_checks(&[
+        json!({"checks": [
+            check_item(1, capacity_control(), capacity_control(), capacity_witness()),
+        ]}),
+        json!({"checks": [
+            check_item(1, capacity_body(), capacity_control(), capacity_witness()),
+            check_item(1, capacity_control(), capacity_control(), capacity_witness()),
+        ]}),
+        enqueue_reply(),
+    ]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("check 1:"), "{refused:?}");
+}
+
 /// A model that cannot price a call: its worst case is refused, so nothing is sent.
 struct Unpriced;
 
@@ -5728,7 +5750,7 @@ const SUBJECTS: [(&str, usize); 6] = [
 ];
 
 /// The obligations each checks call carries, in the order the calls are made. QueueFull's 8 obligations are not asked, since
-/// no check can call its constructor under the harness contract (O75). The other 27 are split into groups of at most five per
+/// no check can call its constructor directly under the strict subject rule (O75). The other 27 are split into groups of at most five per
 /// subject: 7 into 5 and 2, 6 into 5 and 1, 4, 4, and 6 into 5 and 1. No call is refused, so no call is a repair.
 const ASKED_SIZES: [usize; 8] = [5, 2, 5, 1, 4, 4, 5, 1];
 
@@ -6046,7 +6068,7 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
     // QueueFull's 8 obligations are listed as not checkable with their rule, and stay unchecked (O75).
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the harness contract"))
+        .filter(|item| item.contains("not checkable under the strict subject rule"))
         .collect();
     assert_eq!(not_checkable.len(), 8, "{not_checkable:?}");
     assert!(
@@ -6251,7 +6273,7 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
     // The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| !item.contains("not checkable under the harness contract"))
+        .filter(|item| !item.contains("not checkable under the strict subject rule"))
         .collect();
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(report.checks.accepted, 27);
@@ -6284,7 +6306,7 @@ fn a_refusal_that_the_repair_keeps_is_recorded_once() {
     // The obligations listed as not checkable (O75) are not refusals, so they are left out here.
     let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| !item.contains("not checkable under the harness contract"))
+        .filter(|item| !item.contains("not checkable under the strict subject rule"))
         .collect();
     let invented: Vec<&String> = refused
         .iter()
@@ -6549,13 +6571,13 @@ fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched()
     // The private method, the dunder and the class on `Exception` are not asked. Each is listed with its rule, twice.
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the harness contract"))
+        .filter(|item| item.contains("not checkable under the strict subject rule"))
         .collect();
     assert_eq!(not_checkable.len(), 6, "{not_checkable:?}");
     assert_eq!(
         not_checkable
             .iter()
-            .filter(|item| item.contains("refuses by name"))
+            .filter(|item| item.contains("is a private name") || item.contains("is a dunder name"))
             .count(),
         4,
         "{not_checkable:?}"
@@ -6633,7 +6655,7 @@ fn a_class_that_an_unknown_base_could_extend_is_asked_and_its_claim_is_not_canno
     );
     let not_checkable: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the harness contract"))
+        .filter(|item| item.contains("not checkable under the strict subject rule"))
         .collect();
     assert_eq!(
         not_checkable.len(),
