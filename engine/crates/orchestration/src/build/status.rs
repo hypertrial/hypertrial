@@ -8,7 +8,7 @@ use super::state::{HeldClaim, State};
 use super::{BuildError, Halt, Run, Step};
 use crate::store::{NetworkManifest, NetworkOrigin, RecordRef};
 use hypertrial_contracts::{Digest, Network, Record, Symbol};
-use hypertrial_decision::{Corroboration, Hold, corroborate_built};
+use hypertrial_decision::{Ambiguity, Corroboration, Hold, corroborate_built};
 use hypertrial_repository::Resolution;
 use std::collections::BTreeSet;
 
@@ -130,6 +130,53 @@ fn describe(hold: &Hold) -> String {
         }
         Hold::CheckFailed { check } => format!("check {check} failed at this revision"),
         Hold::SubjectUnresolved => "the subject does not resolve at this revision".to_owned(),
+        Hold::SubjectAmbiguous(cause) => {
+            format!(
+                "the subject is ambiguous at this revision: {}",
+                ambiguity(cause)
+            )
+        }
         _ => format!("{hold:?}"),
+    }
+}
+
+/// Why a subject is ambiguous, in words for the report.
+fn ambiguity(cause: &Ambiguity) -> String {
+    match cause {
+        Ambiguity::DynamicModule { path } => {
+            format!("{path} may bind it through a star import or __getattr__")
+        }
+        Ambiguity::TooManyHops => "its re-exports are too long or cyclic to follow".to_owned(),
+        _ => format!("{cause:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypertrial_contracts::RelPath;
+    use hypertrial_decision::Ambiguity;
+
+    #[test]
+    fn a_hold_names_an_ambiguous_subject_and_its_cause() {
+        let module = RelPath::new("pkg/__init__.py").expect("a path");
+        assert_eq!(
+            describe(&Hold::SubjectAmbiguous(Ambiguity::DynamicModule {
+                path: module
+            })),
+            "the subject is ambiguous at this revision: pkg/__init__.py may bind it through a star import or __getattr__"
+        );
+        assert_eq!(
+            describe(&Hold::SubjectAmbiguous(Ambiguity::TooManyHops)),
+            "the subject is ambiguous at this revision: its re-exports are too long or cyclic to follow"
+        );
+    }
+
+    #[test]
+    fn a_miss_is_still_described_as_unresolved() {
+        assert_eq!(
+            describe(&Hold::SubjectUnresolved),
+            "the subject does not resolve at this revision"
+        );
     }
 }

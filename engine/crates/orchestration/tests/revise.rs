@@ -15,8 +15,8 @@ use hypertrial_orchestration::ports::{
 };
 use hypertrial_orchestration::report::{EngineReport, stored_report};
 use hypertrial_orchestration::revise::{
-    CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry, Ports,
-    ReviseError, ReviseReport, check, revise,
+    AmbiguityEntry, CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry,
+    Ports, ReviseError, ReviseReport, check, revise,
 };
 use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
@@ -799,6 +799,49 @@ fn removed_subject_is_listed_as_an_orphan_and_kept_in_the_network() {
     let network = load(&ws, &report.revision);
     assert!(network.get(&id(CLAIM_ENQUEUE)).is_some());
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+}
+
+#[test]
+fn a_star_import_after_the_class_makes_its_claims_ambiguous_orphans_not_misses() {
+    // The star import may bind `WaitingQueue`, so the index cannot settle the class or its members. The orphans name the
+    // module that may bind the name, not a removed symbol.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "base");
+    let queue = change.join("waiting_queue/queue.py");
+    let text = fs::read_to_string(&queue).expect("queue");
+    fs::write(&queue, format!("{text}\nfrom .helpers import *\n")).expect("write queue");
+    fs::write(change.join("waiting_queue/helpers.py"), "VALUE = 1\n").expect("write helpers");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+
+    let module = RelPath::new("waiting_queue/queue.py").expect("a path");
+    let ambiguous = OrphanReasonEntry::SubjectAmbiguous {
+        cause: AmbiguityEntry::DynamicModule {
+            path: module.clone(),
+        },
+    };
+    assert_eq!(
+        report.identity.orphans.len(),
+        2,
+        "{:?}",
+        report.identity.orphans
+    );
+    for orphan in &report.identity.orphans {
+        assert_eq!(orphan.reasons, vec![ambiguous.clone()], "{}", orphan.claim);
+    }
+    assert_eq!(
+        serde_json::to_value(&ambiguous).expect("json"),
+        serde_json::json!({
+            "kind": "subject_ambiguous",
+            "cause": {"kind": "dynamic_module", "path": "waiting_queue/queue.py"},
+        })
+    );
+    assert!(
+        report.identity.carried.is_empty(),
+        "{:?}",
+        report.identity.carried
+    );
 }
 
 #[test]

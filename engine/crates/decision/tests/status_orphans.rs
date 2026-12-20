@@ -3,10 +3,10 @@
 
 mod support;
 
-use hypertrial_contracts::{CheckResult, Claim, ClaimStatus, Network, Record};
+use hypertrial_contracts::{CheckResult, Claim, ClaimStatus, Network, Record, RelPath};
 use hypertrial_decision::{
-    Attempt, CarryClass, Corroboration, DecisionError, Hold, ObligationBlock, OrphanReason,
-    Rejection, RevisionFacts, carry_over, corroborate_all, corroborate_built,
+    Ambiguity, Attempt, CarryClass, Corroboration, DecisionError, Hold, ObligationBlock,
+    OrphanReason, Rejection, RevisionFacts, carry_over, corroborate_all, corroborate_built,
 };
 use hypertrial_evidence::{SymbolChange, SymbolChanges};
 use serde_json::{Value, json};
@@ -904,6 +904,29 @@ fn a_claim_resubjected_to_an_unresolved_symbol_is_carried_but_held_not_orphaned(
     assert_eq!(
         outcome_of(&previous, &current, &facts, FULL),
         Corroboration::Stays(vec![Hold::SubjectUnresolved])
+    );
+}
+
+#[test]
+fn a_claim_resubjected_to_an_ambiguous_symbol_is_held_with_its_cause() {
+    // As the test above, but the index cannot settle DEQUEUE: the hold names the cause, and the claim is still carried.
+    let previous = network_of(&fixture_values());
+    let mut values = judged_values();
+    edit(&mut values, FULL, resubject);
+    edit(&mut values, "obligation-size-unchanged", resubject);
+    let current = network_of(&values);
+    let cause = Ambiguity::DynamicModule {
+        path: RelPath::new("waiting_queue/queue.py").expect("a path"),
+    };
+    let facts = facts(&[ENQUEUE, WAITING_QUEUE], &[(CHECK, passing())])
+        .with_ambiguous(BTreeMap::from([(symbol(DEQUEUE), cause.clone())]));
+    assert_eq!(
+        carry_class(&previous, &current, &facts, FULL),
+        CarryClass::Carried
+    );
+    assert_eq!(
+        outcome_of(&previous, &current, &facts, FULL),
+        Corroboration::Stays(vec![Hold::SubjectAmbiguous(cause)])
     );
 }
 
