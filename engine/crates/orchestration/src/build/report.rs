@@ -56,8 +56,8 @@ pub struct BuildReport {
     pub missing_claims: Option<StageStatus>,
     /// What the Sources Disagree stage (S9) did. It does not depend on the search.
     pub sources_disagree: Option<StageStatus>,
-    /// What the store did while the build appended to its run's index, such as removing a torn last line that a resume
-    /// found. Not part of the engine report, so it is not serialised; the CLI prints it on stderr.
+    /// The repairs the build's appends made: each torn last line of its run's journal or index that an append removed. Not
+    /// part of the engine report, so it is not serialised here; the CLI prints it, as `notices`, beside the report.
     #[serde(skip)]
     pub notices: Vec<Notice>,
 }
@@ -253,7 +253,7 @@ pub(crate) fn assemble(
         sources_disagree_inputs: disagree,
         missing_claims: state.missing_status,
         sources_disagree: state.disagree_status,
-        notices: run.index.notices().to_vec(),
+        notices: run.store.take_repairs(),
         model_cost: ledger.spent,
         calls: CallCounts {
             attempted: ledger.attempted,

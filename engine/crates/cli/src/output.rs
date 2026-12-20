@@ -19,10 +19,16 @@ pub const FORMAT: &str = "hypertrial-cli/1";
 
 /// The stdout object of a finished build, or of a build that stopped before it finished.
 pub fn build(report: &BuildReport) -> Result<Value, serde_json::Error> {
+    let notices: Vec<Value> = report
+        .notices
+        .iter()
+        .map(|notice| json!({"path": notice.path, "reason": notice.reason}))
+        .collect();
     Ok(json!({
         "format": FORMAT,
         "command": "build",
         "report": engine_report(&EngineReport::from_build(report)?)?,
+        "notices": notices,
     }))
 }
 

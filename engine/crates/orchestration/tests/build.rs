@@ -4866,7 +4866,7 @@ fn a_torn_complete_entry_is_removed_by_the_resume_that_finishes_its_run() {
 }
 
 #[test]
-fn a_run_manifest_that_names_another_revision_than_the_heads_is_a_fault_in_verify() {
+fn a_run_manifest_that_names_another_revision_than_its_networks_is_a_fault_in_verify() {
     let fixture = Fixture::new(&[]);
     let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
     let network = report.network.expect("network");
@@ -4889,7 +4889,214 @@ fn a_run_manifest_that_names_another_revision_than_the_heads_is_a_fault_in_verif
         verified
             .faults
             .iter()
-            .any(|fault| fault.reason == "the run manifest names another revision than the head's"),
+            .any(|fault| fault.reason == "the run manifest names another revision than its network"),
         "{verified:?}"
+    );
+}
+
+/// The calls of a run's journal, read strictly: the journal must have no torn line when this is called.
+fn journal_of(fixture: &Fixture, run: &RecordId) -> Vec<JournalEntry> {
+    fixture
+        .store
+        .run_dir(run)
+        .expect("run dir")
+        .journal_entries()
+        .expect("the journal reads strictly")
+}
+
+/// What a run's journal charges in all: the transfers' charges, in micro-dollars.
+fn journal_charged(entries: &[JournalEntry]) -> u64 {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Transfer { charged, .. } => charged.micro_dollars(),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn a_torn_first_line_of_the_run_is_refused_by_the_resume_and_nothing_is_written() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let text = fs::read_to_string(&index).expect("index");
+    let first = text.lines().next().expect("the run line");
+    fs::write(&index, &first[..first.len() / 2]).expect("the torn first line");
+    let before = fs::read(&index).expect("index");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a run with no first line cannot be resumed");
+    assert!(
+        matches!(&refused, BuildError::Unstarted { run } if *run == run_id),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains("never recorded its first line")
+            && message.contains("no call was made")
+            && message.contains("start a new build"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read(&index).expect("index"),
+        before,
+        "nothing was removed"
+    );
+}
+
+#[test]
+fn a_torn_intent_at_the_journal_tail_is_removed_by_the_resume_and_costs_nothing() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let journal = run_journal(&fixture, &run_id);
+    let mut bytes = fs::read(&journal).expect("journal");
+    // The crash tore an intent before its call was sent: nothing was sent, so nothing is charged for it.
+    bytes.extend_from_slice(
+        br#"{"kind":"intent","call":"call-run-0001-9","stage":"claims-inferred","worst_case":"#,
+    );
+    fs::write(&journal, &bytes).expect("the torn intent");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume removes the torn intent and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert_eq!(resumed.notices[0].path, "runs/run-0001/journal.jsonl");
+    assert!(
+        resumed.notices[0].reason.contains("removed"),
+        "{:?}",
+        resumed.notices
+    );
+    let entries = journal_of(&fixture, &run_id);
+    assert!(
+        !entries.iter().any(|entry| matches!(entry, JournalEntry::Intent { call, .. } if call.as_str() == "call-run-0001-9")),
+        "the torn intent is not an entry"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries),
+        "the spend is the journal's charges, with nothing for the torn intent"
+    );
+}
+
+#[test]
+fn a_torn_transfer_at_the_journal_tail_is_settled_at_the_recorded_cost_when_the_reply_is_replayed()
+{
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let (_, lines) = index_of(&fixture);
+    let reply = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"reply\""))
+        .expect("the reply line");
+    let entries = journal_of(&fixture, &run_id);
+    let (call, charged) = match &entries[1] {
+        JournalEntry::Transfer { call, charged, .. } => (call.clone(), charged.micro_dollars()),
+        other => panic!("the second entry is the transfer of the first call: {other:?}"),
+    };
+    assert!(matches!(&entries[0], JournalEntry::Intent { call: begun, .. } if *begun == call));
+    // The reply is indexed, and the crash tore its transfer: the intent is unsettled until the reply is replayed.
+    write_index(&index, &lines[..=reply]);
+    let journal = run_journal(&fixture, &run_id);
+    let kept = fs::read_to_string(&journal).expect("journal");
+    let intent = kept.lines().next().expect("the intent line");
+    let transfer = kept.lines().nth(1).expect("the transfer line");
+    fs::write(
+        &journal,
+        format!("{intent}\n{}", &transfer[..transfer.len() / 2]),
+    )
+    .expect("tear");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume replays the reply and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert_eq!(resumed.notices[0].path, "runs/run-0001/journal.jsonl");
+    let entries = journal_of(&fixture, &run_id);
+    let settled = entries.iter().find_map(|entry| match entry {
+        JournalEntry::Transfer {
+            call: ended,
+            charged,
+            ..
+        } if *ended == call => Some(charged.micro_dollars()),
+        _ => None,
+    });
+    assert_eq!(
+        settled,
+        Some(charged),
+        "the call is settled at the reply's recorded cost"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries)
+    );
+}
+
+#[test]
+fn a_torn_reply_line_is_charged_worst_case_and_its_stage_is_asked_again_under_new_ids() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let (_, lines) = index_of(&fixture);
+    let reply = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"reply\""))
+        .expect("the reply line");
+    let entries = journal_of(&fixture, &run_id);
+    let (first_call, worst_case) = match &entries[0] {
+        JournalEntry::Intent {
+            call, worst_case, ..
+        } => (call.clone(), worst_case.micro_dollars()),
+        other => panic!("the first entry is an intent: {other:?}"),
+    };
+    // The crash tore the reply line before its transfer was written: only the intent of the call is in the journal.
+    let mut torn = lines[reply].clone();
+    torn.truncate(torn.len() / 2);
+    fs::write(&index, format!("{}\n{torn}", lines[..reply].join("\n"))).expect("the torn reply");
+    let journal = run_journal(&fixture, &run_id);
+    let intent = fs::read_to_string(&journal)
+        .expect("journal")
+        .lines()
+        .next()
+        .expect("the intent line")
+        .to_owned();
+    fs::write(&journal, format!("{intent}\n")).expect("only the intent");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume asks the stage again and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert!(
+        resumed
+            .notices
+            .iter()
+            .any(|notice| notice.path == "runs/run-0001/index.jsonl"),
+        "{:?}",
+        resumed.notices
+    );
+    let entries = journal_of(&fixture, &run_id);
+    let asked: Vec<&RecordId> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Intent { call, stage, .. } if stage.as_str() == "claims-stated" => {
+                Some(call)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2, "the stage is asked again: {asked:?}");
+    assert_ne!(asked[0], asked[1], "the new call has a new id");
+    assert_eq!(*asked[0], first_call);
+    let interrupted = entries
+        .iter()
+        .any(|entry| matches!(entry, JournalEntry::Transfer { call, .. } if *call == first_call));
+    assert!(!interrupted, "the interrupted call keeps no transfer");
+    assert!(
+        resumed.model_cost.micro_dollars() >= worst_case,
+        "the interrupted call stays charged at its worst case"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries) + worst_case
     );
 }

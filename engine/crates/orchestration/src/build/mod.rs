@@ -119,6 +119,12 @@ pub enum BuildError {
         /// The harness digest and the image of this invocation's runner.
         current: (String, String),
     },
+    /// A resume of a run whose first index line is torn. The run never recorded its start, so no call was made and nothing
+    /// in it can be resumed. A new build starts over the revision.
+    Unstarted {
+        /// The run.
+        run: RecordId,
+    },
     /// A resume of a run whose `run` line records no environment, which is a run started before the environment was
     /// recorded. Such runs are not supported. A fresh build of a revision that already has a head is refused
     /// (`HeadMoved`). Refused before any
@@ -182,6 +188,10 @@ impl fmt::Display for BuildError {
                 f,
                 "run {run} was started under harness {harness} and image {image}, and this runner is {} and {}: resume it under the recorded environment to finish it",
                 current.0, current.1
+            ),
+            Self::Unstarted { run } => write!(
+                f,
+                "run {run} never recorded its first line, so no call was made and the run cannot be resumed: start a new build"
             ),
             Self::LegacyRun { run } => write!(
                 f,
@@ -333,7 +343,11 @@ fn manifest_of(
     let harness_sha256 =
         Digest::from_hex(harness).map_err(|error| BuildError::Invariant(error.to_string()))?;
     let mut models = BTreeSet::new();
-    for entry in run.dir.journal_entries().map_err(BuildError::Store)? {
+    for entry in run
+        .dir
+        .journal_entries_tolerant()
+        .map_err(BuildError::Store)?
+    {
         if let JournalEntry::Transfer { model, .. } = entry {
             models.insert(model);
         }
@@ -410,6 +424,9 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     if let Some(run) = input.resume {
         let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
         let index = Index::open(&dir).map_err(into_error)?;
+        if index.build().is_none() {
+            return Err(BuildError::Unstarted { run: run.clone() });
+        }
         if index.environment().is_none() {
             return Err(BuildError::LegacyRun { run: run.clone() });
         }
@@ -621,7 +638,7 @@ impl<'a> Run<'a> {
 
     /// The ledger of the run's calls, as its journal holds them now.
     pub(crate) fn ledger(&self) -> Step<Ledger> {
-        Ledger::read(&self.dir.journal_entries()?)
+        Ledger::read(&self.dir.journal_entries_tolerant()?)
     }
 
     /// Stores records. Storing a record again writes nothing, so a restored stage may store its records again.

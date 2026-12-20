@@ -15,7 +15,7 @@
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
 use crate::Error as StoreError;
-use crate::store::{JournalEntry, Notice, RunDir, TransferOutcome};
+use crate::store::{IndexRules, JournalEntry, RunDir, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -143,8 +143,8 @@ pub struct Index {
     /// How many index lines have been loaded.
     lines: usize,
     complete: Option<Digest>,
-    /// The notices of this invocation's appends: a torn last line that the first append removed.
-    notices: Vec<Notice>,
+    /// The rules the lines are admitted by, which are the same rules `verify` applies.
+    rules: IndexRules,
 }
 
 impl Index {
@@ -163,7 +163,7 @@ impl Index {
             stub_lines: BTreeMap::new(),
             lines: 0,
             complete: None,
-            notices: Vec::new(),
+            rules: IndexRules::default(),
         };
         let path = run.index_path();
         let (lines, _torn) = run.index_lines_tolerant()?;
@@ -187,7 +187,10 @@ impl Index {
         Ok(index)
     }
 
+    /// Loads one index line. The rules of the store admit or refuse it first, so the fields read below are of the types the
+    /// rules check; a line the rules refuse is a fault in the store, and nothing of it is loaded.
     fn load(&mut self, entry: &Value) -> Step<()> {
+        self.rules.admit(entry).map_err(|reason| corrupt(&reason))?;
         self.lines += 1;
         match field(entry, "kind")? {
             "run" => {
@@ -195,9 +198,7 @@ impl Index {
                     RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
                 let key = field(entry, "build")?.to_owned();
                 let search = field(entry, "search")?.to_owned();
-                if self.build.replace((run, key)).is_some() {
-                    return Err(corrupt("the index names two runs"));
-                }
+                self.build = Some((run, key));
                 self.search = Some(search);
                 let environment = entry.get("environment");
                 let harness = environment.and_then(|value| value.get("harness"));
@@ -216,17 +217,13 @@ impl Index {
                     .map_err(|_| corrupt("a call identifier"))?;
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.replies.insert(key.clone(), (call, log)).is_some() {
-                    return Err(corrupt(&format!("request {key} has two replies")));
-                }
+                self.replies.insert(key, (call, log));
             }
             "stage" => {
                 let stage = field(entry, "stage")?.to_owned();
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.stages.insert(stage.clone(), log).is_some() {
-                    return Err(corrupt(&format!("stage {stage} is complete twice")));
-                }
+                self.stages.insert(stage, log);
             }
             "void" => {
                 // A reply that a stopped stage refused as a whole is not replayed: the stage is asked again.
@@ -238,9 +235,7 @@ impl Index {
                 let result = RecordId::new(field(entry, "result")?)
                     .map_err(|_| corrupt("a result identifier"))?;
                 let nonce = field(entry, "nonce")?.to_owned();
-                if self.begun.insert(check.clone(), (result, nonce)).is_some() {
-                    return Err(corrupt(&format!("check {check} began twice")));
-                }
+                self.begun.insert(check, (result, nonce));
             }
             "stub" => {
                 let key = field(entry, "key")?.to_owned();
@@ -249,26 +244,20 @@ impl Index {
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if self.stubs.insert(key.clone(), (outcome, reason)).is_some() {
-                    return Err(corrupt(&format!("stub run {key} is complete twice")));
-                }
+                self.stubs.insert(key.clone(), (outcome, reason));
                 self.stub_lines.insert(key, self.lines);
             }
             "check" => {
                 let check = field(entry, "check")?.to_owned();
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.checks.insert(check.clone(), log).is_some() {
-                    return Err(corrupt(&format!("check {check} is complete twice")));
-                }
+                self.checks.insert(check.clone(), log);
                 self.check_lines.insert(check, self.lines);
             }
             "complete" => {
                 let network = Digest::from_hex(field(entry, "network")?)
                     .map_err(|_| corrupt("a network digest"))?;
-                if self.complete.replace(network).is_some() {
-                    return Err(corrupt("the run is complete twice"));
-                }
+                self.complete = Some(network);
             }
             other => return Err(corrupt(&format!("an index entry has the kind {other:?}"))),
         }
@@ -281,15 +270,8 @@ impl Index {
             .map_err(|error| BuildError::Invariant(error.to_string()))?;
         let line =
             String::from_utf8(bytes).map_err(|error| BuildError::Invariant(error.to_string()))?;
-        if let Some(notice) = run.append_index(&line)? {
-            self.notices.push(notice);
-        }
+        run.append_index(&line)?;
         self.load(entry)
-    }
-
-    /// The notices of this invocation's appends. A torn last line that the first append removed is one.
-    pub fn notices(&self) -> &[Notice] {
-        &self.notices
     }
 
     /// The search setting the run was started with, once the index names it.

@@ -44,10 +44,11 @@ mod run;
 pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};
+pub(crate) use run::IndexRules;
 pub use run::{RUN_FORMAT, RunCalls, RunDir, RunManifest};
 
 use crate::Error;
-use hypertrial_contracts::{Digest, Record, RecordId, Revision};
+use hypertrial_contracts::{Digest, Record, RecordId};
 use network::Audit;
 use report::relative;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The most bytes of one record object the store reads or writes.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
@@ -116,6 +118,9 @@ pub struct Store {
     access: Access,
     temps: AtomicU64,
     notices: Vec<Notice>,
+    /// The repairs that writes made: each torn last line that an append removed. A caller takes them with
+    /// [`Store::take_repairs`], so a build reports them whether it finishes or fails.
+    repairs: Mutex<Vec<Notice>>,
 }
 
 /// An entry of a directory, as the walks see it.
@@ -139,9 +144,6 @@ struct Walk {
     reports: BTreeSet<Digest>,
     /// The engine reports that a HEAD names.
     head_reports: BTreeSet<Digest>,
-    /// The networks that a HEAD names with no report, which a build made, each with the revision of its HEAD. A run whose
-    /// manifest names one of them must be of that revision.
-    build_heads: BTreeMap<Digest, Revision>,
     ids: Vec<RecordId>,
 }
 
@@ -187,6 +189,7 @@ impl Store {
             access: Access::Exclusive { _lock: lock },
             temps: AtomicU64::new(0),
             notices: Vec::new(),
+            repairs: Mutex::new(Vec::new()),
         };
         store.refuse_missing_counters()?;
         store.refuse_behind_issued()?;
@@ -219,6 +222,7 @@ impl Store {
             access,
             temps: AtomicU64::new(0),
             notices,
+            repairs: Mutex::new(Vec::new()),
         })
     }
 
@@ -252,6 +256,18 @@ impl Store {
         self.verify_reachability(&mut report, &walk);
         report.sort();
         report
+    }
+
+    /// Records a repair that a write made. Used by the store's own modules.
+    pub(super) fn record_repair(&self, notice: &Notice) {
+        lock_repairs(&self.repairs).push(notice.clone());
+    }
+
+    /// Returns the repairs that writes made since the last call, in order, and forgets them. A repair is a torn last line
+    /// that an append removed, so each one is a notice: the build puts them in its report, and the CLI prints them even
+    /// when the build fails.
+    pub fn take_repairs(&self) -> Vec<Notice> {
+        std::mem::take(&mut *lock_repairs(&self.repairs))
     }
 
     /// The directory of the target. Used by the store's own modules.
@@ -640,11 +656,8 @@ impl Store {
                         ),
                         // A build's HEAD does not name its run, and it is moved before the run's `complete` entry. A
                         // crash between them leaves a network with no completed run, which resuming the run completes.
-                        // Nothing here reports it (O68). The run's manifest is checked against this revision when the
-                        // runs are walked.
-                        None => {
-                            walk.build_heads.insert(network, revision.clone());
-                        }
+                        // Nothing here reports it (O68).
+                        None => {}
                     }
                 }
             }
@@ -734,6 +747,11 @@ impl StoreReport {
             reason: reason.into(),
         });
     }
+}
+
+/// The repairs of a store, locked. A poisoned lock still holds its list, so it is read anyway.
+fn lock_repairs(repairs: &Mutex<Vec<Notice>>) -> MutexGuard<'_, Vec<Notice>> {
+    repairs.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The directory of a target under a state directory, after the checks every open makes.

@@ -249,7 +249,11 @@ impl RunDir<'_> {
         let journal = Journal::new(self.store.root(), self.file(JOURNAL_FILE)?);
         journal.check_next(entry)?;
         self.make_dir()?;
-        journal.append(entry, &line)
+        let notice = journal.append(entry, &line)?;
+        if let Some(notice) = &notice {
+            self.store.record_repair(notice);
+        }
+        Ok(notice)
     }
 
     /// The intents of this run that have no transfer: calls that were started and whose outcome was never written. A
@@ -279,6 +283,14 @@ impl RunDir<'_> {
     pub fn journal_entries(&self) -> Result<Vec<JournalEntry>, Error> {
         let path = self.file(JOURNAL_FILE)?;
         Journal::new(self.store.root(), path).entries()
+    }
+
+    /// The run's journal entries, left out a torn last line. A resume reads its calls through this: a torn last line is not
+    /// an entry, and the next append removes it (see [`RunDir::append_journal`]). Unlike [`RunDir::journal_entries`], it
+    /// is not an error.
+    pub fn journal_entries_tolerant(&self) -> Result<Vec<JournalEntry>, Error> {
+        let path = self.file(JOURNAL_FILE)?;
+        Ok(Journal::new(self.store.root(), path).read()?.entries)
     }
 
     /// Appends one line to the run's index and syncs it. Returns a notice when a torn last line was removed first.
@@ -313,6 +325,9 @@ impl RunDir<'_> {
             fs::File::open(&directory)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|source| io_error(&directory, source))?;
+        }
+        if let Some(notice) = &notice {
+            self.store.record_repair(notice);
         }
         Ok(notice)
     }
@@ -462,13 +477,12 @@ impl Store {
         }
     }
 
-    /// Reads the lines of an index that the store interprets. Each log a line names (a reply's, a stage's, a check's and a
-    /// check's outcome) and each record a check line names must be stored and hold up, and is referenced, so it is not a
-    /// notice. The `complete` entry names the network, which must be stored, and the run manifest, which must be stored, be
-    /// a manifest of this run and network, of the revision of the head that names the network, and agree with the
-    /// journal's spend. A line that is not a JSON object is a fault, and so is a stage named twice, a stage line with no
-    /// stage or no log digest, and a second `complete` entry. `build --resume` refuses each of these, and `report` refuses
-    /// each one in a run it reads. The first `complete` entry decides, as `report` decides. Other lines are left alone.
+    /// Reads the lines of an index that the store interprets. Each line must be a JSON object that [`IndexRules`] admits,
+    /// in order: that is what `build --resume` reads, so a store `verify` passes is one a resume reads. Each log a line
+    /// names (a reply's, a stage's, a check's and a check's outcome) and each record a check line names must be stored and
+    /// hold up, and is referenced, so it is not a notice. The first `complete` entry names the network, which must be
+    /// stored, and its run manifest, which must be stored, be a manifest of this run and of that network's revision, and
+    /// agree with the journal's spend. Other lines are left alone.
     fn verify_references(
         &self,
         run: &RecordId,
@@ -479,43 +493,29 @@ impl Store {
     ) {
         let path = dir.join(INDEX_FILE);
         let mut complete: Option<Map<String, Value>> = None;
-        let mut stages = BTreeSet::new();
+        let mut rules = IndexRules::default();
         for (position, line) in lines.iter().enumerate() {
             let number = position + 1;
-            let entry = match serde_json::from_str::<Value>(line) {
-                Ok(Value::Object(entry)) => entry,
+            let value = match serde_json::from_str::<Value>(line) {
+                Ok(value @ Value::Object(_)) => value,
                 _ => {
                     report.fault(
                         self.rel(&path),
-                        format!("line {number} is not a JSON object"),
+                        format!("line {number}: an index line is not a JSON object"),
                     );
                     continue;
                 }
             };
-            let kind = entry.get("kind").and_then(Value::as_str);
+            if let Err(reason) = rules.admit(&value) {
+                report.fault(self.rel(&path), format!("line {number}: {reason}"));
+                continue;
+            }
+            let Value::Object(entry) = value else {
+                continue;
+            };
             let mut logs = Vec::new();
-            match kind {
-                Some("reply") => logs.extend(digest_entry(&entry, "log")),
-                Some("stage") => {
-                    match entry.get("stage").and_then(Value::as_str) {
-                        None => report.fault(
-                            self.rel(&path),
-                            format!("line {number}: a stage line names no stage"),
-                        ),
-                        Some(stage) if !stages.insert(stage.to_owned()) => report.fault(
-                            self.rel(&path),
-                            format!("line {number}: stage {stage} is complete twice"),
-                        ),
-                        Some(_) => {}
-                    }
-                    match digest_entry(&entry, "log") {
-                        Some(log) => logs.push(log),
-                        None => report.fault(
-                            self.rel(&path),
-                            format!("line {number}: a stage line names no log digest"),
-                        ),
-                    }
-                }
+            match entry.get("kind").and_then(Value::as_str) {
+                Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),
                 Some("check") => {
                     logs.extend(digest_entry(&entry, "log"));
                     logs.extend(digest_entry(&entry, "outcome"));
@@ -527,12 +527,7 @@ impl Store {
                     }
                 }
                 Some("complete") => {
-                    if complete.is_some() {
-                        report.fault(
-                            self.rel(&path),
-                            format!("line {number}: the run is complete twice"),
-                        );
-                    } else {
+                    if complete.is_none() {
                         complete = Some(entry);
                     }
                     continue;
@@ -546,6 +541,9 @@ impl Store {
                 walk.index_logs.insert(log);
             }
         }
+        if !lines.is_empty() && !rules.started() {
+            report.fault(self.rel(&path), "the index has entries but no run line");
+        }
         let Some(entry) = complete else {
             return;
         };
@@ -556,8 +554,8 @@ impl Store {
             );
         };
         walk.index_logs.insert(manifest);
-        let named_network = entry.get("network").and_then(Value::as_str);
-        match digest_entry(&entry, "network") {
+        let named_network = digest_entry(&entry, "network");
+        match named_network {
             Some(network) if self.network_path(&network).is_file() => {}
             Some(_) => report.fault(
                 self.rel(&path),
@@ -585,19 +583,19 @@ impl Store {
         if &stored.run != run {
             report.fault(log.clone(), "the run manifest names another run");
         }
-        if named_network != Some(stored.network.to_string().as_str()) {
+        if named_network != Some(stored.network) {
             report.fault(
                 log.clone(),
                 "the run manifest names another network than the run's complete entry",
             );
         }
-        if let Some(network) = digest_entry(&entry, "network")
-            && let Some(head) = walk.build_heads.get(&network)
-            && &stored.revision != head
+        if let Some(network) = named_network
+            && let Some(network_manifest) = self.audit_by_digest(&network).manifest
+            && network_manifest.revision != stored.revision
         {
             report.fault(
                 log.clone(),
-                "the run manifest names another revision than the head's",
+                "the run manifest names another revision than its network",
             );
         }
         if let Ok(contents) = Journal::new(self.root(), dir.join(JOURNAL_FILE)).read()
@@ -609,6 +607,109 @@ impl Store {
             );
         }
     }
+}
+
+/// The rules a run's index is read by. `build --resume` admits each line with them as it loads the index, and `verify`
+/// admits each line the same way, so the two cannot disagree: a store `verify` passes is one a resume reads. A line is
+/// admitted when its kind is known and its fields are of the types the resume reads, and when it does not repeat an
+/// entry the index may name only once. A `void` takes back a reply, so the request may be answered again.
+#[derive(Debug, Default)]
+pub(crate) struct IndexRules {
+    runs: usize,
+    replies: BTreeSet<String>,
+    stages: BTreeSet<String>,
+    begun: BTreeSet<String>,
+    checks: BTreeSet<String>,
+    stubs: BTreeSet<String>,
+    complete: bool,
+}
+
+impl IndexRules {
+    /// Whether a run line has been admitted. A resume reads an index with no run line as a run that never started.
+    pub(crate) fn started(&self) -> bool {
+        self.runs > 0
+    }
+
+    /// Admits the next line of the index, or says why the resume cannot read it. The reason is the text after the
+    /// line's number.
+    pub(crate) fn admit(&mut self, entry: &Value) -> Result<(), String> {
+        match text(entry, "kind")? {
+            "run" => {
+                RecordId::new(text(entry, "run")?)
+                    .map_err(|_| "a run identifier is not valid".to_owned())?;
+                text(entry, "build")?;
+                text(entry, "search")?;
+                self.runs += 1;
+                if self.runs > 1 {
+                    return Err("the index names two runs".to_owned());
+                }
+            }
+            "reply" => {
+                let key = text(entry, "key")?;
+                RecordId::new(text(entry, "call")?)
+                    .map_err(|_| "a call identifier is not valid".to_owned())?;
+                digest(entry, "log")?;
+                if !self.replies.insert(key.to_owned()) {
+                    return Err(format!("request {key} has two replies"));
+                }
+            }
+            "stage" => {
+                let stage = text(entry, "stage")?;
+                digest(entry, "log")?;
+                if !self.stages.insert(stage.to_owned()) {
+                    return Err(format!("stage {stage} is complete twice"));
+                }
+            }
+            "void" => {
+                self.replies.remove(text(entry, "key")?);
+            }
+            "check_begun" => {
+                let check = text(entry, "check")?;
+                RecordId::new(text(entry, "result")?)
+                    .map_err(|_| "a result identifier is not valid".to_owned())?;
+                text(entry, "nonce")?;
+                if !self.begun.insert(check.to_owned()) {
+                    return Err(format!("check {check} began twice"));
+                }
+            }
+            "stub" => {
+                let key = text(entry, "key")?;
+                text(entry, "outcome")?;
+                if !self.stubs.insert(key.to_owned()) {
+                    return Err(format!("stub run {key} is complete twice"));
+                }
+            }
+            "check" => {
+                let check = text(entry, "check")?;
+                digest(entry, "log")?;
+                if !self.checks.insert(check.to_owned()) {
+                    return Err(format!("check {check} is complete twice"));
+                }
+            }
+            "complete" => {
+                digest(entry, "network")?;
+                if self.complete {
+                    return Err("the run is complete twice".to_owned());
+                }
+                self.complete = true;
+            }
+            other => return Err(format!("an index entry has the kind {other:?}")),
+        }
+        Ok(())
+    }
+}
+
+/// A text field of an index line. A line without it is one the resume cannot read.
+fn text<'a>(entry: &'a Value, name: &str) -> Result<&'a str, String> {
+    entry
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("an entry lacks the text field `{name}`"))
+}
+
+/// A digest field of an index line.
+fn digest(entry: &Value, name: &str) -> Result<Digest, String> {
+    Digest::from_hex(text(entry, name)?).map_err(|_| "a digest is not valid".to_owned())
 }
 
 /// The digest in a JSON object's field, when the field is a digest.

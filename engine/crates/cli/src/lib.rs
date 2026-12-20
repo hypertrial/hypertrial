@@ -39,8 +39,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
             ExitCode::from(finish.code)
         }
-        Err(Failure { code, message }) => {
+        Err(Failure {
+            code,
+            message,
+            notices,
+        }) => {
             eprintln!("error: {message}");
+            for line in &notices {
+                eprintln!("{line}");
+            }
             ExitCode::from(code)
         }
     }
@@ -52,6 +59,7 @@ pub fn execute_with(args: &[OsString], env: &dyn Environment) -> Outcome {
         Err(usage) => Err(Failure {
             code: 2,
             message: usage,
+            notices: Vec::new(),
         }),
         Ok(Command::Version) => Ok(Finish {
             code: 0,
