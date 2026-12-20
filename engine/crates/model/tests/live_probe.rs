@@ -260,6 +260,10 @@ fn call_error_report(error: &CallError) -> (String, u64) {
             format!("Provider ({})", provider_error_name(error)),
             cost.micro_dollars(),
         ),
+        CallError::RetryOverBudget { error, cost, .. } => (
+            format!("RetryOverBudget ({})", provider_error_name(error)),
+            cost.micro_dollars(),
+        ),
         CallError::Log { cost, .. } => ("Log".to_owned(), cost.micro_dollars()),
         CallError::BoundExceeded { actual, .. } => {
             ("BoundExceeded".to_owned(), actual.micro_dollars())

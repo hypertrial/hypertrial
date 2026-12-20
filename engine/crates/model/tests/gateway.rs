@@ -4,6 +4,7 @@
 mod support;
 
 use hypertrial_contracts::{Cost, Digest, Provenance, RecordId, Text};
+use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
     AllowRule, Attempt, Budget, CallError, ClaudeProvider, FailureClass, Gateway, Included,
     JsonLinesSink, MemorySink, MonotonicClock, Outcome, PriceTable, Provider, ProviderError,
@@ -814,4 +815,106 @@ fn a_request_that_cannot_be_encoded_is_a_failed_refusal_with_its_cause() {
         entries[0].cause.as_deref(),
         Some("the request cannot be encoded")
     );
+}
+
+#[test]
+fn a_retry_after_a_failure_before_the_send_is_charged_nothing() {
+    let fake = FakeProvider::new("fake");
+    fake.push(Step::Fail(ProviderError::Transport {
+        before_send: true,
+        message: "the connection was refused",
+    }));
+    fake.push(Step::Answer {
+        text: "{\"answer\": true}".to_owned(),
+        usage: Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+        },
+    });
+    let sink = Arc::new(MemorySink::new());
+    let sleeper = Arc::new(Recorder::default());
+    let gateway = Gateway::new(
+        Box::new(fake),
+        prices(),
+        Cost::from_micro_dollars(ONE_DOLLAR),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink.clone(),
+        &[],
+    )
+    .expect("a new log")
+    .with_sleeper(sleeper.clone());
+    let completion = gateway.call(&request()).expect("the retry answers");
+    assert_eq!(completion.attempts, 2);
+    let entries = sink.entries();
+    assert_eq!(entries[0].outcome, Outcome::Failed(FailureClass::Transport));
+    assert_eq!(
+        entries[0].cost.micro_dollars(),
+        0,
+        "a failure before the send is charged nothing"
+    );
+    assert_eq!(entries[1].outcome, Outcome::Succeeded);
+    assert_eq!(completion.cost, entries[1].cost);
+    assert!(entries[1].cost.micro_dollars() > 0);
+    assert_eq!(sleeper.sleeps().len(), 1, "the retry waited once");
+}
+
+#[test]
+fn a_retry_the_budget_cannot_cover_is_not_made_and_the_error_says_so() {
+    let probe = Gateway::new(
+        Box::new(FakeProvider::new("fake")),
+        prices(),
+        Cost::from_micro_dollars(ONE_DOLLAR),
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        Arc::new(MemorySink::new()),
+        &[],
+    )
+    .expect("a new log");
+    // A cap of exactly one worst case: the first attempt fits, and its retry's reservation does not, because the retry is
+    // reserved before the failed attempt is settled.
+    let worst = probe.worst_case(&request()).expect("priced");
+    let fake = FakeProvider::new("fake");
+    fake.push(Step::Fail(ProviderError::Transport {
+        before_send: true,
+        message: "the connection was refused",
+    }));
+    let sink = Arc::new(MemorySink::new());
+    let sleeper = Arc::new(Recorder::default());
+    let gateway = Gateway::new(
+        Box::new(fake),
+        prices(),
+        worst,
+        AllowRule::with_globs(&["src/**"]).expect("glob"),
+        sink.clone(),
+        &[],
+    )
+    .expect("a new log")
+    .with_sleeper(sleeper.clone());
+    match gateway.call(&request()) {
+        Err(CallError::RetryOverBudget {
+            error,
+            attempts,
+            waits,
+            cost,
+        }) => {
+            assert_eq!(
+                error,
+                ProviderError::Transport {
+                    before_send: true,
+                    message: "the connection was refused",
+                }
+            );
+            assert_eq!(attempts, 1);
+            assert!(waits.is_empty(), "no retry was made, so nothing waited");
+            assert_eq!(cost.micro_dollars(), 0);
+        }
+        other => panic!("expected the budget to refuse the retry, got {other:?}"),
+    }
+    assert_eq!(
+        sink.entries().len(),
+        1,
+        "the one attempt is logged, and no retry is"
+    );
+    assert!(sleeper.sleeps().is_empty());
 }

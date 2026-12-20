@@ -34,10 +34,12 @@ pub enum TransferOutcome {
     Replied,
     /// The model refused the request.
     Refused,
-    /// The call failed after it was sent.
+    /// The call failed. Its charge is the total over its attempts, which is zero when every attempt failed before its
+    /// send.
     Failed,
-    /// Nothing was sent: a budget stop, a refusal before any send, or a call whose only attempt could not read its sign-in.
-    /// Its charge is zero. After an earlier attempt that was sent, such a call is `Failed`, charged for that attempt.
+    /// Nothing was sent, and the charge is zero: a budget stop, a refusal before any send, a credential that could not be
+    /// read on the only attempt, or a connection that could not be opened on the only attempt (a refused connection, or a
+    /// name that does not resolve). After an earlier attempt, such a call is `Failed`, charged for the attempts before it.
     NotSent,
 }
 

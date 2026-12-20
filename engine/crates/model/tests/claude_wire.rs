@@ -9,7 +9,7 @@ use hypertrial_model::{
     PriceTable, Provider, ProviderError, RetryPolicy, Usage,
 };
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::{Shutdown, TcpListener, ToSocketAddrs};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -746,7 +746,15 @@ fn a_refused_connection_names_its_phrase_and_is_charged_nothing() {
 
 #[test]
 fn a_name_that_does_not_resolve_names_its_phrase_and_is_charged_nothing() {
-    // `.invalid` is reserved (RFC 2606), so the lookup fails and no host is reached.
+    // `.invalid` is reserved (RFC 2606) and should not resolve. A resolver that answers it would send the key to the
+    // address it names, so the test does not make the call on such a resolver.
+    if ("api.invalid", 443)
+        .to_socket_addrs()
+        .is_ok_and(|mut addrs| addrs.next().is_some())
+    {
+        eprintln!("skipped: this resolver answers names under .invalid, so the call is not made");
+        return;
+    }
     let (error, attempts, cost, _) = single_attempt_failure("https://api.invalid");
     assert_eq!(
         error,

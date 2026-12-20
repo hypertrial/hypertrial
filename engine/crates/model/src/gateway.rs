@@ -157,6 +157,20 @@ pub enum CallError {
         /// The cost charged for the attempts made.
         cost: Cost,
     },
+    /// The provider failed on an attempt that the retry policy would retry, but the budget could not reserve the worst
+    /// case of the next attempt, so no retry was made. `attempts` attempts were made, with the `waits` before the retries
+    /// that were made, and `cost` is what they were charged. The next reservation is taken while this attempt's is still
+    /// held, so a cap that holds exactly one worst case refuses the retry even when the failed attempt cost nothing.
+    RetryOverBudget {
+        /// The error of the last attempt.
+        error: ProviderError,
+        /// Attempts made, including the first.
+        attempts: u32,
+        /// The wait before each retry that was made, in order.
+        waits: Vec<Duration>,
+        /// The cost charged for the attempts made.
+        cost: Cost,
+    },
     /// The transfer log could not record an event, or an earlier write failed and the gateway refuses further calls.
     /// When the intent could not be written, nothing was sent. When an outcome could not be written after a billed
     /// reply, the reply is discarded and `cost` is what it was charged.
@@ -201,6 +215,12 @@ impl fmt::Display for CallError {
             Self::Provider {
                 error, attempts, ..
             } => write!(f, "{error} (after {attempts} attempt(s))"),
+            Self::RetryOverBudget {
+                error, attempts, ..
+            } => write!(
+                f,
+                "{error}; the budget could not cover a retry (after {attempts} attempt(s))"
+            ),
             Self::Log { error, .. } => write!(f, "{error}"),
             Self::BoundExceeded {
                 reserved, actual, ..
@@ -833,6 +853,21 @@ impl Gateway {
                             waits.push(wait);
                             accounted = accounted.saturating_add(wait);
                             wait_before = wait;
+                        }
+                        (Some(_), None) => {
+                            self.finish(
+                                current,
+                                LogEvent::Outcome(entry),
+                                cost,
+                                charged,
+                                call.worst,
+                            )?;
+                            return Err(CallError::RetryOverBudget {
+                                error,
+                                attempts: number,
+                                waits,
+                                cost: Cost::from_micro_dollars(charged),
+                            });
                         }
                         _ => {
                             self.finish(

@@ -15,6 +15,11 @@ use hypertrial_orchestration::ports::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// The reason for a call whose only attempt failed before any send, and whose retry the budget could not cover. Nothing
+/// was sent or charged, and the reason names the budget, which is why the retry did not happen.
+const BUDGET_RETRY_REASON: &str =
+    "the budget could not cover a retry of a connection that failed before the send";
+
 /// The globs of the files the build may send: documents, and Python files, wherever they are. The stage that picks the
 /// files has already applied the role rules, so these only stop a path the engine did not choose.
 const ALLOWED_GLOBS: [&str; 3] = ["**/*.md", "**/*.rst", "**/*.py"];
@@ -156,6 +161,23 @@ pub fn map_call_error(
         } => ModelCallError::NotSent {
             call: call.clone(),
             reason: message,
+        },
+        // The retry of an only attempt that failed before any send was refused by the budget, so nothing was sent. The
+        // `attempts == 1` guard is the same as above: a call with earlier attempts is `Failed`, with its charge.
+        CallError::RetryOverBudget {
+            error: ProviderError::Transport {
+                before_send: true, ..
+            },
+            attempts: 1,
+            ..
+        } => ModelCallError::NotSent {
+            call: call.clone(),
+            reason: BUDGET_RETRY_REASON,
+        },
+        CallError::RetryOverBudget { cost, .. } => ModelCallError::Failed {
+            call: call.clone(),
+            charged: cost,
+            reason: "the budget could not cover a retry",
         },
         CallError::Provider {
             error: ProviderError::Refused { .. },
@@ -339,8 +361,8 @@ impl ModelCalls for ReplayModels {
 #[cfg(test)]
 mod tests {
     use super::{
-        CredentialFailure, LiveModels, ReplayModels, allow_rule, credential_failure,
-        map_call_error, reply_of, to_request,
+        BUDGET_RETRY_REASON, CredentialFailure, LiveModels, ReplayModels, allow_rule,
+        credential_failure, map_call_error, reply_of, to_request,
     };
     use hypertrial_contracts::{Cost, RecordId, RelPath, Text};
     use hypertrial_model::fake::{FakeProvider, Step};
@@ -581,6 +603,32 @@ mod tests {
                 Mapped::NotSent,
             ),
             (
+                "a retry the budget could not cover, after a refused connection on the only attempt",
+                CallError::RetryOverBudget {
+                    error: ProviderError::Transport {
+                        before_send: true,
+                        message: "the connection was refused",
+                    },
+                    attempts: 1,
+                    waits: Vec::new(),
+                    cost: Cost::from_micro_dollars(0),
+                },
+                Mapped::NotSent,
+            ),
+            (
+                "a retry the budget could not cover, after a rate-limited send",
+                CallError::RetryOverBudget {
+                    error: ProviderError::RateLimited {
+                        retry_after: None,
+                        message: "slow down".to_owned(),
+                    },
+                    attempts: 1,
+                    waits: Vec::new(),
+                    cost: Cost::from_micro_dollars(7),
+                },
+                Mapped::Failed(7),
+            ),
+            (
                 "a connection refused after retries, each charged nothing",
                 attempts(
                     ProviderError::Transport {
@@ -728,6 +776,46 @@ mod tests {
         assert_eq!(
             entries[0].cause.as_deref(),
             Some("the connection was refused")
+        );
+    }
+
+    #[test]
+    fn a_refused_connection_whose_retry_the_budget_cannot_cover_is_not_sent_and_names_the_budget() {
+        let built = to_request(
+            &request("call-run-0001-1"),
+            &Text::new(MODEL).expect("model"),
+            "2026-12-19T00:00:00Z",
+        )
+        .expect("the request converts");
+        // The worst case of one attempt is the whole cap, so the first attempt fits and its retry does not.
+        let worst = gateway(
+            FakeProvider::new("fake"),
+            10_000_000,
+            Arc::new(MemorySink::new()),
+        )
+        .worst_case(&built)
+        .expect("priced");
+        let provider = FakeProvider::new("fake");
+        provider.push(Step::Fail(ProviderError::Transport {
+            before_send: true,
+            message: "the connection was refused",
+        }));
+        let sink = Arc::new(MemorySink::new());
+        let gateway = gateway(provider, worst.micro_dollars(), sink.clone());
+        let budget = gateway.budget_handle();
+        let models = live(gateway, MODEL);
+        assert_eq!(
+            models.call(&request("call-run-0001-1")),
+            Err(ModelCallError::NotSent {
+                call: call("call-run-0001-1"),
+                reason: BUDGET_RETRY_REASON,
+            })
+        );
+        assert_eq!(budget.spent(), Cost::from_micro_dollars(0));
+        assert_eq!(
+            sink.entries().len(),
+            1,
+            "the one attempt is in the log, and no retry is"
         );
     }
 

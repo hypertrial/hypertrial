@@ -2,6 +2,20 @@
 //! (userinfo, a path, a query, a fragment, a backslash, a percent escape, a space or a control character) is refused.
 
 use std::net::ToSocketAddrs;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// The outcome of the name lookup before a send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// The name has at least one address.
+    Found,
+    /// The name has no address, or the lookup failed.
+    NotFound,
+    /// The lookup did not finish within its limit.
+    TimedOut,
+}
 
 /// The scheme of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,23 +147,34 @@ impl Endpoint {
     }
 
     /// A host a test may send to: a loopback host, for a local stub (`127.0.0.1`, `::1` or `localhost`, over http or
-    /// https), or a name under the reserved `.invalid` domain, which no lookup resolves.
+    /// https), or a name under the reserved `.invalid` domain, which should not resolve.
     #[cfg(feature = "loopback-test")]
     pub(crate) fn is_test_destination(&self) -> bool {
         matches!(self.host.as_str(), "127.0.0.1" | "::1" | "localhost")
             || self.host.ends_with(".invalid")
     }
 
-    /// Whether the host and port resolve to at least one address, by the operating system's lookup. It is the lookup
-    /// `ToSocketAddrs` makes, and it sends nothing to the host.
-    pub(crate) fn resolves(&self) -> bool {
+    /// Looks up the host and port, by the operating system's lookup, and waits at most `limit` for it. The lookup sends
+    /// nothing to the host. A lookup still running when the wait ends finishes on its own thread and its result is
+    /// dropped, as ureq's resolver leaves one; nothing the caller holds depends on it.
+    pub(crate) fn lookup(&self, limit: Duration) -> Lookup {
+        let host = self.host.clone();
         let port = self.port.unwrap_or(match self.scheme {
             Scheme::Https => 443,
             Scheme::Http => 80,
         });
-        (self.host.as_str(), port)
-            .to_socket_addrs()
-            .is_ok_and(|mut addrs| addrs.next().is_some())
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let found = (host, port)
+                .to_socket_addrs()
+                .is_ok_and(|mut addrs| addrs.next().is_some());
+            let _ = sender.send(found);
+        });
+        match receiver.recv_timeout(limit) {
+            Ok(true) => Lookup::Found,
+            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => Lookup::NotFound,
+            Err(mpsc::RecvTimeoutError::Timeout) => Lookup::TimedOut,
+        }
     }
 }
 

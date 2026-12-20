@@ -12,7 +12,7 @@ use crate::provider::{Attempt, Provider, ProviderError};
 use crate::request::{Message, Request, Role};
 use crate::response::Response;
 use crate::schema;
-use endpoint::Endpoint;
+use endpoint::{Endpoint, Lookup};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::ErrorKind;
@@ -30,12 +30,16 @@ const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
 /// The fixed phrases of a transport failure. Each names the phase that failed. None holds a URL, a host, an address, an
 /// error's text or a secret. The model README lists which error each one comes from.
 const NAME_NOT_RESOLVED: &str = "the name could not be resolved";
+const NAME_LOOKUP_TIMED_OUT: &str = "the name lookup timed out";
 const REFUSED: &str = "the connection was refused";
 const UNREACHABLE: &str = "the host or network was unreachable";
+const TIMED_OUT: &str = "the connection timed out";
 const TLS_FAILED: &str = "the TLS handshake failed";
 const RESET_OR_CLOSED: &str = "the connection was reset or closed";
 const NOT_HTTP: &str = "the reply was not valid HTTP";
 const CONNECTION_FAILED: &str = "the connection failed";
+/// The longest the name lookup before a send may take. It is counted in the attempt's time limit.
+const LOOKUP_LIMIT: Duration = CONNECT_TIMEOUT;
 
 /// A configuration the provider refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +82,8 @@ impl ClaudeProvider {
 
     /// A provider for a loopback stub server, such as `http://127.0.0.1:9000`. This exists for tests, and it is compiled
     /// only with the `loopback-test` feature, which only this crate's own dev-dependency enables. It refuses any host
-    /// other than `127.0.0.1`, `::1`, `localhost` or a name under `.invalid`, which no lookup resolves, so the key cannot
-    /// leave the machine through it.
+    /// other than `127.0.0.1`, `::1`, `localhost` or a name under `.invalid`, which should not resolve, so the key should
+    /// not leave the machine through it.
     #[cfg(feature = "loopback-test")]
     pub fn with_loopback_base_url_for_tests(
         key: ApiKey,
@@ -152,8 +156,10 @@ impl Provider for ClaudeProvider {
     }
 
     fn time_limit(&self) -> Duration {
-        // An attempt may first wait for the sign-in to answer, so its limit is counted with the request's.
-        self.timeout.saturating_add(self.credential.sign_in_limit())
+        // An attempt may first look up the name and wait for the sign-in to answer, so both are counted with the request's.
+        self.timeout
+            .saturating_add(LOOKUP_LIMIT)
+            .saturating_add(self.credential.sign_in_limit())
     }
 
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError> {
@@ -178,12 +184,17 @@ impl Provider for ClaudeProvider {
     }
 
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
-        // The name is looked up before anything else, so a name that does not resolve is reported as such, and no
-        // sign-in is read for a call that cannot reach the host.
-        if !self.endpoint.resolves() {
+        // The name is looked up before anything else, within `LOOKUP_LIMIT`, so a name that does not resolve is reported as
+        // such and no sign-in is read for a call that cannot reach the host. Nothing is sent before the lookup ends.
+        let message = match self.endpoint.lookup(LOOKUP_LIMIT) {
+            Lookup::Found => None,
+            Lookup::NotFound => Some(NAME_NOT_RESOLVED),
+            Lookup::TimedOut => Some(NAME_LOOKUP_TIMED_OUT),
+        };
+        if let Some(message) = message {
             return Err(ProviderError::Transport {
                 before_send: true,
-                message: NAME_NOT_RESOLVED,
+                message,
             });
         }
         let request = attempt.request();
@@ -243,9 +254,11 @@ fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
     value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }
 
-/// Connection failures, each with its fixed phrase. `before_send` is true only for a failure that left no request byte:
-/// a name that does not resolve, a refused connection, an unreachable host or network, and the connection kinds that
-/// were already treated as before the send. Everything else is charged the worst case, as before.
+/// Connection failures, each with its fixed phrase. `before_send` is true only where the failure is known to come before
+/// any request byte: a name that does not resolve, a refused connection, and the connect-time kinds that were treated as
+/// before the send already (`ConnectionFailed`, `AddrNotAvailable`). An unreachable host or network is not known to be
+/// before the send, because its error kind does not say whether a request byte was written, so it is charged the worst
+/// case. Everything else is charged the worst case, as before.
 fn transport_error(error: ureq::Error) -> ProviderError {
     let (before_send, message) = match error {
         ureq::Error::Timeout(_) => return ProviderError::Timeout,
@@ -253,15 +266,17 @@ fn transport_error(error: ureq::Error) -> ProviderError {
         ureq::Error::ConnectionFailed => (true, CONNECTION_FAILED),
         ureq::Error::Io(io) => match io.kind() {
             ErrorKind::ConnectionRefused => (true, REFUSED),
-            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
-                (true, UNREACHABLE)
-            }
             ErrorKind::AddrNotAvailable => (true, CONNECTION_FAILED),
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
+                (false, UNREACHABLE)
+            }
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => (false, TIMED_OUT),
             ErrorKind::InvalidData => (false, TLS_FAILED),
             ErrorKind::ConnectionReset
             | ErrorKind::BrokenPipe
             | ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionAborted => (false, RESET_OR_CLOSED),
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::NotConnected => (false, RESET_OR_CLOSED),
             _ => (false, CONNECTION_FAILED),
         },
         ureq::Error::Tls(_) | ureq::Error::Pem(_) | ureq::Error::Rustls(_) => (false, TLS_FAILED),
@@ -300,7 +315,8 @@ mod tests {
         ureq::Error::Io(io::Error::from(kind))
     }
 
-    /// Every transport phrase, the error that gives it, and whether the failure left no request byte.
+    /// Every transport phrase, the error that gives it, and whether the failure is known to have left no request byte.
+    /// An unreachable host or network is `false`, because its error kind does not show that no request byte was written.
     #[test]
     fn each_connection_failure_gives_its_phrase_and_its_before_send_class() {
         let cases: Vec<(ureq::Error, bool, &str)> = vec![
@@ -316,17 +332,17 @@ mod tests {
             ),
             (
                 io_error(ErrorKind::HostUnreachable),
-                true,
+                false,
                 "the host or network was unreachable",
             ),
             (
                 io_error(ErrorKind::NetworkUnreachable),
-                true,
+                false,
                 "the host or network was unreachable",
             ),
             (
                 io_error(ErrorKind::NetworkDown),
-                true,
+                false,
                 "the host or network was unreachable",
             ),
             (ureq::Error::ConnectionFailed, true, "the connection failed"),
@@ -373,7 +389,12 @@ mod tests {
             (
                 io_error(ErrorKind::TimedOut),
                 false,
-                "the connection failed",
+                "the connection timed out",
+            ),
+            (
+                io_error(ErrorKind::WouldBlock),
+                false,
+                "the connection timed out",
             ),
             (
                 ureq::Error::BodyExceedsLimit(1),

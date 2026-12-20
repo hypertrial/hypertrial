@@ -146,8 +146,8 @@ pub enum ProviderError {
     },
     /// The attempt exceeded its time limit. Never retried, and assumed to have cost the worst case.
     Timeout,
-    /// The connection failed. `before_send` is true only when no request bytes can have left, which is the only
-    /// case retried.
+    /// The connection failed. `before_send` is true only for a failure known to come before any request byte, which is
+    /// the only case retried. A failure whose phase is unknown is `false`, and it is charged the worst case.
     Transport {
         /// Whether the failure happened before any request bytes were written.
         before_send: bool,
