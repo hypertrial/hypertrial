@@ -634,3 +634,131 @@ fn a_binding_after_a_star_import_of_its_module_is_settled() {
         other => panic!("expected the definition, got {other:?}"),
     }
 }
+
+#[test]
+fn a_redefinition_after_a_star_import_settles_the_name() {
+    // The name is bound before and after the star import. The last binding comes after it, so the star cannot rebind it.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "def helper():\n    return 1\n\n\nfrom ._impl import *\n\n\ndef helper():\n    return 2\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_star_import_after_the_last_binding_leaves_the_name_uncertain() {
+    // The second star import follows the only binding, so it may rebind `helper` after it.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\n\n\ndef helper():\n    return 1\n\n\nfrom ._other import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+        ("src/pkg/_other.py", "def more():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.helper")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn several_star_imports_before_the_last_binding_leave_the_name_settled() {
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "from ._impl import *\nfrom ._other import *\n\n\ndef helper():\n    return 1\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+        ("src/pkg/_other.py", "def more():\n    return 3\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    match index.resolve(&sym("pkg.helper")) {
+        Resolution::Defined(definition) => assert_eq!(definition.symbol.as_str(), "pkg.helper"),
+        other => panic!("expected the definition, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_member_of_a_container_that_a_star_import_may_rebind_is_uncertain() {
+    // `Queue` may be rebound by the star import after its definition, so `Queue.put` is not settled either.
+    let (_dir, snapshot) = snapshot_of(&[
+        (
+            "src/pkg/__init__.py",
+            "class Queue:\n    def put(self, item):\n        return item\n\n\nfrom ._impl import *\n",
+        ),
+        ("src/pkg/_impl.py", "def other():\n    return 2\n"),
+    ]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.Queue.put")),
+        Resolution::Unresolved(Unresolved::DynamicModule { .. })
+    ));
+}
+
+#[test]
+fn a_re_export_chain_within_the_hop_limit_resolves() {
+    // Eight modules re-export `X` in a chain, which is within the hops the engine follows.
+    let files: Vec<(String, String)> = (0..8)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert!(matches!(
+        index.resolve(&sym("pkg.m7.X")),
+        Resolution::Defined(_)
+    ));
+}
+
+#[test]
+fn a_re_export_chain_longer_than_the_hop_limit_is_too_many_hops_not_missing() {
+    // Twenty modules re-export `X` in a chain with no cycle. The engine follows fewer hops than that, so the name is
+    // unsettled, not reported missing.
+    let files: Vec<(String, String)> = (0..20)
+        .map(|k| {
+            let body = if k == 0 {
+                "def X():\n    return 1\n".to_owned()
+            } else {
+                format!("from .m{} import X\n", k - 1)
+            };
+            (format!("src/pkg/m{k}.py"), body)
+        })
+        .chain(std::iter::once((
+            "src/pkg/__init__.py".to_owned(),
+            String::new(),
+        )))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let (_dir, snapshot) = snapshot_of(&refs);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    assert_eq!(
+        index.resolve(&sym("pkg.m19.X")),
+        Resolution::Unresolved(Unresolved::TooManyHops)
+    );
+}

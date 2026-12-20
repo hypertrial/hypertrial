@@ -37,9 +37,9 @@ pub struct SymbolIndex {
 /// A module that may bind names this index does not read: it has a star import, or a module-level `__getattr__`.
 #[derive(Debug, Clone)]
 struct DynamicModule {
-    /// The file of the module.
+    /// The file of the module. When several files name it, the first one is given.
     path: RelPath,
-    /// The lines of its star imports.
+    /// The lines of its star imports, from every file that names it.
     star_lines: Vec<u32>,
 }
 
@@ -183,13 +183,17 @@ impl SymbolIndex {
                 definition.kind == SymbolKind::Function && definition.symbol.to_string() == getattr
             });
             if !scan.star_import_lines.is_empty() || getattr_defined {
-                self.dynamic_modules.insert(
-                    module.to_string(),
-                    DynamicModule {
+                // Two files that name one module share its entry, and the star lines of both are kept.
+                let entry = self
+                    .dynamic_modules
+                    .entry(module.to_string())
+                    .or_insert_with(|| DynamicModule {
                         path: path.clone(),
-                        star_lines: scan.star_import_lines.clone(),
-                    },
-                );
+                        star_lines: Vec::new(),
+                    });
+                entry
+                    .star_lines
+                    .extend(scan.star_import_lines.iter().copied());
             }
         }
         self.faults.extend(scan.faults);
@@ -373,10 +377,11 @@ impl SymbolIndex {
     fn star_rebinds(&self, name: &str, bindings: &[Binding]) -> Option<RelPath> {
         let (parent, _) = name.rsplit_once('.')?;
         let module = self.dynamic_modules.get(parent)?;
+        let last = bindings.iter().map(|binding| binding.line).max()?;
         module
             .star_lines
             .iter()
-            .any(|star| bindings.iter().any(|binding| binding.line < *star))
+            .any(|star| *star > last)
             .then(|| module.path.clone())
     }
 
@@ -398,6 +403,8 @@ impl SymbolIndex {
                 Effective::Ambiguous(reason, bindings) => {
                     Some(Unresolved::Ambiguous { reason, bindings })
                 }
+                // A star import that may rebind a container leaves its members uncertain too.
+                Effective::Dynamic(path) => Some(Unresolved::DynamicModule { path }),
                 _ => None,
             }
         })

@@ -230,86 +230,6 @@ fn method_of(
     }
 }
 
-/// Why no check can call `subject` under the harness contract, or `None` when a check could, or the engine cannot tell. Only
-/// one reason is certain, and it is the constructor a builtin exception class gives (lines 347-356). A class, or the
-/// `__init__` of a class, whose constructor comes from a builtin exception class is dropped. A method of such a class is
-/// dropped only when no class of the package that has the method's class in its order can be constructed by the package. A
-/// private or dunder name is asked, since a check that cannot call it is refused and repaired, not dropped. A property is
-/// asked like any attribute: the harness reads it, and calls the value only when it is callable.
-pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Option<String> {
-    let Resolution::Defined(definition) = index.resolve(subject) else {
-        return None;
-    };
-    let mut hierarchy = Hierarchy::new(index, package);
-    match definition.kind {
-        SymbolKind::Class => constructor_outside(&mut hierarchy, &definition),
-        SymbolKind::Method => {
-            let (owner, method) = subject.as_str().rsplit_once('.')?;
-            let Resolution::Defined(class) = index.resolve(&Symbol::new(owner).ok()?) else {
-                return None;
-            };
-            let reason = constructor_outside(&mut hierarchy, &class)?;
-            if method == "__init__" {
-                return Some(reason);
-            }
-            if reachable_by_construction(&mut hierarchy, &class) {
-                return None;
-            }
-            Some(format!(
-                "{reason}, and no class of the package that has `{method}` in its order can be constructed"
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Whether some class of the package that has `owner` in its order might be constructed, so that a method of `owner` may be
-/// called on an instance. A class whose constructor is certainly outside the package cannot be. A class whose order the engine
-/// cannot settle, or that has an unknown base, might have `owner` in its order, so it counts.
-fn reachable_by_construction(hierarchy: &mut Hierarchy<'_>, owner: &Definition) -> bool {
-    let classes: Vec<Definition> = hierarchy
-        .index
-        .definitions()
-        .filter(|definition| {
-            definition.kind == SymbolKind::Class && hierarchy.in_package(definition.symbol.as_str())
-        })
-        .cloned()
-        .collect();
-    for class in &classes {
-        if constructor_outside(hierarchy, class).is_some() {
-            continue;
-        }
-        match hierarchy.order(class, 0) {
-            None => return true,
-            Some(order) => {
-                let may_have_owner = order.iter().any(|node| match node {
-                    Node::Package(member) => member.symbol == owner.symbol,
-                    Node::Unknown(_) => true,
-                    Node::Object | Node::Exception(_) => false,
-                });
-                if may_have_owner {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// The reason a class's constructor is a builtin exception's, when it is.
-fn constructor_outside(hierarchy: &mut Hierarchy<'_>, class: &Definition) -> Option<String> {
-    for name in ["__init__", "__new__"] {
-        if let Member::Outside(exception) = hierarchy.member(class, name) {
-            return Some(format!(
-                "{} is constructed by code outside the package: `{name}` comes from {}, a builtin exception class",
-                class.symbol,
-                echo(&exception)
-            ));
-        }
-    }
-    None
-}
-
 /// The static part of the harness contract, for one trace. `name` is the trace's name in the refusals. Each rule names
 /// the harness lines it mirrors. A refusal names the step and the reason, so the repair round can fix the step.
 pub fn harness_contract(
@@ -908,60 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn a_private_module_re_exported_by_name_keeps_its_subject_asked() {
-        // The definition is private, and a public name reaches it through the package's import. Asked, like every subject.
-        let index = index_of(&[
-            ("pkg/__init__.py", "from ._impl import Queue\n"),
-            (
-                "pkg/_impl.py",
-                "class Queue:\n    def put(self, item):\n        return item\n\n    def __len__(self):\n        return 0\n",
-            ),
-        ]);
-        for name in [
-            "pkg._impl.Queue.put",
-            "pkg._impl.Queue",
-            "pkg._impl.Queue.__len__",
-        ] {
-            let subject = Symbol::new(name).expect("a symbol");
-            assert_eq!(uncallable(&index, "pkg", &subject), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_private_subject_is_asked_when_no_public_name_reaches_it() {
-        let index = index_of(&[
-            ("pkg/__init__.py", ""),
-            (
-                "pkg/_impl.py",
-                "class Queue:\n    def put(self, item):\n        return item\n",
-            ),
-        ]);
-        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
-        assert_eq!(uncallable(&index, "pkg", &put), None);
-    }
-
-    #[test]
-    fn a_method_of_a_class_with_an_outside_constructor_is_dropped_when_no_subclass_is_constructible()
-     {
-        let index = index_of(&[
-            ("pkg/__init__.py", ""),
-            ("pkg/q.py", "class QueueFull(Exception):\n    pass\n"),
-            (
-                "pkg/x.py",
-                "from .q import QueueFull\n\n\nclass Stale(QueueFull):\n    def refresh(self):\n        return 1\n",
-            ),
-        ]);
-        let refresh = Symbol::new("pkg.x.Stale.refresh").expect("a symbol");
-        let reason = uncallable(&index, "pkg", &refresh).expect("dropped");
-        assert!(
-            reason.contains(
-                "no class of the package that has `refresh` in its order can be constructed"
-            ),
-            "{reason}"
-        );
-    }
-
-    #[test]
     fn a_nested_class_shadows_an_imported_name_of_the_same_head() {
         // `ABC` is imported from `abc` at module level, and nested as a class of `Outer`. `Impl` is in `Outer`'s body, so its
         // base is the nested class, which the package defines, and not the import.
@@ -999,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn a_star_import_in_the_package_leaves_a_private_subject_asked() {
+    fn a_star_import_leaves_a_name_it_may_bind_unsettled() {
         // A star import may bind a public name to the subject, which the index does not read. So the subject is asked, and a
         // call through the name the star import may bind is unsettled.
         let index = index_of(&[
@@ -1009,8 +875,6 @@ mod tests {
                 "class Queue:\n    def put(self, item):\n        return item\n",
             ),
         ]);
-        let put = Symbol::new("pkg._impl.Queue.put").expect("a symbol");
-        assert_eq!(uncallable(&index, "pkg", &put), None);
         let named = resolve_call(&index, "pkg", "Queue.put").expect("it resolves");
         assert!(named.unsettled);
     }

@@ -5679,15 +5679,16 @@ const SUBJECTS: [(&str, usize); 6] = [
     ("waiting_queue.WaitingQueue.size", 6),
 ];
 
-/// The subjects that no check can call under the harness contract: `QueueFull` is constructed by `Exception.__init__`, which
-/// the package does not own. The stage does not ask their obligations (O74, O75). A property is asked: `WaitingQueue.size`
-/// is read by the harness, so its obligations are asked like any other subject's.
-const UNCALLABLE: [&str; 1] = ["waiting_queue.QueueFull"];
+/// The obligations each checks call carries, in the order the calls are made, repairs included. QueueFull's 8 obligations are
+/// split into groups of 5 and 3. Its constructor comes from `Exception.__init__`, so the static rules refuse every check of
+/// it, and each group is repaired once and the repair is refused too. The 27 obligations of the other five subjects are split
+/// into groups of at most five: 7 into 5 and 2, 6 into 5 and 1, 4, 4, and 6 into 5 and 1.
+const ASKED_SIZES: [usize; 12] = [5, 5, 3, 3, 5, 2, 5, 1, 4, 4, 5, 1];
 
-/// The obligations each checks call carries, in the order the calls are made. The 27 obligations of the five callable
-/// subjects are split into groups of at most five: 7 into 5 and 2, 6 into 5 and 1, 4, 4, and 6 into 5 and 1. No call is
-/// refused, so no call is a repair.
-const ASKED_SIZES: [usize; 8] = [5, 2, 5, 1, 4, 4, 5, 1];
+/// Whether each call in `ASKED_SIZES` is a repair.
+const REPAIRS: [bool; 12] = [
+    false, true, false, true, false, false, false, false, false, false, false, false,
+];
 
 /// A model for the 35-obligation fixture. Its claims-stated, claims-inferred and edges stages are scripted on `inner`. Its
 /// obligation, fidelity and checks stages are answered here. It records every checks request as the obligations it carries
@@ -5963,7 +5964,7 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
 
     assert_eq!(report.stopped, None);
     assert_eq!(report.obligations.written, 35);
-    // The 8 obligations of the uncallable subject are refused, and the other 27 are accepted.
+    // The 8 obligations of QueueFull are refused on both attempts, and the other 27 are accepted.
     assert_eq!(report.checks.accepted, 27);
     let asked = reading.asked.borrow();
     let sizes: Vec<usize> = asked.iter().map(Vec::len).collect();
@@ -5980,37 +5981,37 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
     }
 
     let calls = reading.checks_calls.borrow();
-    // The 8 obligations of the uncallable subject are never asked. Each is listed as not checkable, and is unchecked.
+    let repairs: Vec<bool> = calls.iter().map(|(_, repair)| *repair).collect();
+    assert_eq!(
+        repairs, REPAIRS,
+        "each refused group of QueueFull is repaired once, and the repair is refused too"
+    );
+    // Each obligation is in one first call. The repairs of QueueFull's groups ask its obligations again.
     let asked_ids: Vec<RecordId> = asked
         .iter()
-        .flat_map(|call| call.iter().map(|(id, _)| id.clone()))
+        .zip(calls.iter())
+        .filter(|(_, (_, repair))| !repair)
+        .flat_map(|(call, _)| call.iter().map(|(id, _)| id.clone()))
         .collect();
     let checkable: BTreeSet<RecordId> = asked_ids.iter().cloned().collect();
-    assert_eq!(asked_ids.len(), 27);
-    assert_eq!(checkable.len(), 27, "no obligation is asked twice");
-    assert!(
-        asked
-            .iter()
-            .flatten()
-            .all(|(_, subject)| !UNCALLABLE.contains(&subject.as_str())),
-        "no uncallable subject is asked: {asked:?}"
-    );
-    assert!(
-        calls.iter().all(|(_, repair)| !repair),
-        "no call is a repair: {calls:?}"
-    );
-    let not_checkable: Vec<String> = rejected_in(&report, "checks")
+    assert_eq!(asked_ids.len(), 35);
+    assert_eq!(checkable.len(), 35, "no obligation is in two first calls");
+    assert_eq!(checkable, written_obligations(&fixture));
+    // QueueFull's 8 obligations are refused on the first call and on the repair of each group, so each refusal is listed
+    // twice, and each of the 8 is unchecked.
+    let refused: Vec<String> = rejected_in(&report, "checks")
         .into_iter()
-        .filter(|item| item.contains("not checkable under the harness contract"))
+        .filter(|item| item.contains("constructed by code outside the package"))
         .collect();
-    assert_eq!(not_checkable.len(), 8, "{not_checkable:?}");
+    assert_eq!(refused.len(), 16, "{refused:?}");
     assert_eq!(report.obligations.unchecked.len(), 8);
-    for id in &report.obligations.unchecked {
-        assert!(
-            not_checkable.iter().any(|item| item.contains(id.as_str())),
-            "{id} is unchecked with its reason: {not_checkable:?}"
-        );
-    }
+    let unchecked: BTreeSet<RecordId> = report
+        .obligations
+        .unchecked
+        .iter()
+        .map(|id| RecordId::new(id).expect("an obligation identifier"))
+        .collect();
+    assert!(unchecked.is_subset(&checkable), "{unchecked:?}");
 
     // Each check names the obligation it was asked for: its body carries that identifier, and its discharge points at it.
     let discharged = check_discharges(&fixture);
@@ -6027,10 +6028,12 @@ fn checks_are_asked_in_groups_of_at_most_five_per_subject() {
         .iter()
         .map(|(_, obligation, _)| RecordId::new(obligation).expect("an obligation identifier"))
         .collect();
-    assert_eq!(named, checkable);
+    let expected: BTreeSet<RecordId> = checkable.difference(&unchecked).cloned().collect();
+    assert_eq!(named, expected);
 
-    // The stated, inferred, edges and obligations calls (one each), six fidelity calls, and eight checks calls.
-    assert_eq!(report.calls.attempted, 18);
+    // The stated, inferred, edges and obligations calls (one each), six fidelity calls, and twelve checks calls, four of
+    // them repairs.
+    assert_eq!(report.calls.attempted, 22);
 }
 
 /// Each check of a network, with the obligation its discharge points at and its body as canonical JSON.
@@ -6077,7 +6080,7 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     let fixture = Fixture::new(&[]);
     let model = thirty_five_model();
     let mut first = Reading::new(&model);
-    first.stop_at = Some(4);
+    first.stop_at = Some(7);
     let stopped = run_on(
         &fixture,
         &first,
@@ -6093,8 +6096,8 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     let stopped_sizes: Vec<usize> = stopped_asked.iter().map(Vec::len).collect();
     assert_eq!(
         stopped_sizes,
-        [5, 2, 5, 1],
-        "the fourth call, the second group of WaitingQueue.__init__, is the one stopped"
+        ASKED_SIZES[..7],
+        "the seventh call, the first group of WaitingQueue.__init__, is the one stopped"
     );
 
     let rest = Reading::new(&model);
@@ -6122,16 +6125,16 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     let resumed_sizes: Vec<usize> = resumed_asked.iter().map(Vec::len).collect();
     assert_eq!(
         resumed_sizes,
-        [1, 4, 4, 5, 1],
-        "the three calls with a reply are replayed, and the other five are asked"
+        ASKED_SIZES[6..],
+        "the six calls with a reply are replayed, and the other six are asked"
     );
     assert_eq!(
-        resumed_asked[0], stopped_asked[3],
+        resumed_asked[0], stopped_asked[6],
         "the first group asked is the one that was stopped"
     );
-    // The stages that completed before the stop are restored from their stage logs, so only the three checks calls with an
+    // The stages that completed before the stop are restored from their stage logs, so only the six checks calls with an
     // indexed reply are replayed.
-    assert_eq!(resumed.calls.replayed, 3);
+    assert_eq!(resumed.calls.replayed, 6);
 
     // An uninterrupted build over another copy of the fixture: the same counts, and each call charged once.
     let clean_fixture = Fixture::new(&[]);
@@ -6147,8 +6150,8 @@ fn a_stop_partway_through_the_checks_resumes_with_only_the_missing_groups() {
     .expect("uninterrupted build");
     assert_eq!(
         resumed_asked,
-        clean_reading.asked.borrow()[3..].to_vec(),
-        "the calls asked after the stop are the uninterrupted build's calls four to eight, by identifier"
+        clean_reading.asked.borrow()[6..].to_vec(),
+        "the calls asked after the stop are the uninterrupted build's calls seven to twelve, by identifier"
     );
     assert_eq!(
         resumed.model_cost, clean.model_cost,
@@ -6168,8 +6171,8 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
     let fixture = Fixture::new(&[]);
     let model = thirty_five_model();
     let mut reading = Reading::new(&model);
-    // Request 3 is the first call of the WaitingQueue.__init__ group of five.
-    reading.refuse_at = Some(3);
+    // Request 7 is the first call of the WaitingQueue.__init__ group of five. QueueFull's groups are requests 1 to 4.
+    reading.refuse_at = Some(7);
     let report = run_on(
         &fixture,
         &reading,
@@ -6186,22 +6189,22 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
         .filter(|item| item.contains("not in the list"))
         .collect();
     assert_eq!(invented.len(), 1, "{refused:?}");
-    // Eight obligations are listed as not checkable, and the one refusal.
-    assert_eq!(refused.len(), 9, "{refused:?}");
+    // QueueFull's 16 refusals (two attempts for each of its 8 obligations), and the one refusal of the invented obligation.
+    assert_eq!(refused.len(), 17, "{refused:?}");
     assert_eq!(report.checks.accepted, 27);
     let asked = reading.asked.borrow();
-    assert_eq!(asked.len(), 9, "the repair is one more call");
+    assert_eq!(asked.len(), 13, "the repair is one more call");
     assert_eq!(
-        asked[3], asked[2],
+        asked[7], asked[6],
         "the repair asks the group that was refused, with the same records"
     );
-    assert_eq!(report.calls.attempted, 19);
+    assert_eq!(report.calls.attempted, 23);
 }
 
 #[test]
 fn a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again() {
-    // The WaitingQueue.__init__ group of five's first reply refuses an item, and its repair is malformed as a whole. The stage stops,
-    // and that group's replies are voided. The replies of the groups before it are not.
+    // The group of three of QueueFull refuses an item on its first reply, and its repair is malformed as a whole. The stage
+    // stops, and that group's replies are voided. The replies of the groups before it are not.
     let fixture = Fixture::new(&[]);
     let model = thirty_five_model();
     let mut first = Reading::new(&model);
@@ -6223,7 +6226,7 @@ fn a_malformed_repair_in_one_group_voids_that_group_and_a_resume_asks_it_again()
     assert_eq!(
         first_calls.len(),
         4,
-        "the two calls of WaitingQueue, then the group and its repair"
+        "the two calls of QueueFull's group of five, then the group of three and its repair"
     );
     assert!(first_calls[3].1, "the fourth request is the repair");
 
@@ -6275,7 +6278,7 @@ fn a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_re
     assert_eq!(
         first_calls.len(),
         4,
-        "the two calls of WaitingQueue, the group's reply, and its stopped repair"
+        "the two calls of QueueFull's group of five, the group of three's reply, and its stopped repair"
     );
     assert!(first_calls[3].1, "the stopped request is the repair");
 
@@ -6298,7 +6301,7 @@ fn a_budget_stop_on_a_checks_repair_replays_the_first_reply_and_asks_only_the_re
         "the repair has a new call identifier"
     );
     let sizes: Vec<usize> = rest.asked.borrow().iter().map(Vec::len).collect();
-    assert_eq!(sizes, ASKED_SIZES[2..]);
+    assert_eq!(sizes, ASKED_SIZES[3..]);
     assert_eq!(
         rest.asked.borrow()[0],
         first.asked.borrow()[2],

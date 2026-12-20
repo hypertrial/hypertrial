@@ -393,7 +393,7 @@ mod tests {
 #[cfg(test)]
 mod check_rule_tests {
     use super::{check_rules, parse_check};
-    use crate::validate::contract::{harness_contract, resolve_call, uncallable};
+    use crate::validate::contract::{harness_contract, resolve_call};
     use hypertrial_contracts::{Check, Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
@@ -639,10 +639,6 @@ class D(B, C):
         let snapshot =
             Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
         SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
-    }
-
-    fn subject_of(name: &str) -> Symbol {
-        Symbol::new(name).expect("a symbol")
     }
 
     fn subject() -> Symbol {
@@ -1148,10 +1144,6 @@ class D(B, C):
             )]),
             Ok(())
         );
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.bases.Enrolled")),
-            None
-        );
     }
 
     #[test]
@@ -1181,76 +1173,29 @@ class D(B, C):
     }
 
     #[test]
-    fn a_property_subject_is_asked() {
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue.size")),
-            None
-        );
-        assert_eq!(
-            uncallable(
-                &index(),
-                "pkg",
-                &subject_of("pkg.queue.WaitingQueue.enqueue")
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_subject_whose_constructor_comes_from_outside_the_package_is_uncallable() {
-        for name in ["pkg.queue.QueueFull", "pkg.derived.Stale"] {
-            let reason = uncallable(&index(), "pkg", &subject_of(name)).expect("uncallable");
-            assert!(
-                reason.contains("constructed by code outside the package"),
-                "{reason}"
-            );
-        }
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.queue.WaitingQueue")),
-            None
+    fn a_constructor_from_a_builtin_exception_base_is_refused_by_the_static_rules() {
+        // The constructor rule is certain: `QueueFull` is constructed by `Exception.__init__`, which the package does not own.
+        let refused = contract_of(vec![step(
+            "queue.QueueFull.__init__",
+            json!(["a"]),
+            returns(),
+            json!([]),
+        )])
+        .expect_err("refused");
+        assert!(
+            refused.contains("constructed by code outside the package"),
+            "{refused}"
         );
     }
 
     #[test]
-    fn a_dunder_subject_is_asked() {
-        // No check can call a dunder, so the model's check is refused and repaired. The subject is not dropped.
-        assert_eq!(
-            uncallable(
-                &index(),
-                "pkg",
-                &subject_of("pkg.queue.WaitingQueue.__len__")
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_private_subject_is_asked() {
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.bases.Quiet._tick")),
-            None
-        );
-    }
-
-    #[test]
-    fn a_method_of_a_class_whose_subclass_is_constructed_by_the_package_is_asked() {
-        // `Sub` defines its own constructors in the package, so `Stale.refresh` is reached through a constructed `Sub`. The
-        // classes whose constructor comes from `QueueFull` are still dropped.
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.derived.Stale.refresh")),
-            None
-        );
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.derived.Sub.__init__")),
-            None
-        );
-        for name in ["pkg.derived.Stale", "pkg.queue.QueueFull"] {
-            assert!(
-                uncallable(&index(), "pkg", &subject_of(name))
-                    .is_some_and(|reason| reason.contains("constructed by code outside")),
-                "{name}"
-            );
-        }
+    fn a_subject_the_static_rules_refuse_is_still_asked() {
+        // Nothing is dropped. A check on `QueueFull` that calls the class is refused by the rules, and the repair round may fix it.
+        let body = vec![step("queue.QueueFull", json!(["a"]), returns(), json!([]))];
+        let control = vec![step("queue.QueueFull", json!(["b"]), returns(), json!([]))];
+        let refused =
+            rules_for("pkg.queue.QueueFull", body.clone(), control, body).expect_err("refused");
+        assert!(refused.contains("names the class QueueFull"), "{refused}");
     }
 
     #[test]
@@ -1276,14 +1221,6 @@ class D(B, C):
             step("bases.Stack.push", json!(["a"]), returns(), json!([])),
         ];
         assert_eq!(contract_of(steps), Ok(()));
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.bases.Queue")),
-            None
-        );
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.bases.Stack")),
-            None
-        );
     }
 
     #[test]
@@ -1313,17 +1250,13 @@ class D(B, C):
     }
 
     #[test]
-    fn an_unknown_external_base_is_neither_refused_nor_dropped() {
+    fn an_unknown_external_base_is_not_refused() {
         let steps = vec![
             step("bases.Ext.__init__", json!([]), returns(), json!([])),
             step("bases.Ext.ping", json!([]), returns(), json!([])),
             step("bases.Ext.elsewhere", json!([]), returns(), json!([])),
         ];
         assert_eq!(contract_of(steps), Ok(()));
-        assert_eq!(
-            uncallable(&index(), "pkg", &subject_of("pkg.bases.Ext")),
-            None
-        );
         assert!(
             resolve_call(&index(), "pkg", "bases.Ext.elsewhere")
                 .expect("it resolves")
@@ -1332,7 +1265,7 @@ class D(B, C):
     }
 
     #[test]
-    fn an_exception_base_is_refused_and_its_class_is_dropped() {
+    fn an_exception_base_constructor_is_refused_by_the_static_rules() {
         let error = contract_of(vec![step(
             "bases.Broken.__init__",
             json!([]),
@@ -1344,11 +1277,6 @@ class D(B, C):
             error.contains("constructed by code outside the package")
                 && error.contains("ValueError"),
             "{error}"
-        );
-        let reason = uncallable(&index(), "pkg", &subject_of("pkg.bases.Broken")).expect("dropped");
-        assert!(
-            reason.contains("constructed by code outside the package"),
-            "{reason}"
         );
     }
 

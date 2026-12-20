@@ -10,7 +10,6 @@ use super::state::{Rejected, StageOut, State};
 use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::checks as prompt_checks;
-use crate::validate::contract::uncallable;
 use crate::validate::traces::{check_rules, decode_trace, parse_check};
 use crate::validate::{array, exact_keys, integer};
 use hypertrial_contracts::{
@@ -65,28 +64,9 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                     == Some(&file)
             })
             .collect();
-        // An obligation whose subject no check can call under the harness contract is not asked: the model could only
-        // write a check the rules refuse. It stays unchecked, and its reason is listed (O74, O75). Each `uncallable` call
-        // builds its own hierarchy, so the class-order memo spans one obligation; `check_rules` shares one per check.
-        let mut owned = Vec::new();
-        for obligation in candidates {
-            match uncallable(
-                &inventory.index,
-                &inventory.package,
-                &obligation.statement().subject,
-            ) {
-                Some(reason) => {
-                    out.rejected.push(Rejected {
-                        stage: prompt_checks::STAGE.to_owned(),
-                        item: format!("obligation {}", obligation.common.id),
-                        reason: format!("not checkable under the harness contract: {reason}"),
-                        record: None,
-                    });
-                    out.count("checks.not_checkable", 1);
-                }
-                None => owned.push(obligation),
-            }
-        }
+        // Every obligation is asked. A check the static rules refuse is repaired once by its group, and a refusal the repair
+        // does not fix is recorded in the rejected list, and the stage goes on (O74, O75).
+        let owned = candidates;
         if owned.is_empty() {
             continue;
         }

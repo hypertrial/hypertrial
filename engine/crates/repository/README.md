@@ -107,8 +107,10 @@ written, so its maintenance is a risk to watch.
 - **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
   name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
   followed. A module with a star import or a module-level `__getattr__` makes a name it does not bind
-  `Unresolved::DynamicModule`, not `NoSuchSymbol`. A name whose binding comes before a star import of its module is also
-  `DynamicModule`, since the star import may rebind it. Imports and assignments inside a function do not bind a module-level name.
+  `Unresolved::DynamicModule`, not `NoSuchSymbol`. A name is also `DynamicModule` when a star
+  import of its module comes after the name's last binding, since the star import may rebind it; a star import before the
+  last binding does not. Several star imports of one module are read together, and a container that is `DynamicModule`
+  makes its members `DynamicModule` too. Imports and assignments inside a function do not bind a module-level name.
 
 ## Binding rules
 
