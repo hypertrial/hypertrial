@@ -401,10 +401,20 @@ fn a_sleep_is_stopped_by_the_timeout_and_its_container_is_gone() {
         &request(&image, &["sleep", "120"], &snapshot()).with_limits(limits),
     )
     .expect("timeout is a result");
+    let elapsed = started.elapsed();
+    // `sleep 120` would exit 0 on its own, so `TimedOut` means the timeout stopped it. The live tests are serialized
+    // (`serial()`, and `--test-threads=1` in the module documentation), so the run gate is never contended here. The
+    // bound covers the whole call: the VM and image checks, staging, the timeout, the stop and the cleanup. `duration`
+    // is taken before the stop, so it is only a lower bound on the timeout. `run_checked` asserts no container is left.
     assert_eq!(result.outcome, Outcome::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "the sleep was not stopped promptly"
+        elapsed < Duration::from_secs(60),
+        "the sleep was not stopped promptly: {elapsed:?}"
+    );
+    assert!(
+        result.duration >= Duration::from_secs(2),
+        "the run was stopped before its timeout: {:?}",
+        result.duration
     );
 }
 
