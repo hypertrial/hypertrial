@@ -841,7 +841,8 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
     assert!(is_digest(&report["network"]), "{report}");
     // The stated stage was completed and is restored from the index, so no call is made for it: the script has no
     // stated reply, and a call for it would stop the build.
-    assert_eq!(report["spent_usd"], "0.042000");
+    // One check and no class check (O75, shape 4): the happy path costs 0.037.
+    assert_eq!(report["spent_usd"], "0.037000");
     assert!(finished.stderr.is_empty());
     assert_eq!(sandbox.verify().code, 0);
 
@@ -855,7 +856,7 @@ fn a_build_stops_at_the_budget_and_resumes_then_check_and_verify_pass() {
     assert_eq!(envelope["report"]["format"], "hypertrial-engine-report/1");
     assert_eq!(envelope["report"]["revision"], sandbox.revision.as_str());
     assert!(envelope.get("revision").is_none(), "the report holds it");
-    assert_eq!(envelope["check_runs"], 2);
+    assert_eq!(envelope["check_runs"], 1);
     assert!(checked.stderr.is_empty());
     assert_eq!(sandbox.verify().code, 0);
 }
@@ -930,7 +931,7 @@ fn a_defect_revision_reports_the_behavior_change_and_the_downgrades() {
     assert_eq!(run.code, 0, "stderr: {:?}", run.stderr);
     let envelope = stdout_of(&run);
     let report = &envelope["report"];
-    assert_eq!(envelope["check_runs"], 2);
+    assert_eq!(envelope["check_runs"], 1);
     assert_eq!(envelope["already_applied"], false);
     assert!(
         is_digest(&report["revision"]),
@@ -982,7 +983,7 @@ fn a_defect_committed_then_revised_by_commit_is_applied_at_the_commit() {
         stdout_of(&run)["report"]["revision"],
         defect_commit.as_str()
     );
-    assert_eq!(stdout_of(&run)["check_runs"], 2);
+    assert_eq!(stdout_of(&run)["check_runs"], 1);
     assert_eq!(sandbox.verify().code, 0);
 }
 
@@ -2610,7 +2611,7 @@ fn a_missing_keychain_key_is_refused_at_preflight_and_leaves_nothing_behind() {
 fn a_live_build_that_loses_the_runner_names_the_flags_its_resume_must_give() {
     let sandbox = Sandbox::new();
     let down = Fakes {
-        outage_at: Some(2),
+        outage_at: Some(1),
         ..Fakes::complete_run()
     };
 
@@ -2849,10 +2850,10 @@ fn an_outage_mid_build_exits_4_and_a_resume_completes_with_the_uninterrupted_net
         network
     };
 
-    // The second check of the build finds the runner down. The first check's result is stored, and the build stops.
+    // The build's one check finds the runner down, so no check result is stored, and the build stops.
     let sandbox = Sandbox::new();
     let down = Fakes {
-        outage_at: Some(2),
+        outage_at: Some(1),
         ..Fakes::complete_run()
     };
     let stopped = call(&sandbox.build_args(&[]), &down);

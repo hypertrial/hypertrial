@@ -1205,13 +1205,18 @@ class D(B, C):
     }
 
     #[test]
-    fn a_check_on_a_class_that_the_static_rules_refuse_is_refused_with_its_reason() {
-        // A check on `QueueFull` that calls the class is refused by the static rules, with the reason, so the repair round can fix it.
+    fn a_check_on_a_class_is_refused_as_not_checkable_before_the_static_rules() {
+        // A check of `QueueFull`, a class, is refused as not checkable (shape 4, harness.py 558), before the static rules
+        // read its calls. The class is never stubbed, so no check of it can give a verdict.
         let body = vec![step("queue.QueueFull", json!(["a"]), returns(), json!([]))];
         let control = vec![step("queue.QueueFull", json!(["b"]), returns(), json!([]))];
         let refused =
             rules_for("pkg.queue.QueueFull", body.clone(), control, body).expect_err("refused");
-        assert!(refused.contains("names the class QueueFull"), "{refused}");
+        assert!(refused.contains("is not checkable"), "{refused}");
+        assert!(
+            refused.contains("the search cannot stub a class"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -1688,14 +1693,23 @@ class Pub(_Hidden):
         let index = index();
         let mut refused = Vec::new();
         let mut unstubbable = Vec::new();
+        let mut classes = Vec::new();
         for definition in index.definitions() {
             let subject = definition.symbol.as_str();
             let last = subject.rsplit('.').next().unwrap_or_default();
             let public = crate::validate::contract::is_public_name(last);
             match unsearchable(&index, subject) {
-                Some(Unsearchable::Unstubbable(_)) => {
-                    assert!(!public, "{subject} is public and skipped");
-                    unstubbable.push(subject.to_owned());
+                Some(Unsearchable::Unstubbable(reason)) => {
+                    if public {
+                        // A public class is skipped as a class (shape 4), and nothing else public is unstubbable.
+                        assert!(
+                            reason.contains("the search cannot stub a class"),
+                            "{subject}: {reason}"
+                        );
+                        classes.push(subject.to_owned());
+                    } else {
+                        unstubbable.push(subject.to_owned());
+                    }
                 }
                 Some(Unsearchable::Refused(_)) => refused.push(subject.to_owned()),
                 Some(Unsearchable::Init) => assert_eq!(last, "__init__", "{subject}"),
@@ -1704,6 +1718,7 @@ class Pub(_Hidden):
         }
         refused.sort();
         unstubbable.sort();
+        classes.sort();
         assert_eq!(
             refused,
             ["pkg.mod.Stale", "pkg.mod.Stale.refresh", "pkg.mod.Sub"],
@@ -1713,6 +1728,100 @@ class Pub(_Hidden):
             unstubbable,
             ["pkg.mod.Quiet._tick", "pkg.mod._Hidden", "pkg.mod._h",],
             "the unstubbable subjects of the fixture"
+        );
+        assert_eq!(
+            classes,
+            ["pkg.mod.Other", "pkg.mod.Pub", "pkg.mod.Quiet"],
+            "the classes of the fixture that the class rule skips"
+        );
+    }
+
+    /// An index of the given files, each a path under the source directory.
+    fn index_of(files: &[(&str, &str)]) -> SymbolIndex {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in files {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    /// A check body and control that differ, and a witness, for a subject that calls `operation`.
+    fn calling(operation: &str) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        (
+            vec![step(operation)],
+            vec![step(operation), step(operation)],
+            vec![step(operation)],
+        )
+    }
+
+    #[test]
+    fn check_rules_refuses_a_class_as_not_checkable_and_a_method_of_it_is_asked() {
+        // Shape 4: the class is refused outright, as shape (2) is. Its method is a method, so the class rule does not refuse it.
+        let index = index();
+        let (body, control, witness) = calling("Quiet.run");
+        let error = rules(&index, "pkg.mod.Quiet", body, control, witness)
+            .expect_err("a check of a class is refused");
+        assert!(error.contains("is not checkable"), "{error}");
+        assert!(error.contains("the search cannot stub a class"), "{error}");
+
+        let body = vec![step("Quiet.tick"), step("Quiet.run")];
+        let traced = with_construction(&body);
+        assert_eq!(
+            rules(&index, "pkg.mod.Quiet.run", body, traced.clone(), traced),
+            Ok(()),
+            "a method of a class is not refused by the class rule"
+        );
+    }
+
+    #[test]
+    fn check_rules_refuses_a_certain_cross_module_re_export_as_not_checkable() {
+        // Shape 5: `pkg.helper` names `pkg.mod.helper`, which stub_owner refuses from `pkg`. check_rules refuses it outright.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper\n"),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        let (body, control, witness) = calling("mod.helper");
+        let error = rules(&index, "pkg.helper", body, control, witness)
+            .expect_err("a certain re-export is refused");
+        assert!(error.contains("is not checkable"), "{error}");
+        assert!(
+            error.contains("the search cannot stub a function re-exported from another module"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn check_rules_does_not_refuse_an_uncertain_re_export_or_the_same_module_function_as_not_checkable()
+     {
+        // A star import after the binding leaves the name unsettled, so the class and re-export rules do not refuse it.
+        let star = index_of(&[
+            (
+                "pkg/__init__.py",
+                "from .mod import helper\nfrom .other import *\n",
+            ),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+            ("pkg/other.py", "def helper():\n    return 2\n"),
+        ]);
+        let (body, control, witness) = calling("helper");
+        if let Err(error) = rules(&star, "pkg.helper", body, control, witness) {
+            assert!(!error.contains("is not checkable"), "{error}");
+        }
+
+        // The same-module function is asked, so a check of it is judged by the ordinary rules, and passes.
+        let same = index_of(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        let (body, control, witness) = calling("mod.helper");
+        assert_eq!(
+            rules(&same, "pkg.mod.helper", body, control, witness),
+            Ok(()),
+            "a same-module function is asked"
         );
     }
 }

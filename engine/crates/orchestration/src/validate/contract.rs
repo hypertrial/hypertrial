@@ -5,7 +5,7 @@
 //! The principle: the engine refuses a trace, or leaves an obligation unasked, only when it is certain that the harness
 //! would refuse the trace or could not run it. When it is uncertain (a base it cannot see into, a name bound in more than
 //! one way, a decorator it does not know, an attribute that may be set dynamically), it accepts, and the harness decides.
-//! Two skips are not of this kind (shape 1 and shape 2 of O75, decided by `unsearchable` below): they are owner decisions
+//! Four skips are not of this kind (shapes 1, 2, 4 and 5 of O75, decided by `unsearchable` below): they are owner decisions
 //! under O75, with a stated cost, and they are not uncertainty.
 //! A name the engine cannot settle is `unsettled`. The subject rule counts an unsettled call as a possible call of the
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
@@ -670,9 +670,11 @@ pub enum Unsearchable {
     /// construct, so under the strict subject rule only a settled direct call counts for it. A class-body alias, an instance
     /// attribute, an unknown decorator or another unsettled name is refused, and the claim gets no checks, so it cannot be corroborated. That is the cost of the decision.
     Refused(String),
-    /// The subject's last name is not a public name, so the stub search cannot stub it (`stub_owner`, harness.py 544) and no
-    /// survives or fails verdict is possible, which is certain. The skip is an owner decision under O75, outside the
-    /// principle: the claim gets no checks, so it cannot be corroborated, and a check of the subject is refused by name.
+    /// The search cannot stub the subject, and no survives or fails verdict is possible, which is certain. The reason names the
+    /// cause: a last name that is not public (`stub_owner`, harness.py 544, shape 2), a class (`stub_owner`, harness.py 558
+    /// and 570, shape 4), or a function re-exported from another module (`stub_owner`, harness.py 559-560, shape 5). The skip
+    /// is an owner decision under O75, outside the principle: the claim gets no checks, so it cannot be corroborated, and a
+    /// check of the subject is refused.
     Unstubbable(String),
     /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
     /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.
@@ -728,7 +730,55 @@ impl<'a> Hierarchy<'a> {
                  give a survives or fails verdict for `{subject}`"
             )));
         }
+        if let Some(reason) = self.unstubbable_definition(subject, &definition) {
+            return Some(Unsearchable::Unstubbable(reason));
+        }
         None
+    }
+
+    /// Why the search cannot stub `definition`, which `subject` resolves to, when `stub_owner` refuses it for certain: a class
+    /// (shape 4, harness.py 558 and 570), or a module-level function that the subject reaches through another module (shape 5,
+    /// harness.py 559-560). `None` when the engine is not certain, so the subject is asked. A decorator may replace the
+    /// definition with another object, so a definition with an unknown decorator is always asked.
+    fn unstubbable_definition(&self, subject: &Symbol, definition: &Definition) -> Option<String> {
+        if definition.unknown_decorator {
+            return None;
+        }
+        match definition.kind {
+            SymbolKind::Class => Some(format!(
+                "the search cannot stub a class: `{subject}` is a class, and a class cannot be stubbed (harness.py 558, or 570 \
+                 in a class body), so no check can give a survives or fails verdict for `{subject}`"
+            )),
+            SymbolKind::Function => {
+                let (written, _) = subject.as_str().rsplit_once('.')?;
+                let (defined, _) = definition.symbol.as_str().rsplit_once('.')?;
+                if written == defined || self.module_named(written).is_none() {
+                    return None;
+                }
+                let defining = self.module_named(defined)?;
+                if defining.path != definition.path {
+                    return None;
+                }
+                Some(format!(
+                    "the search cannot stub a function re-exported from another module: `{subject}` names `{}`, which is defined \
+                     in `{defined}`, and a function is stubbed only in its own module (harness.py 559-560), so no check can give \
+                     a survives or fails verdict for `{subject}`",
+                    definition.symbol
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// The one module the index holds under `name`, by its dotted name. `None` when there is none, or several (a module named
+    /// by two files), since the harness would then read one of them.
+    fn module_named(&self, name: &str) -> Option<&'a Definition> {
+        let index = self.index;
+        let mut modules = index.definitions().filter(|definition| {
+            definition.kind == SymbolKind::Module && definition.symbol.as_str() == name
+        });
+        let module = modules.next()?;
+        modules.next().is_none().then_some(module)
     }
 
     /// The class that defines `method`, when its parent is a class of the package.
@@ -1077,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_public_last_name_is_unstubbable_and_a_public_one_is_asked() {
+    fn a_non_public_last_name_is_unstubbable_and_a_public_method_is_asked() {
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1092,7 +1142,19 @@ mod tests {
             );
         }
         assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet.run"), None);
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Quiet"), None);
+        a_class_is_skipped(&index, "pkg.mod.Quiet");
+    }
+
+    /// Asserts that `subject` is skipped as a class (shape 4): the search cannot stub a class, whatever its bases are.
+    fn a_class_is_skipped(index: &SymbolIndex, subject: &str) {
+        assert!(
+            matches!(
+                unsearchable_of(index, subject),
+                Some(Unsearchable::Unstubbable(ref reason)) if reason.contains("the search cannot stub a class")
+            ),
+            "{subject} is skipped as a class: {:?}",
+            unsearchable_of(index, subject)
+        );
     }
 
     #[test]
@@ -1123,7 +1185,7 @@ mod tests {
             unsearchable_of(&index, "pkg.mod.Quiet._tick"),
             Some(Unsearchable::Unstubbable(_))
         ));
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Other"), None);
+        a_class_is_skipped(&index, "pkg.mod.Other");
     }
 
     #[test]
@@ -1144,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn a_subclass_the_package_constructs_keeps_its_base_and_its_members_asked() {
+    fn a_subclass_the_package_constructs_keeps_its_members_asked() {
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1152,9 +1214,9 @@ mod tests {
                 "class Frozen(Exception):\n    pass\n\n\nclass Stale(Frozen):\n    def refresh(self):\n        return 1\n\n\nclass Sub(Stale):\n    def __init__(self):\n        self.ready = True\n",
             ),
         ]);
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Frozen"), None);
+        a_class_is_skipped(&index, "pkg.mod.Frozen");
         assert_eq!(unsearchable_of(&index, "pkg.mod.Stale.refresh"), None);
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Stale"), None);
+        a_class_is_skipped(&index, "pkg.mod.Stale");
         assert_eq!(
             unsearchable_of(&index, "pkg.mod.Sub.__init__"),
             Some(Unsearchable::Init)
@@ -1162,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn an_init_bound_in_a_class_body_keeps_the_exception_class_asked() {
+    fn an_init_bound_in_a_class_body_leaves_the_strict_rule_unapplied() {
         // The alias is an assignment the index reads as a binding, so the constructor is not settled.
         let index = index_of(&[
             ("pkg/__init__.py", ""),
@@ -1171,11 +1233,12 @@ mod tests {
                 "class Frozen(Exception):\n    __init__ = make()\n",
             ),
         ]);
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Frozen"), None);
+        // The strict rule needs a settled constructor, so it does not refuse `Frozen`. The class is still skipped as a class.
+        a_class_is_skipped(&index, "pkg.mod.Frozen");
     }
 
     #[test]
-    fn a_class_with_an_unknown_base_is_asked_with_its_members() {
+    fn a_class_with_an_unknown_base_is_skipped_but_its_members_are_asked() {
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1183,7 +1246,7 @@ mod tests {
                 "class Lazy(make_base()):\n    def run(self):\n        return 1\n",
             ),
         ]);
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy"), None);
+        a_class_is_skipped(&index, "pkg.mod.Lazy");
         assert_eq!(unsearchable_of(&index, "pkg.mod.Lazy.run"), None);
     }
 
@@ -1250,7 +1313,7 @@ mod tests {
             unsearchable_of(&index, "pkg.mod.Queue.__init__"),
             Some(Unsearchable::Init)
         );
-        assert_eq!(unsearchable_of(&index, "pkg.mod.Queue"), None);
+        a_class_is_skipped(&index, "pkg.mod.Queue");
     }
 
     #[test]
@@ -1267,5 +1330,196 @@ mod tests {
         assert!(matches!(hierarchy.member(&far, "m"), Member::Unsettled));
         let near = class(&index, "pkg.chain.C44");
         assert!(matches!(hierarchy.member(&near, "m"), Member::Defined(_)));
+    }
+
+    /// Every reason of an `Unsearchable` the search gives a class or a re-export (shapes 4 and 5), for the tests below.
+    fn stub_refusal(index: &SymbolIndex, subject: &str) -> Option<String> {
+        match unsearchable_of(index, subject) {
+            Some(Unsearchable::Unstubbable(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_class_is_skipped_as_a_class_and_its_method_is_not_skipped_by_that_rule() {
+        // Shape 4: a class is never stubbed (harness.py 558). A method is a method, so the class rule does not reach it.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "class Plain:\n    def run(self):\n        return 1\n\n\nclass Nested:\n    class Inner:\n        def go(self):\n            return 2\n",
+            ),
+        ]);
+        a_class_is_skipped(&index, "pkg.mod.Plain");
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Plain.run"), None);
+        // A class in a class body is refused at harness.py 570, and the same rule skips it.
+        let inner =
+            stub_refusal(&index, "pkg.mod.Nested.Inner").expect("a nested class is skipped");
+        assert!(inner.contains("the search cannot stub a class"), "{inner}");
+        assert!(inner.contains("570"), "{inner}");
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Nested.Inner.go"), None);
+    }
+
+    #[test]
+    fn a_class_with_a_decorator_the_engine_does_not_know_is_asked() {
+        // A decorator may replace the class with another object, which the engine cannot see, so the skip is not certain.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            (
+                "pkg/mod.py",
+                "def register(cls):\n    return cls\n\n\n@register\nclass Tagged:\n    def run(self):\n        return 1\n",
+            ),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Tagged"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.Tagged.run"), None);
+    }
+
+    #[test]
+    fn a_function_re_exported_from_another_module_is_skipped_when_the_index_is_certain() {
+        // Shape 5: `pkg.helper` names `pkg.mod.helper`, a function of another module, which stub_owner refuses (harness.py 560).
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper\n"),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        let reason = stub_refusal(&index, "pkg.helper").expect("the re-export is skipped");
+        assert!(
+            reason.contains("the search cannot stub a function re-exported from another module"),
+            "{reason}"
+        );
+        assert!(reason.contains("pkg.mod.helper"), "{reason}");
+        // The definition, written under its own module, is asked.
+        assert_eq!(unsearchable_of(&index, "pkg.mod.helper"), None);
+    }
+
+    #[test]
+    fn a_re_export_through_a_module_named_by_two_files_is_asked() {
+        // `pkg.impl` is both `pkg/impl.py` and `pkg/impl/__init__.py`, so the harness would read one of them, and the index does
+        // not settle the name: the subject is asked, whichever file the function is in.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/impl.py", "def helper():\n    return 1\n"),
+            ("pkg/impl/__init__.py", "def helper():\n    return 2\n"),
+            ("pkg/reexp.py", "from pkg.impl import helper\n"),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.reexp.helper"), None);
+        assert_eq!(unsearchable_of(&index, "pkg.impl.helper"), None);
+    }
+
+    #[test]
+    fn a_re_export_the_index_cannot_settle_is_asked() {
+        // A star import after the binding may rebind the name, so the index does not settle it.
+        let star = index_of(&[
+            (
+                "pkg/__init__.py",
+                "from .mod import helper\nfrom .other import *\n",
+            ),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+            ("pkg/other.py", "def helper():\n    return 2\n"),
+        ]);
+        assert_eq!(
+            unsearchable_of(&star, "pkg.helper"),
+            None,
+            "a star import may rebind it"
+        );
+
+        // Two unconditional imports bind the name in turn, so the last one is what the package exports, and the index settles it.
+        let twice = index_of(&[
+            (
+                "pkg/__init__.py",
+                "from .mod import helper\nfrom .other import helper\n",
+            ),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+            ("pkg/other.py", "def helper():\n    return 2\n"),
+        ]);
+        let reason = stub_refusal(&twice, "pkg.helper").expect("the last binding is skipped");
+        assert!(reason.contains("`pkg.other.helper`"), "{reason}");
+
+        // A binding in a branch may not run, so the name is ambiguous and it is asked.
+        let branched = index_of(&[
+            (
+                "pkg/__init__.py",
+                "try:\n    from .mod import helper\nexcept ImportError:\n    from .other import helper\n",
+            ),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+            ("pkg/other.py", "def helper():\n    return 2\n"),
+        ]);
+        assert_eq!(
+            unsearchable_of(&branched, "pkg.helper"),
+            None,
+            "a branch binding is ambiguous"
+        );
+
+        // A decorator the engine does not know may replace the function.
+        let decorated = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper\n"),
+            (
+                "pkg/mod.py",
+                "def wrap(f):\n    return f\n\n\n@wrap\ndef helper():\n    return 1\n",
+            ),
+        ]);
+        assert_eq!(
+            unsearchable_of(&decorated, "pkg.helper"),
+            None,
+            "a decorator may change it"
+        );
+
+        // A name bound by assignment is not a definition, so it is not a function re-export.
+        let assigned = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper\n"),
+            (
+                "pkg/mod.py",
+                "def helper():\n    return 1\n\n\nhelper = 3\n",
+            ),
+        ]);
+        assert_eq!(
+            unsearchable_of(&assigned, "pkg.helper"),
+            None,
+            "an assignment is not a definition"
+        );
+    }
+
+    #[test]
+    fn a_function_reached_through_a_module_alias_is_asked() {
+        // `alias` names the module `pkg.mod` under another name. The written module `pkg.alias` is not a module of the package,
+        // so the rule does not know that stub_owner would refuse `pkg.alias.helper`, and the subject is asked.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from . import mod as alias\n"),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.alias.helper"), None);
+    }
+
+    #[test]
+    fn a_same_module_function_is_asked() {
+        // A function defined in the module it is written under is not a re-export, so stub_owner accepts it.
+        let index = index_of(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/mod.py", "def helper():\n    return 1\n"),
+        ]);
+        assert_eq!(unsearchable_of(&index, "pkg.mod.helper"), None);
+    }
+
+    #[test]
+    fn an_unsearchable_reason_round_trips_through_the_journal_encoding() {
+        // The journal writes each rule as the serde value of `Unsearchable`, and a resume reads it back. The class and the
+        // re-export reasons are the same variant, so the encoding is unchanged, and an old log that names only the older
+        // variants still reads.
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .mod import helper\n"),
+            (
+                "pkg/mod.py",
+                "def helper():\n    return 1\n\n\nclass Plain:\n    pass\n",
+            ),
+        ]);
+        for subject in ["pkg.helper", "pkg.mod.Plain", "pkg.mod.helper"] {
+            let rule = unsearchable_of(&index, subject);
+            let value = serde_json::to_value(&rule).expect("the rule encodes");
+            let back: Option<Unsearchable> =
+                serde_json::from_value(value).expect("the rule decodes");
+            assert_eq!(back, rule, "{subject}");
+        }
+        let init: Unsearchable =
+            serde_json::from_value(serde_json::json!("Init")).expect("an older log");
+        assert_eq!(init, Unsearchable::Init);
     }
 }
