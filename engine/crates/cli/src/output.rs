@@ -10,7 +10,7 @@ use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{CheckReport, FaultEntry, ReviseReport};
-use hypertrial_orchestration::store::StoreReport;
+use hypertrial_orchestration::store::{Notice, StoreReport};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -141,6 +141,15 @@ pub fn verify_lines(report: &StoreReport) -> Vec<String> {
         .iter()
         .map(|notice| format!("notice verify {}", detail(&notice.path, &notice.reason)));
     faults.chain(notices).collect()
+}
+
+/// The stderr lines of a build's notices: what the store did while the build appended, such as removing a torn last line
+/// of its run's index. Each reads `notice build <path>: <reason>`.
+pub fn build_notice_lines(notices: &[Notice]) -> Vec<String> {
+    notices
+        .iter()
+        .map(|notice| format!("notice build {}", detail(&notice.path, &notice.reason)))
+        .collect()
 }
 
 /// `path: reason`, or the reason alone when the problem is with the target as a whole.

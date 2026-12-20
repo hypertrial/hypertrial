@@ -451,6 +451,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     }
     let stdout = output::build(&report)
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let notices = output::build_notice_lines(&report.notices);
     match &report.stopped {
         Some(stopped) => {
             let mut stderr = vec![output::build_stop_line(
@@ -464,6 +465,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                     args.ant_profile.as_deref(),
                 ));
             }
+            stderr.extend(notices);
             Ok(Finish {
                 code: 3,
                 stdout: Some(stdout),
@@ -473,7 +475,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         None => Ok(Finish {
             code: 0,
             stdout: Some(stdout),
-            stderr: Vec::new(),
+            stderr: notices,
         }),
     }
 }

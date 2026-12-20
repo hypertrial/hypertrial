@@ -47,7 +47,7 @@ pub use report::{Fault, Notice, StoreReport};
 pub use run::{RUN_FORMAT, RunCalls, RunDir, RunManifest};
 
 use crate::Error;
-use hypertrial_contracts::{Digest, Record, RecordId};
+use hypertrial_contracts::{Digest, Record, RecordId, Revision};
 use network::Audit;
 use report::relative;
 use std::collections::{BTreeMap, BTreeSet};
@@ -139,6 +139,9 @@ struct Walk {
     reports: BTreeSet<Digest>,
     /// The engine reports that a HEAD names.
     head_reports: BTreeSet<Digest>,
+    /// The networks that a HEAD names with no report, which a build made, each with the revision of its HEAD. A run whose
+    /// manifest names one of them must be of that revision.
+    build_heads: BTreeMap<Digest, Revision>,
     ids: Vec<RecordId>,
 }
 
@@ -637,8 +640,11 @@ impl Store {
                         ),
                         // A build's HEAD does not name its run, and it is moved before the run's `complete` entry. A
                         // crash between them leaves a network with no completed run, which resuming the run completes.
-                        // Nothing here reports it (O68).
-                        None => {}
+                        // Nothing here reports it (O68). The run's manifest is checked against this revision when the
+                        // runs are walked.
+                        None => {
+                            walk.build_heads.insert(network, revision.clone());
+                        }
                     }
                 }
             }

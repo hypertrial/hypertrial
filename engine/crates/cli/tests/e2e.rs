@@ -2860,3 +2860,159 @@ fn a_runner_outage_during_the_search_exits_4_and_a_resume_completes_with_the_uni
     );
     assert_eq!(sandbox.verify().code, 0);
 }
+
+/// `verify` on the built store exits 5 with a fault on the run's index that names `reason`.
+fn assert_index_fault_in_verify(sandbox: &Sandbox, reason: &str) {
+    let run = sandbox.verify();
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert_eq!(stdout_of(&run)["ok"], false);
+    assert!(
+        run.stderr.iter().any(
+            |line| line.starts_with("fault verify runs/run-0001/index.jsonl: ")
+                && line.contains(reason)
+        ),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_resume_whose_index_has_a_complete_line_that_is_not_json_exits_5_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    append_index(&sandbox, "not json at all");
+    let before = tree(&sandbox.state);
+
+    let run = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].starts_with("error: "), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("not a JSON object"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "a refused resume is not changed"
+    );
+}
+
+#[test]
+fn a_resume_removes_a_torn_last_line_of_the_index_and_says_so() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let index = index_of(&sandbox, "run-0001");
+    let mut text = fs::read_to_string(&index).expect("the index");
+    text.push_str("{\"kind\":\"reply\",\"ke");
+    fs::write(&index, text).expect("the torn line");
+    let before = sandbox.verify();
+    assert_eq!(
+        before.code, 0,
+        "a torn tail is a notice: {:?}",
+        before.stderr
+    );
+    assert!(
+        before.stderr.iter().any(|line| line
+            .starts_with("notice verify runs/run-0001/index.jsonl: ")
+            && line.contains("the next append removes it")),
+        "{:?}",
+        before.stderr
+    );
+
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    assert_eq!(finished.stderr.len(), 1, "{:?}", finished.stderr);
+    assert!(
+        finished.stderr[0].starts_with("notice build runs/run-0001/index.jsonl: ")
+            && finished.stderr[0].contains("removed"),
+        "{:?}",
+        finished.stderr
+    );
+    let after = sandbox.verify();
+    assert_eq!(after.code, 0, "stderr: {:?}", after.stderr);
+    assert!(
+        !after.stderr.iter().any(|line| line.contains("torn")),
+        "{:?}",
+        after.stderr
+    );
+}
+
+#[test]
+fn verify_faults_a_run_manifest_that_names_another_revision_than_the_heads() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["revision"] = json!("1".repeat(40)));
+    let run = sandbox.verify();
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("fault verify logs/")
+                && line.contains("names another revision than the head's")),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn verify_faults_an_index_line_that_is_not_a_json_object() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(&sandbox, "[1,2]");
+    assert_index_fault_in_verify(&sandbox, "is not a JSON object");
+}
+
+#[test]
+fn verify_faults_a_stage_named_twice_and_a_stage_line_with_no_log() {
+    {
+        // A sandbox holds the serial lock, so each build is made in its own scope.
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        let text = fs::read_to_string(index_of(&sandbox, "run-0001")).expect("the index");
+        let stage = text
+            .lines()
+            .find(|line| line.contains("\"kind\":\"stage\""))
+            .expect("a stage line")
+            .to_owned();
+        append_index(&sandbox, &stage);
+        assert_index_fault_in_verify(&sandbox, "is complete twice");
+    }
+    {
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        append_index(&sandbox, "{\"kind\":\"stage\",\"stage\":\"edges\"}");
+        assert_index_fault_in_verify(&sandbox, "a stage line names no log digest");
+    }
+}
+
+#[test]
+fn verify_faults_a_second_complete_entry_which_report_does_not_read() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let text = fs::read_to_string(index_of(&sandbox, "run-0001")).expect("the index");
+    let complete = text
+        .lines()
+        .find(|line| line.contains("\"kind\":\"complete\""))
+        .expect("a complete line")
+        .to_owned();
+    append_index(&sandbox, &complete);
+    assert_index_fault_in_verify(&sandbox, "the run is complete twice");
+    let report_run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(
+        report_run.code, 0,
+        "report reads the first complete entry: {:?}",
+        report_run.stderr
+    );
+}

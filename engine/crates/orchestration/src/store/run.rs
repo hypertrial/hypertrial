@@ -6,12 +6,12 @@
 //!
 //! A run directory holds two files, and the store checks only those. `journal.jsonl` is the run's model calls, read
 //! with the strict journal reader. `index.jsonl` is JSON-lines text that the build loop writes, one reply, stage or
-//! check record per line. The store checks its lines for size and shape, reads the logs they name, and reads its
-//! `complete` entry; other lines are opaque to it. Any other file or directory in a run directory is a notice, not a
-//! fault. Both files are only ever appended to. A torn last line of the journal is removed by its next append, which
-//! says so in a notice. A torn last line of an index is not repaired by a build: `build --resume` refuses the run until
-//! the line is repaired by hand. `RunDir::append_index` does remove a torn index tail, but a build never reaches it,
-//! because `build --resume` refuses the torn index first.
+//! check record per line. The store checks its lines for size and shape, that each is a JSON object, reads the logs
+//! they name, and reads its `complete` entry; other fields of a line are opaque to it. Any other file or directory in a
+//! run directory is a notice, not a fault. Both files are only ever appended to. A torn last line of the journal or the
+//! index is not an entry: the next append removes it, and the removal is returned as a notice. A build's resume reads its
+//! index through [`RunDir::index_lines_tolerant`], which leaves the torn line out, so the resumed build's first index
+//! append repairs it.
 
 use super::ids::{listing, run_number};
 use super::journal::{self, Journal, JournalEntry};
@@ -323,10 +323,9 @@ impl RunDir<'_> {
     }
 
     /// The index entries, in order, each a JSON object: what a lookup in the index may rely on. A torn last line is
-    /// skipped, because it is torn: `verify` reports it as a notice, and `build --resume` refuses the run until the
-    /// line is repaired by hand. Any other line that is not a JSON object is corrupt at the index, the last line
-    /// included. A missing index has no entries. This is the reader of the report's lookups only:
-    /// [`RunDir::index_lines`] is unchanged, and `build --resume` still uses it.
+    /// skipped, because it is torn: `verify` reports it as a notice, and the next append removes it. Any other line that
+    /// is not a JSON object is corrupt at the index, the last line included. A missing index has no entries. This is the
+    /// reader of the report's lookups only: [`RunDir::index_lines`] is unchanged.
     pub(crate) fn complete_index_entries(&self) -> Result<Vec<Map<String, Value>>, Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
@@ -347,17 +346,24 @@ impl RunDir<'_> {
     /// The index lines, in order. A missing index has none. A torn last line, an empty line, a line with a carriage
     /// return, a line over the limit, or an index over [`MAX_INDEX_BYTES`] is an error. Nothing is repaired.
     pub fn index_lines(&self) -> Result<Vec<String>, Error> {
+        match self.index_lines_tolerant()? {
+            (_, true) => Err(corrupt(&self.file(INDEX_FILE)?, "the last line is torn")),
+            (lines, false) => Ok(lines),
+        }
+    }
+
+    /// The index lines, in order, and whether a torn last line was left out of them. A missing index has none. Unlike
+    /// [`RunDir::index_lines`], a torn last line is not an error: it is not an entry, and the next
+    /// [`RunDir::append_index`] removes it and returns a notice. A build's resume reads through this. Any other fault
+    /// (an empty line, a carriage return, a line over the limit, an index over [`MAX_INDEX_BYTES`]) is an error.
+    pub fn index_lines_tolerant(&self) -> Result<(Vec<String>, bool), Error> {
         let path = self.file(INDEX_FILE)?;
         let bytes = match self.store.read_capped(&path, MAX_INDEX_BYTES) {
             Ok(bytes) => bytes,
-            Err(Error::Missing { .. }) => return Ok(Vec::new()),
+            Err(Error::Missing { .. }) => return Ok((Vec::new(), false)),
             Err(error) => return Err(error),
         };
-        match parse_index(&bytes) {
-            Ok((_, true)) => Err(corrupt(&path, "the last line is torn")),
-            Ok((lines, false)) => Ok(lines),
-            Err(reason) => Err(corrupt(&path, reason)),
-        }
+        parse_index(&bytes).map_err(|reason| corrupt(&path, reason))
     }
 
     /// Creates the run directory when it is missing, under the exclusive lock, and returns it.
@@ -448,7 +454,7 @@ impl Store {
                 if torn {
                     report.notice(
                         self.rel(&path),
-                        "a torn last line: build --resume refuses this run until the line is repaired by hand",
+                        "a torn last line: the next append removes it",
                     );
                 }
                 self.verify_references(run, dir, &lines, report, walk);
@@ -459,8 +465,10 @@ impl Store {
     /// Reads the lines of an index that the store interprets. Each log a line names (a reply's, a stage's, a check's and a
     /// check's outcome) and each record a check line names must be stored and hold up, and is referenced, so it is not a
     /// notice. The `complete` entry names the network, which must be stored, and the run manifest, which must be stored, be
-    /// a manifest of this run and network, and agree with the journal's spend. A line the store does not interpret is left
-    /// alone.
+    /// a manifest of this run and network, of the revision of the head that names the network, and agree with the
+    /// journal's spend. A line that is not a JSON object is a fault, and so is a stage named twice, a stage line with no
+    /// stage or no log digest, and a second `complete` entry. `build --resume` refuses each of these, and `report` refuses
+    /// each one in a run it reads. The first `complete` entry decides, as `report` decides. Other lines are left alone.
     fn verify_references(
         &self,
         run: &RecordId,
@@ -471,14 +479,43 @@ impl Store {
     ) {
         let path = dir.join(INDEX_FILE);
         let mut complete: Option<Map<String, Value>> = None;
-        for line in lines {
-            let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
-                continue;
+        let mut stages = BTreeSet::new();
+        for (position, line) in lines.iter().enumerate() {
+            let number = position + 1;
+            let entry = match serde_json::from_str::<Value>(line) {
+                Ok(Value::Object(entry)) => entry,
+                _ => {
+                    report.fault(
+                        self.rel(&path),
+                        format!("line {number} is not a JSON object"),
+                    );
+                    continue;
+                }
             };
             let kind = entry.get("kind").and_then(Value::as_str);
             let mut logs = Vec::new();
             match kind {
-                Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),
+                Some("reply") => logs.extend(digest_entry(&entry, "log")),
+                Some("stage") => {
+                    match entry.get("stage").and_then(Value::as_str) {
+                        None => report.fault(
+                            self.rel(&path),
+                            format!("line {number}: a stage line names no stage"),
+                        ),
+                        Some(stage) if !stages.insert(stage.to_owned()) => report.fault(
+                            self.rel(&path),
+                            format!("line {number}: stage {stage} is complete twice"),
+                        ),
+                        Some(_) => {}
+                    }
+                    match digest_entry(&entry, "log") {
+                        Some(log) => logs.push(log),
+                        None => report.fault(
+                            self.rel(&path),
+                            format!("line {number}: a stage line names no log digest"),
+                        ),
+                    }
+                }
                 Some("check") => {
                     logs.extend(digest_entry(&entry, "log"));
                     logs.extend(digest_entry(&entry, "outcome"));
@@ -490,7 +527,14 @@ impl Store {
                     }
                 }
                 Some("complete") => {
-                    complete = Some(entry);
+                    if complete.is_some() {
+                        report.fault(
+                            self.rel(&path),
+                            format!("line {number}: the run is complete twice"),
+                        );
+                    } else {
+                        complete = Some(entry);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -545,6 +589,15 @@ impl Store {
             report.fault(
                 log.clone(),
                 "the run manifest names another network than the run's complete entry",
+            );
+        }
+        if let Some(network) = digest_entry(&entry, "network")
+            && let Some(head) = walk.build_heads.get(&network)
+            && &stored.revision != head
+        {
+            report.fault(
+                log.clone(),
+                "the run manifest names another revision than the head's",
             );
         }
         if let Ok(contents) = Journal::new(self.root(), dir.join(JOURNAL_FILE)).read()

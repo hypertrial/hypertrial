@@ -8,15 +8,18 @@
 //!   completed call's reply (stored as a log), each refused or failed attempt, and each completed stage (stored as a
 //!   log). A resumed build reads it, so a completed call or stage is not asked again.
 //!
-//! The store owns the file names and the line rules: a torn last line is refused on read, and an entry that breaks the
-//! pairing is refused on write.
+//! The store owns the file names and the line rules. A torn last line of the index is left out on read, and the next
+//! append removes it, which the build reports as a notice. An index line that the build cannot read is a store fault
+//! (`BuildError::Store`, with the index's path), as is an entry that breaks the pairing of the journal on write.
 
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
-use crate::store::{JournalEntry, RunDir, TransferOutcome};
+use crate::Error as StoreError;
+use crate::store::{JournalEntry, Notice, RunDir, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Who answered a model call, what it cost, and the prompt version it ran under. Provenance is made from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub struct Index {
     /// How many index lines have been loaded.
     lines: usize,
     complete: Option<Digest>,
+    /// The notices of this invocation's appends: a torn last line that the first append removed.
+    notices: Vec<Notice>,
 }
 
 impl Index {
@@ -158,11 +163,26 @@ impl Index {
             stub_lines: BTreeMap::new(),
             lines: 0,
             complete: None,
+            notices: Vec::new(),
         };
-        for line in run.index_lines()? {
-            let entry: Value =
-                serde_json::from_str(&line).map_err(|_| corrupt("an index line is not JSON"))?;
-            index.load(&entry)?;
+        let path = run.index_path();
+        let (lines, _torn) = run.index_lines_tolerant()?;
+        for (position, line) in lines.iter().enumerate() {
+            let number = position + 1;
+            let entry = match serde_json::from_str::<Value>(line) {
+                Ok(entry @ Value::Object(_)) => entry,
+                _ => {
+                    return Err(index_fault(
+                        &path,
+                        number,
+                        "an index line is not a JSON object",
+                    ));
+                }
+            };
+            index.load(&entry).map_err(|halt| match halt {
+                Halt::Failed(BuildError::Journal(reason)) => index_fault(&path, number, &reason),
+                other => other,
+            })?;
         }
         Ok(index)
     }
@@ -261,8 +281,15 @@ impl Index {
             .map_err(|error| BuildError::Invariant(error.to_string()))?;
         let line =
             String::from_utf8(bytes).map_err(|error| BuildError::Invariant(error.to_string()))?;
-        run.append_index(&line)?;
+        if let Some(notice) = run.append_index(&line)? {
+            self.notices.push(notice);
+        }
         self.load(entry)
+    }
+
+    /// The notices of this invocation's appends. A torn last line that the first append removed is one.
+    pub fn notices(&self) -> &[Notice] {
+        &self.notices
     }
 
     /// The search setting the run was started with, once the index names it.
@@ -401,6 +428,15 @@ fn count(value: usize) -> u64 {
 
 fn corrupt(reason: &str) -> Halt {
     Halt::Failed(BuildError::Journal(reason.to_owned()))
+}
+
+/// A line of the run's index that the build cannot read. It is a fault in the store, at the index's file, so the command
+/// reports it as one, as `verify` and `report` do.
+fn index_fault(path: &Path, number: usize, reason: &str) -> Halt {
+    Halt::Failed(BuildError::Store(StoreError::Corrupt {
+        path: path.to_path_buf(),
+        reason: format!("line {number}: {reason}"),
+    }))
 }
 
 fn records_json(records: &[Record]) -> Step<Vec<Value>> {

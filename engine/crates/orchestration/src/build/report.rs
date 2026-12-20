@@ -9,6 +9,7 @@ use super::state::{
     Survivor, Suspected,
 };
 use super::{BuildError, Run, Search};
+use crate::store::Notice;
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -55,6 +56,10 @@ pub struct BuildReport {
     pub missing_claims: Option<StageStatus>,
     /// What the Sources Disagree stage (S9) did. It does not depend on the search.
     pub sources_disagree: Option<StageStatus>,
+    /// What the store did while the build appended to its run's index, such as removing a torn last line that a resume
+    /// found. Not part of the engine report, so it is not serialised; the CLI prints it on stderr.
+    #[serde(skip)]
+    pub notices: Vec<Notice>,
 }
 
 /// The search for useless implementations (V2-007). Its cost is stated as a formula, since it is harness runs and no model
@@ -248,6 +253,7 @@ pub(crate) fn assemble(
         sources_disagree_inputs: disagree,
         missing_claims: state.missing_status,
         sources_disagree: state.disagree_status,
+        notices: run.index.notices().to_vec(),
         model_cost: ledger.spent,
         calls: CallCounts {
             attempted: ledger.attempted,

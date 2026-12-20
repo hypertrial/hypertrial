@@ -8,8 +8,10 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 - **Build** (`src/build/`). Stages S0 to S9 of the build loop, offline against the ports. A build runs as a run
   (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
   completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
-  (the CLI exposes it as `--resume RUN`). A completed run is not run again. Its tests are in `tests/build.rs`, with a
-  fixture package in `tests/fixtures/build/`.
+  (the CLI exposes it as `--resume RUN`). A completed run is not run again. A resume leaves a torn last line of the
+  run's index out, and its first index append removes it; the build's report carries that removal as a notice
+  (`BuildReport::notices`). A resume refuses an index line it cannot read as a store fault (`BuildError::Store`, exit 5
+  from the CLI). Its tests are in `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
@@ -34,6 +36,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
+  `verify` and `report` agree on the run index's faults, except that `report` also reads each stage's output (see
+  Guarantees).
 
 ## What does not exist yet
 
@@ -93,14 +97,17 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 `run-NNNN` (at least four digits), and nothing is created until the first write.
 
 - `RunDir::append_journal(&JournalEntry) -> Result<Option<Notice>, Error>` and `RunDir::journal_entries() -> Result<Vec<JournalEntry>, Error>`.
-- `RunDir::append_index(&str) -> Result<Option<Notice>, Error>` and `RunDir::index_lines() -> Result<Vec<String>, Error>`.
+- `RunDir::append_index(&str) -> Result<Option<Notice>, Error>`, `RunDir::index_lines() -> Result<Vec<String>, Error>`
+  and `RunDir::index_lines_tolerant() -> Result<(Vec<String>, bool), Error>`, which leaves a torn last line out and says so.
 - `RunDir::unsettled() -> Result<Vec<JournalEntry>, Error>`: the intents with no transfer, which a loop charges on resume.
 
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
-1 MiB. A torn last line of the journal is removed by the next append, which returns a notice naming the file relative to
-the target. A torn last line of a run's index is not repaired by a build: `build --resume` refuses the run until the
-line is repaired by hand. A transfer with `TransferOutcome::NotSent` (a budget stop or a refusal before any send) must
-have zero charge, and the journal refuses one that does.
+1 MiB. The append does not check that a line is a JSON object; `verify` faults one that is not. A torn last line of the
+journal or of a run's index is removed by the next append, which returns a notice naming the file relative to the
+target. A build's resume reads its index with `index_lines_tolerant`, so a torn last line does not stop it, and its
+first index append removes the line. `index_lines` still refuses a torn last line. A transfer with
+`TransferOutcome::NotSent` (a budget stop or a refusal before any send) must have zero charge, and the journal refuses
+one that does.
 
 ## Guarantees
 
@@ -124,11 +131,17 @@ have zero charge, and the journal refuses one that does.
   `successors(&network)` lists the stored networks that name it as `previous`.
 - `verify` reads a run directory's journal strictly (a torn tail is a notice, a malformed line a fault), checks the
   index's size and line shape, refuses symbolic links, and notices any other file. A run directory name that is not a run
-  identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file.
+  identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file. Each index line must be
+  a JSON object. A stage may be named once, and each stage line names a stage and a log digest. A second `complete`
+  entry is a fault, and the first one decides.
 - A completed run's manifest is stored before the run's `complete` entry, which names it. `verify` faults a completed run
-  whose manifest is missing, invalid, names another run or network, or has a spend that is not its journal's, and a
-  `complete` entry that names a network that is not stored. An incomplete run has no manifest, and `verify` does not report
-  it: a build's HEAD does not name its run (O68).
+  whose manifest is missing, invalid, names another run or network, names another revision than its head's (when a
+  HEAD names that network with no report), or has a spend that is not its journal's, and a `complete` entry that names a
+  network that is not stored. An incomplete run has no manifest, and `verify` does not report it: a build's HEAD does
+  not name its run (O68).
+- `report` and `verify` differ in one place: `report` reads each stage's log and refuses one that does not parse, and
+  `verify` checks only each log's digest. Separately, `build --resume` refuses index lines that `verify` passes: an
+  unknown kind, a reply without its key, and a check begun twice.
 - The run's `run` line records the harness digest and the image. A resume under another is refused with
   `BuildError::ResumeEnvironment` at the first check or stub run it would make, before that run begins; a resume that only
   replays and finishes is not refused. To finish a refused run, resume it under the recorded environment. A run whose `run` line records no environment cannot be
@@ -159,9 +172,12 @@ have zero charge, and the journal refuses one that does.
   Run it first to see what is wrong.
 - Recovery is manual. Inspect the named file, correct or remove it under your own judgment, and then open again. A
   counter is never lowered to make a refusal go away, because lowering it lets an id be issued twice.
-- A run's index with a torn last line is not repaired by a build: `build --resume` refuses that run (exit 5) until the line
-  is repaired by hand. This document does not describe that repair. A torn complete entry is also refused by `build --resume`, and makes `report` exit 1 (the run has not completed).
-  It needs the same manual repair before `build --resume` can finish the run.
+- A run's index with a torn last line is repaired by the next index append. A resume's first append makes it, and the
+  build reports the removal as a notice (in its report and on stderr). A torn complete entry is therefore not a block:
+  until the resume finishes the run, `report` exits 1 (the run has not completed). A resume that appends nothing leaves
+  the tear in place, and `verify` notices it.
+- An index line that is not a JSON object, or that `build --resume` cannot read, is a store fault. `build --resume` exits 5
+  and writes nothing. The store does not repair it, so it needs a repair by hand.
 
 ## Limits
 

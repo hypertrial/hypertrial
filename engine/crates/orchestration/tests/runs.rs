@@ -99,9 +99,9 @@ fn an_index_line_that_is_empty_or_breaks_a_line_is_refused() {
 fn a_torn_index_line_is_a_notice_to_verify_and_an_error_to_read_until_an_append_removes_it() {
     let (_dir, state, store) = fresh();
     let run = run_on(&store);
-    run.append_index("first").expect("append");
+    run.append_index(r#"{"line":1}"#).expect("append");
     let index = run_dir_of(&state, "run-0001").join("index.jsonl");
-    fs::write(&index, b"first\nsec").expect("tear");
+    fs::write(&index, b"{\"line\":1}\n{\"li").expect("tear");
 
     let report = store.verify();
     assert!(report.ok(), "faults: {:?}", report.faults);
@@ -113,13 +113,21 @@ fn a_torn_index_line_is_a_notice_to_verify_and_an_error_to_read_until_an_append_
         report.notices
     );
     assert!(matches!(run.index_lines(), Err(Error::Corrupt { .. })));
+    assert_eq!(
+        run.index_lines_tolerant().expect("lines"),
+        (vec![r#"{"line":1}"#.to_owned()], true),
+        "a resume reads the lines before the tear"
+    );
 
     let notice = run
-        .append_index("second")
+        .append_index(r#"{"line":2}"#)
         .expect("append after the tear")
         .expect("a notice");
     assert_eq!(notice.path, "runs/run-0001/index.jsonl");
-    assert_eq!(run.index_lines().expect("lines"), vec!["first", "second"]);
+    assert_eq!(
+        run.index_lines().expect("lines"),
+        vec![r#"{"line":1}"#, r#"{"line":2}"#]
+    );
 }
 
 #[test]
@@ -335,4 +343,84 @@ fn run_names_the_allocator_never_issues_are_faults_and_refused_by_run_dir() {
             "{name} is accepted"
         );
     }
+}
+
+#[test]
+fn verify_faults_an_index_line_that_is_not_a_json_object() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    run.append_index(r#"{"line":1}"#).expect("append");
+    run.append_index("[1,2]").expect("append");
+    run.append_index("not json").expect("append");
+
+    let report = store.verify();
+    for number in [2, 3] {
+        let reason = format!("line {number} is not a JSON object");
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
+            "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_stage_named_twice_a_stage_with_no_name_and_a_stage_with_no_log() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    let log = store.put_log(b"{}").expect("a log");
+    run.append_index(&format!(
+        r#"{{"kind":"stage","stage":"claims","log":"{log}"}}"#
+    ))
+    .expect("append");
+    run.append_index(&format!(
+        r#"{{"kind":"stage","stage":"claims","log":"{log}"}}"#
+    ))
+    .expect("append");
+    run.append_index(&format!(r#"{{"kind":"stage","log":"{log}"}}"#))
+        .expect("append");
+    run.append_index(r#"{"kind":"stage","stage":"edges"}"#)
+        .expect("append");
+
+    let report = store.verify();
+    for reason in [
+        "line 2: stage claims is complete twice",
+        "line 3: a stage line names no stage",
+        "line 4: a stage line names no log digest",
+    ] {
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
+            "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_second_complete_entry() {
+    let (_dir, _state, store) = fresh();
+    let run = run_on(&store);
+    let complete = format!(
+        r#"{{"kind":"complete","network":"{}","manifest":"{}"}}"#,
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    run.append_index(&complete).expect("append");
+    run.append_index(&complete).expect("append");
+
+    let report = store.verify();
+    assert!(
+        report.faults.iter().any(|fault| {
+            fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 2: the run is complete twice"
+        }),
+        "{:?}",
+        report.faults
+    );
 }
