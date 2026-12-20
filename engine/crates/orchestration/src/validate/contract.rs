@@ -1,60 +1,122 @@
-//! The static part of the harness contract for check traces: the rules `harness.py` applies to the names, the order and the
-//! kinds of a trace, which need no run, and the resolution of a name through the package's classes, inherited members
-//! included. The subject rule and the contract read names through the same resolution, so they agree. A rule that needs
-//! the run (whether a constructor raises, whether an attribute exists on the instance, whether a value is callable) is
-//! left to the harness, which reports it as an error.
+//! The harness contract for check traces, read statically: the rules `harness.py` applies to the names, the order and the
+//! kinds of a trace before any run, and the resolution of a name through the package's classes, inherited members
+//! included.
+//!
+//! The principle: the engine refuses a trace, or leaves an obligation unasked, only when it is certain that the harness
+//! would refuse the trace or could not run it. When it is uncertain (a base it cannot see into, a name bound in more than
+//! one way, a decorator it does not know, an attribute that may be set dynamically), it accepts, and the harness decides.
+//! A name the engine cannot settle is `unsettled`. The subject rule counts an unsettled call as a possible call of the
+//! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
+//! value is callable) is left to the harness, which reports it as an error.
 
 use hypertrial_contracts::{Symbol, Trace};
-use hypertrial_repository::{Definition, Resolution, SymbolIndex, SymbolKind, Unresolved};
-use std::collections::BTreeSet;
+use hypertrial_repository::{
+    Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most steps a trace may have (harness.py 47, MAX_STEPS), counted from one (harness.py 155-156).
 pub const MAX_STEPS: usize = 200;
 
-/// How many base classes deep a hierarchy is followed before it is treated as unsettled.
-const MAX_BASES: usize = 32;
+/// How deep a class's bases are followed before its order is treated as unsettled.
+const MAX_DEPTH: usize = 256;
 
-/// The most bytes of a model's text that a refusal reason shows.
+/// The most bytes of a model's text that a refusal reason shows, the ellipsis included.
 const ECHO_BYTES: usize = 256;
 
-#[derive(Debug)]
+/// The builtin exception classes. Their constructor is `BaseException`'s, and `constructor_owned` refuses a constructor that
+/// is not the package's or the base object's (harness.py 347-356). A class on one of them is certainly refused, so no
+/// check can construct it.
+const BUILTIN_EXCEPTIONS: [&str; 14] = [
+    "BaseException",
+    "Exception",
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "IndexError",
+    "KeyError",
+    "LookupError",
+    "NotImplementedError",
+    "OSError",
+    "RuntimeError",
+    "StopIteration",
+    "TypeError",
+    "ValueError",
+];
+
+/// The imported classes the engine knows define neither `__init__` nor `__new__`, so their constructor is the base object's.
+const IMPORTED_OBJECT_CLASSES: [&str; 1] = ["abc.ABC"];
+
 /// A name in a call or an observation, resolved through the package.
+#[derive(Debug)]
 pub struct Named {
     /// The symbols the name counts as calling, for the subject rule: the member as its class is written, and the
     /// definition it reaches, which is a base's when the member is inherited.
     pub symbols: Vec<String>,
     /// Whether the member is a property, which the harness reads as an attribute and never calls.
     pub property: bool,
+    /// Whether the name cannot be settled statically, so it may stand for any definition. It may call the subject.
+    pub unsettled: bool,
 }
 
-/// What a member name reaches in a class's hierarchy.
+/// What a member name reaches in a class's order.
 enum Member {
-    /// A definition of the package, in the class or in a package base.
+    /// A definition of the package, in the class or in one of its bases.
     Defined(Definition),
-    /// A name bound in a class body in a way that is not a definition, or in more than one way.
-    Unsettled,
-    /// A name that a base outside the package may define. The base's text is named.
+    /// A name of a builtin exception class, which the package does not define. It is named by the class.
     Outside(String),
-    /// No class of the package defines the name, so it comes from `object` or does not exist.
+    /// A name the engine cannot settle: an unknown base comes before the defining class, or the definition is unsettled.
+    Unsettled,
+    /// No class of the order defines the name, so it comes from `object` or does not exist.
     Missing,
 }
 
-/// What a base expression of a class is.
-enum Base {
-    /// A class of the package.
-    Package(Definition),
-    /// The builtin `object`.
-    Object,
-    /// Anything else: a class outside the package, or an expression that is not a name.
-    Outside,
+/// A class's own definition of a name, before its bases are searched.
+enum Own {
+    Defined(Definition),
+    Missing,
+    Unsettled,
 }
 
-/// The model's text as a refusal reason shows it: at most `ECHO_BYTES` bytes, cut at a character boundary.
+/// What a name in a class's bases stands for. A node of a method resolution order.
+#[derive(Debug, Clone)]
+enum Node {
+    /// A class of the package.
+    Package(Definition),
+    /// `object`, whose constructor the harness owns.
+    Object,
+    /// A builtin exception class, named by its text.
+    Exception(String),
+    /// A base the engine cannot see into, keyed by its position in the class's bases.
+    Unknown(String),
+}
+
+impl Node {
+    /// What the node is, for comparing nodes in the merge.
+    fn key(&self) -> String {
+        match self {
+            Node::Package(definition) => format!("class:{}", definition.symbol),
+            Node::Object => "object".to_owned(),
+            Node::Exception(name) => format!("exception:{name}"),
+            Node::Unknown(key) => format!("unknown:{key}"),
+        }
+    }
+}
+
+/// What a reference by parts reaches: a definition of the package, nothing of it, or something the engine cannot settle.
+enum Reached {
+    Found(Definition, usize),
+    Missing,
+    Unsettled,
+}
+
+/// The model's text as a refusal reason shows it: at most `ECHO_BYTES` bytes, the ellipsis included, cut at a character
+/// boundary.
 pub fn echo(text: &str) -> String {
     if text.len() <= ECHO_BYTES {
         return text.to_owned();
     }
-    let mut end = ECHO_BYTES;
+    let mut end = ECHO_BYTES - "...".len();
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -75,48 +137,65 @@ pub fn relative_parts<'a>(package: &str, name: &'a str) -> Vec<&'a str> {
 pub fn resolve_call(index: &SymbolIndex, package: &str, operation: &str) -> Result<Named, String> {
     let shown = echo(operation);
     let parts = relative_parts(package, operation);
-    let Some((class, count)) = reached(index, package, &parts) else {
-        return Err(format!(
+    let mut hierarchy = Hierarchy::new(index, package);
+    match reached(index, package, &parts) {
+        Reached::Missing => Err(format!(
             "calls {shown}, which is not a definition of the package"
-        ));
-    };
-    match (class.kind, &parts[count..]) {
-        (SymbolKind::Function, []) | (SymbolKind::Class, []) => Ok(Named {
-            symbols: vec![class.symbol.as_str().to_owned()],
-            property: false,
-        }),
-        (SymbolKind::Class, ["__init__"]) => constructor(index, package, &class, &shown),
-        (SymbolKind::Class, [method]) => method_of(index, package, &class, method, &shown),
-        (SymbolKind::Class, _) => Err(format!("calls {shown}, which names no method of a class")),
-        _ => Err(format!(
-            "calls {shown}, which does not name a class or a function"
         )),
+        Reached::Unsettled => Ok(Named::unsettled()),
+        Reached::Found(definition, count) => match (definition.kind, &parts[count..]) {
+            (SymbolKind::Function, []) | (SymbolKind::Class, [])
+                if definition.unknown_decorator =>
+            {
+                Ok(Named::unsettled())
+            }
+            (SymbolKind::Function, []) | (SymbolKind::Class, []) => Ok(Named {
+                symbols: vec![definition.symbol.as_str().to_owned()],
+                property: false,
+                unsettled: false,
+            }),
+            (SymbolKind::Class, ["__init__"]) => constructor(&mut hierarchy, &definition, &shown),
+            (SymbolKind::Class, [method]) => method_of(&mut hierarchy, &definition, method, &shown),
+            (SymbolKind::Class, _) => {
+                Err(format!("calls {shown}, which names no method of a class"))
+            }
+            _ => Err(format!(
+                "calls {shown}, which does not name a class or a function"
+            )),
+        },
+    }
+}
+
+impl Named {
+    fn unsettled() -> Self {
+        Named {
+            symbols: Vec::new(),
+            property: false,
+            unsettled: true,
+        }
     }
 }
 
 /// The constructor of a class: its `__init__` and `__new__` must be the package's own or the base object's, as
-/// `constructor_owned` requires (harness.py 347-356). The symbols name the class as written, and the `__init__` it reaches.
+/// `constructor_owned` requires (harness.py 347-356). A builtin exception class on the order is certainly refused. The
+/// symbols name the class as written, and the `__init__` it reaches.
 fn constructor(
-    index: &SymbolIndex,
-    package: &str,
+    hierarchy: &mut Hierarchy<'_>,
     class: &Definition,
     shown: &str,
 ) -> Result<Named, String> {
     let mut symbols = vec![format!("{}.__init__", class.symbol)];
-    for method in ["__init__", "__new__"] {
-        match member(index, package, class, method, 0) {
-            Member::Outside(base) => {
+    let mut unsettled = false;
+    for name in ["__init__", "__new__"] {
+        match hierarchy.member(class, name) {
+            Member::Outside(exception) => {
                 return Err(format!(
-                    "calls {shown}, which is constructed by code outside the package: `{method}` comes from {}, which is not a class of the package",
-                    echo(&base)
+                    "calls {shown}, which is constructed by code outside the package: `{name}` comes from {}, a builtin exception class",
+                    echo(&exception)
                 ));
             }
-            Member::Unsettled => {
-                return Err(format!(
-                    "calls {shown}, whose `{method}` the package binds in more than one way"
-                ));
-            }
-            Member::Defined(definition) if method == "__init__" => {
+            Member::Unsettled => unsettled = true,
+            Member::Defined(definition) if name == "__init__" => {
                 symbols.push(definition.symbol.as_str().to_owned());
             }
             Member::Defined(_) | Member::Missing => {}
@@ -125,42 +204,41 @@ fn constructor(
     Ok(Named {
         symbols,
         property: false,
+        unsettled,
     })
 }
 
 /// The method `method` of a class, as the harness calls it on the instance (harness.py 379-392).
 fn method_of(
-    index: &SymbolIndex,
-    package: &str,
+    hierarchy: &mut Hierarchy<'_>,
     class: &Definition,
     method: &str,
     shown: &str,
 ) -> Result<Named, String> {
-    match member(index, package, class, method, 0) {
+    match hierarchy.member(class, method) {
         Member::Defined(definition) if definition.kind == SymbolKind::Method => Ok(Named {
             symbols: vec![
                 format!("{}.{method}", class.symbol),
                 definition.symbol.as_str().to_owned(),
             ],
             property: definition.property,
+            unsettled: false,
         }),
         Member::Defined(_) => Err(format!("calls {shown}, which is not a method of a class")),
-        Member::Outside(base) => Err(format!(
-            "calls {shown}, which comes from {}, which is not a class of the package",
-            echo(&base)
+        Member::Outside(exception) => Err(format!(
+            "calls {shown}, which comes from {}, a builtin exception class, not a class of the package",
+            echo(&exception)
         )),
-        Member::Unsettled => Err(format!(
-            "calls {shown}, which the package binds in more than one way"
-        )),
+        Member::Unsettled => Ok(Named::unsettled()),
         Member::Missing => Err(format!(
             "calls {shown}, which is not a definition of the package"
         )),
     }
 }
 
-/// Why no check can call `subject` under the harness contract, or `None` when a check could. The reasons are those the
-/// static rules give: a name the harness refuses, a property (never called), and a class or method whose constructor
-/// comes from outside the package.
+/// Why no check can call `subject` under the harness contract, or `None` when a check could, or the engine cannot tell. The
+/// reasons are those that are certain: a name the harness does not call (a private or a dunder part, other than a trailing
+/// `__init__`), a property (never called), and a class or method whose constructor a builtin exception class gives.
 pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Option<String> {
     let Resolution::Defined(definition) = index.resolve(subject) else {
         return None;
@@ -168,19 +246,21 @@ pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Optio
     // A constructor is called as `Class.__init__`, so its subject may end in `__init__` (harness.py 160-169).
     if let Some(part) = refused_part(&relative_parts(package, subject.as_str()), true) {
         return Some(format!(
-            "its name has {part}, which the harness does not call: it calls public names only"
+            "its name has {}, which the harness does not call: it calls public names only",
+            echo(part)
         ));
     }
+    let mut hierarchy = Hierarchy::new(index, package);
     match definition.kind {
         SymbolKind::Function => None,
-        SymbolKind::Class => constructor_outside(index, package, &definition),
+        SymbolKind::Class => constructor_outside(&mut hierarchy, &definition),
         SymbolKind::Method if definition.property => Some(
             "it is a property, which the harness reads as an attribute and never calls".to_owned(),
         ),
         SymbolKind::Method => {
             let (owner, _) = subject.as_str().rsplit_once('.')?;
             match index.resolve(&Symbol::new(owner).ok()?) {
-                Resolution::Defined(class) => constructor_outside(index, package, &class),
+                Resolution::Defined(class) => constructor_outside(&mut hierarchy, &class),
                 _ => None,
             }
         }
@@ -188,14 +268,14 @@ pub fn uncallable(index: &SymbolIndex, package: &str, subject: &Symbol) -> Optio
     }
 }
 
-/// The reason a class's constructor comes from outside the package, when it does.
-fn constructor_outside(index: &SymbolIndex, package: &str, class: &Definition) -> Option<String> {
-    for method in ["__init__", "__new__"] {
-        if let Member::Outside(base) = member(index, package, class, method, 0) {
+/// The reason a class's constructor is a builtin exception's, when it is.
+fn constructor_outside(hierarchy: &mut Hierarchy<'_>, class: &Definition) -> Option<String> {
+    for name in ["__init__", "__new__"] {
+        if let Member::Outside(exception) = hierarchy.member(class, name) {
             return Some(format!(
-                "{} is constructed by code outside the package: `{method}` comes from {}, which is not a class of the package",
+                "{} is constructed by code outside the package: `{name}` comes from {}, a builtin exception class",
                 class.symbol,
-                echo(&base)
+                echo(&exception)
             ));
         }
     }
@@ -217,9 +297,12 @@ pub fn harness_contract(
             steps.len()
         ));
     }
+    let mut hierarchy = Hierarchy::new(index, package);
     // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
     // and a trace starts with none (harness.py 641, bound[obj] at 376).
     let mut constructed: BTreeSet<String> = BTreeSet::new();
+    // A step whose name is unsettled may construct any class, so after one, a construction is not known to be missing.
+    let mut maybe_constructed = false;
     for (number, step) in steps.iter().enumerate() {
         let at = format!("the {name} step {}", number + 1);
         let written = step.call.operation.as_str();
@@ -235,48 +318,48 @@ pub fn harness_contract(
             ));
         }
         // What the first class or function on the path is (harness.py 315-344 locate, 369-399 invoke).
-        let Some((class, count)) = reached(index, package, &parts) else {
-            return Err(format!(
-                "{at} calls {shown}, which does not name a class or a function"
-            ));
-        };
-        let class_name = echo(parts[count - 1]);
-        match (class.kind, &parts[count..]) {
-            (SymbolKind::Class, ["__init__"]) => {
-                // A constructor step binds the class for the rest of the trace (harness.py 370-378).
-                constructed.insert(class.symbol.as_str().to_owned());
-            }
-            (SymbolKind::Class, [_]) => {
-                // A method needs an instance of its class, bound by an earlier step (harness.py 379-381).
-                if !constructed.contains(class.symbol.as_str()) {
+        if let Reached::Found(class, count) = reached(index, package, &parts) {
+            let class_name = echo(parts[count - 1]);
+            match (class.kind, &parts[count..]) {
+                (SymbolKind::Class, ["__init__"]) => {
+                    // A constructor step binds the class for the rest of the trace (harness.py 370-378).
+                    constructed.insert(class.symbol.as_str().to_owned());
+                }
+                (SymbolKind::Class, [_]) => {
+                    // A method needs an instance of its class, bound by an earlier step (harness.py 379-381).
+                    if !maybe_constructed && !constructed.contains(class.symbol.as_str()) {
+                        return Err(format!(
+                            "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+                        ));
+                    }
+                    // A property is read as an attribute, and the harness does not call it (harness.py 386-389).
+                    if named.property {
+                        return Err(format!(
+                            "{at} calls {shown}, which is a property: read it as an observation, not as a call"
+                        ));
+                    }
+                }
+                (SymbolKind::Class, []) => {
                     return Err(format!(
-                        "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+                        "{at} calls {shown}, which names the class {class_name}: a class is constructed by `{shown}.__init__`"
                     ));
                 }
-                // A property is read as an attribute, and the harness does not call it (harness.py 386-389).
-                if named.property {
+                (SymbolKind::Class, _) => {
                     return Err(format!(
-                        "{at} calls {shown}, which is a property: read it as an observation, not as a call"
+                        "{at} calls {shown}, which names no method of a class"
+                    ));
+                }
+                // A module-level function is called directly (harness.py 396-398).
+                (SymbolKind::Function, []) => {}
+                _ => {
+                    return Err(format!(
+                        "{at} calls {shown}, which does not name a class or a function"
                     ));
                 }
             }
-            (SymbolKind::Class, []) => {
-                return Err(format!(
-                    "{at} calls {shown}, which names the class {class_name}: a class is constructed by `{shown}.__init__`"
-                ));
-            }
-            (SymbolKind::Class, _) => {
-                return Err(format!(
-                    "{at} calls {shown}, which names no method of a class"
-                ));
-            }
-            // A module-level function is called directly (harness.py 396-398).
-            (SymbolKind::Function, []) => {}
-            _ => {
-                return Err(format!(
-                    "{at} calls {shown}, which does not name a class or a function"
-                ));
-            }
+        }
+        if named.unsettled {
+            maybe_constructed = true;
         }
         for observation in &step.observations {
             let observed = observation.name.as_str();
@@ -296,15 +379,16 @@ pub fn harness_contract(
             let Some((attribute, prefix)) = parts.split_last() else {
                 return Err(format!("{at}: an observation names `Class.attribute`"));
             };
-            // The part before the attribute must be a class, with nothing after it (harness.py 402-410).
             let not_a_class = || {
                 format!(
                     "{at}: {} does not name a class of the package, so its attribute cannot be read",
                     echo(&prefix.join("."))
                 )
             };
-            let Some((class, count)) = reached(index, package, prefix) else {
-                return Err(not_a_class());
+            let (class, count) = match reached(index, package, prefix) {
+                Reached::Found(class, count) => (class, count),
+                Reached::Missing => return Err(not_a_class()),
+                Reached::Unsettled => continue,
             };
             if class.kind != SymbolKind::Class || count != prefix.len() {
                 return Err(not_a_class());
@@ -312,17 +396,18 @@ pub fn harness_contract(
             let class_name = echo(prefix[count - 1]);
             // The instance must be bound by a construction in this trace, which this step's call may be (harness.py
             // 412-413).
-            if !constructed.contains(class.symbol.as_str()) {
+            if !maybe_constructed && !constructed.contains(class.symbol.as_str()) {
                 return Err(format!(
                     "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
                 ));
             }
             // A method read as an attribute is a bound method, which the harness does not return as a value (harness.py
-            // 421-422). An instance attribute of the same name may shadow it, which the class's own methods show.
-            if let Member::Defined(definition) = member(index, package, &class, attribute, 0)
+            // 421-422). An instance attribute of the same name may shadow it, and the engine cannot see every way one is
+            // set, so it refuses only when no attribute of the name can exist on the instance.
+            if let Member::Defined(definition) = hierarchy.member(&class, attribute)
                 && definition.kind == SymbolKind::Method
                 && !definition.property
-                && !assigned_on_self(index, package, &class, attribute, 0)
+                && !hierarchy.may_shadow(&class, attribute)
             {
                 return Err(format!(
                     "{at}: {shown} is a method, not an attribute: an observation reads a property or an instance attribute"
@@ -358,112 +443,396 @@ fn is_public_name(part: &str) -> bool {
 }
 
 /// The longest chain of parts that reaches a definition inside `package`, as the harness walks it (harness.py 315-344,
-/// locate): modules are passed through, and the first class or function ends the walk. Returns that definition and the
-/// number of parts it takes. A prefix that does not resolve gives `None`.
-fn reached(index: &SymbolIndex, package: &str, parts: &[&str]) -> Option<(Definition, usize)> {
+/// locate): modules are passed through, and the first class or function ends the walk.
+fn reached(index: &SymbolIndex, package: &str, parts: &[&str]) -> Reached {
     for count in 1..=parts.len() {
-        let symbol = Symbol::new(&format!("{package}.{}", parts[..count].join("."))).ok()?;
-        match index.resolve(&symbol) {
-            Resolution::Defined(definition) if definition.kind == SymbolKind::Module => {}
-            Resolution::Defined(definition) => return Some((definition, count)),
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// A member of a class, by the class's own definitions and then its bases, depth first and left to right. Every base
-/// is followed while the member is missing, and the first class that defines it answers.
-fn member(
-    index: &SymbolIndex,
-    package: &str,
-    class: &Definition,
-    name: &str,
-    depth: usize,
-) -> Member {
-    let Ok(symbol) = Symbol::new(&format!("{}.{name}", class.symbol)) else {
-        return Member::Missing;
-    };
-    match index.resolve(&symbol) {
-        Resolution::Defined(definition) => return Member::Defined(definition),
-        Resolution::Unresolved(Unresolved::NoSuchSymbol) => {}
-        _ => return Member::Unsettled,
-    }
-    if depth >= MAX_BASES {
-        return Member::Unsettled;
-    }
-    for base in &class.bases {
-        match base_class(index, package, class, base) {
-            Base::Package(parent) => match member(index, package, &parent, name, depth + 1) {
-                Member::Missing => {}
-                found => return found,
-            },
-            Base::Object => {}
-            Base::Outside => return Member::Outside(base.clone()),
-        }
-    }
-    Member::Missing
-}
-
-/// What a base expression of `class` is. The name is looked up where the class is written, from its enclosing scopes
-/// outward, the way Python looks it up, and then as written.
-fn base_class(index: &SymbolIndex, package: &str, class: &Definition, text: &str) -> Base {
-    if text == "object" {
-        return Base::Object;
-    }
-    if text.is_empty() {
-        return Base::Outside;
-    }
-    let mut candidates = Vec::new();
-    let mut scope = class.symbol.as_str();
-    while let Some((parent, _)) = scope.rsplit_once('.') {
-        candidates.push(format!("{parent}.{text}"));
-        scope = parent;
-    }
-    candidates.push(text.to_owned());
-    for candidate in candidates {
-        let Ok(symbol) = Symbol::new(&candidate) else {
-            return Base::Outside;
+        let Ok(symbol) = Symbol::new(&format!("{package}.{}", parts[..count].join("."))) else {
+            return Reached::Missing;
         };
         match index.resolve(&symbol) {
-            Resolution::Defined(definition)
-                if definition.kind == SymbolKind::Class
-                    && definition
-                        .symbol
-                        .as_str()
-                        .starts_with(&format!("{package}.")) =>
-            {
-                return Base::Package(definition);
-            }
-            Resolution::Defined(_) => return Base::Outside,
-            Resolution::Unresolved(Unresolved::NoSuchSymbol) => {}
-            _ => return Base::Outside,
+            Resolution::Defined(definition) if definition.kind == SymbolKind::Module => {}
+            Resolution::Defined(definition) => return Reached::Found(definition, count),
+            Resolution::Unresolved(Unresolved::NoSuchSymbol) => return Reached::Missing,
+            _ => return Reached::Unsettled,
         }
     }
-    Base::Outside
+    Reached::Missing
 }
 
-/// Whether a method of the package assigns `self.<name>` in the class or in a package base, so that an instance may
-/// carry an attribute of that name.
-fn assigned_on_self(
-    index: &SymbolIndex,
-    package: &str,
-    class: &Definition,
-    name: &str,
-    depth: usize,
-) -> bool {
-    if class
-        .instance_attributes
-        .iter()
-        .any(|attribute| attribute == name)
-    {
-        return true;
+/// The method resolution orders of the package's classes, for one lookup. Each class's order is computed once, so a
+/// lookup over a diamond costs one pass per class.
+struct Hierarchy<'a> {
+    index: &'a SymbolIndex,
+    package: &'a str,
+    /// The order of each class by symbol. `None` is unsettled. A class is unsettled while its own order is being computed,
+    /// which makes a cycle unsettled rather than endless.
+    orders: BTreeMap<String, Option<Vec<Node>>>,
+}
+
+impl<'a> Hierarchy<'a> {
+    fn new(index: &'a SymbolIndex, package: &'a str) -> Self {
+        Self {
+            index,
+            package,
+            orders: BTreeMap::new(),
+        }
     }
-    depth < MAX_BASES
-        && class.bases.iter().any(|base| {
-            matches!(
-                base_class(index, package, class, base),
-                Base::Package(parent) if assigned_on_self(index, package, &parent, name, depth + 1)
-            )
+
+    fn in_package(&self, symbol: &str) -> bool {
+        symbol
+            .strip_prefix(self.package)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// The import that binds `symbol` to another symbol, when there is one.
+    fn import_target(&self, symbol: &str) -> Option<String> {
+        let symbol = Symbol::new(symbol).ok()?;
+        self.index
+            .bindings()
+            .find_map(|binding: &Binding| match &binding.role {
+                BindingRole::Import { target } if binding.symbol == symbol => {
+                    Some(target.as_str().to_owned())
+                }
+                _ => None,
+            })
+    }
+
+    /// What the base at `position` of `class` is. The base is looked up where the class is written, from its enclosing
+    /// scopes outward, the way Python looks it up. A base the engine cannot see into is `Unknown`.
+    fn classify(&self, class: &Definition, position: usize, text: &str) -> Node {
+        let unknown = || Node::Unknown(format!("{}#{position}", class.symbol));
+        if text.is_empty() {
+            return unknown();
+        }
+        let scopes = scopes_of(class);
+        let (head, rest) = match text.split_once('.') {
+            Some((head, rest)) => (head, Some(rest)),
+            None => (text, None),
+        };
+        // A name bound by an import from outside the package is the imported class, if the engine knows it.
+        for scope in &scopes {
+            let bound = format!("{scope}.{head}");
+            if let Some(target) = self
+                .import_target(&bound)
+                .filter(|target| !self.in_package(target))
+            {
+                let full = match rest {
+                    Some(rest) => format!("{target}.{rest}"),
+                    None => target,
+                };
+                return if IMPORTED_OBJECT_CLASSES.contains(&full.as_str()) {
+                    Node::Object
+                } else {
+                    unknown()
+                };
+            }
+        }
+        let mut candidates: Vec<String> = scopes
+            .iter()
+            .map(|scope| format!("{scope}.{text}"))
+            .collect();
+        candidates.push(text.to_owned());
+        for candidate in candidates {
+            let Ok(symbol) = Symbol::new(&candidate) else {
+                return unknown();
+            };
+            match self.index.resolve(&symbol) {
+                Resolution::Defined(definition)
+                    if definition.kind == SymbolKind::Class
+                        && self.in_package(definition.symbol.as_str()) =>
+                {
+                    return Node::Package(definition);
+                }
+                Resolution::Defined(_) => return unknown(),
+                Resolution::Unresolved(Unresolved::NoSuchSymbol) => {}
+                _ => return unknown(),
+            }
+        }
+        match text {
+            "object" => Node::Object,
+            _ if BUILTIN_EXCEPTIONS.contains(&text) => Node::Exception(text.to_owned()),
+            _ => unknown(),
+        }
+    }
+
+    /// The method resolution order of a class (C3, as Python computes it), or `None` when it cannot be settled.
+    fn order(&mut self, class: &Definition, depth: usize) -> Option<Vec<Node>> {
+        if class.unknown_decorator || depth > MAX_DEPTH {
+            return None;
+        }
+        let key = class.symbol.as_str().to_owned();
+        if let Some(known) = self.orders.get(&key) {
+            return known.clone();
+        }
+        self.orders.insert(key.clone(), None);
+        let order = self.linearize(class, depth);
+        self.orders.insert(key, order.clone());
+        order
+    }
+
+    fn linearize(&mut self, class: &Definition, depth: usize) -> Option<Vec<Node>> {
+        let mut bases: Vec<Node> = class
+            .bases
+            .iter()
+            .enumerate()
+            .map(|(position, text)| self.classify(class, position, text))
+            .collect();
+        if bases.is_empty() {
+            bases.push(Node::Object);
+        }
+        let mut sequences = Vec::with_capacity(bases.len() + 1);
+        for base in &bases {
+            sequences.push(match base {
+                Node::Package(parent) => self.order(parent, depth + 1)?,
+                Node::Object => vec![Node::Object],
+                Node::Exception(name) => vec![Node::Exception(name.clone()), Node::Object],
+                Node::Unknown(_) => vec![base.clone()],
+            });
+        }
+        sequences.push(bases);
+        let mut order = vec![Node::Package(class.clone())];
+        order.extend(merge(sequences)?);
+        Some(order)
+    }
+
+    /// A member of a class, from its order: the first class that defines the name answers. A base the engine cannot see
+    /// into, reached before the answer, makes the name unsettled.
+    fn member(&mut self, class: &Definition, name: &str) -> Member {
+        let Some(order) = self.order(class, 0) else {
+            return Member::Unsettled;
+        };
+        for node in order {
+            match node {
+                Node::Package(owner) => match self.own(&owner, name) {
+                    Own::Defined(definition) if definition.unknown_decorator => {
+                        return Member::Unsettled;
+                    }
+                    Own::Defined(definition) => return Member::Defined(definition),
+                    Own::Unsettled => return Member::Unsettled,
+                    Own::Missing => {}
+                },
+                Node::Object => {}
+                Node::Exception(exception) => return Member::Outside(exception),
+                Node::Unknown(_) => return Member::Unsettled,
+            }
+        }
+        Member::Missing
+    }
+
+    /// A class's own definition of a name.
+    fn own(&self, owner: &Definition, name: &str) -> Own {
+        let Ok(symbol) = Symbol::new(&format!("{}.{name}", owner.symbol)) else {
+            return Own::Missing;
+        };
+        match self.index.resolve(&symbol) {
+            Resolution::Defined(definition) => Own::Defined(definition),
+            Resolution::Unresolved(Unresolved::NoSuchSymbol) => Own::Missing,
+            _ => Own::Unsettled,
+        }
+    }
+
+    /// Whether an instance of `class` may carry an attribute named `name` that the engine cannot see: an attribute some class
+    /// of the order assigns on its receiver, a method of the order that calls `setattr` or uses `__dict__`, or an order
+    /// the engine cannot settle.
+    fn may_shadow(&mut self, class: &Definition, name: &str) -> bool {
+        let Some(order) = self.order(class, 0) else {
+            return true;
+        };
+        order.iter().any(|node| match node {
+            Node::Package(owner) => {
+                owner.dynamic_attributes
+                    || owner
+                        .instance_attributes
+                        .iter()
+                        .any(|attribute| attribute == name)
+            }
+            Node::Unknown(_) => true,
+            Node::Object | Node::Exception(_) => false,
         })
+    }
+}
+
+/// The enclosing scopes of a class, from its own parent outward to the package's module.
+fn scopes_of(class: &Definition) -> Vec<String> {
+    let mut scopes = Vec::new();
+    let mut scope = class.symbol.as_str();
+    while let Some((parent, _)) = scope.rsplit_once('.') {
+        scopes.push(parent.to_owned());
+        scope = parent;
+    }
+    scopes
+}
+
+/// The C3 merge of the sequences. `None` when no order is consistent with them.
+fn merge(mut sequences: Vec<Vec<Node>>) -> Option<Vec<Node>> {
+    let mut merged = Vec::new();
+    loop {
+        sequences.retain(|sequence| !sequence.is_empty());
+        if sequences.is_empty() {
+            return Some(merged);
+        }
+        let head = sequences
+            .iter()
+            .map(|sequence| &sequence[0])
+            .find(|candidate| {
+                let key = candidate.key();
+                sequences
+                    .iter()
+                    .all(|sequence| sequence[1..].iter().all(|node| node.key() != key))
+            })?
+            .clone();
+        let key = head.key();
+        for sequence in &mut sequences {
+            if sequence[0].key() == key {
+                sequence.remove(0);
+            }
+        }
+        merged.push(head);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypertrial_repository::{Python, Snapshot};
+
+    /// An index of the given files, each a path under the source directory.
+    fn index_of(files: &[(&str, &str)]) -> SymbolIndex {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in files {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    fn class(index: &SymbolIndex, symbol: &str) -> Definition {
+        index
+            .definitions()
+            .find(|definition| definition.symbol.as_str() == symbol)
+            .expect("the class is indexed")
+            .clone()
+    }
+
+    #[test]
+    fn a_base_is_classified_by_what_the_engine_can_see() {
+        let source = "from abc import ABC\nimport abc\nfrom somelib import Thing\n\nclass Plain:\n    pass\n\nclass Queue(ABC):\n    pass\n\nclass Stack(abc.ABC):\n    pass\n\nclass Ext(Thing):\n    pass\n\nclass Broken(ValueError):\n    pass\n\nclass Sub(Plain):\n    pass\n\nclass Obj(object):\n    pass\n\nclass Unseen(make()):\n    pass\n";
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/mod.py", source)]);
+        let hierarchy = Hierarchy::new(&index, "pkg");
+        let base = |symbol: &str| {
+            let definition = class(&index, symbol);
+            hierarchy.classify(&definition, 0, &definition.bases[0])
+        };
+        assert!(
+            matches!(base("pkg.mod.Queue"), Node::Object),
+            "ABC from abc"
+        );
+        assert!(matches!(base("pkg.mod.Stack"), Node::Object), "abc.ABC");
+        assert!(matches!(base("pkg.mod.Obj"), Node::Object), "object");
+        assert!(
+            matches!(base("pkg.mod.Broken"), Node::Exception(ref name) if name == "ValueError"),
+            "a builtin exception"
+        );
+        assert!(
+            matches!(base("pkg.mod.Ext"), Node::Unknown(_)),
+            "an import from outside the package is unsettled"
+        );
+        assert!(
+            matches!(base("pkg.mod.Unseen"), Node::Unknown(_)),
+            "an expression that is not a name is unsettled"
+        );
+        assert!(
+            matches!(base("pkg.mod.Sub"), Node::Package(ref parent) if parent.symbol.as_str() == "pkg.mod.Plain"),
+            "a package class"
+        );
+    }
+
+    #[test]
+    fn the_member_follows_the_c3_order_across_a_diamond() {
+        // The counterexample: depth first would reach A.m through B, but C3 reaches C.m first.
+        let source = "class A:\n    def m(self):\n        return 1\n\nclass C(A):\n    def m(self):\n        return 2\n\nclass B(A):\n    pass\n\nclass D(B, C):\n    pass\n";
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/mod.py", source)]);
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        let d = class(&index, "pkg.mod.D");
+        let order: Vec<String> = hierarchy
+            .order(&d, 0)
+            .expect("settled")
+            .iter()
+            .map(Node::key)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "class:pkg.mod.D",
+                "class:pkg.mod.B",
+                "class:pkg.mod.C",
+                "class:pkg.mod.A",
+                "object"
+            ]
+        );
+        match hierarchy.member(&d, "m") {
+            Member::Defined(owner) => assert_eq!(owner.symbol.as_str(), "pkg.mod.C.m"),
+            _ => panic!("D.m is C.m"),
+        }
+    }
+
+    #[test]
+    fn an_order_that_c3_cannot_make_is_unsettled() {
+        // `X` wants A before B and `Y` wants B before A, so no order satisfies `Z`.
+        let source = "class A:\n    pass\n\nclass B:\n    pass\n\nclass X(A, B):\n    pass\n\nclass Y(B, A):\n    pass\n\nclass Z(X, Y):\n    pass\n";
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/mod.py", source)]);
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        let z = class(&index, "pkg.mod.Z");
+        assert!(hierarchy.order(&z, 0).is_none());
+        assert!(matches!(hierarchy.member(&z, "m"), Member::Unsettled));
+    }
+
+    #[test]
+    fn an_unknown_base_before_the_defining_class_makes_the_member_unsettled() {
+        let source = "from somelib import Thing\n\nclass A:\n    def m(self):\n        return 1\n\nclass U(Thing, A):\n    pass\n\nclass V(A, Thing):\n    pass\n";
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/mod.py", source)]);
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        let u = class(&index, "pkg.mod.U");
+        assert!(matches!(hierarchy.member(&u, "m"), Member::Unsettled));
+        let v = class(&index, "pkg.mod.V");
+        assert!(
+            matches!(hierarchy.member(&v, "m"), Member::Defined(ref owner) if owner.symbol.as_str() == "pkg.mod.A.m"),
+            "a base after the defining class does not reach it"
+        );
+    }
+
+    #[test]
+    fn a_deep_diamond_ladder_is_read_without_exponential_work() {
+        // Each level joins two classes that both derive from the level below. A depth-first walk visits 2^40 paths.
+        let mut source = String::from("class J0:\n    def m(self):\n        return 0\n\n");
+        for level in 1..=40 {
+            source.push_str(&format!(
+                "class A{level}(J{below}):\n    pass\n\nclass B{level}(J{below}):\n    pass\n\nclass J{level}(A{level}, B{level}):\n    pass\n\n",
+                below = level - 1
+            ));
+        }
+        let index = index_of(&[("pkg/__init__.py", ""), ("pkg/ladder.py", &source)]);
+        let mut hierarchy = Hierarchy::new(&index, "pkg");
+        let top = class(&index, "pkg.ladder.J40");
+        match hierarchy.member(&top, "m") {
+            Member::Defined(owner) => assert_eq!(owner.symbol.as_str(), "pkg.ladder.J0.m"),
+            _ => panic!("the ladder reaches J0.m"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_text_is_cut_to_the_limit_with_its_ellipsis() {
+        assert_eq!(echo(&"a".repeat(256)), "a".repeat(256));
+        let cut = echo(&"a".repeat(300));
+        assert_eq!(cut.len(), 256);
+        assert!(cut.ends_with("..."));
+        // Each "é" is two bytes. The cut keeps 252 bytes, which is the last boundary before 253, so the result is 255.
+        let multi = echo(&"é".repeat(200));
+        assert_eq!(multi.len(), 255);
+        assert!(multi.ends_with("..."));
+    }
 }

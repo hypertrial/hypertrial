@@ -33,8 +33,16 @@ pub struct Definition {
     /// The explicit base classes of a class, as dotted text, in order. A base that is not a dotted name is an empty
     /// string. Empty for other kinds.
     pub bases: Vec<String>,
-    /// The names a class's methods assign as `self.<name>`, sorted and unique. Empty for other kinds.
+    /// The names a class's methods assign on their first parameter, as `<receiver>.<name>`, sorted and unique. Empty for
+    /// other kinds.
     pub instance_attributes: Vec<String>,
+    /// Whether a decorator the engine does not recognize applies. Known decorators are `staticmethod`, `classmethod`,
+    /// `overload`, `property`, `cached_property`, and a setter, getter or deleter part of a chain. The decorator may
+    /// change what the name is, or, on a class, its constructor and bases.
+    pub unknown_decorator: bool,
+    /// Whether a method of a class calls `setattr` or uses `__dict__`, so that an instance may carry attributes the
+    /// scanner does not see. False for other kinds.
+    pub dynamic_attributes: bool,
     /// The file that defines it.
     pub path: RelPath,
     /// The lines the definition spans, decorators included, 1-based and inclusive. A definition built from several

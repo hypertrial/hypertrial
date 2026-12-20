@@ -306,6 +306,29 @@ fn is_property(decorators: &[Expr]) -> bool {
     })
 }
 
+/// Whether some decorator is one the engine does not recognize. The recognized ones are the property parts, `staticmethod`,
+/// `classmethod` and `overload`, by name or as an attribute.
+fn unknown_decorator(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|decorator| {
+        let name = match decorator {
+            Expr::Name(name) => name.id.as_str(),
+            Expr::Attribute(attribute) => attribute.attr.as_str(),
+            _ => return true,
+        };
+        !matches!(
+            name,
+            "property"
+                | "cached_property"
+                | "setter"
+                | "getter"
+                | "deleter"
+                | "staticmethod"
+                | "classmethod"
+                | "overload"
+        )
+    })
+}
+
 /// The dotted text of a name or an attribute chain, such as `pkg.Base`. Any other expression has none.
 fn dotted(expression: &Expr) -> Option<String> {
     match expression {
@@ -313,51 +336,85 @@ fn dotted(expression: &Expr) -> Option<String> {
         Expr::Attribute(attribute) => {
             dotted(&attribute.value).map(|head| format!("{head}.{}", attribute.attr.as_str()))
         }
+        // A subscripted base, such as `Queue[int]`, is the base it subscripts.
+        Expr::Subscript(subscript) => dotted(&subscript.value),
         _ => None,
     }
 }
 
-/// The names assigned as `self.<name>` in a method body, including in its nested blocks and not in nested definitions.
-fn self_assignments(body: &[Stmt], names: &mut BTreeSet<String>) {
+/// Finds a call to `setattr` and a use of `__dict__`, which can give an instance attributes the scanner does not read.
+#[derive(Default)]
+struct DynamicFinder {
+    found: bool,
+}
+
+impl Visitor for DynamicFinder {
+    fn visit_expr(&mut self, node: Expr) {
+        match &node {
+            Expr::Call(call) if matches!(&*call.func, Expr::Name(name) if name.id.as_str() == "setattr") =>
+            {
+                self.found = true;
+            }
+            Expr::Attribute(attribute) if attribute.attr.as_str() == "__dict__" => {
+                self.found = true
+            }
+            _ => {}
+        }
+        self.generic_visit_expr(node);
+    }
+}
+
+/// Whether a method body calls `setattr` or uses `__dict__`, anywhere in it.
+fn uses_dynamic_attributes(body: &[Stmt]) -> bool {
+    let mut finder = DynamicFinder::default();
+    for statement in body {
+        finder.visit_stmt(statement.clone());
+    }
+    finder.found
+}
+
+/// The names assigned as `<receiver>.<name>` in a method body, including in its nested blocks and not in nested
+/// definitions.
+fn self_assignments(body: &[Stmt], receiver: &str, names: &mut BTreeSet<String>) {
     for statement in body {
         match statement {
             Stmt::Assign(node) => {
                 for target in &node.targets {
-                    self_target(target, names);
+                    self_target(target, receiver, names);
                 }
             }
-            Stmt::AugAssign(node) => self_target(&node.target, names),
-            Stmt::AnnAssign(node) => self_target(&node.target, names),
+            Stmt::AugAssign(node) => self_target(&node.target, receiver, names),
+            Stmt::AnnAssign(node) => self_target(&node.target, receiver, names),
             Stmt::FunctionDef(_) | Stmt::AsyncFunctionDef(_) | Stmt::ClassDef(_) => {}
             Stmt::If(node) => {
-                self_assignments(&node.body, names);
-                self_assignments(&node.orelse, names);
+                self_assignments(&node.body, receiver, names);
+                self_assignments(&node.orelse, receiver, names);
             }
             other => {
                 for nested in nested_bodies(other) {
-                    self_assignments(nested, names);
+                    self_assignments(nested, receiver, names);
                 }
             }
         }
     }
 }
 
-/// Records `self.<name>` when it is an assignment target, and the names inside a tuple or list target.
-fn self_target(target: &Expr, names: &mut BTreeSet<String>) {
+/// Records `<receiver>.<name>` when it is an assignment target, and the names inside a tuple or list target.
+fn self_target(target: &Expr, receiver: &str, names: &mut BTreeSet<String>) {
     match target {
         Expr::Attribute(attribute) => {
-            if matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == "self") {
+            if matches!(&*attribute.value, Expr::Name(name) if name.id.as_str() == receiver) {
                 names.insert(attribute.attr.as_str().to_owned());
             }
         }
         Expr::Tuple(tuple) => tuple
             .elts
             .iter()
-            .for_each(|element| self_target(element, names)),
+            .for_each(|element| self_target(element, receiver, names)),
         Expr::List(list) => list
             .elts
             .iter()
-            .for_each(|element| self_target(element, names)),
+            .for_each(|element| self_target(element, receiver, names)),
         _ => {}
     }
 }
@@ -422,6 +479,9 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
             continue;
         }
         let property = members.iter().any(|record| record.definition.property);
+        let unknown = members
+            .iter()
+            .any(|record| record.definition.unknown_decorator);
         let start = members
             .iter()
             .map(|record| record.definition.lines.start())
@@ -442,6 +502,7 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         if let Some(record) = slots[first].as_mut() {
             record.definition.lines = lines;
             record.definition.property = property;
+            record.definition.unknown_decorator = unknown;
             record.chain = true;
         }
     }
@@ -479,6 +540,8 @@ impl Scanner<'_> {
                     property: false,
                     bases: Vec::new(),
                     instance_attributes: Vec::new(),
+                    unknown_decorator: false,
+                    dynamic_attributes: false,
                     path: self.path.clone(),
                     lines,
                 },
@@ -663,6 +726,8 @@ impl Scanner<'_> {
                 property: is_property(head.decorators),
                 bases: Vec::new(),
                 instance_attributes: Vec::new(),
+                unknown_decorator: unknown_decorator(head.decorators),
+                dynamic_attributes: false,
                 path: self.path.clone(),
                 lines,
             },
@@ -688,14 +753,25 @@ impl Scanner<'_> {
                 .map(|base| dotted(base).unwrap_or_default())
                 .collect();
             let mut names = BTreeSet::new();
+            let mut dynamic = false;
             for statement in &class.body {
-                if let Stmt::FunctionDef(method) = statement {
-                    self_assignments(&method.body, &mut names);
-                } else if let Stmt::AsyncFunctionDef(method) = statement {
-                    self_assignments(&method.body, &mut names);
+                let (arguments, body) = match statement {
+                    Stmt::FunctionDef(method) => (&method.args, &method.body),
+                    Stmt::AsyncFunctionDef(method) => (&method.args, &method.body),
+                    _ => continue,
+                };
+                // The receiver is the first parameter, whatever it is called.
+                let first = arguments
+                    .posonlyargs
+                    .first()
+                    .or_else(|| arguments.args.first());
+                if let Some(first) = first {
+                    self_assignments(body, first.def.arg.as_str(), &mut names);
                 }
+                dynamic |= uses_dynamic_attributes(body);
             }
             record.definition.instance_attributes = names.into_iter().collect();
+            record.definition.dynamic_attributes = dynamic;
         }
     }
 

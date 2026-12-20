@@ -482,3 +482,45 @@ fn a_cached_property_is_a_property() {
         assert!(found.property, "{symbol} is a cached property");
     }
 }
+
+#[test]
+fn a_class_records_its_receiver_subscripted_bases_and_unknown_decorators() {
+    let source = "from .base import Base\n\nclass Named(Base[int]):\n    def __init__(this, n):\n        this.n = n\n\n    @staticmethod\n    def make():\n        return 1\n\n    @plugin.register\n    def hooked(self):\n        return 2\n\nclass Dynamic:\n    def __init__(self):\n        setattr(self, 'x', 1)\n\nclass Mapped:\n    def __init__(self):\n        self.__dict__['y'] = 1\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/named.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let find = |name: &str| {
+        index
+            .definitions()
+            .find(|d| d.symbol.as_str() == name)
+            .expect("the definition is indexed")
+            .clone()
+    };
+    let named = find("demo.named.Named");
+    assert_eq!(
+        named.bases,
+        ["Base"],
+        "a subscripted base is the base it subscripts"
+    );
+    assert_eq!(
+        named.instance_attributes,
+        ["n"],
+        "the first parameter is the receiver"
+    );
+    assert!(!named.unknown_decorator && !named.dynamic_attributes);
+    assert!(
+        !find("demo.named.Named.make").unknown_decorator,
+        "staticmethod is known"
+    );
+    assert!(
+        find("demo.named.Named.hooked").unknown_decorator,
+        "an unknown decorator is recorded"
+    );
+    assert!(
+        find("demo.named.Dynamic").dynamic_attributes,
+        "setattr is dynamic"
+    );
+    assert!(
+        find("demo.named.Mapped").dynamic_attributes,
+        "__dict__ is dynamic"
+    );
+}

@@ -194,15 +194,17 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
     }
 }
 
-/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. `subject` is
-/// the resolved symbol's text.
+/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. An operation
+/// the engine cannot settle may stand for the subject, so it counts (the harness decides). `subject` is the resolved
+/// symbol's text.
 fn calls(index: &SymbolIndex, package: &str, trace: &Trace, subject: &str) -> bool {
     trace.steps().iter().any(|step| {
         resolve_call(index, package, step.call.operation.as_str()).is_ok_and(|named| {
-            named
-                .symbols
-                .iter()
-                .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
+            named.unsettled
+                || named
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol == subject || symbol.starts_with(&format!("{subject}.")))
         })
     })
 }
@@ -479,6 +481,111 @@ class Lazy:
         return self.n
 ";
 
+    /// The bases and decorators the engine cannot see into, and the shapes it can: an `ABC` base, a subscripted package
+    /// base, an external base, an exception base, a class with an external base before a package base, a decorator the
+    /// engine does not know, a class that sets attributes dynamically, and an instance attribute named by a first
+    /// parameter that is not `self`.
+    const BASES: &str = "\
+import abc
+from abc import ABC
+from somelib import Thing
+from plugins import register
+
+from .derived import Base
+
+
+class Queue(ABC):
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    def put(self, item):
+        self.last = item
+
+
+class Stack(abc.ABC):
+    def __init__(self):
+        self.depth = 0
+
+    def push(self, item):
+        self.depth += 1
+
+
+class Ints(Base[int]):
+    pass
+
+
+class Ext(Thing):
+    def __init__(self):
+        self.ready = True
+
+    def ping(self):
+        return 1
+
+
+class Mixed(Ext, Base):
+    pass
+
+
+class Broken(ValueError):
+    pass
+
+
+class Quiet:
+    def __init__(self):
+        self.n = 0
+
+    def _tick(self):
+        self.n += 1
+
+
+class Hooked:
+    def __init__(self):
+        self.n = 0
+
+    @register
+    def hook(self):
+        return 1
+
+
+class Loose:
+    def __init__(self):
+        setattr(self, 'label', 1)
+
+    def label(self):
+        return 2
+
+
+class Shadowed:
+    def __init__(me):
+        me.bump = None
+
+    def bump(me):
+        return 1
+
+
+Alias = Queue
+";
+
+    /// A diamond: `D(B, C)`, where `C` overrides `A.m`. Depth first would reach `A.m` through `B`.
+    const DIAMOND: &str = "\
+class A:
+    def m(self):
+        return 1
+
+
+class C(A):
+    def m(self):
+        return 2
+
+
+class B(A):
+    pass
+
+
+class D(B, C):
+    pass
+";
+
     fn index() -> SymbolIndex {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let source = dir.path().join("source");
@@ -490,6 +597,8 @@ class Lazy:
         .expect("__init__.py");
         std::fs::write(source.join("pkg/queue.py"), QUEUE).expect("queue.py");
         std::fs::write(source.join("pkg/derived.py"), DERIVED).expect("derived.py");
+        std::fs::write(source.join("pkg/bases.py"), BASES).expect("bases.py");
+        std::fs::write(source.join("pkg/diamond.py"), DIAMOND).expect("diamond.py");
         let snapshot =
             Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
         SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
@@ -990,5 +1099,210 @@ class Lazy:
             error.len() < 320 && error.contains("..., which is not a definition"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_abc_base_keeps_its_constructor_and_its_methods() {
+        let steps = vec![
+            step("bases.Queue.__init__", json!([3]), returns(), json!([])),
+            step(
+                "bases.Queue.put",
+                json!(["a"]),
+                returns(),
+                json!([observed("bases.Queue.last", json!(1))]),
+            ),
+            step("bases.Stack.__init__", json!([]), returns(), json!([])),
+            step("bases.Stack.push", json!(["a"]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.bases.Queue")),
+            None
+        );
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.bases.Stack")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_subscripted_package_base_resolves_through_the_base() {
+        let steps = vec![
+            step("bases.Ints.__init__", json!([2]), returns(), json!([])),
+            step("bases.Ints.enqueue", json!(["a"]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps.clone()), Ok(()));
+        let named = resolve_call(&index(), "pkg", "bases.Ints.enqueue").expect("it resolves");
+        assert!(!named.unsettled);
+        assert!(
+            named
+                .symbols
+                .contains(&"pkg.derived.Base.enqueue".to_owned()),
+            "{:?}",
+            named.symbols
+        );
+        let control = vec![
+            step("bases.Ints.__init__", json!([2]), returns(), json!([])),
+            step("bases.Ints.enqueue", json!(["b"]), returns(), json!([])),
+        ];
+        assert_eq!(
+            rules_for("pkg.derived.Base.enqueue", steps.clone(), control, steps),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_unknown_external_base_is_neither_refused_nor_dropped() {
+        let steps = vec![
+            step("bases.Ext.__init__", json!([]), returns(), json!([])),
+            step("bases.Ext.ping", json!([]), returns(), json!([])),
+            step("bases.Ext.elsewhere", json!([]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+        assert_eq!(
+            uncallable(&index(), "pkg", &subject_of("pkg.bases.Ext")),
+            None
+        );
+        assert!(
+            resolve_call(&index(), "pkg", "bases.Ext.elsewhere")
+                .expect("it resolves")
+                .unsettled
+        );
+    }
+
+    #[test]
+    fn an_exception_base_is_refused_and_its_class_is_dropped() {
+        let error = contract_of(vec![step(
+            "bases.Broken.__init__",
+            json!([]),
+            returns(),
+            json!([]),
+        )])
+        .expect_err("refused");
+        assert!(
+            error.contains("constructed by code outside the package")
+                && error.contains("ValueError"),
+            "{error}"
+        );
+        let reason = uncallable(&index(), "pkg", &subject_of("pkg.bases.Broken")).expect("dropped");
+        assert!(
+            reason.contains("constructed by code outside the package"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_external_base_before_a_package_base_makes_the_inherited_member_unsettled() {
+        let steps = vec![
+            step("bases.Mixed.__init__", json!([]), returns(), json!([])),
+            step("bases.Mixed.enqueue", json!(["a"]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps.clone()), Ok(()));
+        assert!(
+            resolve_call(&index(), "pkg", "bases.Mixed.enqueue")
+                .expect("it resolves")
+                .unsettled,
+            "the unknown base comes first, so the name may be its own"
+        );
+        let control = vec![
+            step("bases.Mixed.__init__", json!([]), returns(), json!([])),
+            step("bases.Mixed.enqueue", json!(["b"]), returns(), json!([])),
+        ];
+        assert_eq!(
+            rules_for("pkg.derived.Base.enqueue", steps.clone(), control, steps),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_single_underscore_call_is_refused_as_a_private_name() {
+        let error = contract_of(vec![
+            step("bases.Quiet.__init__", json!([]), returns(), json!([])),
+            step("bases.Quiet._tick", json!([]), returns(), json!([])),
+        ])
+        .expect_err("refused");
+        assert!(error.contains("which has _tick"), "{error}");
+    }
+
+    #[test]
+    fn a_diamond_resolves_by_the_c3_order_not_depth_first() {
+        let body = vec![
+            step("diamond.D.__init__", json!([]), returns(), json!([])),
+            step("diamond.D.m", json!([]), returns(), json!([])),
+        ];
+        let control = vec![
+            step("diamond.D.__init__", json!([]), returns(), json!([])),
+            step("diamond.D.m", json!([]), returns(), json!([])),
+            step("diamond.D.m", json!([]), returns(), json!([])),
+        ];
+        assert_eq!(
+            rules_for(
+                "pkg.diamond.C.m",
+                body.clone(),
+                control.clone(),
+                body.clone()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            rules_for("pkg.diamond.A.m", body.clone(), control, body),
+            Err("the body does not call the subject pkg.diamond.A.m".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_name_bound_by_assignment_is_unsettled_and_accepted() {
+        // `Alias = Queue` is not a definition, so the engine cannot tell what the name stands for. The harness calls it.
+        let steps = vec![
+            step("bases.Alias.__init__", json!([3]), returns(), json!([])),
+            step("bases.Alias.put", json!(["a"]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+        assert!(
+            resolve_call(&index(), "pkg", "bases.Alias.put")
+                .expect("it resolves")
+                .unsettled
+        );
+    }
+
+    #[test]
+    fn an_unknown_decorator_makes_a_name_unsettled_not_a_method() {
+        let steps = vec![
+            step(
+                "bases.Hooked.__init__",
+                json!([]),
+                returns(),
+                json!([observed("bases.Hooked.hook", json!(1))]),
+            ),
+            step("bases.Hooked.hook", json!([]), returns(), json!([])),
+        ];
+        assert_eq!(contract_of(steps), Ok(()));
+        assert!(
+            resolve_call(&index(), "pkg", "bases.Hooked.hook")
+                .expect("it resolves")
+                .unsettled
+        );
+    }
+
+    #[test]
+    fn a_class_that_sets_attributes_dynamically_may_carry_its_method_as_an_attribute() {
+        let steps = vec![step(
+            "bases.Loose.__init__",
+            json!([]),
+            returns(),
+            json!([observed("bases.Loose.label", json!(2))]),
+        )];
+        assert_eq!(contract_of(steps), Ok(()));
+    }
+
+    #[test]
+    fn an_instance_attribute_named_by_a_first_parameter_shadows_the_method() {
+        let steps = vec![step(
+            "bases.Shadowed.__init__",
+            json!([]),
+            returns(),
+            json!([observed("bases.Shadowed.bump", json!(1))]),
+        )];
+        assert_eq!(contract_of(steps), Ok(()));
     }
 }

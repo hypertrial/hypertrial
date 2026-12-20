@@ -96,11 +96,14 @@ written, so its maintenance is a risk to watch.
 - **Same-name parts fold into one definition.** A property with its `setter`, `getter` and `deleter`, and an
   `@overload` set with its one plain implementation, are one symbol. Its span covers every part, so a change to any
   part is a change to the symbol. Parts in a block are not folded.
-- **Class fields.** A `Definition` has `property`, which is set for `@property`, `functools.cached_property` (or
-  `cached_property`), and a setter, getter or deleter part of a chain. `bases` lists a class's explicit base expressions as
-  dotted text, in order; a base that is not a name or an attribute chain is an empty string. `instance_attributes` lists,
-  sorted and unique, the names its methods assign as `self.<name>`, including in nested blocks but not in nested
-  definitions. Both are empty for other kinds, and the index does not resolve a base: the caller does.
+- **Definition fields for the checks.** A `Definition` has `property`, set for `@property`, `cached_property` (by name or
+  as an attribute), and a setter, getter or deleter part of a chain. `bases` lists a class's explicit base expressions as
+  dotted text, in order; a subscripted base (`Base[int]`) is the base it subscripts, and a base that is not a name or an
+  attribute chain is an empty string. `instance_attributes` lists, sorted and unique, the names a class's methods assign on
+  their first parameter (`<receiver>.<name>`), in their nested blocks but not in nested definitions. `unknown_decorator` is
+  set when a decorator is not one the engine knows (`staticmethod`, `classmethod`, `overload`, the property parts). A
+  folded chain has it if any part does. `dynamic_attributes` is set on a class whose method calls `setattr` or uses
+  `__dict__`. The index resolves no base: the caller does. Fields other than `property` are empty or false for other kinds.
 - **Imports.** `import a`, `import a.b as c`, and `from X import a [as b]` (absolute or relative) bind names, and a
   name bound by an import is followed to its target. Star imports bind nothing that can be seen, so they are not
   followed. Imports and assignments inside a function do not bind a module-level name.
