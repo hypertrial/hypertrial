@@ -5,6 +5,8 @@
 //! The principle: the engine refuses a trace, or leaves an obligation unasked, only when it is certain that the harness
 //! would refuse the trace or could not run it. When it is uncertain (a base it cannot see into, a name bound in more than
 //! one way, a decorator it does not know, an attribute that may be set dynamically), it accepts, and the harness decides.
+//! Two skips are not of this kind (shape 1 and shape 2 of O75, decided by `unsearchable` below): they are owner decisions
+//! under O75, with a stated cost, and they are not uncertainty.
 //! A name the engine cannot settle is `unsettled`. The subject rule counts an unsettled call as a possible call of the
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
@@ -664,11 +666,13 @@ impl<'a> Hierarchy<'a> {
 /// one, and the search reads them, so the reason and the search agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unsearchable {
-    /// The subject is a class or method that no check can call directly, under the strict subject rule (O75, owner-confirmed
-    /// 2026-12-20): only a settled direct call counts for it, and the skip is that policy's cost.
+    /// An owner decision under O75 (2026-12-20), outside the principle: the subject is a class or method that no class can
+    /// construct, so under the strict subject rule only a settled direct call counts for it. A check through an alias is
+    /// refused, and the claim gets no checks, so it cannot be corroborated. That is the cost of the decision.
     Refused(String),
     /// The subject's last name is not a public name, so the stub search cannot stub it (`stub_owner`, harness.py 544) and no
-    /// survives or fails verdict is possible. This is certain, and needs no policy.
+    /// survives or fails verdict is possible, which is certain. The skip is an owner decision under O75, outside the
+    /// principle: the claim gets no checks, so it cannot be corroborated, and a check of the subject is refused by name.
     Unstubbable(String),
     /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
     /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.

@@ -6667,7 +6667,7 @@ fn a_subject_no_check_can_search_is_not_asked_and_its_claim_cannot_be_searched()
 #[test]
 fn a_class_that_an_unknown_base_could_extend_is_asked_and_its_claim_is_not_cannot_be_searched() {
     // `Lazy`'s base is a call the engine cannot read, and it could be `Frozen`. So no class is certainly unbuildable on
-    // `Frozen`, and `Frozen` is asked, as is `Lazy.run`. The `__init__` is asked as before.
+    // `Frozen`, and `Frozen` is asked, as is `Lazy.run`. The `__init__` is asked.
     let subjects = [
         ("waiting_queue.extra.Quiet.__init__", 2),
         ("waiting_queue.extra.Quiet._tick", 2),

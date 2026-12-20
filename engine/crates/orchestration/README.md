@@ -17,7 +17,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   no reply for. Each check is refused by the engine's rules, which include the static part of the harness contract (O74), so
   a contract violation is repaired in the stage rather than errored in the runner. Obligations are not dropped from
   the report. An obligation whose subject no check can search is not asked and is listed as not checkable (O75). Three
-  cases, tested in this order: the `__init__` of a package class is asked and marked `cannot_be_searched`; a class or method
+  cases, checked in this order: the `__init__` of a class whose constructor is the package's is asked and marked
+  `cannot_be_searched`; a class or method
   that no class of the package can construct is skipped under the strict subject rule, where only a settled direct call
   counts (owner-confirmed 2026-12-20); and any other subject whose last name is not public is skipped, because the stub
   search cannot stub it. That last skip is a decision under O75: no verdict is lost, but its claim gets no checks, so it is
@@ -27,7 +28,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   `tests/build.rs`, with a fixture package in `tests/fixtures/build/`.
 - **Validation and prompts** (`src/validate/`, `src/prompt/`). Subjects, citations and traces, and one prompt per stage
   with its version, schema and instruction. `validate::traces::check_rules` compares a check's subject and operations by
-  the definitions they resolve to, so a call through a re-export or an inherited method counts (O74). It also applies the
+  the definitions they resolve to, so a call through a re-export or an inherited method counts (O74). A check of a subject
+  the stub search cannot stub (a last name that is not public, O75) is refused by name. It also applies the
   static part of the harness contract to each trace, in `validate::contract`: the rules that `harness.py` applies before a
   run, each citing its lines, with names resolved through the package's classes and their bases. The rules that need a run
   are left to the harness.
