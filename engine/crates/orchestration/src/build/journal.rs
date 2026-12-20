@@ -392,7 +392,6 @@ pub fn transfer(
     })
 }
 
-/// A list a stage log holds under `name`, which is empty when the log has none.
 /// The unsearchable obligations of a stage log. A log written before O75 has none.
 fn unsearchable_from(entry: &Value) -> Step<Vec<(RecordId, Unsearchable)>> {
     let Some(Value::Array(items)) = entry.get("unsearchable") else {
@@ -414,6 +413,7 @@ fn unsearchable_from(entry: &Value) -> Step<Vec<(RecordId, Unsearchable)>> {
         .collect()
 }
 
+/// A list a stage log holds under `name`, which is empty when the log has none.
 fn list_from<T: serde::de::DeserializeOwned>(entry: &Value, name: &str) -> Step<Vec<T>> {
     serde_json::from_value(entry.get(name).cloned().unwrap_or_else(|| json!([])))
         .map_err(|_| corrupt(&format!("a stage's {name} is not valid")))

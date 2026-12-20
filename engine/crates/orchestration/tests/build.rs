@@ -6728,3 +6728,92 @@ fn a_class_that_an_unknown_base_could_extend_is_asked_and_its_claim_is_not_canno
         assert_eq!(entry.reasons, vec![InconclusiveReason::CannotBeSearched]);
     }
 }
+
+/// The checks stage journals the unsearchable obligations it skips (O75), and a resumed build restores them. The run stops
+/// in `execute`, after the checks stage completed and before the search, so the resumed search reads the restored entries:
+/// the claims of `QueueFull` are inconclusive for `cannot_be_searched`, as in the uninterrupted build.
+#[test]
+fn the_unsearchable_obligations_of_a_completed_checks_stage_survive_a_resume() {
+    let search = Search::On {
+        max_stub_runs: 1_000,
+    };
+    let model = || {
+        let model = thirty_five_model();
+        model.script(
+            "missing-claim",
+            ok(
+                "call-missing",
+                4_000,
+                missing_reply(ENQUEUE_SUBJECT, NOT_STORED),
+            ),
+        );
+        model
+    };
+    let queue_full = "waiting_queue.QueueFull";
+
+    let uninterrupted = Fixture::new(&[]);
+    let expected_model = model();
+    let expected = run_searching(
+        &uninterrupted,
+        &Reading::new(&expected_model),
+        &Stubs::new(None),
+        &CounterNonce::default(),
+        None,
+        search,
+    )
+    .expect("build");
+    assert_eq!(expected.stopped, None);
+    let expected_entries = outcomes_of(&expected, queue_full);
+    assert!(!expected_entries.is_empty(), "QueueFull is searched");
+    for entry in &expected_entries {
+        assert_eq!(
+            entry.reasons,
+            vec![InconclusiveReason::CannotBeSearched],
+            "{queue_full}"
+        );
+    }
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let stopping = Stubs::new(None);
+    let outage = Outage {
+        inner: &stopping,
+        at: 1,
+        runs: Cell::new(0),
+    };
+    let stopped = run_searching(
+        &fixture,
+        &Reading::new(&model()),
+        &outage,
+        &nonces,
+        None,
+        search,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("the build stopped");
+    assert_eq!(stop.stage, "execute");
+    assert_eq!(stopped.network, None);
+
+    let resumed = run_searching(
+        &fixture,
+        &Reading::new(&model()),
+        &Stubs::new(None),
+        &nonces,
+        Some(&stopped.run),
+        search,
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, expected.network);
+    assert_eq!(resumed.rejected, expected.rejected);
+    assert_eq!(resumed.search, expected.search);
+    let resumed_entries = outcomes_of(&resumed, queue_full);
+    assert_eq!(resumed_entries.len(), expected_entries.len());
+    for entry in resumed_entries {
+        assert_eq!(
+            entry.reasons,
+            vec![InconclusiveReason::CannotBeSearched],
+            "{queue_full}"
+        );
+    }
+}
