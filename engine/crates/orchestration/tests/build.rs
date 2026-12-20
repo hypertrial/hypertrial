@@ -1254,8 +1254,9 @@ fn a_body_that_fails_before_any_subject_step_is_counted_as_errored_and_is_not_di
 #[test]
 fn an_inferred_claim_about_the_class_is_not_asked_so_its_failing_body_is_never_run() {
     // The only inferred claim of the fixture is about the class `WaitingQueue` (O75, shape 4). Its obligation is not asked, so
-    // its check, whose body would fail, is never run, and no inferred failing body is refused. Coverage gap: no build-level
-    // test now reaches `checks.refused_inferred_failing`, since the fixture has no other inferred claim with an asked obligation.
+    // its check, whose body would fail, is never run, and no inferred failing body is refused. No build-level test reaches
+    // `checks.refused_inferred_failing`, since the fixture has no other inferred claim with an asked obligation. Its counter
+    // and reason are pinned at the unit level by `build::execute::tests::a_failing_body_on_an_inferred_claim_is_refused_with_its_counter_and_reason`.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&happy_checks());
     let runner = Runner::with(&[(CAPACITY_STEPS, Plan::FailBody)]);

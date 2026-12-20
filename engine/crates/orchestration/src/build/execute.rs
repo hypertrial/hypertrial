@@ -234,18 +234,10 @@ fn judge(
             "the failing control did not fail, or the witness did not reach the case".to_owned(),
         )
     } else {
-        match decide(outcome.result.outcome, target.claim.basis()) {
-            Decision::Error => refused(
-                &check_id,
-                "checks.errored",
-                "the check's run errored".to_owned(),
-            ),
-            Decision::RefuseInferred => refused(
-                &check_id,
-                "checks.refused_inferred_failing",
-                "the body fails on an inferred claim".to_owned(),
-            ),
-            Decision::Accept => accept(run, state, target, &outcome)?,
+        let decision = decide(outcome.result.outcome, target.claim.basis());
+        match refusal(decision) {
+            Some((counter, reason)) => refused(&check_id, counter, reason.to_owned()),
+            None => accept(run, state, target, &outcome)?,
         }
     };
     Ok(Delta {
@@ -275,6 +267,18 @@ fn decide(outcome: RunOutcome, basis: Basis) -> Decision {
         RunOutcome::Failed if basis == Basis::Stated => Decision::Accept,
         RunOutcome::Failed => Decision::RefuseInferred,
         _ => Decision::Error,
+    }
+}
+
+/// The counter and the reason of a check the decision refuses, or `None` when the decision accepts it.
+fn refusal(decision: Decision) -> Option<(&'static str, &'static str)> {
+    match decision {
+        Decision::Error => Some(("checks.errored", "the check's run errored")),
+        Decision::RefuseInferred => Some((
+            "checks.refused_inferred_failing",
+            "the body fails on an inferred claim",
+        )),
+        Decision::Accept => None,
     }
 }
 
@@ -313,7 +317,7 @@ fn accept(
         target.obligation,
         &check_id,
         &result_id,
-        cited_paths(state, target.claim),
+        || cited_paths(state, target.claim),
     );
     let evidence = Evidences {
         common: super::claims::common(
@@ -342,21 +346,22 @@ fn accept(
     })
 }
 
-/// The Sources Disagree input an accepted run adds: a failing body is one, and a passing body is not.
+/// The Sources Disagree input an accepted run adds: a failing body is one, and a passing body is not. The sources are read
+/// only for a failing body, since a passing body does not scan the records for them.
 fn disagree_input(
     outcome: RunOutcome,
     claim: &RecordId,
     obligation: &RecordId,
     check: &RecordId,
     result: &RecordId,
-    sources: Vec<String>,
+    sources: impl FnOnce() -> Vec<String>,
 ) -> Option<DisagreeInput> {
     (outcome == RunOutcome::Failed).then(|| DisagreeInput {
         claim: claim.clone(),
         obligation: obligation.clone(),
         check: check.clone(),
         result: result.clone(),
-        sources,
+        sources: sources(),
     })
 }
 
@@ -542,7 +547,7 @@ mod tests {
             &id("obl-0001"),
             &id("chk-0001"),
             &id("res-0001"),
-            vec!["waiting_queue/__init__.py".to_owned()],
+            || vec!["waiting_queue/__init__.py".to_owned()],
         )
         .expect("a failing body is a disagreement input");
         assert_eq!(input.claim, id("clm-0001"));
@@ -564,10 +569,34 @@ mod tests {
                 &id("obl-0001"),
                 &id("chk-0001"),
                 &id("res-0001"),
-                Vec::new(),
+                || panic!("a passing body reads no sources"),
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_failing_body_on_an_inferred_claim_is_refused_with_its_counter_and_reason() {
+        assert_eq!(
+            refusal(Decision::RefuseInferred),
+            Some((
+                "checks.refused_inferred_failing",
+                "the body fails on an inferred claim"
+            ))
+        );
+    }
+
+    #[test]
+    fn an_errored_run_is_refused_with_its_counter_and_reason() {
+        assert_eq!(
+            refusal(Decision::Error),
+            Some(("checks.errored", "the check's run errored"))
+        );
+    }
+
+    #[test]
+    fn an_accepted_run_is_not_refused() {
+        assert_eq!(refusal(Decision::Accept), None);
     }
 
     #[test]
