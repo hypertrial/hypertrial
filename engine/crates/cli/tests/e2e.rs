@@ -17,7 +17,7 @@ use hypertrial_contracts::{
     Method, Provenance, RecordId, RunOutcome, Text,
 };
 use hypertrial_model::fake::FakeStore;
-use hypertrial_model::{AntProfile, ClaudeProvider, Credential};
+use hypertrial_model::{AntProfile, ClaudeProvider, Credential, take_synced_directories};
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
@@ -3106,4 +3106,30 @@ fn a_runner_outage_during_the_search_exits_4_and_a_resume_completes_with_the_uni
         Some(1)
     );
     assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_fresh_nested_state_syncs_the_parent_of_each_directory_the_build_creates() {
+    let sandbox = Sandbox::new();
+    let nested = sandbox.root.join("nested").join("a").join("b");
+    let mut words = sandbox.build_args(&[]);
+    let at = words
+        .iter()
+        .position(|word| word == "--state")
+        .expect("--state")
+        + 1;
+    words[at] = path(&nested).to_owned();
+    take_synced_directories();
+    let stopped = call(&words, &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    assert!(nested.join("targets").is_dir(), "the store was created");
+    assert_eq!(
+        take_synced_directories(),
+        vec![
+            sandbox.root.clone(),
+            sandbox.root.join("nested"),
+            sandbox.root.join("nested").join("a"),
+        ],
+        "each directory the build created had its parent synced, outermost first"
+    );
 }

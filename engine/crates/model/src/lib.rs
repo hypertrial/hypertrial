@@ -35,7 +35,10 @@ pub use credentials::{
 };
 #[cfg(feature = "fake")]
 pub use gateway::take_synced_directories;
-pub use gateway::{CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper};
+pub use gateway::{
+    CallError, Completion, Gateway, OpenError, RetryPolicy, Sleeper, ThreadSleeper,
+    create_dir_durably, sync_dir,
+};
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
 pub use provider::{Attempt, Provider, ProviderError};

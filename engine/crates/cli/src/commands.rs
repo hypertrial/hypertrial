@@ -13,7 +13,7 @@ use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
     AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, Provider, SecretSource,
-    SecretStore, SystemStore, load_api_key,
+    SecretStore, SystemStore, create_dir_durably, load_api_key, sync_dir,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
@@ -310,14 +310,10 @@ fn live_port(
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
     let log = transfer_log(setup.state, setup.target);
     if let Some(dir) = log.parent() {
-        fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        // The entry of the log's directory in the state directory must be durable before the log's first record, so the
-        // state directory is synced here. The store was opened first, so the state directory exists.
-        if let Some(state) = dir.parent() {
-            fs::File::open(state)
-                .and_then(|directory| directory.sync_all())
-                .map_err(|error| format!("{}: {error}", state.display()))?;
-        }
+        create_dir_durably(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        // The state directory is synced on every live build, not only when it creates the log directory, so a sync that
+        // failed after an earlier build created the directory is retried here.
+        sync_dir(setup.state).map_err(|error| format!("{}: {error}", setup.state.display()))?;
     }
     let gateway = Gateway::open(
         provider,
@@ -418,7 +414,11 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     }
     let store = match args.resume {
         Some(_) => Store::open(&args.state, &args.target),
-        None => Store::create(&args.state, &args.target),
+        None => {
+            create_dir_durably(&args.state)
+                .map_err(|error| cannot_run(format!("{}: {error}", args.state.display())))?;
+            Store::create(&args.state, &args.target)
+        }
     }
     .map_err(store_failure)?;
     let models = env.models(&setup, credential).map_err(cannot_run)?;

@@ -300,6 +300,8 @@ impl std::error::Error for SinkError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerError {
     reason: &'static str,
+    /// The operating system error behind the failure, when there is one.
+    kind: Option<io::ErrorKind>,
 }
 
 impl LedgerError {
@@ -307,6 +309,7 @@ impl LedgerError {
     pub(crate) fn unreadable() -> Self {
         Self {
             reason: "the transfer log cannot be opened",
+            kind: None,
         }
     }
 
@@ -314,6 +317,15 @@ impl LedgerError {
     pub(crate) fn invalid_line() -> Self {
         Self {
             reason: "the transfer log holds a line that is not a valid entry",
+            kind: None,
+        }
+    }
+
+    /// The directory that holds the log cannot be synced. `kind` is the operating system's error.
+    pub(crate) fn directory_unsynced(kind: io::ErrorKind) -> Self {
+        Self {
+            reason: "the transfer log's directory cannot be synced",
+            kind: Some(kind),
         }
     }
 }
@@ -324,7 +336,11 @@ impl fmt::Display for LedgerError {
             f,
             "the transfer log cannot be read as a ledger: {}",
             self.reason
-        )
+        )?;
+        match self.kind {
+            Some(kind) => write!(f, " ({kind:?})"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -404,6 +420,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
                 if intent.attempt == 0 {
                     return Err(LedgerError {
                         reason: "an intent has attempt number zero",
+                        kind: None,
                     });
                 }
                 let ledger = calls.entry(intent.call_id.as_str()).or_default();
@@ -414,6 +431,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
                 {
                     return Err(LedgerError {
                         reason: "an attempt has two intents",
+                        kind: None,
                     });
                 }
             }
@@ -429,6 +447,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
                 {
                     return Err(LedgerError {
                         reason: "an attempt has two outcomes",
+                        kind: None,
                     });
                 }
             }
@@ -442,6 +461,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
         {
             return Err(LedgerError {
                 reason: "an outcome has no intent",
+                kind: None,
             });
         }
         let last = ledger
@@ -454,6 +474,7 @@ pub fn spend_so_far(events: &[LogEvent]) -> Result<Cost, LedgerError> {
         if last > MAX_ATTEMPTS {
             return Err(LedgerError {
                 reason: "an attempt number is above the retry limit",
+                kind: None,
             });
         }
         let worst = ledger.intents.values().max().copied().unwrap_or(0);

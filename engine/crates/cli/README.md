@@ -196,6 +196,7 @@ run, which the search records as an error.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
   the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
+- Durability. A build that creates a new store creates a missing `--state`, and each missing directory above it, with `create_dir_durably`, which syncs the parent of each directory it creates before the store is created. A live build also creates `transfer-logs/` that way and syncs `--state` before it opens the log, on every live build, so a sync that failed on an earlier build is retried. The log's own entry is synced when the log is opened, before its first record. A directory that exists before the build starts is not synced by the build, so its own entry in its parent is the operator's to sync. The guarantee is only as strong as the operating system's sync.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
 - The CLI does not print the key, the `ant` token or any request body. It prints the error messages that the model crate
@@ -250,16 +251,18 @@ branch. Each constructs the port and sends nothing. No end-to-end test builds it
 `AntProfile::on_path`, is not run offline. The stand-in that prints a token is used only with the loopback stub. The stand-ins that print nothing never
 reach a request.
 
-The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Two commands
+The `fake` feature is enabled only by a dev-dependency, so the normal build does not contain the fake ports. Four commands
 check this, and each exits 0 when the check passes:
 
 ```
 ! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-orchestration feature "fake"'
 cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-orchestration feature "fake"'
+! cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -q 'hypertrial-model feature "fake"'
+cargo tree -p hypertrial-cli --locked -e features | grep -q 'hypertrial-model feature "fake"'
 ```
 
-The first shows that the normal dependency graph of the binary does not enable `fake`. The second shows that the
-dev-dependency does, so the first is not vacuous. The `loopback-test` and `test-seam` features are checked the same way, with the count each command prints:
+The first of each pair shows that the normal dependency graph of the binary does not enable `fake` for that crate. The
+second shows that the dev-dependency does, so the first is not vacuous. The `loopback-test` and `test-seam` features are checked the same way, with the count each command prints:
 
 ```
 cargo tree -p hypertrial-cli --locked --edges normal -e features | grep -c 'hypertrial-model feature "loopback-test"'   # 0

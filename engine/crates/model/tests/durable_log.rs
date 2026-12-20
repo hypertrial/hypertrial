@@ -7,9 +7,10 @@ use hypertrial_contracts::{Cost, RecordId};
 use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
     AllowRule, CallError, Gateway, Included, OpenError, Part, PriceTable, ProviderError, Request,
-    Usage, read_log, take_synced_directories,
+    Usage, create_dir_durably, read_log, take_synced_directories,
 };
 use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::request;
@@ -378,4 +379,75 @@ fn opening_a_log_syncs_its_directory_before_any_record_and_again_on_reopen() {
 
     open(&file, 10 * ONE_DOLLAR, vec![]).expect("reopen");
     assert_eq!(take_synced_directories(), vec![directory]);
+}
+
+#[test]
+fn creating_a_nested_directory_syncs_the_parent_of_each_level_it_creates() {
+    let _serial = serial();
+    let base = std::env::temp_dir().join(format!("hypertrial-model-nested-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("base");
+    let nested = base.join("a").join("b").join("c");
+    take_synced_directories();
+    create_dir_durably(&nested).expect("create");
+    assert!(nested.is_dir());
+    assert_eq!(
+        take_synced_directories(),
+        vec![base.clone(), base.join("a"), base.join("a").join("b")],
+        "each created level's parent was synced, outermost first"
+    );
+    create_dir_durably(&nested).expect("an existing directory is left as it is");
+    assert!(
+        take_synced_directories().is_empty(),
+        "nothing is created, so nothing is synced"
+    );
+}
+
+/// A directory the process can write to and search but not read. Such a directory cannot be opened to sync it. The
+/// guard restores its mode when it is dropped, so the directory can be removed.
+struct WriteOnly(PathBuf);
+
+impl WriteOnly {
+    /// `None` when this process can open the directory for reading anyway, as root can. The caller then skips the test,
+    /// because no sync can fail here.
+    fn new(name: &str) -> Option<Self> {
+        let dir =
+            std::env::temp_dir().join(format!("hypertrial-model-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let guard = Self(dir);
+        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+        if std::fs::File::open(&guard.0).is_ok() {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+impl Drop for WriteOnly {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn a_directory_that_cannot_be_synced_refuses_the_open_and_the_creation() {
+    let _serial = serial();
+    let Some(dir) = WriteOnly::new("unsyncable") else {
+        eprintln!(
+            "skipped: this process can read a directory without read permission, so no sync fails"
+        );
+        return;
+    };
+    let file = dir.0.join("transfer.jsonl");
+    match open(&file, 10 * ONE_DOLLAR, vec![]) {
+        Err(OpenError::Ledger(error)) => assert!(
+            error.to_string().contains("cannot be synced"),
+            "the reason names the sync: {error}"
+        ),
+        other => panic!("an open whose directory cannot be synced was accepted: {other:?}"),
+    }
+    let child = dir.0.join("child");
+    let error = create_dir_durably(&child).expect_err("the parent cannot be synced");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
 }
