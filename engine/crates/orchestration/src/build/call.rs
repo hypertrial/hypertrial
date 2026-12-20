@@ -164,6 +164,13 @@ impl Run<'_> {
                     reason: format!("call {call} failed"),
                 })
             }
+            Err(ModelCallError::NotSent {
+                call: echoed,
+                reason,
+            }) => {
+                check_echo(&call, &echoed)?;
+                self.not_sent(&call, stage, &format!("call {call} was not sent: {reason}"))
+            }
         }
     }
 

@@ -500,6 +500,14 @@ pub enum ModelCallError {
         /// The cost of the failed attempt.
         charged: Cost,
     },
+    /// The call was not sent, and nothing was charged for it. `reason` is a fixed phrase that says why, such as that its
+    /// sign-in could not be read. Unlike `Failed`, it does not say the call was sent.
+    NotSent {
+        /// The call that was not sent.
+        call: RecordId,
+        /// Why it was not sent.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for ModelCallError {
@@ -508,6 +516,7 @@ impl fmt::Display for ModelCallError {
             Self::BudgetStop { .. } => f.write_str("stopped before the call: budget"),
             Self::Refused { .. } => f.write_str("the model refused the request"),
             Self::Failed { .. } => f.write_str("the model call failed"),
+            Self::NotSent { .. } => f.write_str("the model call was not sent"),
         }
     }
 }

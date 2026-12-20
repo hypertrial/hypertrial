@@ -223,7 +223,7 @@ contain. The adapter maps the port to this crate as follows.
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`
   set to `completion.cost`.
 - **Each `CallError`** becomes one `ModelCallError`. The charge is the total the error carries across every attempt the
-  call made. `Failed` and `Refused` with a charge mean the call was sent, and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
+  call made. `Failed` and `Refused` with a charge mean the call was sent. `NotSent` and the other refusals mean nothing was sent. The one exception is a `Log` error from the first intent write, described under the table.
 
 | `CallError` | `ModelCallError` | `charged` |
 | --- | --- | --- |
@@ -232,8 +232,9 @@ contain. The adapter maps the port to this crate as follows.
 | `Provider { attempts: 0, .. }`, when the request did not encode | `Refused { call, charged }` | `0`, nothing was sent |
 | `Provider { error: ProviderError::Refused { .. }, cost, .. }` | `Refused { call, charged: cost }` | `cost`, the total over the attempts that were sent |
 | `Provider { cost, .. }`, for any other error with `attempts` of 1 or more | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent |
-| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: 1, cost: 0 }`, a credential that could not be read on the only attempt, so nothing was sent | `Refused { call, charged: 0 }` | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `credential_unreadable`. It is `Refused`, not `Failed`, because `Failed` says the call was sent. The port's refusal wording, "refused by the model", does not give the cause, so the CLI prints the message on a `cause:` line. `ports.rs` has no "not sent, failed" variant, so this is a decision for the port. |
+| `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: 1, cost: 0 }`, a credential that could not be read on the only attempt, so nothing was sent | `NotSent { call, reason }`, with the reason "its sign-in could not be read" | `0`, nothing was sent. The transfer log records the attempt with outcome `failed` and class `credential_unreadable`. `NotSent` is the port's variant for a call that was not sent, so `Failed`, which says the call was sent, is not claimed. The orchestration journals it as `not_sent` with no charge, and the stop says why. |
 | `Provider { error: ProviderError::CredentialUnreadable { .. }, attempts: n, cost }`, with `n` above 1: a credential that could not be read after a sent attempt | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The earlier attempt was sent, so `Failed` is accurate. |
+| `Provider { error: ProviderError::Auth { .. }, cost }`, a credential the provider rejected (401 or 403) | `Failed { call, charged: cost }` | `cost`, the total over the attempts that were sent. The rejected attempt was sent. |
 | `Log { cost, .. }` | `Failed { call, charged: cost }` | `cost`. The gateway refuses later calls, so the adapter must stop |
 | `BoundExceeded { actual, .. }` | `Failed { call, charged: actual }` | `actual`, the total for the call. The budget is exhausted, so the adapter must stop. Its answer, when it has one, is discarded |
 

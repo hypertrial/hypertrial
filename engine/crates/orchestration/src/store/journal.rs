@@ -36,7 +36,8 @@ pub enum TransferOutcome {
     Refused,
     /// The call failed after it was sent.
     Failed,
-    /// Nothing was sent: a budget stop, or a refusal before any send. Its charge is zero.
+    /// Nothing was sent: a budget stop, a refusal before any send, or a call whose sign-in could not be read. Its charge
+    /// is zero.
     NotSent,
 }
 

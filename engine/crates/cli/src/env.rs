@@ -5,7 +5,7 @@
 use crate::args::{Credentials, ModelMode};
 use crate::checks::DockerChecks;
 use crate::commands;
-use crate::model::ReplayModels;
+use crate::model::{CredentialFailure, ReplayModels};
 use hypertrial_contracts::Cost;
 use hypertrial_model::Credential;
 use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
@@ -30,10 +30,10 @@ pub struct ModelSetup<'a> {
     pub credentials: Option<Credentials>,
     /// The `ant` profile, when the credential is `ant` and one is named.
     pub ant_profile: Option<&'a str>,
-    /// Set by the live port to the message of a call's credential error, when the last attempt of that call could not read
-    /// its `ant` sign-in, so that attempt was not sent. The command reads it after the build stops, and prints the message
-    /// and the hint to run `ant auth login`.
-    pub sign_in_failed: Rc<RefCell<Option<String>>>,
+    /// Set by the live port to the credential failure of a call that had one: its `ant` sign-in could not be read, so that
+    /// attempt was not sent, or the provider rejected the credential. The command reads it after the build stops, and
+    /// prints its cause, with the hint to run `ant auth login` for an `ant` sign-in.
+    pub sign_in_failed: Rc<RefCell<Option<CredentialFailure>>>,
 }
 
 /// The ports a command calls.
@@ -42,9 +42,9 @@ pub trait Environment {
     fn runner_gate(&self) -> Result<(), String>;
 
     /// Whether the model port of a build can be made, without writing anything. A live build reads its key here, once,
-    /// before the store is created, so a missing key leaves nothing behind. An `ant` sign-in is found here too. The
-    /// credential is returned for `models`, so neither is looked up after anything is written. A build calls this after
-    /// the runner gate.
+    /// before the store is created, so a missing key leaves nothing behind. For `ant`, only the program is resolved here,
+    /// on `PATH`: the token is fetched before each attempt, not here. The credential is returned for `models`, so the key
+    /// is not looked up after anything is written. A build calls this after the runner gate.
     fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String>;
 
     /// The model port of a build, with the credential that `model_preflight` returned, if any. Called once the store is

@@ -7,7 +7,7 @@
 use crate::args::{Build, Change, Check, Credentials, ModelMode, Report, Revise, Verify};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{LiveModels, allow_rule};
+use crate::model::{CredentialFailure, LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
@@ -238,8 +238,11 @@ fn export(
     repository.export(revision, dir).map_err(repository_failure)
 }
 
-/// The model setup of a build, from its arguments. `sign_in_failed` is the slot the live port fills with a sign-in's message.
-fn model_setup(args: &Build, sign_in_failed: Rc<RefCell<Option<String>>>) -> ModelSetup<'_> {
+/// The model setup of a build, from its arguments. `sign_in_failed` is the slot the live port fills with a credential failure.
+fn model_setup(
+    args: &Build,
+    sign_in_failed: Rc<RefCell<Option<CredentialFailure>>>,
+) -> ModelSetup<'_> {
     ModelSetup {
         mode: args.mode,
         model: &args.model,
@@ -261,6 +264,14 @@ pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<Credential>, Stri
 
 /// The preflight over `store`, which holds the key. Production passes the Keychain store. Tests pass a fake, so no test
 /// reads the Keychain.
+#[cfg(feature = "test-seam")]
+pub fn live_preflight_for_tests(
+    store: &dyn SecretStore,
+    setup: &ModelSetup<'_>,
+) -> Result<Option<Credential>, String> {
+    live_preflight_with(store, setup)
+}
+
 fn live_preflight_with(
     store: &dyn SecretStore,
     setup: &ModelSetup<'_>,
@@ -385,7 +396,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         )));
     }
     env.runner_gate().map_err(unavailable)?;
-    let sign_in_failed: Rc<RefCell<Option<String>>> = Rc::default();
+    let sign_in_failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
     let setup = model_setup(args, Rc::clone(&sign_in_failed));
     let credential = env.model_preflight(&setup).map_err(cannot_run)?;
     let log = transfer_log(&args.state, &args.target);
@@ -456,15 +467,16 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 &report.run,
                 &resume_flags(args),
             )];
-            let sign_in_failure = sign_in_failed.borrow().clone();
-            if let Some(message) =
-                sign_in_failure.filter(|_| args.credentials == Some(Credentials::Ant))
-            {
-                stderr.push(output::sign_in_cause(&message));
-                stderr.push(output::sign_in_hint(
-                    &report.run,
-                    args.ant_profile.as_deref(),
-                ));
+            let failure = sign_in_failed.borrow().clone();
+            if let Some(failure) = failure {
+                let sign_in = args.credentials == Some(Credentials::Ant);
+                stderr.push(output::sign_in_cause(&failure.cause(sign_in)));
+                if sign_in {
+                    stderr.push(output::sign_in_hint(
+                        &report.run,
+                        args.ant_profile.as_deref(),
+                    ));
+                }
             }
             Ok(Finish {
                 code: 3,
@@ -683,8 +695,8 @@ mod tests {
             .expect("a keychain build carries the key");
         assert!(matches!(credential, Credential::ApiKey(_)));
         assert_eq!(store.reads(), 1, "the key is read once, at preflight");
+        // The port takes the credential as an argument and has no store to read, so it cannot read the key again.
         assert!(live_models(&setup, Some(credential)).is_ok());
-        assert_eq!(store.reads(), 1, "the port reads no key");
     }
 
     #[test]

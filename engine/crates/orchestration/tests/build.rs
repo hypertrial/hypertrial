@@ -1719,6 +1719,98 @@ fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
 }
 
 #[test]
+fn a_call_that_was_not_sent_is_journaled_as_not_sent_with_no_charge_and_stops_the_stage() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        Err(ModelCallError::NotSent {
+            call: RecordId::new("call-run-0001-1").expect("call id"),
+            reason: "its sign-in could not be read",
+        }),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("a stop is a report");
+    let stop = report.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "claims-stated");
+    assert_eq!(
+        stop.reason,
+        format!(
+            "call call-{}-1 was not sent: its sign-in could not be read",
+            report.run.as_str()
+        ),
+        "the stop says the call was not sent, and why"
+    );
+    assert_eq!(report.model_cost.to_string(), "0.000000");
+    assert_eq!(report.calls.attempted, 1, "the call is journaled");
+    assert_eq!(report.calls.billed, 0);
+    assert_eq!(
+        report.calls.failed, 0,
+        "a call that was not sent did not fail"
+    );
+
+    let text = fs::read_to_string(run_journal(&fixture, &report.run)).expect("journal");
+    let transfers: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a journal line"))
+        .filter(|entry| entry["kind"] == "transfer")
+        .collect();
+    assert_eq!(transfers.len(), 1, "{text}");
+    assert_eq!(transfers[0]["outcome"], "not_sent");
+    assert_eq!(transfers[0]["charged"], "0.000000");
+
+    let (_, lines) = index_of(&fixture);
+    assert!(
+        !lines.iter().any(|line| line.contains("\"reply\"")),
+        "no reply is indexed for a call that was not sent: {lines:?}"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_build_stopped_on_a_call_not_sent_resumes_by_asking_again_under_a_new_call_identifier() {
+    let uninterrupted = Fixture::new(&[]);
+    let clean = run(&uninterrupted, &happy_model(), &Runner::default()).expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script(
+        "claims-stated",
+        Err(ModelCallError::NotSent {
+            call: RecordId::new("call-run-0001-1").expect("call id"),
+            reason: "its sign-in could not be read",
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+    assert!(stopped.stopped.is_some());
+
+    let second = happy_model();
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    let stated = second
+        .requests()
+        .into_iter()
+        .find(|request| request.stage.as_str() == "claims-stated")
+        .expect("the stage is asked again");
+    assert_eq!(
+        stated.call,
+        RecordId::new(&format!("call-{}-2", stopped.run.as_str())).expect("call id"),
+        "the stage is asked under the next call identifier"
+    );
+    assert_eq!(
+        resumed.model_cost, clean.model_cost,
+        "the call not sent was charged nothing"
+    );
+    assert_eq!(
+        resumed.calls.attempted,
+        clean.calls.attempted + 1,
+        "the call not sent is journaled as begun, and the re-issued call is begun too"
+    );
+    assert_eq!(resumed.calls.failed, 0);
+    assert_verifies(fixture);
+}
+
+#[test]
 fn a_duplicate_call_identifier_in_the_journal_is_an_error() {
     let fixture = Fixture::new(&[]);
     let first = FakeModel::new();
