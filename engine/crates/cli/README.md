@@ -198,8 +198,8 @@ run, which the search records as an error.
   because `verify` faults any entry in a target's directory it does not know.
 - Durability. A build that creates a new store creates a missing `--state`, and each missing directory above it, with
   `create_dir_durably`, which syncs the parent of each directory it creates. Every live build then syncs, before it opens
-  the log: the directory that holds `--state`'s entry (a link's entry is in the link's own parent; for `.`, `..` and a
-  bare relative name, the directory the path resolves to is used); `--state` itself; `state/targets` and
+  the log: the directory that holds `--state`'s entry (a link's entry is in the link's own parent; for a bare relative name, the
+  current directory; for `.` and `..`, the parent of the directory they name, after resolving it); `--state` itself; `state/targets` and
   `state/targets/<target>` (where they exist); and `transfer-logs/`, which it creates with `create_dir_durably`. The open
   then syncs the log's own entry. So the entries on the path to the transfer log are synced before the first billed call,
   whatever an earlier run did. Store entries below `state/targets/<target>`, such as `runs/<id>`, are synced only when the

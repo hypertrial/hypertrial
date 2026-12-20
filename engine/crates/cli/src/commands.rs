@@ -289,14 +289,13 @@ fn live_preflight_with(
 }
 
 /// The directory that holds the entry of the state directory, as `--state` names it. A link's entry is in the link's
-/// own parent, so a link is not resolved. A last component of `.` or `..` names a directory that is resolved first,
-/// since its entry is in the parent of the directory it resolves to. `None` for the root, which has no entry.
+/// own parent, so a link is not resolved. A trailing `..` is resolved, since its entry is in the parent of the
+/// directory it names. A trailing `.` is dropped lexically, as `Path::components` drops it, so `.` is held by the
+/// parent of the current directory. `None` for the root, which has no entry.
 fn state_entry_holder(state: &Path) -> io::Result<Option<PathBuf>> {
     let absolute = std::path::absolute(state)?;
     let resolved = match absolute.components().next_back() {
-        Some(std::path::Component::CurDir | std::path::Component::ParentDir) => {
-            absolute.canonicalize()?
-        }
+        Some(std::path::Component::ParentDir) => absolute.canonicalize()?,
         _ => absolute,
     };
     Ok(resolved.parent().map(Path::to_path_buf))
@@ -880,13 +879,40 @@ mod tests {
     #[test]
     fn a_link_to_the_state_directory_is_held_by_the_link_not_by_its_target() {
         let dir = TempDir::new().expect("temp dir");
-        let real = dir.path().join("real");
+        // The target sits in a sibling of the link's directory, so resolving the link would name `other`, not `dir`.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).expect("other");
+        let real = other.join("real");
         std::fs::create_dir(&real).expect("real");
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).expect("link");
         assert_eq!(
             state_entry_holder(&link).expect("a holder"),
             Some(dir.path().to_path_buf())
+        );
+    }
+
+    #[test]
+    fn a_parent_reached_through_a_link_is_held_by_the_directory_it_resolves_to() {
+        let dir = TempDir::new().expect("temp dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join("sub")).expect("real/sub");
+        std::os::unix::fs::symlink(real.join("sub"), dir.path().join("a")).expect("link");
+        // `a/..` resolves through the link to `real`, which is where the entry of `real/state` lives.
+        let holder = state_entry_holder(&dir.path().join("a").join("..").join("state"))
+            .expect("a holder")
+            .expect("a holder path");
+        assert_eq!(
+            holder.canonicalize().expect("the holder"),
+            real.canonicalize().expect("real")
+        );
+        // A trailing `..` through the link names `real`, whose entry is in `dir`.
+        let trailing = state_entry_holder(&dir.path().join("a").join(".."))
+            .expect("a holder")
+            .expect("a holder path");
+        assert_eq!(
+            trailing.canonicalize().expect("the holder"),
+            dir.path().canonicalize().expect("dir")
         );
     }
 
