@@ -9,7 +9,7 @@
 //! check record per line. The store checks its lines for size and shape, that each is a JSON object, reads the logs
 //! they name, and reads its `complete` entry; other fields of a line are opaque to it. Any other file or directory in a
 //! run directory is a notice, not a fault. Both files are only ever appended to. A torn last line of the journal or the
-//! index is not an entry: the next append removes it, and the removal is returned as a notice. A build's resume reads its
+//! index is not an entry: the next append removes it, and the removal is recorded as a repair. A build's resume reads its
 //! index through [`RunDir::index_lines_tolerant`], which leaves the torn line out, so the resumed build's first index
 //! append repairs it.
 
@@ -20,8 +20,8 @@ use super::manifest::{
     str_field, text_of,
 };
 use super::{
-    MAX_INDEX_BYTES, MAX_INDEX_LINE_BYTES, Notice, Store, StoreReport, Walk, complete_lines,
-    corrupt, io_error, prepare_append, refuse_non_file,
+    MAX_INDEX_BYTES, MAX_INDEX_LINE_BYTES, Store, StoreReport, Walk, complete_lines, corrupt,
+    io_error, prepare_append, refuse_non_file,
 };
 use crate::Error;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision, Text};
@@ -238,23 +238,19 @@ impl RunDir<'_> {
         &self.id
     }
 
-    /// Appends one entry to the run's journal and syncs it. Returns a notice when a torn last line was removed first.
+    /// Appends one entry to the run's journal and syncs it. A torn last line is removed first, and the removal is recorded
+    /// as a repair (see [`Store::take_repairs`]).
     ///
     /// Fails when the entry is not valid, when its line is over the journal line limit, or when the file would pass the
     /// journal limit. Each is refused before the run directory or anything in it is written. Requires the exclusive
     /// lock.
-    pub fn append_journal(&self, entry: &JournalEntry) -> Result<Option<Notice>, Error> {
+    pub fn append_journal(&self, entry: &JournalEntry) -> Result<(), Error> {
         self.store.require_exclusive()?;
         let line = journal::encode(entry)?;
         let journal = Journal::new(self.store.root(), self.file(JOURNAL_FILE)?);
         journal.check_next(entry)?;
         self.make_dir()?;
-        let mut removed = None;
-        journal.append(entry, &line, |notice| {
-            self.store.record_repair(notice);
-            removed = Some(notice.clone());
-        })?;
-        Ok(removed)
+        journal.append(entry, &line, |notice| self.store.record_repair(notice))
     }
 
     /// The run's journal entries, read with the strict reader. A torn last line is an error here. [`Store::verify`]
@@ -272,12 +268,13 @@ impl RunDir<'_> {
         Ok(Journal::new(self.store.root(), path).read()?.entries)
     }
 
-    /// Appends one line to the run's index and syncs it. Returns a notice when a torn last line was removed first.
+    /// Appends one line to the run's index and syncs it. A torn last line is removed first, and the removal is recorded as
+    /// a repair (see [`Store::take_repairs`]).
     ///
     /// The line must be non-empty, have no line break or carriage return, and be at most [`MAX_INDEX_LINE_BYTES`]. An
     /// append that would take the index over [`MAX_INDEX_BYTES`] is refused before anything is written. Requires the
     /// exclusive lock.
-    pub fn append_index(&self, line: &str) -> Result<Option<Notice>, Error> {
+    pub fn append_index(&self, line: &str) -> Result<(), Error> {
         check_index_line(line).map_err(|reason| Error::Encode { reason })?;
         let directory = self.make_dir()?;
         let path = directory.join(INDEX_FILE);
@@ -286,16 +283,13 @@ impl RunDir<'_> {
         let existed = path.exists();
         let mut bytes = line.as_bytes().to_vec();
         bytes.push(b'\n');
-        let notice = prepare_append(
+        prepare_append(
             self.store.root(),
             &path,
             bytes.len() as u64,
             MAX_INDEX_BYTES,
+            |notice| self.store.record_repair(notice),
         )?;
-        // The repair is recorded before the write, so a later failure cannot lose the notice of a removed line.
-        if let Some(notice) = &notice {
-            self.store.record_repair(notice);
-        }
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -309,7 +303,7 @@ impl RunDir<'_> {
                 .and_then(|dir| dir.sync_all())
                 .map_err(|source| io_error(&directory, source))?;
         }
-        Ok(notice)
+        Ok(())
     }
 
     /// The file of the run's index, whether or not it exists.
@@ -349,7 +343,7 @@ impl RunDir<'_> {
 
     /// The index lines, in order, and whether a torn last line was left out of them. A missing index has none. Unlike
     /// [`RunDir::index_lines`], a torn last line is not an error: it is not an entry, and the next
-    /// [`RunDir::append_index`] removes it and returns a notice. A build's resume reads through this. Any other fault
+    /// [`RunDir::append_index`] removes it and records a repair. A build's resume reads through this. Any other fault
     /// (an empty line, a carriage return, a line over the limit, an index over [`MAX_INDEX_BYTES`]) is an error.
     pub fn index_lines_tolerant(&self) -> Result<(Vec<String>, bool), Error> {
         let path = self.file(INDEX_FILE)?;
@@ -409,7 +403,9 @@ impl Store {
                 continue;
             };
             walk.ids.push(id.clone());
-            for child in self.entries(&run.path, report) {
+            let children = self.entries(&run.path, report);
+            let index_seen = children.iter().any(|child| child.name == INDEX_FILE);
+            for child in children {
                 match child.name.as_str() {
                     JOURNAL_FILE | INDEX_FILE if !child.kind.is_file() => {
                         report.fault(self.rel(&child.path), "not a regular file");
@@ -422,7 +418,22 @@ impl Store {
                     ),
                 }
             }
+            // A journal with entries was written by a call, so its run started, and its run line is in the index.
+            if !index_seen && self.journal_started(&run.path) {
+                report.fault(
+                    self.rel(&run.path.join(INDEX_FILE)),
+                    "the journal has entries and the index has no run line",
+                );
+            }
         }
+    }
+
+    /// Whether the run's journal holds entries. A journal that cannot be read is faulted by its own check, so it counts
+    /// as holding none here.
+    fn journal_started(&self, dir: &Path) -> bool {
+        Journal::new(self.root(), dir.join(JOURNAL_FILE))
+            .read()
+            .is_ok_and(|contents| !contents.entries.is_empty())
     }
 
     fn verify_journal(&self, path: &Path, report: &mut StoreReport) {
@@ -450,6 +461,12 @@ impl Store {
                     report.notice(
                         self.rel(&path),
                         "a torn last line: the next append removes it",
+                    );
+                }
+                if lines.is_empty() && self.journal_started(dir) {
+                    report.fault(
+                        self.rel(&path),
+                        "the journal has entries and the index has no run line",
                     );
                 }
                 self.verify_references(run, dir, &lines, report, walk);

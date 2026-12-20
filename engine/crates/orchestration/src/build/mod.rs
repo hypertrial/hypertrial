@@ -79,7 +79,7 @@ pub struct BuildInput<'a> {
     pub target: &'a str,
     /// The run to resume, from an earlier build of this revision and package. `None` starts a new run. A resumed run
     /// keeps its completed calls, stages and checks, and an interrupted call is charged its worst case. A run that
-    /// completed is not run or written again. The CLI is to expose this as `--resume RUN`; no build command exists yet.
+    /// completed is not run or written again. The CLI exposes this as `--resume RUN`.
     pub resume: Option<&'a RecordId>,
     /// The model port.
     pub models: &'a dyn ModelCalls,
@@ -431,12 +431,30 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     if let Some(run) = input.resume {
         let dir = input.store.run_dir(run).map_err(BuildError::Store)?;
         let index = Index::open(&dir).map_err(into_error)?;
+        // The run line of a directory names that run. Another run's line is a fault in the store, not a bad argument.
+        if let Some((named, _)) = index.build()
+            && named != run
+        {
+            return Err(BuildError::Store(crate::Error::Corrupt {
+                path: dir.index_path(),
+                reason: format!("the run line names run {named}, not {run}"),
+            }));
+        }
         if index.build().is_none() {
-            // An index with complete lines and no run line was not written by a build: it is a fault, not a torn start.
-            if !index.is_empty() {
+            // A journal with entries was written by a call, so the run started: an index without a run line is a fault. An
+            // index with complete lines and no run line was not written by a build either.
+            let journaled = !dir
+                .journal_entries_tolerant()
+                .map_err(BuildError::Store)?
+                .is_empty();
+            if journaled || !index.is_empty() {
                 return Err(BuildError::Store(crate::Error::Corrupt {
                     path: dir.index_path(),
-                    reason: "the index has entries and no run line".to_owned(),
+                    reason: if index.is_empty() {
+                        "the journal has entries and the index has no run line".to_owned()
+                    } else {
+                        "the index has entries and no run line".to_owned()
+                    },
                 }));
             }
             return Err(BuildError::Unstarted { run: run.clone() });

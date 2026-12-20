@@ -5076,6 +5076,8 @@ fn a_torn_first_line_of_the_run_is_refused_by_the_resume_and_nothing_is_written(
     let text = fs::read_to_string(&index).expect("index");
     let first = text.lines().next().expect("the run line");
     fs::write(&index, &first[..first.len() / 2]).expect("the torn first line");
+    // The crash tore the first line before any call was made, so the journal holds no entry.
+    fs::write(run_journal(&fixture, &run_id), b"").expect("the journal is empty");
     let before = fs::read(&index).expect("index");
 
     let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
@@ -5392,6 +5394,76 @@ fn build_resume_and_verify_refuse_the_same_index_lines() {
         assert!(
             verified.faults.iter().any(|fault| fault.path == index),
             "verify faults {name}: {:?}",
+            verified.faults
+        );
+    }
+}
+
+#[test]
+fn a_run_line_that_names_another_run_is_a_store_fault_on_resume_and_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let (path, mut lines) = index_of(&fixture);
+    lines[0] = lines[0].replace(run_id.as_str(), "run-0002");
+    write_index(&path, &lines);
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a run line of another run is a fault in the store");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the run line names run run-0002, not run-0001"
+        ),
+        "{refused:?}"
+    );
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 1: the run line names another run"),
+        "{:?}",
+        verified.faults
+    );
+}
+
+#[test]
+fn a_journal_with_entries_over_an_empty_or_missing_index_is_a_store_fault_on_resume_and_in_verify()
+{
+    for missing in [false, true] {
+        let fixture = Fixture::new(&[]);
+        let run_id = stopped_build(&fixture);
+        let (path, _) = index_of(&fixture);
+        if missing {
+            fs::remove_file(&path).expect("the index is removed");
+        } else {
+            fs::write(&path, "").expect("the index is emptied");
+        }
+
+        let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+            .expect_err("a journal with entries has started, so its index must name the run");
+        assert!(
+            matches!(
+                &refused,
+                BuildError::Store(StoreError::Corrupt { reason, .. })
+                    if reason == "the journal has entries and the index has no run line"
+            ),
+            "missing {missing}: {refused:?}"
+        );
+        let Fixture { store, state, .. } = fixture;
+        drop(store);
+        let verified = open_read_only_after_release(&state).verify();
+        assert!(
+            verified
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                    && fault.reason == "the journal has entries and the index has no run line"),
+            "missing {missing}: {:?}",
             verified.faults
         );
     }

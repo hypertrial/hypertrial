@@ -37,8 +37,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   refuses a head that a stored network names as its previous.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
-  `verify` and `report` agree on the run index's faults, except that `report` also reads each stage's output (see
-  Guarantees).
+  `verify` checks every index line with `IndexRules`. `report` checks only the stage lines of an index (a stage named
+  twice, a stage line with no stage or no log) and the non-object lines of the runs it reads, not the rest of the rules,
+  and it also reads each stage's output (see Guarantees).
 
 ## What does not exist yet
 
@@ -97,8 +98,8 @@ nothing; `verify` reports the same problems as faults.
 Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunDir, Error>`. The identifier must be
 `run-NNNN` (at least four digits), and nothing is created until the first write.
 
-- `RunDir::append_journal(&JournalEntry) -> Result<Option<Notice>, Error>` and `RunDir::journal_entries() -> Result<Vec<JournalEntry>, Error>`.
-- `RunDir::append_index(&str) -> Result<Option<Notice>, Error>`, `RunDir::index_lines() -> Result<Vec<String>, Error>`
+- `RunDir::append_journal(&JournalEntry) -> Result<(), Error>` and `RunDir::journal_entries() -> Result<Vec<JournalEntry>, Error>`.
+- `RunDir::append_index(&str) -> Result<(), Error>`, `RunDir::index_lines() -> Result<Vec<String>, Error>`
   and `RunDir::index_lines_tolerant() -> Result<(Vec<String>, bool), Error>`, which leaves a torn last line out and says so.
 - `RunDir::journal_entries_tolerant() -> Result<Vec<JournalEntry>, Error>`, which leaves a torn last line out, as a resume reads its calls.
 - The build's `Ledger::read` is the charging path: an intent with no transfer is charged its worst case. For a torn Refused or Failed transfer whose charge was above that worst case, the run ledger is a lower bound. The gateway transfer log (`state/transfer-logs/<target>.jsonl`) is authoritative for spend and the cap (O72).
@@ -107,7 +108,7 @@ Loops reach a run's files only through `Store::run_dir(&RecordId) -> Result<RunD
 Writes need the store's exclusive lock. An index line is non-empty, has no line break or carriage return, and is at most
 1 MiB. The append checks that a line is non-empty, has no line break or carriage return, and is within the size limit, but not that it is a JSON object; `verify` and `build --resume` apply the same rules to each line
 (`IndexRules`), and `verify` faults a line the resume would refuse. A torn last line of the journal or of a run's index
-is removed by the next append, which returns a notice naming the file relative to the target. A build's resume reads its
+is removed by the next append, which records a notice naming the file relative to the target (`take_repairs`). A build's resume reads its
 journal with `journal_entries_tolerant` and its index with `index_lines_tolerant`, so a torn last line does not stop it,
 and its next append removes the line. `index_lines` still refuses a torn last line. A transfer with
 `TransferOutcome::NotSent` (a call the port reports as not sent, or one stopped before any send) must have zero charge, and
@@ -138,7 +139,7 @@ the journal refuses one that does.
   identifier is a fault, and so is a `journal.jsonl` or `index.jsonl` that is not a regular file. Each index line must be
   a JSON object that `IndexRules` admits. A stage may be named once, and each stage line names a stage and a log digest.
   A second `complete` entry is a fault, and the first one decides. An index with entries and no run line is a fault, and
-  so is a run line that names another run than its directory.
+  so is a journal with entries over an index with no run line, and a run line that names another run than its directory.
 - A completed run's manifest is stored before the run's `complete` entry, which names it. `verify` faults a completed run
   whose manifest is missing, invalid, names another run or network, names another revision than its network's stored
   revision, or has a spend that is not its journal's, and a `complete` entry that names a network that is not stored. An incomplete run has no manifest, and `verify` does not report it: a build's HEAD does
@@ -147,7 +148,7 @@ the journal refuses one that does.
   requires the search object that the run manifest names to be stored, and requires the manifest's status keys (`search`,
   `missing_claims`, `sources_disagree`) and the search cap. `verify` checks each log's digest and the manifest's format,
   not those contents. The index lines are checked by the same rules for both `verify` and the resume (`IndexRules`).
-  `verify` passing means every complete index line is one the resume admits; a resume can still refuse a run whose first
+  `verify` passing means every complete index line is one the resume admits; a resume can still refuse a run whose index
   has no complete line (`BuildError::Unstarted`, which `verify` reports as a notice for a torn first line) or whose `run` line records no environment
   (`LegacyRun`).
 - The run's `run` line records the harness digest and the image. A resume under another is refused with
@@ -170,7 +171,7 @@ the journal refuses one that does.
   names (`unreferenced log: no referenced result names it`), a report that no HEAD names, a revision with no HEAD, and a missing
   lock file are notices, not faults.
 - The strict journal read (`journal_entries`) refuses a torn last line; a resume's read (`journal_entries_tolerant`) leaves
-  it out. An append removes it and returns a notice. A `\r` in a line is refused.
+  it out. An append removes it and records a notice. A `\r` in a line is refused.
 - A torn Refused or Failed transfer: the run ledger charges its intent the worst case, which is a lower bound when the real
   charge was above it. The gateway transfer log is authoritative for spend and the cap (O72).
 - A run's identifier is counter-issued, and `verify` faults a run directory whose counter is behind it.

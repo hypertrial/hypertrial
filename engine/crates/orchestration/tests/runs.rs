@@ -77,8 +77,9 @@ fn index_lines_round_trip_in_order() {
     let (_dir, _state, store) = fresh();
     let run = run_on(&store);
     for line in ["{\"a\":1}", "stage record", "{\"b\":[2,3]}"] {
-        assert!(run.append_index(line).expect("append").is_none());
+        run.append_index(line).expect("append");
     }
+    assert!(store.take_repairs().is_empty(), "no torn line was removed");
     assert_eq!(
         run.index_lines().expect("lines"),
         vec!["{\"a\":1}", "stage record", "{\"b\":[2,3]}"]
@@ -124,11 +125,11 @@ fn a_torn_index_line_is_a_notice_to_verify_and_an_error_to_read_until_an_append_
         "a resume reads the lines before the tear"
     );
 
-    let notice = run
-        .append_index(r#"{"kind":"void","key":"a"}"#)
-        .expect("append after the tear")
-        .expect("a notice");
-    assert_eq!(notice.path, "runs/run-0001/index.jsonl");
+    run.append_index(r#"{"kind":"void","key":"a"}"#)
+        .expect("append after the tear");
+    let notices = store.take_repairs();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].path, "runs/run-0001/index.jsonl");
     assert_eq!(
         run.index_lines().expect("lines"),
         vec![RUN_LINE, r#"{"kind":"void","key":"a"}"#]
@@ -189,6 +190,7 @@ fn a_malformed_journal_line_is_a_fault_and_a_torn_one_is_a_notice() {
 
     plant(&journal, b"");
     run.append_journal(&intent()).expect("intent");
+    run.append_index(RUN_LINE).expect("the run line");
     let mut torn = fs::read(&journal).expect("read");
     torn.extend_from_slice(b"{\"ki");
     fs::write(&journal, torn).expect("tear");
@@ -505,6 +507,29 @@ fn verify_faults_four_index_lines_that_build_resume_would_refuse() {
                 .iter()
                 .any(|fault| fault.path == "runs/run-0001/index.jsonl" && fault.reason == reason),
             "{reason} is not faulted: {:?}",
+            report.faults
+        );
+    }
+}
+
+#[test]
+fn verify_faults_a_journal_with_entries_and_no_index_run_line() {
+    for index in [None, Some("")] {
+        let (_dir, state, store) = fresh();
+        let run = run_on(&store);
+        run.append_journal(&intent()).expect("the intent");
+        if let Some(text) = index {
+            fs::write(run_dir_of(&state, "run-0001").join("index.jsonl"), text).expect("the index");
+        }
+        drop(run);
+        let report = store.verify();
+        assert!(
+            report
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                    && fault.reason == "the journal has entries and the index has no run line"),
+            "index {index:?}: {:?}",
             report.faults
         );
     }

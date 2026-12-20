@@ -158,12 +158,12 @@ fn a_journal_torn_tail_is_removed_before_the_size_check_so_the_append_fits() {
     // A torn tail that takes the raw file to the limit. Without the repair first, the append would not fit.
     grow(&path, MAX_JOURNAL_BYTES - 10);
 
-    let notice = run
-        .append_journal(&small_entry())
-        .expect("the append fits once the torn tail is removed")
-        .expect("the removal is reported");
-    assert_eq!(notice.path, "runs/run-0001/journal.jsonl");
-    assert!(notice.reason.contains("torn"), "{}", notice.reason);
+    run.append_journal(&small_entry())
+        .expect("the append fits once the torn tail is removed");
+    let notices = store.take_repairs();
+    assert_eq!(notices.len(), 1, "the removal is reported: {notices:?}");
+    assert_eq!(notices[0].path, "runs/run-0001/journal.jsonl");
+    assert!(notices[0].reason.contains("torn"), "{}", notices[0].reason);
     assert_eq!(run.journal_entries().expect("entries").len(), 2);
     assert!(fs::metadata(&path).expect("meta").len() < complete + 1_000);
 }

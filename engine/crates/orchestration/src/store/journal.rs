@@ -4,7 +4,7 @@
 //!
 //! Torn tails. A crash in the middle of an append leaves a last line with no `\n`. Reading never repairs it:
 //! [`Journal::entries`] refuses it as corrupt, and [`Journal::read`] reports it as `torn`, which `verify` shows as a
-//! notice. Appending does repair it: [`Journal::append`] truncates the torn bytes first and returns a notice saying so.
+//! notice. Appending does repair it: [`Journal::append`] truncates the torn bytes first and records a repair saying so (see `Store::take_repairs`).
 //! Lines are split on `\n` only. A `\r` anywhere in a line is refused.
 //!
 //! Limits. The file is at most [`MAX_JOURNAL_BYTES`] and each line at most [`MAX_JOURNAL_LINE_BYTES`] without its
@@ -281,11 +281,13 @@ impl Journal {
     ) -> Result<(), Error> {
         self.refuse_symlink()?;
         self.check_next(entry)?;
-        if let Some(notice) =
-            prepare_append(&self.root, &self.path, line.len() as u64, MAX_JOURNAL_BYTES)?
-        {
-            record(&notice);
-        }
+        prepare_append(
+            &self.root,
+            &self.path,
+            line.len() as u64,
+            MAX_JOURNAL_BYTES,
+            record,
+        )?;
         let created = !self.path.exists();
         let mut file = OpenOptions::new()
             .create(true)

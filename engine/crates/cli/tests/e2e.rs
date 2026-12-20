@@ -3288,6 +3288,9 @@ fn a_resume_whose_first_line_is_torn_exits_1_and_says_to_start_a_new_build() {
     let first = text.lines().next().expect("the run line");
     let torn = first[..first.len() / 2].to_owned();
     fs::write(&index, &torn).expect("the torn first line");
+    // The crash tore the first line before any call was made, so the journal holds no entry.
+    let journal = index.with_file_name("journal.jsonl");
+    fs::write(&journal, b"").expect("the journal is empty");
 
     let refused = call(
         &sandbox.build_args(&["--resume", "run-0001"]),

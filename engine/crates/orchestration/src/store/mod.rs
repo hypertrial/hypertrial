@@ -816,14 +816,15 @@ pub(super) fn complete_lines(bytes: &[u8]) -> (&[u8], bool) {
 /// Prepares the line file at `path` for an append of `line_len` bytes under `limit`. The torn last line, if any, is
 /// found from the end of the file, so an append reads only the bytes it needs. The size check is made after that
 /// repair: the file would be what remains of its complete lines, plus the line. An append that would take it over the
-/// limit is refused before anything is written, including the repair. Otherwise a torn last line is removed and the
-/// removal is returned as a notice.
+/// limit is refused before anything is written, including the repair. Otherwise a torn last line is removed, and the
+/// removal is recorded through `record` as soon as it is made (see `Store::take_repairs`).
 pub(super) fn prepare_append(
     root: &Path,
     path: &Path,
     line_len: u64,
     limit: u64,
-) -> Result<Option<Notice>, Error> {
+    record: impl FnOnce(&Notice),
+) -> Result<(), Error> {
     let len = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(source) if source.kind() == io::ErrorKind::NotFound => 0,
@@ -840,7 +841,7 @@ pub(super) fn prepare_append(
         });
     }
     if torn == 0 {
-        return Ok(None);
+        return Ok(());
     }
     let file = fs::OpenOptions::new()
         .write(true)
@@ -848,11 +849,13 @@ pub(super) fn prepare_append(
         .map_err(|source| io_error(path, source))?;
     file.set_len(keep)
         .map_err(|source| io_error(path, source))?;
-    file.sync_all().map_err(|source| io_error(path, source))?;
-    Ok(Some(Notice {
+    // The removal is recorded as soon as it is made, before the sync that can fail, so the notice is never lost.
+    record(&Notice {
         path: relative(root, path),
         reason: format!("removed {torn} torn bytes from the end of the file"),
-    }))
+    });
+    file.sync_all().map_err(|source| io_error(path, source))?;
+    Ok(())
 }
 
 /// The length of the file up to and including its last `\n`, which is 0 when it has none. The file is read backwards

@@ -61,8 +61,9 @@ fn intents_and_transfers_round_trip_in_order_as_canonical_lines() {
     let (_dir, state, store) = fresh();
     let run = store.run_dir(&run_one()).expect("run dir");
     assert!(run.journal_entries().expect("missing is empty").is_empty());
-    assert!(run.append_journal(&intent(1)).expect("append").is_none());
-    assert!(run.append_journal(&transfer(1)).expect("append").is_none());
+    run.append_journal(&intent(1)).expect("append");
+    run.append_journal(&transfer(1)).expect("append");
+    assert!(store.take_repairs().is_empty(), "no torn line was removed");
 
     assert_eq!(
         run.journal_entries().expect("entries"),
@@ -129,10 +130,11 @@ fn a_torn_tail_is_refused_on_read_and_removed_by_the_next_append_with_a_notice()
     );
     assert!(matches!(run.journal_entries(), Err(Error::Corrupt { .. })));
 
-    let notice = run
-        .append_journal(&transfer(1))
-        .expect("append after the tear")
-        .expect("a notice for the removed bytes");
+    run.append_journal(&transfer(1))
+        .expect("append after the tear");
+    let notices = store.take_repairs();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = &notices[0];
     assert!(notice.reason.contains("torn bytes"), "{notice:?}");
     assert_eq!(
         notice.path, "runs/run-0001/journal.jsonl",
@@ -335,6 +337,8 @@ fn an_append_that_would_not_pair_is_refused_and_writes_nothing() {
 fn an_intent_with_no_transfer_is_valid_and_is_unsettled_until_its_transfer_is_written() {
     let (_dir, _state, store) = fresh_with_run();
     let run = store.run_dir(&run_one()).expect("run dir");
+    run.append_index(r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#)
+        .expect("the run line");
     run.append_journal(&intent(1)).expect("intent 1");
     run.append_journal(&intent(2)).expect("intent 2");
     run.append_journal(&transfer(1)).expect("transfer 1");
