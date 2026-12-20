@@ -217,7 +217,7 @@ contain. The adapter maps the port to this crate as follows.
 - **`ModelCalls::worst_case`** calls `Gateway::worst_case(&request)`. It returns the cost when the request is allowed, and
   it returns `ModelCallError::BudgetStop { spent }` when the cost is more than `gateway.budget().remaining()`, with `spent`
   from `gateway.budget().spent()`. A refusal from `Gateway::worst_case`, including an encode failure, is nothing sent.
-  The adapter returns it as `ModelCallError::Refused { call, charged: Cost::from_micro_dollars(0) }`.
+  The adapter returns it as `ModelCallError::NotSent { call, reason }`, with the gateway's fixed phrase as `reason`. The table below maps `call` only.
 - **`ModelCalls::call`** calls `Gateway::call(&request)`. On `Ok(completion)`, it returns a `ModelReply` with
   `value` set to `completion.response.json` (present for a structured request), `call` set to `completion.call_id`,
   `model` set to the echo `completion.response.model` (the gateway accepts the requested id or a listed alias), and `cost`

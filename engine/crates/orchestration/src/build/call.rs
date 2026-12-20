@@ -83,11 +83,15 @@ impl Run<'_> {
                 })?;
                 let reason = match error {
                     ModelCallError::BudgetStop { .. } => {
-                        "the budget stopped a call before it was sent"
+                        "the budget stopped a call before it was sent".to_owned()
                     }
-                    _ => "a call was refused before it was sent",
+                    // The port's fixed reason for the refusal, such as the gateway's, is carried into the stop.
+                    ModelCallError::NotSent { reason, .. } => {
+                        format!("a call was refused before it was sent: {reason}")
+                    }
+                    _ => "a call was refused before it was sent".to_owned(),
                 };
-                return self.not_sent(&call, stage, reason);
+                return self.not_sent(&call, stage, &reason);
             }
         };
         self.dir.append_journal(&JournalEntry::Intent {

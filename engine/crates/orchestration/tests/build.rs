@@ -284,6 +284,13 @@ fn ok(call: &str, micro: u64, value: Value) -> Result<ModelReply, ModelCallError
 }
 
 fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Value {
+    let args: Vec<Value> = args
+        .as_array()
+        .expect("arguments are an array")
+        .iter()
+        .cloned()
+        .map(node)
+        .collect();
     json!({
         "call": {"operation": operation, "args": args},
         "expect": expect,
@@ -291,16 +298,27 @@ fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Val
     })
 }
 
+/// A scalar as the model writes it: a node of its `kind` and its text `value`.
+fn node(value: Value) -> Value {
+    match value {
+        Value::Null => json!({"kind": "null", "value": ""}),
+        Value::Bool(flag) => json!({"kind": "boolean", "value": flag.to_string()}),
+        Value::Number(number) => json!({"kind": "integer", "value": number.to_string()}),
+        Value::String(text) => json!({"kind": "string", "value": text}),
+        other => panic!("not a scalar: {other}"),
+    }
+}
+
 fn returns(value: Value) -> Value {
-    json!({"returns": value})
+    json!({"kind": "returns", "value": node(value)})
 }
 
 fn raises(name: &str) -> Value {
-    json!({"raises": name})
+    json!({"kind": "raises", "value": node(json!(name))})
 }
 
 fn size(value: i64) -> Value {
-    json!([{"name": "WaitingQueue.size", "value": value}])
+    json!([{"name": "WaitingQueue.size", "value": node(json!(value))}])
 }
 
 fn trace(steps: Vec<Value>) -> Value {
@@ -428,7 +446,12 @@ fn capacity_control() -> Value {
 fn capacity_witness() -> Value {
     trace(vec![
         step(INIT, json!([2]), returns(Value::Null), json!([])),
-        step(ENQUEUE, json!(["a"]), returns(Value::Null), json!([])),
+        step(
+            ENQUEUE,
+            json!(["a"]),
+            returns(Value::Null),
+            json!([{"name": "WaitingQueue.is_empty", "value": node(json!(false))}]),
+        ),
     ])
 }
 
@@ -981,6 +1004,71 @@ fn a_body_identical_to_its_control_is_refused() {
         "{refused:?}"
     );
     assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
+    // The first reply's check for obligation 1 has the integer node "007", which is not canonical decimal. That check is
+    // refused and the stage repairs it. The other check of the reply is kept, and the repair supplies the corrected one.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    let mut bad_body = enqueue_body();
+    bad_body["steps"][0]["call"]["args"][0] = json!({"kind": "integer", "value": "007"});
+    let bad = check_item(1, bad_body, enqueue_control(), enqueue_witness());
+    let good = check_item(2, capacity_body(), capacity_control(), capacity_witness());
+    model.script(
+        "checks",
+        ok("call-checks", 5_000, json!({"checks": [bad, good]})),
+    );
+    let fixed = check_item(1, enqueue_body(), enqueue_control(), enqueue_witness());
+    model.script(
+        "checks",
+        ok("call-repair", 5_000, json!({"checks": [fixed]})),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    let refused = rejected_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].contains("an integer scalar is canonical decimal within 2^53 - 1"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        report.checks.accepted, 2,
+        "the repaired check and the kept one"
+    );
+    assert_eq!(report.stopped, None);
+    let checks_requests = model
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == "checks")
+        .count();
+    assert_eq!(checks_requests, 2, "the repair is a second checks call");
 }
 
 #[test]
@@ -1718,6 +1806,40 @@ fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
     assert_verifies(fixture);
 }
 
+/// A model that refuses every request before the send, and gives the gateway's fixed reason for it.
+struct RefusedBeforeSend;
+
+impl ModelCalls for RefusedBeforeSend {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        Err(ModelCallError::NotSent {
+            call: request.call.clone(),
+            reason: "the schema uses a keyword outside the supported subset",
+        })
+    }
+
+    fn call(&self, _request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        panic!("a call the port refuses before the send is never sent")
+    }
+}
+
+#[test]
+fn a_call_refused_before_the_send_stops_the_stage_with_the_reason() {
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let report = build(&fixture.input(&RefusedBeforeSend, &Runner::default(), &nonces))
+        .expect("a stop is a report");
+    let stop = report.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "claims-stated");
+    assert_eq!(
+        stop.reason,
+        "a call was refused before it was sent: the schema uses a keyword outside the supported subset",
+        "the stop says the call was refused before its send, and why"
+    );
+    assert_eq!(report.model_cost.to_string(), "0.000000");
+    assert_eq!(report.calls.billed, 0);
+    assert_verifies(fixture);
+}
+
 #[test]
 fn a_call_that_was_not_sent_is_journaled_as_not_sent_with_no_charge_and_stops_the_stage() {
     let fixture = Fixture::new(&[]);
@@ -2057,8 +2179,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/1",
-            "98760731b20dcfc6a29a7f7f7e749bb5aa1178570032e0ef3f9bda054ec279bf",
+            "checks/4",
+            "1b14f310a365d177feb278649994f4a860fe43037988dd1f59e152c375698cd3",
         ),
     ),
     (

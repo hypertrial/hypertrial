@@ -354,6 +354,52 @@ mod tests {
         assert!(check_instance(&schema, &json!([true, false, true])).is_err());
         assert!(check_instance(&schema, &json!([1])).is_err());
     }
+
+    #[test]
+    fn stripping_keeps_a_supported_schema_supported() {
+        // Shapes the stages send: closed nodes with an enum, an array of nodes with bounds, and an integer with bounds
+        // that stripping removes. Each is supported before stripping, so it must stay supported after.
+        let schemas = [
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "value"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["null", "boolean", "integer", "string"]},
+                    "value": {"type": "string", "minLength": 0, "maxLength": 64}
+                }
+            }),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["steps"],
+                "properties": {
+                    "steps": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"type": "object"}}
+                }
+            }),
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["obligation"],
+                "properties": {"obligation": {"type": "integer", "minimum": 1, "maximum": 99, "multipleOf": 1}}
+            }),
+        ];
+        for schema in schemas {
+            check_supported(&schema).expect("supported before stripping");
+            check_supported(&strip_unsupported(&schema)).expect("supported after stripping");
+        }
+    }
+
+    /// A copy of the checks stage's reply schema, as `orchestration/src/prompt/checks.rs` builds it (`checks::schema()`).
+    /// This crate cannot reach that function, so the copy is here. Refresh it when that schema changes.
+    const CHECKS_SCHEMA: &str = r##"{"additionalProperties":false,"properties":{"checks":{"items":{"additionalProperties":false,"properties":{"body":{"additionalProperties":false,"properties":{"steps":{"items":{"additionalProperties":false,"properties":{"call":{"additionalProperties":false,"properties":{"args":{"items":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"},"type":"array"},"operation":{"type":"string"}},"required":["operation","args"],"type":"object"},"expect":{"additionalProperties":false,"properties":{"kind":{"enum":["returns","raises"],"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["kind","value"],"type":"object"},"observations":{"items":{"additionalProperties":false,"properties":{"name":{"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["name","value"],"type":"object"},"type":"array"}},"required":["call","expect","observations"],"type":"object"},"minItems":1,"type":"array"}},"required":["steps"],"type":"object"},"failing_control":{"additionalProperties":false,"properties":{"steps":{"items":{"additionalProperties":false,"properties":{"call":{"additionalProperties":false,"properties":{"args":{"items":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"},"type":"array"},"operation":{"type":"string"}},"required":["operation","args"],"type":"object"},"expect":{"additionalProperties":false,"properties":{"kind":{"enum":["returns","raises"],"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["kind","value"],"type":"object"},"observations":{"items":{"additionalProperties":false,"properties":{"name":{"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["name","value"],"type":"object"},"type":"array"}},"required":["call","expect","observations"],"type":"object"},"minItems":1,"type":"array"}},"required":["steps"],"type":"object"},"obligation":{"minimum":1,"type":"integer"},"witness":{"additionalProperties":false,"properties":{"steps":{"items":{"additionalProperties":false,"properties":{"call":{"additionalProperties":false,"properties":{"args":{"items":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"},"type":"array"},"operation":{"type":"string"}},"required":["operation","args"],"type":"object"},"expect":{"additionalProperties":false,"properties":{"kind":{"enum":["returns","raises"],"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["kind","value"],"type":"object"},"observations":{"items":{"additionalProperties":false,"properties":{"name":{"type":"string"},"value":{"additionalProperties":false,"properties":{"kind":{"enum":["null","boolean","integer","string"],"type":"string"},"value":{"type":"string"}},"required":["kind","value"],"type":"object"}},"required":["name","value"],"type":"object"},"type":"array"}},"required":["call","expect","observations"],"type":"object"},"minItems":1,"type":"array"}},"required":["steps"],"type":"object"}},"required":["obligation","body","failing_control","witness"],"type":"object"},"type":"array"}},"required":["checks"],"type":"object"}"##;
+
+    #[test]
+    fn the_checks_schema_is_supported_before_and_after_stripping() {
+        let schema: Value = serde_json::from_str(CHECKS_SCHEMA).expect("the copy is JSON");
+        check_supported(&schema).expect("supported before stripping");
+        check_supported(&strip_unsupported(&schema)).expect("supported after stripping");
+    }
 }
 
 #[cfg(test)]
