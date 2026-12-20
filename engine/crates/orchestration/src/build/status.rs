@@ -7,6 +7,7 @@ use super::inventory::Inventory;
 use super::state::{HeldClaim, State};
 use super::{BuildError, Halt, Run, Step};
 use crate::store::{NetworkManifest, NetworkOrigin, RecordRef};
+use crate::validate::subjects::{TOO_MANY_HOPS_WORDS, dynamic_module_words};
 use hypertrial_contracts::{Digest, Network, Record, Symbol};
 use hypertrial_decision::{Ambiguity, Corroboration, Hold, corroborate_built};
 use hypertrial_repository::Resolution;
@@ -143,10 +144,8 @@ fn describe(hold: &Hold) -> String {
 /// Why a subject is ambiguous, in words for the report.
 fn ambiguity(cause: &Ambiguity) -> String {
     match cause {
-        Ambiguity::DynamicModule { path } => {
-            format!("{path} may bind it through a star import or __getattr__")
-        }
-        Ambiguity::TooManyHops => "its re-exports are too long or cyclic to follow".to_owned(),
+        Ambiguity::DynamicModule { path } => dynamic_module_words(path),
+        Ambiguity::TooManyHops => TOO_MANY_HOPS_WORDS.to_owned(),
         _ => format!("{cause:?}"),
     }
 }

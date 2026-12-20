@@ -45,13 +45,21 @@ pub fn describe(reason: &Unresolved) -> String {
         }
         Unresolved::Ambiguous { reason, .. } => format!("it is ambiguous ({})", ambiguity(*reason)),
         Unresolved::ModuleDoesNotParse { path } => format!("{path} does not parse"),
-        Unresolved::DynamicModule { path } => {
-            format!("{path} may bind it through a star import or __getattr__")
-        }
-        Unresolved::TooManyHops => "its re-exports are too long or cyclic to follow".to_owned(),
+        Unresolved::DynamicModule { path } => dynamic_module_words(path),
+        Unresolved::TooManyHops => TOO_MANY_HOPS_WORDS.to_owned(),
         _ => "it does not resolve".to_owned(),
     }
 }
+
+/// The words for a subject a star import or `__getattr__` may bind in the module at `path`. Shared by the build refusal and
+/// the status report, so the two cannot disagree.
+pub(crate) fn dynamic_module_words(path: impl std::fmt::Display) -> String {
+    format!("{path} may bind it through a star import or __getattr__")
+}
+
+/// The words for a subject whose re-exports are too long or cyclic to follow. Shared by the build refusal and the status
+/// report.
+pub(crate) const TOO_MANY_HOPS_WORDS: &str = "its re-exports are too long or cyclic to follow";
 
 fn ambiguity(reason: AmbiguityReason) -> &'static str {
     match reason {

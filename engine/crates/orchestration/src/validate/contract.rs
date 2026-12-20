@@ -756,6 +756,9 @@ impl<'a> Hierarchy<'a> {
                     return None;
                 }
                 let defining = self.module_named(defined)?;
+                // Defensive, and unreachable under the index's invariant: a module named by two files is ambiguous (index.rs
+                // 352-354), and a name under an ambiguous module is ambiguous too (index.rs 397-410), so a `Defined` function
+                // lies in the one file of its module. Kept as defence in depth; it is an equivalent mutant.
                 if defining.path != definition.path {
                     return None;
                 }
@@ -778,6 +781,8 @@ impl<'a> Hierarchy<'a> {
             definition.kind == SymbolKind::Module && definition.symbol.as_str() == name
         });
         let module = modules.next()?;
+        // Defensive, and unreachable under the index's invariant: a module named by two files is ambiguous (index.rs 352-354,
+        // 397-410), so no `Defined` name sits under two modules. Kept as defence in depth; it is an equivalent mutant.
         modules.next().is_none().then_some(module)
     }
 

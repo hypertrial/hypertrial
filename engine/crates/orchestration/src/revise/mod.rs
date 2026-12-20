@@ -884,3 +884,36 @@ fn origin_of(snapshot: &Snapshot) -> Result<NetworkOrigin, ReviseError> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypertrial_contracts::RelPath;
+
+    #[test]
+    fn a_subject_too_many_hops_to_settle_is_a_subject_ambiguous_orphan_reason() {
+        let reason = orphan_reason(&OrphanReason::SubjectAmbiguous(Ambiguity::TooManyHops))
+            .expect("the reason is mapped");
+        assert_eq!(
+            reason,
+            OrphanReasonEntry::SubjectAmbiguous {
+                cause: AmbiguityEntry::TooManyHops
+            }
+        );
+    }
+
+    #[test]
+    fn a_star_import_subject_is_a_subject_ambiguous_orphan_reason_naming_its_module() {
+        let path = RelPath::new("waiting_queue/queue.py").expect("a path");
+        let reason = orphan_reason(&OrphanReason::SubjectAmbiguous(Ambiguity::DynamicModule {
+            path: path.clone(),
+        }))
+        .expect("the reason is mapped");
+        assert_eq!(
+            reason,
+            OrphanReasonEntry::SubjectAmbiguous {
+                cause: AmbiguityEntry::DynamicModule { path }
+            }
+        );
+    }
+}

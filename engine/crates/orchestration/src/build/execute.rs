@@ -234,7 +234,7 @@ fn judge(
             "the failing control did not fail, or the witness did not reach the case".to_owned(),
         )
     } else {
-        match decide(&outcome, target.claim.basis()) {
+        match decide(outcome.result.outcome, target.claim.basis()) {
             Decision::Error => refused(
                 &check_id,
                 "checks.errored",
@@ -269,8 +269,8 @@ enum Decision {
 /// body is refused on an inferred claim, and on a stated claim it is kept as a Sources Disagree input. A body that errors
 /// did not run. A failing body whose mismatch is before the first step that entered a subject, or with no step that entered
 /// one, never reaches here: the adapters crate refuses it as an error, under the body rule (O76).
-fn decide(outcome: &CheckOutcome, basis: Basis) -> Decision {
-    match outcome.result.outcome {
+fn decide(outcome: RunOutcome, basis: Basis) -> Decision {
+    match outcome {
         RunOutcome::Passed => Decision::Accept,
         RunOutcome::Failed if basis == Basis::Stated => Decision::Accept,
         RunOutcome::Failed => Decision::RefuseInferred,
@@ -307,6 +307,14 @@ fn accept(
 ) -> Step<Delta> {
     let check_id = target.check.common.id.clone();
     let result_id = outcome.result.common.id.clone();
+    let disagree = disagree_input(
+        outcome.result.outcome,
+        &target.claim.common.id,
+        target.obligation,
+        &check_id,
+        &result_id,
+        cited_paths(state, target.claim),
+    );
     let evidence = Evidences {
         common: super::claims::common(
             RecordId::new(&format!("evidences-{result_id}-{check_id}"))?,
@@ -327,17 +335,28 @@ fn accept(
         ..StageOut::default()
     };
     out.counts.insert("checks.accepted".to_owned(), 1);
-    let disagree = (outcome.result.outcome == RunOutcome::Failed).then(|| DisagreeInput {
-        claim: target.claim.common.id.clone(),
-        obligation: target.obligation.clone(),
-        check: check_id,
-        result: result_id,
-        sources: cited_paths(state, target.claim),
-    });
     Ok(Delta {
         out,
         disagree,
         outcome: None,
+    })
+}
+
+/// The Sources Disagree input an accepted run adds: a failing body is one, and a passing body is not.
+fn disagree_input(
+    outcome: RunOutcome,
+    claim: &RecordId,
+    obligation: &RecordId,
+    check: &RecordId,
+    result: &RecordId,
+    sources: Vec<String>,
+) -> Option<DisagreeInput> {
+    (outcome == RunOutcome::Failed).then(|| DisagreeInput {
+        claim: claim.clone(),
+        obligation: obligation.clone(),
+        check: check.clone(),
+        result: result.clone(),
+        sources,
     })
 }
 
@@ -496,4 +515,64 @@ pub(super) fn cited_paths(state: &State, claim: &Claim) -> Vec<String> {
         .collect();
     paths.sort();
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(text: &str) -> RecordId {
+        RecordId::new(text).expect("an identifier")
+    }
+
+    #[test]
+    fn a_failing_body_on_an_inferred_claim_is_refused() {
+        assert_eq!(
+            decide(RunOutcome::Failed, Basis::Inferred),
+            Decision::RefuseInferred
+        );
+    }
+
+    #[test]
+    fn a_failing_body_on_a_stated_claim_is_accepted_and_is_a_sources_disagree_input() {
+        assert_eq!(decide(RunOutcome::Failed, Basis::Stated), Decision::Accept);
+        let input = disagree_input(
+            RunOutcome::Failed,
+            &id("clm-0001"),
+            &id("obl-0001"),
+            &id("chk-0001"),
+            &id("res-0001"),
+            vec!["waiting_queue/__init__.py".to_owned()],
+        )
+        .expect("a failing body is a disagreement input");
+        assert_eq!(input.claim, id("clm-0001"));
+        assert_eq!(input.obligation, id("obl-0001"));
+        assert_eq!(input.check, id("chk-0001"));
+        assert_eq!(input.result, id("res-0001"));
+        assert_eq!(input.sources, vec!["waiting_queue/__init__.py".to_owned()]);
+    }
+
+    #[test]
+    fn a_passing_body_is_accepted_on_either_basis_and_is_not_a_disagreement_input() {
+        for basis in [Basis::Stated, Basis::Inferred] {
+            assert_eq!(decide(RunOutcome::Passed, basis), Decision::Accept);
+        }
+        assert_eq!(
+            disagree_input(
+                RunOutcome::Passed,
+                &id("clm-0001"),
+                &id("obl-0001"),
+                &id("chk-0001"),
+                &id("res-0001"),
+                Vec::new(),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_errored_body_is_not_decided() {
+        assert_eq!(decide(RunOutcome::Error, Basis::Stated), Decision::Error);
+        assert_eq!(decide(RunOutcome::Error, Basis::Inferred), Decision::Error);
+    }
 }

@@ -220,3 +220,31 @@ pub struct CheckReport {
     /// has no hold for a missing source (open decision O24).
     pub missing_sources: Vec<MissingSourceEntry>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn too_many_hops_serializes_as_its_kind() {
+        assert_eq!(
+            serde_json::to_value(AmbiguityEntry::TooManyHops).expect("json"),
+            json!({"kind": "too_many_hops"})
+        );
+    }
+
+    #[test]
+    fn a_star_import_cause_serializes_with_its_path() {
+        let cause = AmbiguityEntry::DynamicModule {
+            path: RelPath::new("pkg/__init__.py").expect("a path"),
+        };
+        assert_eq!(
+            serde_json::to_value(OrphanReasonEntry::SubjectAmbiguous { cause }).expect("json"),
+            json!({
+                "kind": "subject_ambiguous",
+                "cause": {"kind": "dynamic_module", "path": "pkg/__init__.py"},
+            })
+        );
+    }
+}
