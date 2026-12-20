@@ -91,8 +91,8 @@ A check makes a record only when all three runs finish with a verdict and the re
 - A run the runner cannot finish (`RunError`) fails the check with `AdapterError::Runner`.
 - A run that ends in `error` (see Verdicts), times out, runs out of memory, exceeds its output limit, or whose executor
   exits non-zero, fails the check with `AdapterError::Incomplete`. The runs stop at the first such failure.
-- A control that fails, but whose failing step did not enter a subject of the check, fails the check with
-  `AdapterError::Incomplete` (role `control`). See "The control rule".
+- A control or a body that fails, but whose failing step did not enter a subject of the check, fails the check with
+  `AdapterError::Incomplete` (role `control` or `body`). See "The entered-subject rule".
 - The snapshot is digested before the first run and again after the last. A change between the two fails the check with
   `AdapterError::Snapshot`.
 
@@ -171,15 +171,20 @@ Each run's report has one outcome. Every step and observation is judged, then:
 
 Each step is also reported with its own status (`matched`, `mismatched` or `unattempted`) and the symbols it entered.
 
-## The control rule
+## The entered-subject rule
 
-A control counts as failed only when the step whose expectation mismatched entered a subject of the check. A mismatch in
-setup, or one that enters no subject, says nothing about the claim, so the check ends in `AdapterError::Incomplete` with
-role `control`. Concretely:
+A failing control counts as failed only when a step whose call or observation mismatched entered a subject of the check.
+A failing body is judged by the same rule, so the body is never evidence that the code disagrees with its claim unless
+its mismatch entered a subject. A mismatch in setup, or one that enters no subject, says nothing about the claim, so the
+check ends in `AdapterError::Incomplete` with role `control` or `body`. The control is judged first. Concretely:
 
-- A control that fails at a step that enters a subject, such as `WaitingQueue.enqueue` against the `enqueue` subject, is
-  a failing control.
-- A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`.
+- A failing control or body whose step enters a subject, such as `WaitingQueue.enqueue` against the `enqueue` subject, is
+  a failing run.
+- A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`. A body whose
+  only mismatch is there is an error too, whether or not the control fails.
+- An observation mismatch is judged by the step that produced it, as a call mismatch is: the harness marks the step
+  `mismatched`, and the rule reads the symbols that step entered, its call's and its observation reads' together. The
+  harness does not record which part of a step entered what, so the rule is per step.
 - When the subject is the constructor itself, a constructor mismatch counts.
 - With **no subjects** nothing can count, so a failing control makes no record. A check that names no subject cannot be
   evidence.

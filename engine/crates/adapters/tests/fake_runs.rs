@@ -814,6 +814,96 @@ fn a_control_that_fails_at_the_constructor_counts_when_the_constructor_is_the_su
     assert!(record.counts_as_evidence());
 }
 
+// The entered-subject rule for a failing body (O76). A body that fails at a step that entered no subject is not evidence,
+// as a control is not. The report shape is the same for a call mismatch and an observation mismatch: the harness marks
+// the step `mismatched` for either, and the rule reads only that step and the symbols it entered. So the observation
+// cases below are the same reports as the call cases, and they show the rule holds for both.
+
+#[test]
+fn a_failed_body_whose_mismatch_entered_the_subject_counts_as_a_failed_result() {
+    let scratch = Scratch::new("body-entered");
+    let fake = runner([failed(), failed(), passed()]);
+    let record = run(&fake, &check(), &[subject()], &scratch)
+        .expect("runs")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Failed);
+    assert!(record.counts_as_evidence());
+}
+
+#[test]
+fn a_failed_body_whose_mismatch_entered_no_subject_is_an_error_with_role_body() {
+    let scratch = Scratch::new("body-unentered");
+    let fake = runner([failing_at(CONSTRUCT), failed(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_failed_body_that_enters_no_subject_is_an_error_even_when_the_control_passes() {
+    let scratch = Scratch::new("body-unentered-control-passed");
+    let fake = runner([failing_at(CONSTRUCT), passed(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn an_observation_only_mismatch_at_a_step_that_entered_a_subject_counts() {
+    let scratch = Scratch::new("observation-entered");
+    let constructor = Symbol::new(CONSTRUCT).expect("symbol");
+    // The body's step enters the constructor, which is the subject, and one of its observations differs.
+    let fake = runner([
+        failing_at(CONSTRUCT),
+        failing_at(CONSTRUCT),
+        witness_reaching(&[CONSTRUCT]),
+    ]);
+    let record = run(&fake, &check(), &[constructor], &scratch)
+        .expect("runs")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Failed);
+    assert!(record.counts_as_evidence());
+}
+
+#[test]
+fn an_observation_only_mismatch_at_a_step_that_entered_no_subject_is_an_error() {
+    let scratch = Scratch::new("observation-unentered");
+    // The body's step enters only the constructor, not the subject `enqueue`, and one of its observations differs.
+    let fake = runner([failing_at(CONSTRUCT), failed(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_control_outside_every_subject_is_reported_as_the_control_when_the_body_also_fails() {
+    let scratch = Scratch::new("control-and-body-unentered");
+    let fake = runner([failing_at(CONSTRUCT), failing_at(CONSTRUCT), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Control,
+            ..
+        }
+    ));
+}
+
 /// A runner that changes a file in the snapshot after its first run, as a host-side edit during a check would.
 struct Tamper<'a> {
     inner: &'a FakeRunner,

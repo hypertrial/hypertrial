@@ -186,11 +186,11 @@ fn redact(bytes: &[u8], nonce: &str) -> Vec<u8> {
 /// `work` must be an existing directory the caller owns; the crate writes three subdirectories into it and nowhere
 /// else. The three runs use the same harness: the body first, then the failing control and the witness.
 ///
-/// A check makes a record only when all three runs finish with a verdict, and the control's failure enters a subject.
-/// A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a run whose harness reports `error`, or
-/// a control that fails outside every subject, fails it with [`AdapterError::Incomplete`]; a snapshot that changes during
-/// the check fails it with [`AdapterError::Snapshot`]. No record is made in any case, since a check that ends in an error
-/// has not run.
+/// A check makes a record only when all three runs finish with a verdict, and each failing run (the control and the body)
+/// has a mismatch that entered a subject. A run the runner cannot finish fails the check with [`AdapterError::Runner`]; a
+/// run whose harness reports `error`, or a control or body that fails outside every subject, fails it with
+/// [`AdapterError::Incomplete`]; a snapshot that changes during the check fails it with [`AdapterError::Snapshot`]. No
+/// record is made in any case, since a check that ends in an error has not run.
 pub fn run_check(
     runner: &dyn Runner,
     harness: &dyn Harness,
@@ -243,13 +243,17 @@ pub fn run_check(
     let body = &runs[0];
     let control = &runs[1];
     let witness = &runs[2];
-    if control.verdict.outcome == RunOutcome::Failed
-        && !mismatch_entered_subject(&control.verdict, inputs.subjects)
-    {
-        return Err(AdapterError::Incomplete {
-            role: Role::Control,
-            reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
-        });
+    // The entered-subject rule (O76): a failing control or body counts only when its mismatch entered a subject. The
+    // control is checked first, so a control that fails outside every subject is reported as before.
+    for (role, failing) in [(Role::Control, control), (Role::Body, body)] {
+        if failing.verdict.outcome == RunOutcome::Failed
+            && !mismatch_entered_subject(&failing.verdict, inputs.subjects)
+        {
+            return Err(AdapterError::Incomplete {
+                role,
+                reason: "its mismatch is at a step that entered no subject of the check".to_owned(),
+            });
+        }
     }
     let reached = body.verdict.reached.clone();
     let mut gaps: Vec<Symbol> = inputs
@@ -440,8 +444,9 @@ fn stub_log_bytes(
     })
 }
 
-/// Whether a step whose expectation mismatched entered one of the subjects. A control that fails anywhere else, such as
-/// in setup, does not count: its failure says nothing about the claim.
+/// Whether a step whose call or observation mismatched entered one of the subjects. This is the entered-subject rule of
+/// the control and the body alike. A failure anywhere else, such as in setup or in other code, does not count: it says
+/// nothing about the claim.
 fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
     verdict.steps.iter().any(|step| {
         step.mismatched

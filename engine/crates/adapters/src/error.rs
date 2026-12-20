@@ -74,8 +74,9 @@ pub enum AdapterError {
         /// The runner's error.
         error: RunError,
     },
-    /// The run finished without a verdict the check can rest on: the harness reported `error`, or the target could not
-    /// be run to the end. A check that ends in an error has not run, so no result is made.
+    /// The run finished without a verdict the check can rest on: the harness reported `error`, the target could not be
+    /// run to the end, or a failing control or body has no mismatch that entered a subject. A check that ends in an error
+    /// has not run, so no result is made.
     Incomplete {
         /// The run that did not finish.
         role: Role,

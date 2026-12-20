@@ -1065,6 +1065,34 @@ fn an_unset_slot_read_as_an_observation_is_not_attempted_and_so_is_an_error() {
 }
 
 #[test]
+fn an_observation_only_mismatch_marks_its_step_mismatched_and_names_what_it_entered() {
+    // The call returns None as expected and the observation differs, so only the observation mismatches. The entered-subject
+    // rule (O76) reads the step's status and its entered symbols, so the step must be `mismatched` and name the constructor.
+    let body = trace(vec![step(
+        "WaitingQueue.__init__",
+        serde_json::json!([2]),
+        Value::Null,
+        serde_json::json!([{"name": "WaitingQueue.capacity", "value": 3}]),
+    )]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][0]["call"]["status"], "returned", "{report}");
+    assert_eq!(
+        report["steps"][0]["observations"][0]["status"], "mismatched",
+        "{report}"
+    );
+    assert_eq!(report["steps"][0]["status"], "mismatched", "{report}");
+    assert!(
+        report["steps"][0]["reached"]
+            .as_array()
+            .expect("the step's reached symbols are a list")
+            .contains(&serde_json::json!("fixpkg.queue.WaitingQueue.__init__")),
+        "{report}"
+    );
+}
+
+#[test]
 fn a_target_that_forges_the_facts_and_closes_the_descriptor_is_an_error_by_exit_status() {
     let body = trace(vec![step(
         "hostile.forge_then_close",

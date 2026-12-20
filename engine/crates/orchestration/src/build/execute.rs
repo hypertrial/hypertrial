@@ -267,7 +267,8 @@ enum Decision {
 
 /// The decision for a run whose control failed and whose witness reached the case. A passing body is accepted. A failing
 /// body is refused on an inferred claim, and on a stated claim it is kept as a Sources Disagree input. A body that errors
-/// did not run.
+/// did not run. A failing body whose mismatch entered no subject never reaches here: the adapters crate refuses it as an
+/// error, under the entered-subject rule (O76).
 fn decide(outcome: &CheckOutcome, basis: Basis) -> Decision {
     match outcome.result.outcome {
         RunOutcome::Passed => Decision::Accept,
