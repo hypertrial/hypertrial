@@ -16,7 +16,8 @@
 //! `<aa>` is the first two hex digits of the digest. `<run>` is a run identifier, `run-NNNN`. Writes are atomic: a temp
 //! sibling in the same directory is written, synced, renamed over the name, and the directory is synced. Objects are
 //! written once and never overwritten. A network is committed when its manifest is written and HEAD names it, in that
-//! order. A run directory holds only the two files above, which are appended to and never rewritten; see [`RunDir`].
+//! order. A run directory holds only the two files above, which are only appended to: an append first truncates a torn last
+//! line, then appends. See [`RunDir`].
 //!
 //! Access. [`Store::open`] takes the exclusive lock, sweeps the temp files that interrupted writes left behind, and
 //! refuses a store whose id counters are missing, or whose counter for any kind is below an identifier already issued
@@ -44,6 +45,7 @@ mod run;
 pub use journal::{JournalEntry, TransferOutcome};
 pub use manifest::{NETWORK_FORMAT, NetworkManifest, NetworkOrigin, Previous, RecordRef};
 pub use report::{Fault, Notice, StoreReport};
+pub(crate) use run::IndexRules;
 pub use run::{RUN_FORMAT, RunCalls, RunDir, RunManifest};
 
 use crate::Error;
@@ -55,6 +57,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The most bytes of one record object the store reads or writes.
 pub const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
@@ -116,6 +119,9 @@ pub struct Store {
     access: Access,
     temps: AtomicU64,
     notices: Vec<Notice>,
+    /// The repairs that writes made: each torn last line that an append removed. A caller takes them with
+    /// [`Store::take_repairs`], so a build reports them whether it finishes or fails.
+    repairs: Mutex<Vec<Notice>>,
 }
 
 /// An entry of a directory, as the walks see it.
@@ -165,7 +171,8 @@ impl Store {
 
     /// Opens an existing target for writing: takes the exclusive lock, refuses a store whose id counters are missing
     /// while it holds records, refuses a counter below an identifier already issued, and sweeps the temp files left by
-    /// interrupted writes. The swept files are notices of the store's next [`Store::verify`].
+    /// interrupted writes. Each swept file is recorded as a notice that only a [`Store::verify`] on this same instance reports; the
+    /// CLI does not print it.
     ///
     /// The issued identifiers are read from the network manifests and the run directory names, which costs one read of
     /// each manifest. Objects are not read here; [`Store::verify`] checks them.
@@ -184,6 +191,7 @@ impl Store {
             access: Access::Exclusive { _lock: lock },
             temps: AtomicU64::new(0),
             notices: Vec::new(),
+            repairs: Mutex::new(Vec::new()),
         };
         store.refuse_missing_counters()?;
         store.refuse_behind_issued()?;
@@ -216,6 +224,7 @@ impl Store {
             access,
             temps: AtomicU64::new(0),
             notices,
+            repairs: Mutex::new(Vec::new()),
         })
     }
 
@@ -249,6 +258,18 @@ impl Store {
         self.verify_reachability(&mut report, &walk);
         report.sort();
         report
+    }
+
+    /// Records a repair that a write made. Used by the store's own modules.
+    pub(super) fn record_repair(&self, notice: &Notice) {
+        lock_repairs(&self.repairs).push(notice.clone());
+    }
+
+    /// Returns the repairs that writes made since the last call, in order, and forgets them. A repair is a torn last line
+    /// that an append removed, so each one is a notice: the build puts them in its report, and the CLI prints them even
+    /// when the build fails.
+    pub fn take_repairs(&self) -> Vec<Notice> {
+        std::mem::take(&mut *lock_repairs(&self.repairs))
     }
 
     /// The directory of the target. Used by the store's own modules.
@@ -730,6 +751,11 @@ impl StoreReport {
     }
 }
 
+/// The repairs of a store, locked. A poisoned lock still holds its list, so it is read anyway.
+fn lock_repairs(repairs: &Mutex<Vec<Notice>>) -> MutexGuard<'_, Vec<Notice>> {
+    repairs.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The directory of a target under a state directory, after the checks every open makes.
 fn target_root(state_dir: &Path, target: &str) -> Result<PathBuf, Error> {
     validate_target(target)?;
@@ -792,14 +818,15 @@ pub(super) fn complete_lines(bytes: &[u8]) -> (&[u8], bool) {
 /// Prepares the line file at `path` for an append of `line_len` bytes under `limit`. The torn last line, if any, is
 /// found from the end of the file, so an append reads only the bytes it needs. The size check is made after that
 /// repair: the file would be what remains of its complete lines, plus the line. An append that would take it over the
-/// limit is refused before anything is written, including the repair. Otherwise a torn last line is removed and the
-/// removal is returned as a notice.
+/// limit is refused before anything is written, including the repair. Otherwise a torn last line is removed, and the
+/// removal is recorded through `record` as soon as it is made (see `Store::take_repairs`).
 pub(super) fn prepare_append(
     root: &Path,
     path: &Path,
     line_len: u64,
     limit: u64,
-) -> Result<Option<Notice>, Error> {
+    record: impl FnOnce(&Notice),
+) -> Result<(), Error> {
     let len = match fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(source) if source.kind() == io::ErrorKind::NotFound => 0,
@@ -816,7 +843,7 @@ pub(super) fn prepare_append(
         });
     }
     if torn == 0 {
-        return Ok(None);
+        return Ok(());
     }
     let file = fs::OpenOptions::new()
         .write(true)
@@ -824,11 +851,13 @@ pub(super) fn prepare_append(
         .map_err(|source| io_error(path, source))?;
     file.set_len(keep)
         .map_err(|source| io_error(path, source))?;
-    file.sync_all().map_err(|source| io_error(path, source))?;
-    Ok(Some(Notice {
+    // The removal is recorded as soon as it is made, before the sync that can fail, so the notice is never lost.
+    record(&Notice {
         path: relative(root, path),
         reason: format!("removed {torn} torn bytes from the end of the file"),
-    }))
+    });
+    file.sync_all().map_err(|source| io_error(path, source))?;
+    Ok(())
 }
 
 /// The length of the file up to and including its last `\n`, which is 0 when it has none. The file is read backwards

@@ -735,10 +735,16 @@ fn call(args: &[String], env: &dyn Environment) -> Run {
             stdout,
             stderr,
         },
-        Err(Failure { code, message }) => Run {
+        Err(Failure {
+            code,
+            message,
+            notices,
+        }) => Run {
             code,
             stdout: None,
-            stderr: vec![format!("error: {message}")],
+            stderr: std::iter::once(format!("error: {message}"))
+                .chain(notices)
+                .collect(),
         },
     }
 }
@@ -3173,4 +3179,302 @@ fn a_live_build_over_an_existing_state_syncs_its_path_as_the_log_opens() {
         "the state's parent, the state, the store's directories, the state again when the log directory is created, \
          and the log directory when the log is opened"
     );
+}
+
+/// `verify` on the built store exits 5 with a fault on the run's index that names `reason`.
+fn assert_index_fault_in_verify(sandbox: &Sandbox, reason: &str) {
+    let run = sandbox.verify();
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert_eq!(stdout_of(&run)["ok"], false);
+    assert!(
+        run.stderr.iter().any(
+            |line| line.starts_with("fault verify runs/run-0001/index.jsonl: ")
+                && line.contains(reason)
+        ),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_resume_whose_index_has_a_complete_line_that_is_not_json_exits_5_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    append_index(&sandbox, "not json at all");
+    let before = tree(&sandbox.state);
+
+    let run = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 1, "{:?}", run.stderr);
+    assert!(run.stderr[0].starts_with("error: "), "{:?}", run.stderr);
+    assert!(run.stderr[0].contains("index.jsonl"), "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].contains("not a JSON object"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "a refused resume is not changed"
+    );
+}
+
+#[test]
+fn a_resume_removes_a_torn_last_line_of_the_index_and_says_so() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let index = index_of(&sandbox, "run-0001");
+    let mut text = fs::read_to_string(&index).expect("the index");
+    text.push_str("{\"kind\":\"reply\",\"ke");
+    fs::write(&index, text).expect("the torn line");
+    let before = sandbox.verify();
+    assert_eq!(
+        before.code, 0,
+        "a torn tail is a notice: {:?}",
+        before.stderr
+    );
+    assert!(
+        before.stderr.iter().any(|line| line
+            .starts_with("notice verify runs/run-0001/index.jsonl: ")
+            && line.contains("the next append removes it")),
+        "{:?}",
+        before.stderr
+    );
+
+    let finished = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(finished.code, 0, "stderr: {:?}", finished.stderr);
+    assert_eq!(finished.stderr.len(), 1, "{:?}", finished.stderr);
+    assert!(
+        finished.stderr[0].starts_with("notice build runs/run-0001/index.jsonl: ")
+            && finished.stderr[0].contains("removed"),
+        "{:?}",
+        finished.stderr
+    );
+    let notices = &stdout_of(&finished)["notices"];
+    assert_eq!(notices.as_array().map(Vec::len), Some(1), "{notices}");
+    assert_eq!(notices[0]["path"], "runs/run-0001/index.jsonl");
+    assert!(
+        notices[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("removed"))
+    );
+    let after = sandbox.verify();
+    assert_eq!(after.code, 0, "stderr: {:?}", after.stderr);
+    assert!(
+        !after.stderr.iter().any(|line| line.contains("torn")),
+        "{:?}",
+        after.stderr
+    );
+}
+
+#[test]
+fn verify_faults_a_run_manifest_that_names_another_revision_than_its_network() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    forge_manifest(&sandbox, |value| value["revision"] = json!("1".repeat(40)));
+    let run = sandbox.verify();
+    assert_eq!(run.code, 5, "{:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("fault verify logs/")
+                && line.contains("names another revision than its network")),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn verify_faults_an_index_line_that_is_not_a_json_object() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    append_index(&sandbox, "[1,2]");
+    assert_index_fault_in_verify(&sandbox, "is not a JSON object");
+}
+
+#[test]
+fn verify_faults_a_stage_named_twice_and_a_stage_line_with_no_log() {
+    {
+        // A sandbox holds the serial lock, so each build is made in its own scope.
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        let text = fs::read_to_string(index_of(&sandbox, "run-0001")).expect("the index");
+        let stage = text
+            .lines()
+            .find(|line| line.contains("\"kind\":\"stage\""))
+            .expect("a stage line")
+            .to_owned();
+        append_index(&sandbox, &stage);
+        assert_index_fault_in_verify(&sandbox, "is complete twice");
+    }
+    {
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        append_index(&sandbox, "{\"kind\":\"stage\",\"stage\":\"edges\"}");
+        assert_index_fault_in_verify(&sandbox, "an entry lacks the text field `log`");
+    }
+}
+
+#[test]
+fn verify_faults_a_second_complete_entry_which_report_does_not_read() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let text = fs::read_to_string(index_of(&sandbox, "run-0001")).expect("the index");
+    let complete = text
+        .lines()
+        .find(|line| line.contains("\"kind\":\"complete\""))
+        .expect("a complete line")
+        .to_owned();
+    append_index(&sandbox, &complete);
+    assert_index_fault_in_verify(&sandbox, "the run is complete twice");
+    let report_run = reported(&sandbox, &sandbox.revision);
+    assert_eq!(
+        report_run.code, 0,
+        "report reads the first complete entry: {:?}",
+        report_run.stderr
+    );
+}
+
+#[test]
+fn a_resume_whose_first_line_is_torn_exits_1_and_says_to_start_a_new_build() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let index = index_of(&sandbox, "run-0001");
+    let text = fs::read_to_string(&index).expect("the index");
+    let first = text.lines().next().expect("the run line");
+    let torn = first[..first.len() / 2].to_owned();
+    fs::write(&index, &torn).expect("the torn first line");
+    // The crash tore the first line before any call was made, so the journal holds no entry.
+    let journal = index.with_file_name("journal.jsonl");
+    fs::write(&journal, b"").expect("the journal is empty");
+
+    let refused = call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    );
+    assert_eq!(refused.code, 1, "{:?}", refused.stderr);
+    assert!(refused.stdout.is_none());
+    assert_eq!(refused.stderr.len(), 1, "{:?}", refused.stderr);
+    assert!(
+        refused.stderr[0].starts_with("error: build: run run-0001 never recorded its first line")
+            && refused.stderr[0].ends_with("start a new build"),
+        "{:?}",
+        refused.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(&index).expect("the index"),
+        torn,
+        "nothing was removed"
+    );
+}
+
+#[test]
+fn a_resume_that_loses_the_runner_after_a_repair_exits_4_and_prints_the_notice() {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    let index = index_of(&sandbox, "run-0001");
+    let mut text = fs::read_to_string(&index).expect("the index");
+    text.push_str("{\"kind\":\"reply\",\"ke");
+    fs::write(&index, text).expect("the torn line");
+
+    // The runner is down at its first check, after the resume has appended the torn line's repair.
+    let down = Fakes {
+        outage_at: Some(1),
+        ..Fakes::resumed_run()
+    };
+    let run = call(&sandbox.build_args(&["--resume", "run-0001"]), &down);
+    assert_eq!(run.code, 4, "stderr: {:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert_eq!(run.stderr.len(), 2, "{:?}", run.stderr);
+    assert!(
+        run.stderr[0].starts_with("error: runner unavailable: the fixture runner is down"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr[1].starts_with("notice build runs/run-0001/index.jsonl: ")
+            && run.stderr[1].contains("removed"),
+        "{:?}",
+        run.stderr
+    );
+}
+
+/// Stops a build at its budget, optionally tears its journal's last line, and resumes it to the end.
+fn resumed_over_a_journal(tear_journal: bool) -> Run {
+    let sandbox = Sandbox::new();
+    let stopped = call(&sandbox.build_args(&[]), &Fakes::first_run());
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    if tear_journal {
+        let journal = sandbox
+            .target_dir()
+            .join("runs")
+            .join("run-0001")
+            .join("journal.jsonl");
+        let mut text = fs::read_to_string(&journal).expect("the journal");
+        // A torn intent of a call that was never sent: nothing was charged for it.
+        text.push_str(
+            r#"{"kind":"intent","call":"call-run-0001-9","stage":"claims-inferred","worst_case":"#,
+        );
+        fs::write(&journal, text).expect("the torn intent");
+    }
+    call(
+        &sandbox.build_args(&["--resume", "run-0001"]),
+        &Fakes::resumed_run(),
+    )
+}
+
+/// A spend of the stdout object's `spent_usd`, in micro-dollars.
+fn micro_dollars(spent: &Value) -> u64 {
+    spent
+        .as_str()
+        .expect("a spend string")
+        .replace('.', "")
+        .parse()
+        .expect("a six-decimal spend")
+}
+
+#[test]
+fn a_resume_over_a_torn_journal_tail_exits_0_notices_it_and_keeps_the_ledger_within_the_cap() {
+    let torn = resumed_over_a_journal(true);
+    let untorn = resumed_over_a_journal(false);
+    assert_eq!(torn.code, 0, "stderr: {:?}", torn.stderr);
+    assert_eq!(untorn.code, 0, "stderr: {:?}", untorn.stderr);
+
+    assert_eq!(torn.stderr.len(), 1, "{:?}", torn.stderr);
+    assert!(
+        torn.stderr[0].starts_with("notice build runs/run-0001/journal.jsonl: ")
+            && torn.stderr[0].contains("removed"),
+        "{:?}",
+        torn.stderr
+    );
+    let stdout = stdout_of(&torn);
+    let notices = &stdout["notices"];
+    assert_eq!(notices.as_array().map(Vec::len), Some(1), "{notices}");
+    assert_eq!(notices[0]["path"], "runs/run-0001/journal.jsonl");
+    assert!(
+        notices[0]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("removed"))
+    );
+
+    // The torn intent costs nothing: the spend is the untorn resume's, and within the one-dollar cap. Replay mode writes
+    // no gateway transfer log, so the cap is checked on the ledger here; the gateway log is authoritative (O72).
+    let report = &stdout["report"];
+    assert_eq!(
+        report["spent_usd"],
+        stdout_of(&untorn)["report"]["spent_usd"]
+    );
+    assert!(micro_dollars(&report["spent_usd"]) <= 1_000_000, "{report}");
 }

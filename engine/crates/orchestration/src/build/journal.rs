@@ -8,15 +8,18 @@
 //!   completed call's reply (stored as a log), each refused or failed attempt, and each completed stage (stored as a
 //!   log). A resumed build reads it, so a completed call or stage is not asked again.
 //!
-//! The store owns the file names and the line rules: a torn last line is refused on read, and an entry that breaks the
-//! pairing is refused on write.
+//! The store owns the file names and the line rules. A torn last line of the index is left out on read, and the next
+//! append removes it, which the build reports as a notice. An index line that the build cannot read is a store fault
+//! (`BuildError::Store`, with the index's path), as is an entry that breaks the pairing of the journal on write.
 
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
-use crate::store::{JournalEntry, RunDir, TransferOutcome};
+use crate::Error as StoreError;
+use crate::store::{IndexRules, JournalEntry, RunDir, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Who answered a model call, what it cost, and the prompt version it ran under. Provenance is made from these.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub struct Index {
     /// How many index lines have been loaded.
     lines: usize,
     complete: Option<Digest>,
+    /// The rules the lines are admitted by, which are the same rules `verify` applies.
+    rules: IndexRules,
 }
 
 impl Index {
@@ -158,16 +163,34 @@ impl Index {
             stub_lines: BTreeMap::new(),
             lines: 0,
             complete: None,
+            rules: IndexRules::default(),
         };
-        for line in run.index_lines()? {
-            let entry: Value =
-                serde_json::from_str(&line).map_err(|_| corrupt("an index line is not JSON"))?;
-            index.load(&entry)?;
+        let path = run.index_path();
+        let (lines, _torn) = run.index_lines_tolerant()?;
+        for (position, line) in lines.iter().enumerate() {
+            let number = position + 1;
+            let entry = match serde_json::from_str::<Value>(line) {
+                Ok(entry @ Value::Object(_)) => entry,
+                _ => {
+                    return Err(index_fault(
+                        &path,
+                        number,
+                        "an index line is not a JSON object",
+                    ));
+                }
+            };
+            index.load(&entry).map_err(|halt| match halt {
+                Halt::Failed(BuildError::Journal(reason)) => index_fault(&path, number, &reason),
+                other => other,
+            })?;
         }
         Ok(index)
     }
 
+    /// Loads one index line. The rules of the store admit or refuse it first, so the fields read below are of the types the
+    /// rules check; a line the rules refuse is a fault in the store, and nothing of it is loaded.
     fn load(&mut self, entry: &Value) -> Step<()> {
+        self.rules.admit(entry).map_err(|reason| corrupt(&reason))?;
         self.lines += 1;
         match field(entry, "kind")? {
             "run" => {
@@ -175,9 +198,7 @@ impl Index {
                     RecordId::new(field(entry, "run")?).map_err(|_| corrupt("a run identifier"))?;
                 let key = field(entry, "build")?.to_owned();
                 let search = field(entry, "search")?.to_owned();
-                if self.build.replace((run, key)).is_some() {
-                    return Err(corrupt("the index names two runs"));
-                }
+                self.build = Some((run, key));
                 self.search = Some(search);
                 let environment = entry.get("environment");
                 let harness = environment.and_then(|value| value.get("harness"));
@@ -196,17 +217,13 @@ impl Index {
                     .map_err(|_| corrupt("a call identifier"))?;
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.replies.insert(key.clone(), (call, log)).is_some() {
-                    return Err(corrupt(&format!("request {key} has two replies")));
-                }
+                self.replies.insert(key, (call, log));
             }
             "stage" => {
                 let stage = field(entry, "stage")?.to_owned();
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.stages.insert(stage.clone(), log).is_some() {
-                    return Err(corrupt(&format!("stage {stage} is complete twice")));
-                }
+                self.stages.insert(stage, log);
             }
             "void" => {
                 // A reply that a stopped stage refused as a whole is not replayed: the stage is asked again.
@@ -218,9 +235,7 @@ impl Index {
                 let result = RecordId::new(field(entry, "result")?)
                     .map_err(|_| corrupt("a result identifier"))?;
                 let nonce = field(entry, "nonce")?.to_owned();
-                if self.begun.insert(check.clone(), (result, nonce)).is_some() {
-                    return Err(corrupt(&format!("check {check} began twice")));
-                }
+                self.begun.insert(check, (result, nonce));
             }
             "stub" => {
                 let key = field(entry, "key")?.to_owned();
@@ -229,26 +244,20 @@ impl Index {
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if self.stubs.insert(key.clone(), (outcome, reason)).is_some() {
-                    return Err(corrupt(&format!("stub run {key} is complete twice")));
-                }
+                self.stubs.insert(key.clone(), (outcome, reason));
                 self.stub_lines.insert(key, self.lines);
             }
             "check" => {
                 let check = field(entry, "check")?.to_owned();
                 let log =
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
-                if self.checks.insert(check.clone(), log).is_some() {
-                    return Err(corrupt(&format!("check {check} is complete twice")));
-                }
+                self.checks.insert(check.clone(), log);
                 self.check_lines.insert(check, self.lines);
             }
             "complete" => {
                 let network = Digest::from_hex(field(entry, "network")?)
                     .map_err(|_| corrupt("a network digest"))?;
-                if self.complete.replace(network).is_some() {
-                    return Err(corrupt("the run is complete twice"));
-                }
+                self.complete = Some(network);
             }
             other => return Err(corrupt(&format!("an index entry has the kind {other:?}"))),
         }
@@ -280,6 +289,11 @@ impl Index {
     /// The run this build was started as, and the build key it belongs to, once the index names them.
     pub fn build(&self) -> Option<(&RecordId, &str)> {
         self.build.as_ref().map(|(run, key)| (run, key.as_str()))
+    }
+
+    /// Whether the index has no complete line. A run whose index has none never recorded its start.
+    pub fn is_empty(&self) -> bool {
+        self.lines == 0
     }
 
     /// The reply recorded for the request `key`: its call identifier and the log that holds its provenance and value.
@@ -401,6 +415,15 @@ fn count(value: usize) -> u64 {
 
 fn corrupt(reason: &str) -> Halt {
     Halt::Failed(BuildError::Journal(reason.to_owned()))
+}
+
+/// A line of the run's index that the build cannot read. It is a fault in the store, at the index's file, so the command
+/// reports it as one, as `verify` and `report` do.
+fn index_fault(path: &Path, number: usize, reason: &str) -> Halt {
+    Halt::Failed(BuildError::Store(StoreError::Corrupt {
+        path: path.to_path_buf(),
+        reason: format!("line {number}: {reason}"),
+    }))
 }
 
 fn records_json(records: &[Record]) -> Step<Vec<Value>> {

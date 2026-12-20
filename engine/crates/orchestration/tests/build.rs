@@ -4900,3 +4900,604 @@ fn a_completed_build_with_a_refused_check_has_no_notices() {
     assert!(verified.ok(), "{verified:?}");
     assert!(verified.notices.is_empty(), "{:?}", verified.notices);
 }
+
+/// A build stopped at its budget after its first stage: its run is incomplete, and its index holds the stages and replies
+/// that completed before the stop.
+fn stopped_build(fixture: &Fixture) -> RecordId {
+    let first = FakeModel::new();
+    first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    first.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(10_000),
+        }),
+    );
+    run(fixture, &first, &Runner::default())
+        .expect("a budget stop is a report")
+        .run
+}
+
+#[test]
+fn an_index_line_that_is_complete_but_not_json_is_a_store_fault_on_resume() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let (_, lines) = index_of(&fixture);
+    fixture
+        .store
+        .run_dir(&run_id)
+        .expect("run dir")
+        .append_index("not json at all")
+        .expect("the line is appended");
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id));
+    match resumed {
+        Err(BuildError::Store(StoreError::Corrupt { path, reason })) => {
+            assert!(path.ends_with("runs/run-0001/index.jsonl"), "{path:?}");
+            assert_eq!(
+                reason,
+                format!(
+                    "line {}: an index line is not a JSON object",
+                    lines.len() + 1
+                )
+            );
+        }
+        other => panic!("expected a store fault at the index, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_torn_last_line_of_the_index_is_removed_by_the_resume_and_reported() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let mut bytes = fs::read(&index).expect("index");
+    bytes.extend_from_slice(br#"{"kind":"reply","key":"torn"#);
+    fs::write(&index, &bytes).expect("the torn line");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume repairs the torn line and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert!(resumed.network.is_some());
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert_eq!(resumed.notices[0].path, "runs/run-0001/index.jsonl");
+    assert!(
+        resumed.notices[0].reason.contains("removed"),
+        "{:?}",
+        resumed.notices
+    );
+    let repaired = fs::read_to_string(&index).expect("index");
+    assert!(!repaired.contains("torn"), "the torn bytes are gone");
+    assert!(repaired.ends_with('\n'));
+
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(verified.faults.is_empty(), "{verified:?}");
+    assert!(
+        !verified
+            .notices
+            .iter()
+            .any(|notice| notice.reason.contains("torn")),
+        "{verified:?}"
+    );
+}
+
+#[test]
+fn a_torn_complete_entry_is_removed_by_the_resume_that_finishes_its_run() {
+    let fixture = Fixture::new(&[]);
+    let first = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let network = first.network.expect("network");
+    let (path, lines) = index_of(&fixture);
+    let last = lines.last().expect("a last line");
+    assert!(last.contains("\"kind\":\"complete\""), "{last}");
+    // The crash tore the complete entry after the head moved: its line is partial and has no newline.
+    let mut text = lines[..lines.len() - 1].join("\n");
+    text.push('\n');
+    text.push_str(&last[..last.len() / 2]);
+    fs::write(&path, text).expect("the torn complete entry");
+
+    let resumed = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&first.run),
+    )
+    .expect("the resume finishes the run at its head");
+    assert_eq!(resumed.network, Some(network));
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert!(
+        fixture
+            .store
+            .run_manifest_of(&network)
+            .expect("read")
+            .is_some(),
+        "the resumed run has its manifest"
+    );
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(verified.faults.is_empty(), "{verified:?}");
+}
+
+#[test]
+fn a_run_manifest_that_names_another_revision_than_its_networks_is_a_fault_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let report = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let network = report.network.expect("network");
+    let mut manifest = fixture
+        .store
+        .run_manifest_of(&network)
+        .expect("read")
+        .expect("manifest");
+    manifest.revision = Revision::new(&"a".repeat(40)).expect("revision");
+    let stored = fixture.store.put_run_manifest(&manifest).expect("stored");
+    let (path, mut lines) = index_of(&fixture);
+    let mut complete: Value = serde_json::from_str(&lines.pop().expect("line")).expect("json");
+    complete["manifest"] = json!(stored.to_string());
+    lines.push(complete.to_string());
+    write_index(&path, &lines);
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.reason == "the run manifest names another revision than its network"),
+        "{verified:?}"
+    );
+}
+
+/// The calls of a run's journal, read strictly: the journal must have no torn line when this is called.
+fn journal_of(fixture: &Fixture, run: &RecordId) -> Vec<JournalEntry> {
+    fixture
+        .store
+        .run_dir(run)
+        .expect("run dir")
+        .journal_entries()
+        .expect("the journal reads strictly")
+}
+
+/// What a run's journal charges in all: the transfers' charges, in micro-dollars.
+fn journal_charged(entries: &[JournalEntry]) -> u64 {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Transfer { charged, .. } => charged.micro_dollars(),
+            _ => 0,
+        })
+        .sum()
+}
+
+#[test]
+fn a_torn_first_line_of_the_run_is_refused_by_the_resume_and_nothing_is_written() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let text = fs::read_to_string(&index).expect("index");
+    let first = text.lines().next().expect("the run line");
+    fs::write(&index, &first[..first.len() / 2]).expect("the torn first line");
+    // The crash tore the first line before any call was made, so the journal holds no entry.
+    fs::write(run_journal(&fixture, &run_id), b"").expect("the journal is empty");
+    let before = fs::read(&index).expect("index");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a run with no first line cannot be resumed");
+    assert!(
+        matches!(&refused, BuildError::Unstarted { run } if *run == run_id),
+        "{refused:?}"
+    );
+    let message = refused.to_string();
+    assert!(
+        message.contains("never recorded its first line")
+            && message.contains("no call was made")
+            && message.contains("start a new build"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read(&index).expect("index"),
+        before,
+        "nothing was removed"
+    );
+}
+
+#[test]
+fn a_torn_intent_at_the_journal_tail_is_removed_by_the_resume_and_costs_nothing() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let journal = run_journal(&fixture, &run_id);
+    let mut bytes = fs::read(&journal).expect("journal");
+    // The crash tore an intent before its call was sent: nothing was sent, so nothing is charged for it.
+    bytes.extend_from_slice(
+        br#"{"kind":"intent","call":"call-run-0001-9","stage":"claims-inferred","worst_case":"#,
+    );
+    fs::write(&journal, &bytes).expect("the torn intent");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume removes the torn intent and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert_eq!(resumed.notices[0].path, "runs/run-0001/journal.jsonl");
+    assert!(
+        resumed.notices[0].reason.contains("removed"),
+        "{:?}",
+        resumed.notices
+    );
+    let entries = journal_of(&fixture, &run_id);
+    assert!(
+        !entries.iter().any(|entry| matches!(entry, JournalEntry::Intent { call, .. } if call.as_str() == "call-run-0001-9")),
+        "the torn intent is not an entry"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries),
+        "the spend is the journal's charges, with nothing for the torn intent"
+    );
+}
+
+#[test]
+fn a_torn_transfer_at_the_journal_tail_is_settled_at_the_recorded_cost_when_the_reply_is_replayed()
+{
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let (_, lines) = index_of(&fixture);
+    let reply = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"reply\""))
+        .expect("the reply line");
+    let entries = journal_of(&fixture, &run_id);
+    let (call, charged) = match &entries[1] {
+        JournalEntry::Transfer { call, charged, .. } => (call.clone(), charged.micro_dollars()),
+        other => panic!("the second entry is the transfer of the first call: {other:?}"),
+    };
+    assert!(matches!(&entries[0], JournalEntry::Intent { call: begun, .. } if *begun == call));
+    // The reply is indexed, and the crash tore its transfer: the intent is unsettled until the reply is replayed.
+    write_index(&index, &lines[..=reply]);
+    let journal = run_journal(&fixture, &run_id);
+    let kept = fs::read_to_string(&journal).expect("journal");
+    let intent = kept.lines().next().expect("the intent line");
+    let transfer = kept.lines().nth(1).expect("the transfer line");
+    fs::write(
+        &journal,
+        format!("{intent}\n{}", &transfer[..transfer.len() / 2]),
+    )
+    .expect("tear");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume replays the reply and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.notices.len(), 1, "{:?}", resumed.notices);
+    assert_eq!(resumed.notices[0].path, "runs/run-0001/journal.jsonl");
+    let entries = journal_of(&fixture, &run_id);
+    let settled = entries.iter().find_map(|entry| match entry {
+        JournalEntry::Transfer {
+            call: ended,
+            charged,
+            ..
+        } if *ended == call => Some(charged.micro_dollars()),
+        _ => None,
+    });
+    assert_eq!(
+        settled,
+        Some(charged),
+        "the call is settled at the reply's recorded cost"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries)
+    );
+}
+
+#[test]
+fn a_torn_reply_line_is_charged_worst_case_and_its_stage_is_asked_again_under_new_ids() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let (_, lines) = index_of(&fixture);
+    let reply = lines
+        .iter()
+        .position(|line| line.contains("\"kind\":\"reply\""))
+        .expect("the reply line");
+    let entries = journal_of(&fixture, &run_id);
+    let (first_call, worst_case) = match &entries[0] {
+        JournalEntry::Intent {
+            call, worst_case, ..
+        } => (call.clone(), worst_case.micro_dollars()),
+        other => panic!("the first entry is an intent: {other:?}"),
+    };
+    // The crash tore the reply line before its transfer was written: only the intent of the call is in the journal.
+    let mut torn = lines[reply].clone();
+    torn.truncate(torn.len() / 2);
+    fs::write(&index, format!("{}\n{torn}", lines[..reply].join("\n"))).expect("the torn reply");
+    let journal = run_journal(&fixture, &run_id);
+    let intent = fs::read_to_string(&journal)
+        .expect("journal")
+        .lines()
+        .next()
+        .expect("the intent line")
+        .to_owned();
+    fs::write(&journal, format!("{intent}\n")).expect("only the intent");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume asks the stage again and finishes");
+    assert_eq!(resumed.stopped, None);
+    assert!(
+        resumed
+            .notices
+            .iter()
+            .any(|notice| notice.path == "runs/run-0001/index.jsonl"),
+        "{:?}",
+        resumed.notices
+    );
+    let entries = journal_of(&fixture, &run_id);
+    let asked: Vec<&RecordId> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            JournalEntry::Intent { call, stage, .. } if stage.as_str() == "claims-stated" => {
+                Some(call)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2, "the stage is asked again: {asked:?}");
+    assert_ne!(asked[0], asked[1], "the new call has a new id");
+    assert_eq!(*asked[0], first_call);
+    let interrupted = entries
+        .iter()
+        .any(|entry| matches!(entry, JournalEntry::Transfer { call, .. } if *call == first_call));
+    assert!(!interrupted, "the interrupted call keeps no transfer");
+    assert!(
+        resumed.model_cost.micro_dollars() >= worst_case,
+        "the interrupted call stays charged at its worst case"
+    );
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries) + worst_case
+    );
+}
+
+#[test]
+fn a_torn_failed_transfer_is_charged_its_worst_case_which_is_a_lower_bound_for_a_charge_above_it() {
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_worst_case(Cost::from_micro_dollars(5_000));
+    first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    // The inferred call fails after a charge of 9,000, which is above its worst case of 5,000.
+    first.script(
+        "claims-inferred",
+        Err(ModelCallError::Failed {
+            call: RecordId::new("call-inferred").expect("call id"),
+            charged: Cost::from_micro_dollars(9_000),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a failure is a report");
+    assert_eq!(
+        stopped.stopped.as_ref().map(|stop| stop.stage.as_str()),
+        Some("claims-inferred")
+    );
+    let run_id = stopped.run.clone();
+
+    // The crash tore the failed transfer: only its intent is complete in the journal.
+    let journal = run_journal(&fixture, &run_id);
+    let text = fs::read_to_string(&journal).expect("journal");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{text}");
+    let torn = &lines[3][..lines[3].len() / 2];
+    fs::write(
+        &journal,
+        format!("{}\n{}\n{}\n{torn}", lines[0], lines[1], lines[2]),
+    )
+    .expect("tear");
+
+    let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect("the resume finishes the run");
+    assert_eq!(resumed.stopped, None);
+    assert!(
+        resumed
+            .notices
+            .iter()
+            .any(|notice| notice.path == "runs/run-0001/journal.jsonl"),
+        "{:?}",
+        resumed.notices
+    );
+    // The interrupted call is charged its worst case, 5,000, and not the 9,000 its failed transfer recorded: the run ledger
+    // is a lower bound here. The gateway transfer log is the authority for spend and the cap.
+    let entries = journal_of(&fixture, &run_id);
+    assert_eq!(
+        resumed.model_cost.micro_dollars(),
+        journal_charged(&entries) + 5_000,
+        "{entries:?}"
+    );
+}
+
+#[test]
+fn a_resume_that_appends_nothing_leaves_a_torn_tail_in_place_and_prints_no_notice() {
+    let fixture = Fixture::new(&[]);
+    let finished = run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let (path, _) = index_of(&fixture);
+    let mut bytes = fs::read(&path).expect("index");
+    bytes.extend_from_slice(br#"{"kind":"reply","key":"torn"#);
+    fs::write(&path, &bytes).expect("the torn tail");
+
+    let resumed = run_with(
+        &fixture,
+        &happy_model(),
+        &Runner::default(),
+        Some(&finished.run),
+    )
+    .expect("a completed run resumes without appending");
+    assert_eq!(resumed.network, finished.network);
+    assert!(resumed.notices.is_empty(), "{:?}", resumed.notices);
+    assert_eq!(
+        fs::read(&path).expect("index"),
+        bytes,
+        "the torn tail is removed by the next append, and this resume made none"
+    );
+}
+
+#[test]
+fn an_index_with_entries_and_no_run_line_is_a_store_fault_on_resume_not_an_unstarted_run() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let (path, _) = index_of(&fixture);
+    fs::write(&path, "{\"kind\":\"void\",\"key\":\"x\"}\n").expect("the index without a run line");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("an index with entries and no run line cannot be resumed");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the index has entries and no run line"
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn build_resume_and_verify_refuse_the_same_index_lines() {
+    let digest = "0".repeat(64);
+    let complete = format!(r#"{{"kind":"complete","network":"{digest}"}}"#);
+    let stage = format!(r#"{{"kind":"stage","stage":"zz","log":"{digest}"}}"#);
+    let reply_without_key =
+        format!(r#"{{"kind":"reply","call":"call-run-0001-1","log":"{digest}"}}"#);
+    let check = r#"{"kind":"check_begun","check":"c","result":"call-run-0001-1","nonce":"n"}"#;
+    let run = r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#;
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        ("not a JSON object", vec!["not json at all".to_owned()]),
+        ("an unknown kind", vec![r#"{"kind":"other"}"#.to_owned()]),
+        ("a reply without its key", vec![reply_without_key]),
+        (
+            "a check begun twice",
+            vec![check.to_owned(), check.to_owned()],
+        ),
+        ("a second run line", vec![run.to_owned()]),
+        ("a stage named twice", vec![stage.clone(), stage]),
+        ("a second complete entry", vec![complete.clone(), complete]),
+    ];
+    for (name, lines) in cases {
+        let fixture = Fixture::new(&[]);
+        let run_id = stopped_build(&fixture);
+        let (path, mut existing) = index_of(&fixture);
+        existing.extend(lines);
+        write_index(&path, &existing);
+
+        let resumed = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id));
+        assert!(
+            matches!(&resumed, Err(BuildError::Store(StoreError::Corrupt { .. }))),
+            "the resume refuses {name}: {resumed:?}"
+        );
+        let Fixture { store, state, .. } = fixture;
+        drop(store);
+        let verified = open_read_only_after_release(&state).verify();
+        let index = format!("runs/{}/index.jsonl", run_id.as_str());
+        assert!(
+            verified.faults.iter().any(|fault| fault.path == index),
+            "verify faults {name}: {:?}",
+            verified.faults
+        );
+    }
+}
+
+#[test]
+fn a_run_line_that_names_another_run_is_a_store_fault_on_resume_and_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let (path, mut lines) = index_of(&fixture);
+    lines[0] = lines[0].replace(run_id.as_str(), "run-0002");
+    write_index(&path, &lines);
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a run line of another run is a fault in the store");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the run line names run run-0002, not run-0001"
+        ),
+        "{refused:?}"
+    );
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "line 1: the run line names another run"),
+        "{:?}",
+        verified.faults
+    );
+}
+
+#[test]
+fn a_journal_with_entries_over_an_empty_or_missing_index_is_a_store_fault_on_resume_and_in_verify()
+{
+    for missing in [false, true] {
+        let fixture = Fixture::new(&[]);
+        let run_id = stopped_build(&fixture);
+        let (path, _) = index_of(&fixture);
+        if missing {
+            fs::remove_file(&path).expect("the index is removed");
+        } else {
+            fs::write(&path, "").expect("the index is emptied");
+        }
+
+        let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+            .expect_err("a journal with entries has started, so its index must name the run");
+        assert!(
+            matches!(
+                &refused,
+                BuildError::Store(StoreError::Corrupt { reason, .. })
+                    if reason == "the journal has entries and the index has no run line"
+            ),
+            "missing {missing}: {refused:?}"
+        );
+        let Fixture { store, state, .. } = fixture;
+        drop(store);
+        let verified = open_read_only_after_release(&state).verify();
+        assert!(
+            verified
+                .faults
+                .iter()
+                .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                    && fault.reason == "the journal has entries and the index has no run line"),
+            "missing {missing}: {:?}",
+            verified.faults
+        );
+    }
+}
+
+#[test]
+fn a_torn_first_line_over_journal_entries_is_a_store_fault_on_resume_and_in_verify() {
+    let fixture = Fixture::new(&[]);
+    let run_id = stopped_build(&fixture);
+    let index = index_path(&fixture, &run_id);
+    let text = fs::read_to_string(&index).expect("index");
+    let first = text.lines().next().expect("the run line");
+    fs::write(&index, &first[..first.len() / 2]).expect("the torn first line");
+
+    let refused = run_with(&fixture, &happy_model(), &Runner::default(), Some(&run_id))
+        .expect_err("a journal with entries has started, so its index must name the run");
+    assert!(
+        matches!(
+            &refused,
+            BuildError::Store(StoreError::Corrupt { reason, .. })
+                if reason == "the journal has entries and the index has no run line"
+        ),
+        "{refused:?}"
+    );
+    let Fixture { store, state, .. } = fixture;
+    drop(store);
+    let verified = open_read_only_after_release(&state).verify();
+    assert!(
+        verified
+            .faults
+            .iter()
+            .any(|fault| fault.path == "runs/run-0001/index.jsonl"
+                && fault.reason == "the journal has entries and the index has no run line"),
+        "{:?}",
+        verified.faults
+    );
+}

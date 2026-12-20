@@ -64,7 +64,7 @@ only calls it.
 
 Every command reads its arguments and the repository first (target name, revision, base, change). Only then does it ask
 the runner whether it is available. Only after that does a live build look up its credential (the Keychain key, or the
-`ant` program on `PATH`), and then it touches the transfer log, the store or the scratch directory. A command refused before the runner gate writes nothing; a later refusal can leave journaled calls.
+`ant` program on `PATH`), and then it touches the transfer log, the store or the scratch directory. A command refused before the runner gate leaves the store unchanged; a later refusal can leave journaled calls.
 `report` has no repository and no runner gate. It checks the target and the revision, then opens the store read-only.
 
 A build over a revision that already has a head is refused with exit 1 unless it is the resume of the run that made the
@@ -74,18 +74,18 @@ head. The refusal comes before a run is allocated, so nothing is written.
 
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
-| 0 | The command finished. | One JSON object. | Fault lines for `revise` and `check`; notice lines for `verify`. |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing. | One `error: <message>` line. |
+| 0 | The command finished. | One JSON object; a build's has `notices`, one `{path, reason}` for each repair its appends made (empty when none). | Fault lines for `revise` and `check`; notice lines for `verify`, and for `build` a notice line for each notice of its run's index or journal, such as a torn last line it removed (`notice build <path>: <reason>`). |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run whose index has no complete line over an empty journal (`Unstarted`: no call was made, and a new build starts over the revision), a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing, apart from the notice lines of a repair a build made before it failed. | One `error: <message>` line, then those notice lines. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
-| 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. |
-| 4 | The runner is unavailable, which can be resumed. | Nothing. | See below. |
-| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it, so `verify` can pass a store that `report` refuses. `report` does not read `ids.json` or the journals. | `verify` only: one JSON object with `"ok": false`. | `verify`: `fault verify ...` lines, then `notice verify ...` lines. Other commands: one `error: <message>` line. |
+| 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. Last, the build's notice lines, if any. |
+| 4 | The runner is unavailable, which can be resumed. | Nothing. | See below; a build's notice lines follow the error line. |
+| 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these, and for a run index that is not valid: a line that is not a JSON object or that `build --resume` refuses (an unknown kind, a field missing or of the wrong type, a repeated run, stage, check, reply or stub, a check begun twice, a second `complete` entry), an index with entries and no run line, a journal with entries over an index with no run line, a run line that names another run than its directory, and a run manifest that names another revision than its network's. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it. So `verify` can pass a store that `report` refuses. `build --resume` exits 5 for an index line that is not a JSON object, or that its reader cannot read, for an index with entries and no run line, for a journal with entries over an index with no run line, and for a run line that names another run, and leaves the store unchanged, apart from temp files its open sweeps. A torn last line is not a fault for it: the next append removes it, and a resume that appends nothing leaves it in place with no notice. `report` does not read `ids.json` or the journals. | `verify` only, once the store opens: one JSON object with `"ok": false`. | `verify`, once the store opens: `fault verify ...` lines, then `notice verify ...` lines. Other commands, and a `verify` whose store cannot open: one `error: <message>` line, then any notice lines of a build that repaired its run before it failed. |
 
 Exit 4 has three cases:
 
 - At the gate, before anything is written: `error: runner unavailable: <reason>`.
 - A `build` that loses the runner after its run started: `error: runner unavailable: <reason>; resume with --resume
-  <run>`, with the same live flags as exit 3 for a live build. The checks that finished are in the store. The check or search run that did not finish is run again on
+  <run>`, with the same live flags as exit 3 for a live build, then the build's notice lines, if any. The checks that finished are in the store. The check or search run that did not finish is run again on
   resume, under the same identifiers, and the resumed build needs no model call for the stages already done.
 - A `check` or `revise` that loses the runner before it commits: `error: runner unavailable: <reason>; nothing was
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
@@ -138,8 +138,8 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   `check` or a `revise` that moved the head, `report` prints the same canonical bytes as that command's `report`. A
   `revise` that moves no head (a no-op, or one already applied) stores no report, so `report` on its revision prints the
   report the head already names, which can differ from the one the `revise` printed.
-  A build that has not completed is exit 1 until a resume completes it. A torn complete entry is also exit 1, but `build --resume`
-  refuses a torn run index (exit 5), so that entry needs manual repair.
+  A build that has not completed is exit 1 until a resume completes it. A torn complete entry is also exit 1 until a
+  `build --resume` removes the torn line and finishes the run.
 - `verify`: `ok`, `faults`, `notices`. Each fault and notice is `{"path", "reason"}`.
 
 `faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
@@ -194,7 +194,8 @@ run, which the search records as an error.
   `--model-mode live --credentials keychain|ant` again, with `--ant-profile` if one was named. The stop line and the hint
   name them. The run's manifest records the models that answered its calls, and a resume does not check `--model` against them.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
-  the spend a target has already recorded counts against `--max-dollars` on every run. The log sits outside the store,
+  the spend a target has already recorded counts against `--max-dollars` on every run. A `BoundExceeded` reply is charged
+  its actual cost, which can take the spend past the cap; the budget then refuses later calls. The CLI never calls `Gateway::override_cap`: the cap is the invocation's `--max-dollars`, so a resume with a larger value raises the cumulative cap, unless the log holds a `BoundExceeded` reply: after one, the budget stays exhausted in every later invocation, and only a cap override clears it, which the CLI never makes. The CLI enforces no phase cap: the operator or driver must pass a `--max-dollars` within it. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
 - Durability. A build that creates a new store creates a missing `--state`, and each missing directory above it, with
   `create_dir_durably`, which syncs the parent of each directory it creates. Every live build then syncs, before it opens
@@ -287,19 +288,19 @@ The end-to-end tests cover:
 - A runner outage during the search: exit 4, and a resume that completes with the network of an uninterrupted build.
 - A weak check, whose empty implementation of enqueue survives: the build's `search.survivors` and `gaps` name it, and the
   report counts one proposed claim. A strong check, which kills every stub, raises no survivor and no gap.
-- A resume with another search setting, which exits 2 and writes nothing.
-- A fresh build over an existing head, which exits 1 and writes nothing.
+- A resume with another search setting, which exits 2 and leaves the store unchanged.
+- A fresh build over an existing head, which exits 1 and leaves the store unchanged.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
 - A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
 - A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
   reports `behavior_changed` findings and downgraded claims.
 - A `check` with the runner down, which exits 4 and commits nothing.
 - Checks that do not run, as fault lines, and a check whose control passes, which corroborates nothing.
-- An unavailable runner at the gate, which exits 4 and writes nothing; invalid targets and unknown runs, which write
+- An unavailable runner at the gate, which exits 4 and leaves the store unchanged; invalid targets and unknown runs, which write
   nothing; a `--change-dir` that overlaps the state, which is refused and clears nothing.
 - A live build over an earlier transfer log, which is refused for each credential, and a tampered store, which exits 5 from
   `verify`.
-- The credential flags: each combination that is a usage error exits 2 and writes nothing, and a missing `ant` or an invalid
+- The credential flags: each combination that is a usage error exits 2 and leaves the store unchanged, and a missing `ant` or an invalid
   `--ant-profile` exits 1 at preflight, before the store.
 - A live `ant` build whose stand-in exits non-zero stops at its first call with exit 3. The stop line names the call as not
   sent, with its reason, and the flags a resume must give. The cause and the hint follow it, the charge is zero, the
@@ -315,6 +316,12 @@ The end-to-end tests cover:
   first stage, and it stops at obligations, its fourth call, which the stub's reply does not satisfy. A runner that is down with `ant` missing is exit 4, which the gate decides before the sign-in is looked up.
   A live keychain build's stop names `--model-mode live --credentials keychain` for its resume, and a live build that loses
   the runner mid-build names the same flags on its exit 4 line.
+- A resume whose index has a complete line that is not JSON: exit 5, and the store is left unchanged. A resume over a torn last
+  line of the index: exit 0, with one `notice build runs/run-NNNN/index.jsonl` line, and a `verify` after it has no torn
+  notice. `verify` on a run manifest of another revision than its network's, and on an index with a line that is not a JSON
+  object, a line that `build --resume` refuses, a stage named twice, a stage line with no log, or a second `complete`
+  entry: each exit 5. A resume whose index has no complete line over an empty journal exits 1 and names a new build; over a journal with entries it exits 5. A resume that loses the runner
+  after it removed a torn line exits 4, with the notice after the error line.
 - `report` after a build, a check and a revise: each stored report is byte-identical (canonical JSON) to the `report` that
   command printed. Also: a build that stopped and was not resumed, a revision with no head (exit 1 until the build is
   resumed); a head whose stored report or network is missing, a head whose network is another revision's, a stage

@@ -43,13 +43,16 @@ pub struct Finish {
     pub stderr: Vec<String>,
 }
 
-/// A command that did not finish: its exit code and the one message on stderr.
+/// A command that did not finish: its exit code and the one message on stderr. `notices` are the stderr lines that follow
+/// the message: what the store repaired while the command wrote, when it removed a torn line before it failed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Failure {
     /// The exit code.
     pub code: u8,
     /// The message, printed as `error: <message>`.
     pub message: String,
+    /// The notice lines printed after the message.
+    pub notices: Vec<String>,
 }
 
 /// The result of a command.
@@ -68,6 +71,7 @@ fn cannot_run(message: impl std::fmt::Display) -> Failure {
     Failure {
         code: CANNOT_RUN,
         message: message.to_string(),
+        notices: Vec::new(),
     }
 }
 
@@ -75,6 +79,7 @@ fn usage(message: impl std::fmt::Display) -> Failure {
     Failure {
         code: USAGE,
         message: message.to_string(),
+        notices: Vec::new(),
     }
 }
 
@@ -82,6 +87,7 @@ fn unavailable(reason: impl std::fmt::Display) -> Failure {
     Failure {
         code: UNAVAILABLE,
         message: format!("runner unavailable: {reason}"),
+        notices: Vec::new(),
     }
 }
 
@@ -97,6 +103,7 @@ fn store_failure(error: StoreError) -> Failure {
         | StoreError::CounterBehind { .. } => Failure {
             code: INVALID_STORE,
             message: error.to_string(),
+            notices: Vec::new(),
         },
         other => cannot_run(other),
     }
@@ -403,6 +410,7 @@ fn revise_failure(error: ReviseError, stage: &str) -> Failure {
         ReviseError::Unavailable { reason, .. } => Failure {
             code: UNAVAILABLE,
             message: format!("runner unavailable: {reason}; nothing was committed"),
+            notices: Vec::new(),
         },
         ReviseError::Store(error) => store_failure(error),
         other => cannot_run(format!("{stage}: {other}")),
@@ -483,7 +491,13 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         nonces: &nonces,
         search,
     };
-    let report = build(&input).map_err(build_failure)?;
+    let report = build(&input).map_err(|error| {
+        // A build that fails has still removed any torn line its appends found, and the removal is printed with the error.
+        let mut failure = build_failure(error);
+        failure.notices = output::build_notice_lines(&store.take_repairs());
+        failure
+    })?;
+    let notices = output::build_notice_lines(&report.notices);
     if let Some(reason) = unavailable.borrow().clone() {
         return Err(Failure {
             code: UNAVAILABLE,
@@ -492,10 +506,14 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 report.run,
                 resume_flags(args)
             ),
+            notices,
         });
     }
-    let stdout = output::build(&report)
-        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let stdout = output::build(&report).map_err(|error| Failure {
+        code: CANNOT_RUN,
+        message: format!("the engine report: {error}"),
+        notices: notices.clone(),
+    })?;
     match &report.stopped {
         Some(stopped) => {
             let mut stderr = vec![output::build_stop_line(
@@ -518,6 +536,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                     ));
                 }
             }
+            stderr.extend(notices);
             Ok(Finish {
                 code: 3,
                 stdout: Some(stdout),
@@ -527,7 +546,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         None => Ok(Finish {
             code: 0,
             stdout: Some(stdout),
-            stderr: Vec::new(),
+            stderr: notices,
         }),
     }
 }
@@ -833,7 +852,8 @@ mod tests {
             cannot_run("boom"),
             Failure {
                 code: 1,
-                message: "boom".to_owned()
+                message: "boom".to_owned(),
+                notices: Vec::new(),
             }
         );
     }

@@ -194,7 +194,7 @@ impl Run<'_> {
 
     /// Whether the journal holds a transfer for the call.
     fn settled(&self, call: &RecordId) -> Step<bool> {
-        Ok(self.dir.journal_entries()?.iter().any(
+        Ok(self.dir.journal_entries_tolerant()?.iter().any(
             |entry| matches!(entry, JournalEntry::Transfer { call: ended, .. } if ended == call),
         ))
     }

@@ -238,7 +238,8 @@ fn run_one_with_journal_and_index(state: &Path) {
         charged: Cost::from_micro_dollars(1_200),
     })
     .expect("transfer");
-    dir.append_index("{\"reply\":1}").expect("index");
+    dir.append_index(r#"{"kind":"run","run":"run-0001","build":"b","search":"off"}"#)
+        .expect("index");
 }
 
 fn run_journal(state: &Path) -> PathBuf {
