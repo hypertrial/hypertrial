@@ -582,6 +582,7 @@ fn a_run_with_an_image_the_runner_does_not_have_is_an_adapter_error() {
 
 const ENQUEUE: &str = "waiting_queue.queue.WaitingQueue.enqueue";
 const CONSTRUCT: &str = "waiting_queue.queue.WaitingQueue.__init__";
+const DEQUEUE: &str = "waiting_queue.queue.WaitingQueue.dequeue";
 const NONCE_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NONCE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -814,10 +815,55 @@ fn a_control_that_fails_at_the_constructor_counts_when_the_constructor_is_the_su
     assert!(record.counts_as_evidence());
 }
 
-// The entered-subject rule for a failing body (O76). A body that fails at a step that entered no subject is not evidence,
-// as a control is not. The report shape is the same for a call mismatch and an observation mismatch: the harness marks
-// the step `mismatched` for either, and the rule reads only that step and the symbols it entered. So the observation
-// cases below are the same reports as the call cases, and they show the rule holds for both.
+// The body rule (O76): a failing body counts only when a mismatch is at or after the first step that entered a subject. The
+// control rule is per step and is unchanged. The report shape is the same for a call mismatch and an observation mismatch:
+// the harness marks the step `mismatched` for either. So the observation cases below are the same reports as the call
+// cases, and they show that the body rule holds for both.
+
+#[test]
+fn a_body_mismatch_after_a_subject_step_counts_across_steps() {
+    // The subject enqueue runs at step 0 and matches. A later step, dequeue, mismatches: the subject's bad state shows there.
+    let scratch = Scratch::new("body-cross-step");
+    let cross_step = Ok(result(
+        Outcome::Exited { code: 0 },
+        report_with_steps(
+            "failed",
+            NONCE,
+            &[ENQUEUE, DEQUEUE],
+            &[("matched", &[ENQUEUE]), ("mismatched", &[DEQUEUE])],
+        ),
+    ));
+    let fake = runner([cross_step, failed(), passed()]);
+    let record = run(&fake, &check(), &[subject()], &scratch)
+        .expect("runs")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Failed);
+    assert!(record.counts_as_evidence());
+}
+
+#[test]
+fn a_body_mismatch_before_the_first_subject_step_does_not_count() {
+    // The mismatch is at setup, before the subject runs at step 1. It says nothing about the subject.
+    let scratch = Scratch::new("body-before-subject");
+    let before = Ok(result(
+        Outcome::Exited { code: 0 },
+        report_with_steps(
+            "failed",
+            NONCE,
+            &[CONSTRUCT, ENQUEUE],
+            &[("mismatched", &[CONSTRUCT]), ("matched", &[ENQUEUE])],
+        ),
+    ));
+    let fake = runner([before, failed(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+}
 
 #[test]
 fn a_failed_body_whose_mismatch_entered_the_subject_counts_as_a_failed_result() {
@@ -831,7 +877,7 @@ fn a_failed_body_whose_mismatch_entered_the_subject_counts_as_a_failed_result() 
 }
 
 #[test]
-fn a_failed_body_whose_mismatch_entered_no_subject_is_an_error_with_role_body() {
+fn a_failed_body_whose_mismatch_is_before_any_subject_step_is_an_error_with_role_body() {
     let scratch = Scratch::new("body-unentered");
     let fake = runner([failing_at(CONSTRUCT), failed(), passed()]);
     let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
@@ -845,7 +891,7 @@ fn a_failed_body_whose_mismatch_entered_no_subject_is_an_error_with_role_body() 
 }
 
 #[test]
-fn a_failed_body_that_enters_no_subject_is_an_error_even_when_the_control_passes() {
+fn a_failed_body_before_any_subject_step_is_an_error_even_when_the_control_passes() {
     let scratch = Scratch::new("body-unentered-control-passed");
     let fake = runner([failing_at(CONSTRUCT), passed(), passed()]);
     let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
@@ -876,7 +922,7 @@ fn an_observation_only_mismatch_at_a_step_that_entered_a_subject_counts() {
 }
 
 #[test]
-fn an_observation_only_mismatch_at_a_step_that_entered_no_subject_is_an_error() {
+fn an_observation_only_mismatch_before_any_subject_step_is_an_error() {
     let scratch = Scratch::new("observation-unentered");
     // The body's step enters only the constructor, not the subject `enqueue`, and one of its observations differs.
     let fake = runner([failing_at(CONSTRUCT), failed(), passed()]);

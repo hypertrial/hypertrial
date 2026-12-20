@@ -91,8 +91,9 @@ A check makes a record only when all three runs finish with a verdict and the re
 - A run the runner cannot finish (`RunError`) fails the check with `AdapterError::Runner`.
 - A run that ends in `error` (see Verdicts), times out, runs out of memory, exceeds its output limit, or whose executor
   exits non-zero, fails the check with `AdapterError::Incomplete`. The runs stop at the first such failure.
-- A control or a body that fails, but whose failing step did not enter a subject of the check, fails the check with
-  `AdapterError::Incomplete` (role `control` or `body`). See "The entered-subject rule".
+- A control that fails at no step that entered a subject, or a body that fails with no mismatch at or after the first step
+  that entered a subject, fails the check with `AdapterError::Incomplete` (role `control` or `body`). See "The control rule"
+  and "The body rule".
 - The snapshot is digested before the first run and again after the last. A change between the two fails the check with
   `AdapterError::Snapshot`.
 
@@ -171,23 +172,48 @@ Each run's report has one outcome. Every step and observation is judged, then:
 
 Each step is also reported with its own status (`matched`, `mismatched` or `unattempted`) and the symbols it entered.
 
-## The entered-subject rule
+## The control rule
 
-A failing control counts as failed only when a step whose call or observation mismatched entered a subject of the check.
-A failing body is judged by the same rule, so the body is never evidence that the code disagrees with its claim unless
-its mismatch entered a subject. A mismatch in setup, or one that enters no subject, says nothing about the claim, so the
-check ends in `AdapterError::Incomplete` with role `control` or `body`. The control is judged first. Concretely:
+A failing control counts only when a step whose call or observation mismatched entered a subject of the check (the
+`mismatch_entered_subject` predicate, per step). The control must fail at the claim's own step: a mismatch in setup, or at
+a step that enters no subject, says nothing about the claim. Such a control ends in `AdapterError::Incomplete` with role
+`control`. The control is judged first. Concretely:
 
-- A failing control or body whose step enters a subject, such as `WaitingQueue.enqueue` against the `enqueue` subject, is
-  a failing run.
-- A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`. A body whose
-  only mismatch is there is an error too, whether or not the control fails.
-- An observation mismatch is judged by the step that produced it, as a call mismatch is: the harness marks the step
-  `mismatched`, and the rule reads the symbols that step entered, its call's and its observation reads' together. The
-  harness does not record which part of a step entered what, so the rule is per step.
+- A control that fails at a step that enters a subject, such as `WaitingQueue.enqueue` against the `enqueue` subject, is a
+  failing control.
+- A control whose only mismatch is in `WaitingQueue.__init__` is an error when the subject is `enqueue`.
 - When the subject is the constructor itself, a constructor mismatch counts.
 - With **no subjects** nothing can count, so a failing control makes no record. A check that names no subject cannot be
   evidence.
+
+## The body rule
+
+A failing body counts only when a mismatch is at or after the first step whose entered symbols include a subject of the
+check (the `body_mismatch_counts` predicate, causal). Steps run in order in one process, so a subject's bad state set at an
+earlier step can surface as a mismatch at a later step that enters no subject. Such a mismatch is kept, which is why the
+body rule is not per step. A mismatch before the first subject step (setup, or an expectation wrong before the subject
+runs) says nothing about the subject, and a body with no subject step has no such mismatch to keep. Either case ends in
+`AdapterError::Incomplete` with role `body`, the same non-evidence treatment as a control that fails outside every
+subject. Concretely:
+
+- A body whose `enqueue` step enters the subject and whose later `dequeue` step mismatches counts, and the claim is
+  disagreed with.
+- A body whose only mismatch is at `WaitingQueue.__init__`, before the first `enqueue` step, is an error.
+- Limit: the harness report cannot tell a later mismatch caused by a bug in other code, after the subject ran, from one
+  the subject caused. That case is attributed to the subject.
+
+## Observations and the two rules
+
+An observation mismatch is judged by the step that produced it, as a call mismatch is: the harness marks the step
+`mismatched`, and each rule reads the symbols that step entered, its call's and its observation reads' together. The
+harness does not record which part of a step entered what, so both rules are per step in what they read. The control rule
+applies it at the claim's own step; the body rule applies it from the first subject step on.
+
+The control and the body keep separate predicates on purpose. The control must fail at the claim's own step, so it is
+per step. The body may fail at a later step that a subject's bad state reached, so it is causal.
+
+A stubbed run (`run_check_stubbed`) uses neither predicate. Its `Killed` verdict needs no entered-subject test; see that
+function's documentation.
 
 ## The witness rule
 
