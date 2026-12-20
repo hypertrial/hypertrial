@@ -195,7 +195,7 @@ run, which the search records as an error.
   name them. The run's manifest records the models that answered its calls, and a resume does not check `--model` against them.
 - The budget is the cap on the spend recorded in the target's transfer log, `<state>/transfer-logs/<target>.jsonl`, so
   the spend a target has already recorded counts against `--max-dollars` on every run. A `BoundExceeded` reply is charged
-  its actual cost, which can take the spend past the cap; the budget then refuses later calls. The CLI never calls `Gateway::override_cap`: the cap is the invocation's `--max-dollars`, so a resume with a larger value raises the cumulative cap, unless the log holds a `BoundExceeded` reply: after one, the budget stays exhausted in every later invocation, and only a cap override clears it, which the CLI never makes. The log sits outside the store,
+  its actual cost, which can take the spend past the cap; the budget then refuses later calls. The CLI never calls `Gateway::override_cap`: the cap is the invocation's `--max-dollars`, so a resume with a larger value raises the cumulative cap, unless the log holds a `BoundExceeded` reply: after one, the budget stays exhausted in every later invocation, and only a cap override clears it, which the CLI never makes. The CLI enforces no phase cap: the operator or driver must pass a `--max-dollars` within it. The log sits outside the store,
   because `verify` faults any entry in a target's directory it does not know.
 - A live build refuses to start a new store while the target's transfer log exists, with exit 1 and nothing written.
   The log charges call identifiers, so a new store cannot reuse them. To start a target over, remove its log.
