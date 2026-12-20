@@ -431,8 +431,9 @@ impl Flags {
         self.text(name).map(PathBuf::from)
     }
 
-    /// A path the runner reaches, made absolute once, here. `std::path::absolute` joins a relative path onto the working
-    /// directory and resolves no link, so an absolute path names the same files as before.
+    /// The `--state` of a command that reaches the runner, made absolute once, here. The runner receives only the derived
+    /// scratch and work paths. `std::path::absolute` joins a relative path onto the working directory and resolves no link,
+    /// so an absolute path names the same files as before.
     fn absolute(&self, name: &str) -> Result<PathBuf, String> {
         let text = self.text(name)?;
         std::path::absolute(&text)
@@ -886,7 +887,9 @@ mod tests {
 
     #[test]
     fn a_relative_state_is_made_absolute_by_each_command_that_reaches_the_runner() {
-        let state = std::path::absolute("relative-state").expect("the working directory");
+        let state = std::env::current_dir()
+            .expect("the working directory")
+            .join("relative-state");
         assert!(state.is_absolute());
         let build = [
             "build",
@@ -955,6 +958,30 @@ mod tests {
                 state: PathBuf::from("relative-state"),
                 target: "t".to_owned(),
             }))
+        );
+    }
+
+    #[test]
+    fn std_path_absolute_keeps_dot_dot_and_a_single_trailing_slash() {
+        // The state path is made absolute with this function, so what it does is pinned here. A `..` is kept, so the
+        // path resolves as the kernel resolves it, through any link. A single trailing slash is kept. A `.` component and
+        // a repeated separator are dropped, and a doubled trailing slash collapses to one.
+        assert_eq!(
+            std::path::absolute("/x/a/../b").expect("absolute"),
+            PathBuf::from("/x/a/../b")
+        );
+        assert_eq!(
+            std::path::absolute("/x/./b//c/").expect("absolute"),
+            PathBuf::from("/x/b/c/")
+        );
+        assert_eq!(
+            std::path::absolute("/x/b//").expect("absolute"),
+            PathBuf::from("/x/b/")
+        );
+        let cwd = std::env::current_dir().expect("the working directory");
+        assert_eq!(
+            std::path::absolute("a/../b").expect("absolute"),
+            cwd.join("a/../b")
         );
     }
 

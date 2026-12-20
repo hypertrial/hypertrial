@@ -98,36 +98,8 @@ impl Environment for Production {
         package: &str,
         scratch: &Path,
     ) -> Result<Box<dyn CheckRunner>, String> {
-        let work = scratch.join("work");
-        // The runner refuses a relative inputs path, so a relative work directory is refused here, before any model call.
-        if !work.is_absolute() {
-            return Err(format!(
-                "the checks work directory {} must be absolute",
-                work.display()
-            ));
-        }
-        let checks = DockerChecks::new(image.to_owned(), package.to_owned(), work)
+        let checks = DockerChecks::new(image.to_owned(), package.to_owned(), scratch.join("work"))
             .map_err(|error| format!("the random source: {error}"))?;
         Ok(Box::new(checks))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Environment, Production};
-    use std::path::Path;
-
-    #[test]
-    fn a_relative_checks_work_directory_is_refused_and_an_absolute_one_is_built() {
-        let refused = match Production.checks("image", "package", Path::new("scratch/target")) {
-            Ok(_) => panic!("a relative work directory must be refused"),
-            Err(error) => error,
-        };
-        assert!(refused.contains("must be absolute"), "{refused}");
-        assert!(
-            Production
-                .checks("image", "package", Path::new("/scratch/target"))
-                .is_ok()
-        );
     }
 }

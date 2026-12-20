@@ -342,7 +342,9 @@ impl Environment for Fakes {
             .unwrap_or_else(PoisonError::into_inner)
             .push(scratch.to_path_buf());
         // The check runner refuses a relative inputs path, and its work directory is built from the scratch, so the seam
-        // refuses a relative work directory the same way.
+        // refuses a relative work directory the same way. This refusal is the detector for a relative `--state`: parsing
+        // makes the state absolute, and `a_relative_state_gives_the_checks_absolute_paths_and_the_store_an_absolute_state_gives`
+        // fails here if that is reverted.
         let work = scratch.join("work");
         if !work.is_absolute() {
             return Err(format!(
@@ -3578,6 +3580,34 @@ fn a_relative_state_gives_the_checks_absolute_paths_and_the_store_an_absolute_st
         checking.scratches(),
         vec![here.join("state").join("scratch").join(TARGET)],
         "the check hands the checks an absolute scratch"
+    );
+
+    // The revise leg: a defect is committed, then revised by commit with the same relative state.
+    write_tree(&sandbox.repo, &defective_files());
+    git(&sandbox.repo, &["add", "-A"]);
+    git(
+        &sandbox.repo,
+        &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "defect"],
+    );
+    let defect_commit = git(&sandbox.repo, &["rev-parse", "HEAD"]);
+    let mut revise = sandbox.args(
+        "revise",
+        &[
+            "--base",
+            &sandbox.revision,
+            "--change-commit",
+            &defect_commit,
+        ],
+    );
+    replace_value(&mut revise, "--state", "state");
+    let revising = Fakes::default();
+    let revised = call(&revise, &revising);
+    assert_eq!(revised.code, 0, "stderr: {:?}", revised.stderr);
+    assert_eq!(stdout_of(&revised)["check_runs"], 1);
+    assert_eq!(
+        revising.scratches(),
+        vec![here.join("state").join("scratch").join(TARGET)],
+        "the revise hands the checks an absolute scratch"
     );
 
     assert_eq!(
