@@ -114,7 +114,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 
 - Go trace harness in `adapters`, pinned and reviewed, proven first on the org's Go targets (`table-store`, `scheduler`)
 - **Specification Gap cohort** on six existing Python and Go targets. Proposed: `waiting-queue`, `ledger`, `warehouse`, `scheduler`, `table-store`, `access`. You confirm the six. Seeded gaps and complete-specification controls are written by an agent with no access to the engine or this plan, then preregistered in `hypertrial-targets-eval`
-- Run G2, G3 and G4 at a matched budget. G3's first run is here (moved from Phase 1 on 2026-12-21): before it, the `claude` CLI is installed and pinned, the pre-G3 probe in `hypertrial-targets-eval` passes, and any run that failed because of the VM is re-run with `--redo` before scoring. Report gap recall, false positives, review time and cost per confirmed gap
+- Run G2, G3 and G4 at a matched budget. G3's first run is here (moved from Phase 1 on 2026-12-21): before it, the `claude` CLI is installed and pinned, the pre-G3 probe in `hypertrial-targets-eval` passes, and any G3 run that failed because of the runner VM is re-run (`htev eval run --redo` in `hypertrial-targets-eval`) before scoring. The probe and the re-runs count against Phase 5's cap. Report gap recall, false positives, review time and cost per confirmed gap
 - Investigation notes: [`v2-notes-go.md`](v2-notes-go.md)
 
 ## Phase 6: Iceberg-Go replay → `2.0.0-alpha.6`, then the 2.0.0 decision
