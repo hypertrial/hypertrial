@@ -133,7 +133,12 @@ def validate_replace(replace, package):
     if not isinstance(replace, dict) or set(replace) != {"symbol", "with"}:
         raise Refusal("replace holds exactly symbol and with")
     symbol = replace["symbol"]
-    if not isinstance(symbol, str) or not SYMBOL.match(symbol) or "." not in symbol or symbol.split(".")[0] != package:
+    if (
+        not isinstance(symbol, str)
+        or not SYMBOL.match(symbol)
+        or "." not in symbol
+        or symbol.split(".")[0] != package
+    ):
         raise Refusal("replace.symbol is a dotted name in the target package")
     if replace["with"] not in STUB_KINDS:
         raise Refusal(f"replace.with is not one of {', '.join(STUB_KINDS)}")
@@ -243,7 +248,12 @@ def raised(exc, classes):
     """A raise as the executor reports it. `matches` lists the expectations' exception names the raise is an instance
     of, decided here, where the target's classes are loaded."""
     matches = sorted(name for name, cls in classes.items() if isinstance(exc, cls))
-    return {"status": "raised", "name": exception_name(exc), "matches": matches, "message": message(exc)}
+    return {
+        "status": "raised",
+        "name": exception_name(exc),
+        "matches": matches,
+        "message": message(exc),
+    }
 
 
 def unattempted(reason):
@@ -333,10 +343,16 @@ def locate(parts, package):
             except ModuleNotFoundError as exc:
                 if exc.name == dotted:
                     return None
-                raise Unloadable(f"{dotted} did not import: {exception_name(exc)}: {message(exc)}")
+                raise Unloadable(
+                    f"{dotted} did not import: {exception_name(exc)}: {message(exc)}"
+                ) from exc
             except Exception as exc:
-                raise Unloadable(f"{dotted} did not import: {exception_name(exc)}: {message(exc)}")
-        is_target_object = inspect.ismodule(child) or inspect.isclass(child) or inspect.isroutine(child)
+                raise Unloadable(
+                    f"{dotted} did not import: {exception_name(exc)}: {message(exc)}"
+                ) from exc
+        is_target_object = (
+            inspect.ismodule(child) or inspect.isclass(child) or inspect.isroutine(child)
+        )
         if is_target_object and not owned(child, package):
             raise Refused(f"{'.'.join(parts[: index + 1])} is outside the target package")
         obj = child
@@ -416,7 +432,9 @@ def read_attribute(name, package, bound):
         return unattempted(f"{name} names no attribute")
     kind, value = attempt(lambda: getattr(instance, parts[-1]))
     if kind == "raised" and isinstance(value, AttributeError):
-        if isinstance(inspect.getattr_static(instance, parts[-1], None), types.MemberDescriptorType):
+        if isinstance(
+            inspect.getattr_static(instance, parts[-1], None), types.MemberDescriptorType
+        ):
             return unattempted(f"{name} is declared but not set")
     if kind == "returned" and callable(value):
         return unattempted(f"{name} is a method, not an attribute")
@@ -444,7 +462,9 @@ def resolve_exception(name, package):
 
 def expectation_classes(doc, package):
     """The classes the trace's `raises` names stand for, and the names that stand for none."""
-    names = sorted({step["expect"]["raises"] for step in doc["steps"] if "raises" in step["expect"]})
+    names = sorted(
+        {step["expect"]["raises"] for step in doc["steps"] if "raises" in step["expect"]}
+    )
     classes = {}
     unresolved = []
     for name in names:
@@ -530,10 +550,18 @@ def refuse_definition(found, symbol):
     """Raises Inapplicable when a function is not one a stub can replace: a coroutine function, a generator, an async
     generator, or a value that carries `__wrapped__`, which functools.wraps sets. A decorator that leaves no such marker
     is not detectable: its result is replaced as a whole, as an undecorated function would be."""
-    if inspect.iscoroutinefunction(found) or inspect.isgeneratorfunction(found) or inspect.isasyncgenfunction(found):
-        raise Inapplicable(f"{symbol} is a coroutine function, a generator or an async generator, which cannot be stubbed")
+    if (
+        inspect.iscoroutinefunction(found)
+        or inspect.isgeneratorfunction(found)
+        or inspect.isasyncgenfunction(found)
+    ):
+        raise Inapplicable(
+            f"{symbol} is a coroutine function, a generator or an async generator, which cannot be stubbed"
+        )
     if hasattr(found, "__wrapped__"):
-        raise Inapplicable(f"{symbol} is decorated, and the attribute holds the decorator's result, which cannot be stubbed")
+        raise Inapplicable(
+            f"{symbol} is decorated, and the attribute holds the decorator's result, which cannot be stubbed"
+        )
 
 
 def stub_owner(symbol, package):
@@ -556,7 +584,11 @@ def stub_owner(symbol, package):
             raise Inapplicable(f"{symbol} names nothing in the target package")
         if inspect.isclass(found):
             raise Inapplicable(f"{symbol} is a class, and a class cannot be stubbed")
-        if not inspect.isfunction(found) or found.__module__ != owner.__name__ or found.__qualname__ != name:
+        if (
+            not inspect.isfunction(found)
+            or found.__module__ != owner.__name__
+            or found.__qualname__ != name
+        ):
             raise Inapplicable(f"{symbol} is not a function defined in its own module")
         refuse_definition(found, symbol)
         return owner, name, False
@@ -565,7 +597,9 @@ def stub_owner(symbol, package):
         if found is _MISSING:
             if inspect.getattr_static(owner, name, _MISSING) is _MISSING:
                 raise Inapplicable(f"{symbol} names nothing in the target package")
-            raise Inapplicable(f"{name} is inherited by {owner.__qualname__}, and an inherited method cannot be stubbed")
+            raise Inapplicable(
+                f"{name} is inherited by {owner.__qualname__}, and an inherited method cannot be stubbed"
+            )
         if not inspect.isfunction(found) or found.__qualname__ != f"{owner.__qualname__}.{name}":
             raise Inapplicable(f"{symbol} is not a plain method defined in its class body")
         refuse_definition(found, symbol)
@@ -620,7 +654,9 @@ def run_steps(doc, snapshot, step_seconds, facts):
             if imported_from_snapshot(package, roots):
                 facts["import"] = "ok"
             else:
-                facts["import"] = "failed: the name resolves outside the snapshot, not to the target"
+                facts["import"] = (
+                    "failed: the name resolves outside the snapshot, not to the target"
+                )
                 return
         except Exception as exc:
             facts["import"] = f"failed: {exception_name(exc)}: {message(exc)}"
@@ -646,7 +682,9 @@ def run_steps(doc, snapshot, step_seconds, facts):
         try:
             with step_alarm(step_seconds):
                 call_outcome = invoke(call["operation"], call["args"], package, bound, classes)
-                observations = [read_attribute(item["name"], package, bound) for item in step["observations"]]
+                observations = [
+                    read_attribute(item["name"], package, bound) for item in step["observations"]
+                ]
         finally:
             sys.settrace(None)
         facts["steps"].append(
@@ -684,7 +722,9 @@ def executor(args):
     except Refusal as exc:
         facts["abort"] = f"refused: {exc}"
     except Unloadable as exc:
-        facts["abort"] = f"the target did not import: {exc.args[0] if exc.args else 'a module failed'}"
+        facts["abort"] = (
+            f"the target did not import: {exc.args[0] if exc.args else 'a module failed'}"
+        )
     except BaseException as exc:
         facts["abort"] = f"the run ended early: {type(exc).__name__}"
     finally:
@@ -725,27 +765,39 @@ def facts_problem(facts, doc):
     if facts.get("import") != "ok":
         return f"the target package did not import: {facts.get('import')}"
     facts_steps = facts.get("steps")
-    if not facts.get("complete") or not isinstance(facts_steps, list) or len(facts_steps) != len(steps):
+    if (
+        not facts.get("complete")
+        or not isinstance(facts_steps, list)
+        or len(facts_steps) != len(steps)
+    ):
         return "the executor did not finish every step"
     unresolved = facts.get("unresolved")
     if not isinstance(unresolved, list) or not all(isinstance(name, str) for name in unresolved):
         return "the executor's expectations are malformed"
-    for step, fact in zip(steps, facts_steps):
+    for step, fact in zip(steps, facts_steps, strict=True):
         if not isinstance(fact, dict) or not isinstance(fact.get("observations"), list):
             return "a step's facts are malformed"
         if len(fact["observations"]) != len(step["observations"]):
             return "a step's observation facts do not match its observations"
         for outcome in [fact.get("call"), *fact["observations"]]:
-            if not isinstance(outcome, dict) or outcome.get("status") not in ("returned", "raised", "unattempted"):
+            if not isinstance(outcome, dict) or outcome.get("status") not in (
+                "returned",
+                "raised",
+                "unattempted",
+            ):
                 return "a step's facts are malformed"
             if outcome["status"] == "raised" and not isinstance(outcome.get("matches"), list):
                 return "a step's facts are malformed"
     reached = facts.get("reached")
-    if not isinstance(reached, list) or not all(isinstance(name, str) and SYMBOL.match(name) for name in reached):
+    if not isinstance(reached, list) or not all(
+        isinstance(name, str) and SYMBOL.match(name) for name in reached
+    ):
         return "the executor's reached symbols are malformed"
     for fact in facts_steps:
         entered = fact.get("reached")
-        if not isinstance(entered, list) or not all(isinstance(name, str) and SYMBOL.match(name) for name in entered):
+        if not isinstance(entered, list) or not all(
+            isinstance(name, str) and SYMBOL.match(name) for name in entered
+        ):
             return "a step's reached symbols are malformed"
     return None
 
@@ -762,15 +814,18 @@ def judge(doc, facts):
     unresolved = set(facts["unresolved"])
     reports = []
     gap = None
-    for index, (step, fact) in enumerate(zip(steps, facts["steps"])):
+    for index, (step, fact) in enumerate(zip(steps, facts["steps"], strict=True)):
         expected = step["expect"]
         if "raises" in expected and expected["raises"] in unresolved:
-            call = ("unattempted", f"{expected['raises']} names no exception class in the package or builtins")
+            call = (
+                "unattempted",
+                f"{expected['raises']} names no exception class in the package or builtins",
+            )
         else:
             call = verdict(fact["call"], expected)
         observed = []
         judged = [call]
-        for item, read in zip(step["observations"], fact["observations"]):
+        for item, read in zip(step["observations"], fact["observations"], strict=True):
             read_verdict = verdict(read, {"returns": item["value"]})
             observed.append({"name": item["name"], "status": read_verdict[0], "outcome": read})
             judged.append(read_verdict)
@@ -783,13 +838,15 @@ def judge(doc, facts):
             status = "mismatched"
         else:
             status = "matched"
-        reports.append({
-            "index": index,
-            "status": status,
-            "call": fact["call"],
-            "observations": observed,
-            "reached": fact["reached"],
-        })
+        reports.append(
+            {
+                "index": index,
+                "status": status,
+                "call": fact["call"],
+                "observations": observed,
+                "reached": fact["reached"],
+            }
+        )
     if gap is not None:
         return "error", gap, reports
     if any(report["status"] == "mismatched" for report in reports):
@@ -885,7 +942,9 @@ def parent(args):
     nonce = read_nonce()
     if nonce is None:
         return 2  # without a nonce there is no report the crate would accept
-    isolation = "none" if args.no_isolation else "non-dumpable" if make_non_dumpable() else "unavailable"
+    isolation = (
+        "none" if args.no_isolation else "non-dumpable" if make_non_dumpable() else "unavailable"
+    )
     base = {
         "report": REPORT_KIND,
         "version": REPORT_VERSION,
@@ -898,15 +957,24 @@ def parent(args):
     echo = None  # the stub of a stubbed run, as the report names it, with what the executor did with it
 
     def finish(outcome, reason, reached=(), steps=(), target=None):
-        report = {**base, "outcome": outcome, "reason": reason, "reached": sorted(set(reached)), "steps": list(steps),
-                  "target": target}
+        report = {
+            **base,
+            "outcome": outcome,
+            "reason": reason,
+            "reached": sorted(set(reached)),
+            "steps": list(steps),
+            "target": target,
+        }
         if echo is not None:
             report["stub"] = echo
         emit(report)
         return 0
 
     if isolation == "unavailable":
-        return finish("error", "the harness could not make itself non-dumpable, so it refuses to run the target")
+        return finish(
+            "error",
+            "the harness could not make itself non-dumpable, so it refuses to run the target",
+        )
     try:
         doc = validate_trace(read_json_file(args.trace))
     except Refusal as exc:
@@ -914,7 +982,12 @@ def parent(args):
     except (OSError, ValueError, RecursionError) as exc:
         return finish("error", f"the trace cannot be read: {exc}")
     if "replace" in doc:
-        echo = {"kind": doc["replace"]["with"], "subject": doc["replace"]["symbol"], "status": "not_run", "calls": 0}
+        echo = {
+            "kind": doc["replace"]["with"],
+            "subject": doc["replace"]["symbol"],
+            "status": "not_run",
+            "calls": 0,
+        }
     with tempfile.TemporaryFile() as facts:
         code, out, err, timed_out = run_executor(args, args.trace, facts.fileno())
         sys.stderr.buffer.write(out + err)  # the target's output, kept off the report channel
@@ -927,25 +1000,45 @@ def parent(args):
             "stderr_sha256": sha256_hex(err),
         }
         if timed_out:
-            return finish("error", f"the target did not finish within {args.total_seconds} seconds", target=target)
+            return finish(
+                "error",
+                f"the target did not finish within {args.total_seconds} seconds",
+                target=target,
+            )
         if code != 0:
-            return finish("error", f"the executor exited with status {code}; its facts are not trusted", target=target)
+            return finish(
+                "error",
+                f"the executor exited with status {code}; its facts are not trusted",
+                target=target,
+            )
         facts_read = read_facts(facts)
         if facts_read is None:
-            return finish("error", f"the executor left no facts (exit status {code})", target=target)
+            return finish(
+                "error", f"the executor left no facts (exit status {code})", target=target
+            )
         if echo is not None:
             status = facts_read.get("stub") if isinstance(facts_read, dict) else None
             echo["status"] = status if status in ("applied", "not_applicable") else "not_run"
             # The calls the stub received. A stub that was not applied was never called, so its count is 0.
             calls = facts_read.get("stub_calls") if isinstance(facts_read, dict) else None
-            counted = echo["status"] == "applied" and isinstance(calls, int) and not isinstance(calls, bool) and calls >= 0
+            counted = (
+                echo["status"] == "applied"
+                and isinstance(calls, int)
+                and not isinstance(calls, bool)
+                and calls >= 0
+            )
             echo["calls"] = calls if counted else 0
         outcome, reason, steps = judge(doc, facts_read)
         reached = facts_read.get("reached", []) if isinstance(facts_read, dict) else []
         if not isinstance(reached, list):
             reached = []
-        return finish(outcome, reason, reached=[name for name in reached if isinstance(name, str)], steps=steps,
-                      target=target)
+        return finish(
+            outcome,
+            reason,
+            reached=[name for name in reached if isinstance(name, str)],
+            steps=steps,
+            target=target,
+        )
 
 
 def main(argv):
