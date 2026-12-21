@@ -281,7 +281,7 @@ fn counts_as_read(named: &Named, subject: &str, strict: bool, observed: Observed
 }
 
 /// Whether some settled step of `trace` calls `subject` itself. Used for a plain property, which the harness reads and does not
-/// call: a non-callable value is left unattempted (harness.py 386-389), so such a call cannot give a verdict (O79).
+/// call: a non-callable value is left unattempted (harness.py 402-405), so such a call cannot give a verdict (O79).
 fn calls_property(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
     trace.steps().iter().any(|step| {
         resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
@@ -1055,7 +1055,7 @@ class D(B, C):
 
     #[test]
     fn a_constructor_of_a_class_on_a_builtin_exception_outside_the_first_fourteen_is_refused() {
-        // `constructor_owned` refuses the `__init__` a class inherits from a builtin exception (harness.py 347-356), and the
+        // `constructor_owned` refuses the `__init__` a class inherits from a builtin exception (harness.py 363-372), and the
         // engine now reads `TimeoutError` as such a base, so the static rule refuses the construction.
         let index = index_with_kinds(
             "QueueTimeout",
@@ -1207,7 +1207,7 @@ class D(B, C):
 
     #[test]
     fn a_property_called_is_left_to_the_harness() {
-        // The harness calls a property's value only when it is callable, and reads it otherwise (harness.py 402-423), so the
+        // The harness calls a property's value only when it is callable, and reads it otherwise (harness.py 418-441), so the
         // call is accepted here.
         let body = vec![
             construct(),
@@ -1788,7 +1788,7 @@ class D(B, C):
 
     #[test]
     fn a_check_on_a_class_is_refused_as_not_checkable_before_the_static_rules() {
-        // A check of `QueueFull`, a class, is refused as not checkable (shape 4, harness.py 558), before the static rules
+        // A check of `QueueFull`, a class, is refused as not checkable (shape 4, harness.py 586), before the static rules
         // read its calls. The class is never stubbed, so no check of it can give a verdict.
         let body = vec![step("queue.QueueFull", json!(["a"]), returns(), json!([]))];
         let control = vec![step("queue.QueueFull", json!(["b"]), returns(), json!([]))];

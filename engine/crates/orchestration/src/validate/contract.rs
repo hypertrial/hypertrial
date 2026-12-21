@@ -18,7 +18,7 @@ use hypertrial_repository::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The most steps a trace may have (harness.py 47, MAX_STEPS), counted from one (harness.py 155-156).
+/// The most steps a trace may have (harness.py 47, MAX_STEPS), counted from one (harness.py 160-161).
 pub const MAX_STEPS: usize = 200;
 
 /// How deep a class's bases are followed before its order is treated as unsettled.
@@ -30,7 +30,7 @@ const ECHO_BYTES: usize = 256;
 /// The names of the builtin exception classes of CPython 3.14: every name in `builtins` that subclasses `BaseException`,
 /// as `python3 -I` lists them on macOS (CPython 3.14.10). It serves two rules. `classify` reads a base of one of these
 /// names as a builtin exception, so a package class deriving from it is an exception whose constructor is the builtin's,
-/// which `constructor_owned` refuses (harness.py 347-356). And a bare `raises` name in this list is a builtin to the
+/// which `constructor_owned` refuses (harness.py 363-372). And a bare `raises` name in this list is a builtin to the
 /// harness, so a package class of the same name does not make the name refused (O77). The list is pinned in code, not
 /// read at run time, and it is platform-dependent (`WindowsError` is absent here). An incomplete list errs toward
 /// refusing for the second rule, and toward accepting for the first: a base it omits is an unknown base.
@@ -185,7 +185,7 @@ pub fn echo(text: &str) -> String {
     format!("{}...", &text[..end])
 }
 
-/// The parts of a name as the harness reads them: one leading package part is dropped (harness.py 319-320, locate).
+/// The parts of a name as the harness reads them: one leading package part is dropped (harness.py 329-330, locate).
 pub fn relative_parts<'a>(package: &str, name: &'a str) -> Vec<&'a str> {
     let parts: Vec<&str> = name.split('.').collect();
     match parts.split_first() {
@@ -273,7 +273,7 @@ pub fn resolve_observation_in(hierarchy: &mut Hierarchy<'_>, observed: &str) -> 
 }
 
 /// The constructor of a class: its `__init__` and `__new__` must be the package's own or the base object's, as
-/// `constructor_owned` requires (harness.py 347-356). A builtin exception class on the order is certainly refused. The
+/// `constructor_owned` requires (harness.py 363-372). A builtin exception class on the order is certainly refused. The
 /// symbols name the class as written, and the `__init__` it reaches.
 fn constructor(
     hierarchy: &mut Hierarchy<'_>,
@@ -300,7 +300,7 @@ fn constructor(
     Ok(Named { symbols, unsettled })
 }
 
-/// The method `method` of a class, as the harness calls it on the instance (harness.py 379-392).
+/// The method `method` of a class, as the harness calls it on the instance (harness.py 395-408).
 fn method_of(
     hierarchy: &mut Hierarchy<'_>,
     class: &Definition,
@@ -321,7 +321,7 @@ fn method_of(
             echo(&exception)
         )),
         Member::Unsettled => Ok(Named::unsettled()),
-        // An instance attribute of the same name may be callable, and the harness calls it (harness.py 402-423).
+        // An instance attribute of the same name may be callable, and the harness calls it (harness.py 418-441).
         Member::Missing if hierarchy.may_shadow(class, method) => Ok(Named::unsettled()),
         Member::Missing => Err(format!(
             "calls {shown}, which is not a definition of the package"
@@ -331,7 +331,7 @@ fn method_of(
 
 /// Whether an earlier unsettled step may have constructed `class`, so that a method or observation of it is not refused for
 /// want of an instance. Only a class the harness can construct is excused: a constructor or `__new__` that comes from a
-/// builtin exception class is refused by the harness whatever the trace does (harness.py 347-356, 369-373), so no unsettled
+/// builtin exception class is refused by the harness whatever the trace does (harness.py 363-372, 385-389), so no unsettled
 /// step builds it.
 fn maybe_built(hierarchy: &mut Hierarchy<'_>, class: &Definition, maybe_constructed: bool) -> bool {
     maybe_constructed
@@ -366,8 +366,8 @@ pub fn harness_contract_in(
             steps.len()
         ));
     }
-    // A bare `raises` name stands for a builtin to the harness (harness.py 426-435), so a package exception written bare is
-    // unresolved and its step is unattempted, which the run reports as an error (harness.py 767-768). Every such name of the
+    // A bare `raises` name stands for a builtin to the harness (harness.py 444-453), so a package exception written bare is
+    // unresolved and its step is unattempted, which the run reports as an error (harness.py 819-822). Every such name of the
     // trace is named in one reason, in step order, with the dotted form the harness resolves (O77).
     let bare = bare_package_exceptions(hierarchy, trace);
     if !bare.is_empty() {
@@ -383,7 +383,7 @@ pub fn harness_contract_in(
         ));
     }
     // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
-    // and a trace starts with none (harness.py 641, bound[obj] at 376).
+    // and a trace starts with none (harness.py 677, bound[obj] at 392).
     let mut constructed: BTreeSet<String> = BTreeSet::new();
     // A step whose name is unsettled may construct a class, so after one, a construction is not known to be missing. Only a
     // class the harness can construct is excused (see `maybe_built`).
@@ -394,7 +394,7 @@ pub fn harness_contract_in(
         let shown = echo(written);
         let named =
             resolve_call_in(hierarchy, written).map_err(|reason| format!("{at} {reason}"))?;
-        // A call's names are public, except `Class.__init__` (harness.py 160-169 through operation_name_ok, 118-128).
+        // A call's names are public, except `Class.__init__` (harness.py 165-174 through operation_name_ok, 118-128).
         let parts = relative_parts(package, written);
         if let Some(part) = refused_part(&parts, true) {
             return Err(format!(
@@ -402,7 +402,7 @@ pub fn harness_contract_in(
                 echo(part)
             ));
         }
-        // What the first class or function on the path is (harness.py 315-344 locate, 369-399 invoke). A step whose name is
+        // What the first class or function on the path is (harness.py 325-360 locate, 385-415 invoke). A step whose name is
         // unsettled is not refused on its shape: the definition it reaches may be replaced by a decorator, or the member
         // may be an instance attribute.
         if let Reached::Found(class, count) = reached(index, package, &parts)
@@ -411,11 +411,11 @@ pub fn harness_contract_in(
             let class_name = echo(parts[count - 1]);
             match (class.kind, &parts[count..]) {
                 (SymbolKind::Class, ["__init__"]) => {
-                    // A constructor step binds the class for the rest of the trace (harness.py 370-378).
+                    // A constructor step binds the class for the rest of the trace (harness.py 386-394).
                     constructed.insert(class.symbol.as_str().to_owned());
                 }
                 (SymbolKind::Class, [_]) => {
-                    // A method needs an instance of its class, bound by an earlier step (harness.py 379-381).
+                    // A method needs an instance of its class, bound by an earlier step (harness.py 395-397).
                     if !constructed.contains(class.symbol.as_str())
                         && !maybe_built(hierarchy, &class, maybe_constructed)
                     {
@@ -434,7 +434,7 @@ pub fn harness_contract_in(
                         "{at} calls {shown}, which names no method of a class"
                     ));
                 }
-                // A module-level function is called directly (harness.py 396-398).
+                // A module-level function is called directly (harness.py 412-414).
                 (SymbolKind::Function, []) => {}
                 _ => {
                     return Err(format!(
@@ -450,7 +450,7 @@ pub fn harness_contract_in(
             let observed = observation.name.as_str();
             let shown = echo(observed);
             let at = format!("{at} observes {shown}");
-            // An observation is `Class.attribute`, with public names and no constructor (harness.py 185-193, 118-128).
+            // An observation is `Class.attribute`, with public names and no constructor (harness.py 190-198, 118-128).
             if !observed.contains('.') {
                 return Err(format!("{at}: an observation names `Class.attribute`"));
             }
@@ -484,7 +484,7 @@ pub fn harness_contract_in(
             }
             let class_name = echo(prefix[count - 1]);
             // The instance must be bound by a construction in this trace, which this step's call may be (harness.py
-            // 412-413).
+            // 428-429).
             if !constructed.contains(class.symbol.as_str())
                 && !maybe_built(hierarchy, &class, maybe_constructed)
             {
@@ -493,7 +493,7 @@ pub fn harness_contract_in(
                 ));
             }
             // A method read as an attribute is a bound method, which the harness does not return as a value (harness.py
-            // 421-422). An instance attribute of the same name may shadow it, and the engine cannot see every way one is
+            // 439-440). An instance attribute of the same name may shadow it, and the engine cannot see every way one is
             // set, so it refuses only when no attribute of the name can exist on the instance.
             if let Member::Defined(definition) = hierarchy.member(&class, attribute)
                 && definition.kind == SymbolKind::Method
@@ -581,7 +581,7 @@ pub fn is_public_name(part: &str) -> bool {
         && chars.all(|next| next.is_ascii_alphanumeric() || next == '_')
 }
 
-/// The longest chain of parts that reaches a definition inside `package`, as the harness walks it (harness.py 315-344,
+/// The longest chain of parts that reaches a definition inside `package`, as the harness walks it (harness.py 325-360,
 /// locate): modules are passed through, and the first class or function ends the walk.
 fn reached(index: &SymbolIndex, package: &str, parts: &[&str]) -> Reached {
     for count in 1..=parts.len() {
@@ -775,7 +775,7 @@ impl<'a> Hierarchy<'a> {
                 },
                 Node::Object => {}
                 // Only the constructor is certain on a builtin exception class: `constructor_owned` refuses its `__init__` and
-                // `__new__` (harness.py 347-356). The order past it is approximate, so any other name is unsettled.
+                // `__new__` (harness.py 363-372). The order past it is approximate, so any other name is unsettled.
                 Node::Exception(exception) => {
                     return if name == "__init__" || name == "__new__" {
                         Member::Outside(exception)
@@ -831,13 +831,13 @@ pub enum Unsearchable {
     /// attribute, an unknown decorator or another unsettled name is refused, and the claim gets no checks, so it cannot be corroborated. That is the cost of the decision.
     Refused(String),
     /// The search cannot stub the subject, and no survives or fails verdict is possible, which is certain. The reason names the
-    /// cause: a last name that is not public (`stub_owner`, harness.py 544, shape 2), a class (`stub_owner`, harness.py 558
-    /// and 570, shape 4), or a function re-exported from another module (`stub_owner`, harness.py 559-560, shape 5). The skip
+    /// cause: a last name that is not public (`stub_owner`, harness.py 572, shape 2), a class (`stub_owner`, harness.py 586
+    /// and 604, shape 4), or a function re-exported from another module (`stub_owner`, harness.py 588-592, shape 5). The skip
     /// is an owner decision under O75, outside the principle: the claim gets no checks, so it cannot be corroborated, and a
     /// check of the subject is refused.
     Unstubbable(String),
     /// The `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it
-    /// (`stub_owner`, line 544), so the obligation is asked and its claim cannot be searched.
+    /// (`stub_owner`, line 572), so the obligation is asked and its claim cannot be searched.
     Init,
 }
 
@@ -881,7 +881,7 @@ impl<'a> Hierarchy<'a> {
             return Some(Unsearchable::Refused(reason));
         }
         // The stub is installed at the subject as written, and `stub_owner` raises for a last name that is not public
-        // (harness.py 544) before it looks at the package. This holds for `__init__` too, when it is not the package's
+        // (harness.py 572) before it looks at the package. This holds for `__init__` too, when it is not the package's
         // constructor.
         let stubbed = last_part(subject.as_str());
         if !is_public_name(&stubbed) {
@@ -897,8 +897,8 @@ impl<'a> Hierarchy<'a> {
     }
 
     /// Why the search cannot stub `definition`, which `subject` resolves to, when `stub_owner` refuses it for certain: a class
-    /// (shape 4, harness.py 558 and 570), or a module-level function that the subject reaches through another module (shape 5,
-    /// harness.py 559-560). `None` when the engine is not certain, so the subject is asked. A decorator may replace the
+    /// (shape 4, harness.py 586 and 604), or a module-level function that the subject reaches through another module (shape 5,
+    /// harness.py 588-592). `None` when the engine is not certain, so the subject is asked. A decorator may replace the
     /// definition with another object, so a definition with an unknown decorator is always asked.
     fn unstubbable_definition(&self, subject: &Symbol, definition: &Definition) -> Option<String> {
         if definition.unknown_decorator {
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn a_module_level_init_is_unstubbable_and_a_package_constructor_is_init() {
         // `__init__` is Init only as the package's constructor. Any other `__init__` cannot be stubbed, since its last name is
-        // not public (harness.py 544).
+        // not public (harness.py 572).
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1507,7 +1507,7 @@ mod tests {
 
     #[test]
     fn a_class_is_skipped_as_a_class_and_its_method_is_not_skipped_by_that_rule() {
-        // Shape 4: a class is never stubbed (harness.py 558). A method is a method, so the class rule does not reach it.
+        // Shape 4: a class is never stubbed (harness.py 586). A method is a method, so the class rule does not reach it.
         let index = index_of(&[
             ("pkg/__init__.py", ""),
             (
@@ -1517,7 +1517,7 @@ mod tests {
         ]);
         a_class_is_skipped(&index, "pkg.mod.Plain");
         assert_eq!(unsearchable_of(&index, "pkg.mod.Plain.run"), None);
-        // A class in a class body is refused at harness.py 570, and the same rule skips it.
+        // A class in a class body is refused at harness.py 604, and the same rule skips it.
         let inner =
             stub_refusal(&index, "pkg.mod.Nested.Inner").expect("a nested class is skipped");
         assert!(inner.contains("the search cannot stub a class"), "{inner}");
@@ -1541,7 +1541,7 @@ mod tests {
 
     #[test]
     fn a_function_re_exported_from_another_module_is_skipped_when_the_index_is_certain() {
-        // Shape 5: `pkg.helper` names `pkg.mod.helper`, a function of another module, which stub_owner refuses (harness.py 560).
+        // Shape 5: `pkg.helper` names `pkg.mod.helper`, a function of another module, which stub_owner refuses (harness.py 592).
         let index = index_of(&[
             ("pkg/__init__.py", "from .mod import helper\n"),
             ("pkg/mod.py", "def helper():\n    return 1\n"),
