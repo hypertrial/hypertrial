@@ -696,7 +696,7 @@ class D(B, C):
     fn check_with(steps: Vec<Value>) -> Check {
         let control = json!({"steps": [
             construct(),
-            step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "QueueFull"}), json!([])),
+            step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "pkg.queue.QueueFull"}), json!([])),
         ]});
         let witness = json!({"steps": [construct(), enqueue("a")]});
         parse_check(
@@ -727,6 +727,68 @@ class D(B, C):
         ];
         assert_eq!(
             check_rules(&index(), "pkg", &subject(), &check_with(body)),
+            Ok(())
+        );
+    }
+
+    /// A check with one `raises` step in each trace, each raising the name given for its trace. The control's and the
+    /// witness's arguments differ from the body's, so the traces differ.
+    fn check_raising(names: [&str; 3]) -> Check {
+        let raising = |args: Value, name: &str| {
+            step(
+                "WaitingQueue.enqueue",
+                args,
+                json!({"raises": name}),
+                json!([]),
+            )
+        };
+        let [body, control, witness] = names;
+        parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &json!({"steps": [construct(), raising(json!(["a"]), body)]}),
+            &json!({"steps": [construct(), raising(json!(["b"]), control)]}),
+            &json!({"steps": [construct(), raising(json!(["c"]), witness)]}),
+        )
+        .expect("a check the parser reads")
+    }
+
+    #[test]
+    fn a_bare_package_class_in_raises_is_refused_in_each_trace_with_its_dotted_name() {
+        // `QueueFull` is defined in `queue.py` and re-exported by the package's `__init__`, so the bare name resolves to it.
+        let dotted = "pkg.queue.QueueFull";
+        for (role, names) in [
+            ("body", ["QueueFull", dotted, dotted]),
+            ("failing control", [dotted, "QueueFull", dotted]),
+            ("witness", [dotted, dotted, "QueueFull"]),
+        ] {
+            let reason = check_rules(&index(), "pkg", &subject(), &check_raising(names))
+                .expect_err("the bare name is refused");
+            assert!(reason.contains(&format!("the {role} step 2")), "{reason}");
+            assert!(reason.contains(&format!("write `{dotted}`")), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_dotted_package_name_a_bare_builtin_and_a_bare_name_matching_nothing_are_accepted() {
+        // The defining module, the package's re-export and a dotted name without the package part all resolve for the harness.
+        assert_eq!(
+            check_rules(
+                &index(),
+                "pkg",
+                &subject(),
+                &check_raising(["pkg.queue.QueueFull", "pkg.QueueFull", "queue.QueueFull"]),
+            ),
+            Ok(())
+        );
+        // A bare builtin matches no package class, and a bare name that matches nothing is left to the runner.
+        assert_eq!(
+            check_rules(
+                &index(),
+                "pkg",
+                &subject(),
+                &check_raising(["ValueError", "NoSuchError", "pkg.queue.QueueFull"]),
+            ),
             Ok(())
         );
     }

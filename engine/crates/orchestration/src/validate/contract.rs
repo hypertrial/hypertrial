@@ -11,7 +11,7 @@
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
 
-use hypertrial_contracts::{Symbol, Trace};
+use hypertrial_contracts::{Expectation, Symbol, Trace};
 use hypertrial_repository::{
     Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
@@ -333,6 +333,19 @@ pub fn harness_contract_in(
         }
         if named.unsettled {
             maybe_constructed = true;
+        }
+        // A bare `raises` name stands for a builtin only (harness.py 426-435), so a class of the package written bare is
+        // unresolved and its step is unattempted (harness.py 767-768). The refusal names the dotted form that resolves.
+        if let Expectation::Raises(exception) = &step.expect
+            && !exception.as_str().contains('.')
+            && let Reached::Found(class, 1) = reached(index, package, &[exception.as_str()])
+            && class.kind == SymbolKind::Class
+        {
+            return Err(format!(
+                "{at} raises {}, which is a class of the package: write `{}`, the dotted name the harness resolves (a bare name stands for a builtin)",
+                echo(exception.as_str()),
+                class.symbol
+            ));
         }
         for observation in &step.observations {
             let observed = observation.name.as_str();

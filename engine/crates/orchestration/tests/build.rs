@@ -2346,8 +2346,8 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/7, bumped in PR #281 when the repair
-    // request's labels changed (the first request's instruction and schema did not). The digest is re-pinned whenever they change.
+    // digest, so the version and the digest must change together. The version is checks/8: checks/7 came from PR #281, when the
+    // repair request's labels changed, and checks/8 when the instruction gained the dotted `raises` names (O77). The digest is re-pinned whenever they change.
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
@@ -2394,8 +2394,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/7",
-            "7523c873bfdcd3bfbf7b85e7a9bdd4736c12e81b369734b8254f52c11730cefd",
+            "checks/8",
+            "71b41e8139b65fc2f5da17bb25ac2a3196610e4dc1b4ce2a9ed39d4916bf8d63",
         ),
     ),
     (
