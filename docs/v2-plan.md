@@ -57,7 +57,7 @@ No engine behaviour. Ends when an empty workspace builds and tests in hosted CI.
    - Main diagram: change loop 5's label and "Only B approves" to match the Ruling decision, and `queue.py` to `waiting_queue.py` (you edit the `.drawio`, or an agent edits the XML and you re-export)
 6. **Toolchain.** Install Rust with `rustup` (not installed today). Add `engine/rust-toolchain.toml`, `engine/Cargo.toml` (workspace, `unsafe_code = "forbid"`, pinned lockfile) and ten crates that compile empty
 7. **Make and CI.** Map `build`, `format`, `format-check`, `lint`, `typecheck`, `test` to `cargo` for `engine/` alongside the v1 commands, record the mapping in `README.md` per Hypertrial Make v0.1.0, and add a required hosted job running `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test`. Hosted CI today runs no test suite. Deferred on 2026-12-18: `tests/test_lean_ci.py` holds hosted CI to two lightweight workflows, so adding an engine job is the owner's decision. Until then the cargo checks run locally through `make check`.
-8. **Evaluation harness, in `hypertrial-targets-eval`:** extend the "plain" condition (`src/htev/evalrun.py`) to take revision 1 plus a change; add the tool-using-agent condition (G3) at a matched budget; add a driver for the `hypertrial` binary that emits the result shape `scoring/hypertrial_driver.py` produces
+8. **Evaluation harness, in `hypertrial-targets-eval`:** extend the "plain" condition (`src/htev/evalrun.py`) to take revision 1 plus a change; add the tool-using-agent condition (G3) at a matched budget (built; its first run moved to Phase 5 on 2026-12-21); add a driver for the `hypertrial` binary that emits the result shape `scoring/hypertrial_driver.py` produces
 9. **Mount or clone waiting-queue** at a path passed by argument, not the fixed `/Volumes/Mac SSD/...` path
 
 ## Phase 1: prototype on waiting-queue → `2.0.0-alpha.1`
@@ -114,7 +114,7 @@ Before the comparison run: confirm a degenerate implementation can survive the e
 
 - Go trace harness in `adapters`, pinned and reviewed, proven first on the org's Go targets (`table-store`, `scheduler`)
 - **Specification Gap cohort** on six existing Python and Go targets. Proposed: `waiting-queue`, `ledger`, `warehouse`, `scheduler`, `table-store`, `access`. You confirm the six. Seeded gaps and complete-specification controls are written by an agent with no access to the engine or this plan, then preregistered in `hypertrial-targets-eval`
-- Run G2, G3 and G4 at a matched budget. Report gap recall, false positives, review time and cost per confirmed gap
+- Run G2, G3 and G4 at a matched budget. G3's first run is here (moved from Phase 1 on 2026-12-21): before it, the `claude` CLI is installed and pinned, the pre-G3 probe in `hypertrial-targets-eval` passes, and any G3 run that failed because of the runner VM is re-run (`htev eval run --redo` in `hypertrial-targets-eval`) before scoring. The probe and the re-runs count against Phase 5's cap. Report gap recall, false positives, review time and cost per confirmed gap
 - Investigation notes: [`v2-notes-go.md`](v2-notes-go.md)
 
 ## Phase 6: Iceberg-Go replay → `2.0.0-alpha.6`, then the 2.0.0 decision
