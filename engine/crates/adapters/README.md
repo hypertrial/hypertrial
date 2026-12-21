@@ -455,6 +455,12 @@ locked ruff (0.17.5), so `ruff format --check` and `ruff check` pass. The two im
 length checks in `facts_problem`, so they cannot raise, and the raises keep their text. The harness hashes its own file at
 run time, so the digest had to change with the bytes.
 
+A build stopped under the old digest, `7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`, cannot finish
+its remaining checks on this commit. A resume replays the checks already stored, then refuses the first check or stub run
+that is still to run with `ResumeEnvironment`, because its recorded harness digest is not this runner's (the orchestration
+crate's `build/mod.rs`, `environment_ready` and the `mismatch` computed at resume). A build with no check left to run
+finishes. To run the remaining checks, resume under a checkout that embeds the recorded harness, or start a new run.
+
 ## Threat model
 
 **The verdict is only as honest as the process that computes it.** The executor runs the target in the same process that

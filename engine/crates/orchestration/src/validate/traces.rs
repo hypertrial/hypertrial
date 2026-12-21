@@ -281,7 +281,7 @@ fn counts_as_read(named: &Named, subject: &str, strict: bool, observed: Observed
 }
 
 /// Whether some settled step of `trace` calls `subject` itself. Used for a plain property, which the harness reads and does not
-/// call: a non-callable value is left unattempted (harness.py 402-405), so such a call cannot give a verdict (O79).
+/// call: a non-callable value is left unattempted (harness.py 404-405), so such a call cannot give a verdict (O79).
 fn calls_property(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
     trace.steps().iter().any(|step| {
         resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
