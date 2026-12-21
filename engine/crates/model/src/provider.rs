@@ -2,6 +2,7 @@
 
 use crate::request::Request;
 use crate::response::{Response, Usage};
+use hypertrial_contracts::Digest;
 use std::fmt;
 use std::time::Duration;
 
@@ -27,8 +28,117 @@ pub trait Provider: Send + Sync {
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
-    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry.
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError>;
+    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. A failure says what the HTTP
+    /// reply carried, if one arrived, in its [`Failure::reply`], so the transfer log keeps it whatever the outcome.
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>>;
+}
+
+/// A failed attempt: the error, and what the HTTP reply carried when one arrived. The `reply` field has no default, so
+/// a provider states it for every failure. [`Failure::without_reply`] states that none arrived. It is boxed in the
+/// result so that the result stays small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Why the attempt failed.
+    pub error: ProviderError,
+    /// What the HTTP reply carried, when the provider read one. `None` when no HTTP reply arrived.
+    pub reply: Option<ReplyFacts>,
+}
+
+impl Failure {
+    /// A failure with no HTTP reply: nothing was sent, or the connection failed before a response arrived. Boxed, as
+    /// [`Provider::exchange`] returns it.
+    pub fn without_reply(error: ProviderError) -> Box<Self> {
+        Box::new(Self { error, reply: None })
+    }
+}
+
+/// A provider's request id, as a response and the transfer log keep it. The only way to make one is [`RequestId::new`],
+/// which applies the identifier rule, so a value that is not plausible, or that carries the key, is `invalid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestId(String);
+
+impl RequestId {
+    /// The request id of `text`, as the provider sent it. `key` is the secret the attempt was signed with, which an
+    /// identifier must not contain.
+    pub fn new(text: &str, key: &str) -> Self {
+        Self(identifier(text, key))
+    }
+
+    /// The identifier, or `invalid`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What an HTTP reply carried, as the transfer log records it: the provider's request id when it sent one, and the
+/// digest and length of the body bytes received. The fields are private. A value is made by [`ReplyFacts::new`] from a
+/// body the provider read, or by `ReplyFacts::of_response` from a response, whose digest and length the provider
+/// states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyFacts {
+    provider_request_id: Option<RequestId>,
+    response_digest: Digest,
+    response_bytes: u64,
+}
+
+impl ReplyFacts {
+    /// The facts of one reply, computed from the body. `request_id` is the value of the request-id header, when the
+    /// reply had one; `body` is the body as read, possibly cut short or cut at the read limit; `key` is the secret the
+    /// attempt was signed with. The digest and length are those of `body`.
+    pub fn new(request_id: Option<&str>, body: &[u8], key: &str) -> Self {
+        Self {
+            provider_request_id: request_id.map(|text| RequestId::new(text, key)),
+            response_digest: Digest::of_bytes(body),
+            response_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// The facts of an accepted response, as the provider stated them. The gateway records them as given.
+    pub(crate) fn of_response(response: &Response) -> Self {
+        Self {
+            provider_request_id: response.provider_request_id.clone(),
+            response_digest: response.response_digest,
+            response_bytes: response.response_bytes,
+        }
+    }
+
+    /// The provider's request id, when it sent one.
+    pub fn provider_request_id(&self) -> Option<&RequestId> {
+        self.provider_request_id.as_ref()
+    }
+
+    /// The SHA-256 of the body bytes.
+    pub fn response_digest(&self) -> Digest {
+        self.response_digest
+    }
+
+    /// The number of body bytes.
+    pub fn response_bytes(&self) -> u64 {
+        self.response_bytes
+    }
+}
+
+/// The value used in place of a provider-supplied string that does not match the strict pattern.
+pub(crate) const INVALID: &str = "invalid";
+/// The prefix every API key starts with. A provider-supplied identifier must not contain it.
+pub(crate) const SECRET_PREFIX: &str = "sk-ant-";
+const IDENTIFIER_LIMIT: usize = 128;
+
+/// Accepts a provider-supplied identifier (request id, message id, model) only when it is short, made of ASCII letters,
+/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
+pub(crate) fn identifier(text: &str, key: &str) -> String {
+    let strict = !text.is_empty()
+        && text.len() <= IDENTIFIER_LIMIT
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        && !text.contains(SECRET_PREFIX)
+        && (key.is_empty() || !text.contains(key));
+    if strict {
+        text.to_owned()
+    } else {
+        INVALID.to_owned()
+    }
 }
 
 /// One attempt at sending a request. Only the gateway creates one.
@@ -334,3 +444,38 @@ impl fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "sk-ant-api03-FAKE-TEST-KEY-0123456789";
+
+    #[test]
+    fn a_request_id_is_kept_only_when_it_is_plausible_and_free_of_the_key() {
+        assert_eq!(
+            RequestId::new("req_abc-1.2:3", KEY).as_str(),
+            "req_abc-1.2:3"
+        );
+        assert_eq!(RequestId::new("has space", KEY).as_str(), INVALID);
+        assert_eq!(RequestId::new("", KEY).as_str(), INVALID);
+        assert_eq!(RequestId::new(&"a".repeat(129), KEY).as_str(), INVALID);
+        assert_eq!(RequestId::new(&format!("req_{KEY}"), KEY).as_str(), INVALID);
+        // The key prefix is refused even when the key is not known to the caller.
+        assert_eq!(RequestId::new("req_sk-ant-x", "").as_str(), INVALID);
+    }
+
+    #[test]
+    fn reply_facts_take_the_digest_and_length_of_the_body_as_read() {
+        let facts = ReplyFacts::new(Some("req_1"), b"abc", KEY);
+        assert_eq!(
+            facts.provider_request_id().map(RequestId::as_str),
+            Some("req_1")
+        );
+        assert_eq!(facts.response_digest(), Digest::of_bytes(b"abc"));
+        assert_eq!(facts.response_bytes(), 3);
+        let bare = ReplyFacts::new(None, b"", KEY);
+        assert_eq!(bare.provider_request_id(), None);
+        assert_eq!(bare.response_bytes(), 0);
+    }
+}

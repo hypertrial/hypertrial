@@ -287,7 +287,11 @@ fn a_request_id_that_echoes_the_token_is_recorded_as_invalid() {
         .call(&request())
         .expect("the reply is otherwise valid");
     assert_eq!(
-        completion.response.provider_request_id.as_deref(),
+        completion
+            .response
+            .provider_request_id
+            .as_ref()
+            .map(hypertrial_model::RequestId::as_str),
         Some("invalid")
     );
     assert!(!format!("{completion:?}").contains(TOKEN));

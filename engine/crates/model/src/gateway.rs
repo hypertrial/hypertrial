@@ -8,7 +8,7 @@
 use crate::allow::AllowRule;
 use crate::budget::{Budget, BudgetError, Reservation};
 use crate::pricing::{Price, PriceError, PriceTable};
-use crate::provider::{Attempt, Billing, Provider, ProviderError, Retry};
+use crate::provider::{Attempt, Billing, Failure, Provider, ProviderError, ReplyFacts, Retry};
 use crate::request::{Included, InvalidRequest, Request};
 use crate::response::{Response, Usage};
 use crate::schema;
@@ -610,6 +610,7 @@ impl Gateway {
                     Duration::ZERO,
                     refusal.outcome,
                     Cost::from_micro_dollars(0),
+                    None,
                 );
                 // An encode failure is a failed outcome, so it carries the phrase of its failure as its cause.
                 if let CallError::Provider { error, .. } = &refusal.error {
@@ -634,6 +635,7 @@ impl Gateway {
                         Duration::ZERO,
                         Outcome::BudgetStopped,
                         Cost::from_micro_dollars(0),
+                        None,
                     )),
                     0,
                 )?;
@@ -759,9 +761,16 @@ impl Gateway {
             let exchanged = self.provider.exchange(attempt);
             let elapsed_ms = u64::try_from(self.clock.now().saturating_sub(started).as_millis())
                 .unwrap_or(u64::MAX);
-            let checked = match exchanged {
-                Ok(response) => call.check(response),
-                Err(error) => call.check_error(error),
+            // What the HTTP reply carried, when the provider read one. It is logged whatever the outcome is.
+            let (reply, checked) = match exchanged {
+                Ok(response) => (
+                    Some(ReplyFacts::of_response(&response)),
+                    call.check(response),
+                ),
+                Err(failure) => {
+                    let Failure { error, reply } = *failure;
+                    (reply, call.check_error(error))
+                }
             };
             match checked {
                 Checked::Accepted(response, cost) => {
@@ -771,10 +780,9 @@ impl Gateway {
                         wait_before,
                         Outcome::Succeeded,
                         Cost::from_micro_dollars(cost),
+                        reply.as_ref(),
                     );
                     entry.usage = Some(response.usage);
-                    entry.response_digest = Some(response.response_digest);
-                    entry.provider_request_id = response.provider_request_id.clone();
                     entry.elapsed_ms = Some(elapsed_ms);
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Ok(call.completion(response, charged, number, waits));
@@ -787,10 +795,9 @@ impl Gateway {
                         wait_before,
                         Outcome::BoundExceeded,
                         Cost::from_micro_dollars(cost),
+                        reply.as_ref(),
                     );
                     entry.usage = Some(response.usage);
-                    entry.response_digest = Some(response.response_digest);
-                    entry.provider_request_id = response.provider_request_id.clone();
                     entry.elapsed_ms = Some(elapsed_ms);
                     self.finish(current, LogEvent::Outcome(entry), cost, charged, call.worst)?;
                     return Err(CallError::BoundExceeded {
@@ -809,6 +816,7 @@ impl Gateway {
                         wait_before,
                         Outcome::BoundExceeded,
                         Cost::from_micro_dollars(cost),
+                        reply.as_ref(),
                     );
                     entry.usage = error.usage();
                     entry.elapsed_ms = Some(elapsed_ms);
@@ -826,6 +834,7 @@ impl Gateway {
                         wait_before,
                         Outcome::Failed(error.class()),
                         Cost::from_micro_dollars(cost),
+                        reply.as_ref(),
                     );
                     entry.usage = error.usage();
                     entry.elapsed_ms = Some(elapsed_ms);
@@ -1029,7 +1038,16 @@ impl Base {
         })
     }
 
-    fn entry(&self, attempt: u32, wait: Duration, outcome: Outcome, cost: Cost) -> TransferEntry {
+    /// The outcome entry of one attempt, or of a refused call (attempt 0). `reply` holds what the provider read of the
+    /// reply, and is `None` when no HTTP reply arrived.
+    fn entry(
+        &self,
+        attempt: u32,
+        wait: Duration,
+        outcome: Outcome,
+        cost: Cost,
+        reply: Option<&ReplyFacts>,
+    ) -> TransferEntry {
         TransferEntry {
             call_id: self.call_id.clone(),
             attempt,
@@ -1044,8 +1062,11 @@ impl Base {
             system: self.system.clone(),
             schema: self.schema.clone(),
             inclusions: self.inclusions.clone(),
-            provider_request_id: None,
-            response_digest: None,
+            provider_request_id: reply
+                .and_then(|facts| facts.provider_request_id())
+                .map(|id| id.as_str().to_owned()),
+            response_digest: reply.map(|facts| facts.response_digest()),
+            response_bytes: reply.map(|facts| facts.response_bytes()),
             usage: None,
             cost,
             outcome,

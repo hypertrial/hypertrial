@@ -1331,6 +1331,7 @@ mod tests {
                 message_id: "msg".to_owned(),
                 model: MODEL.to_owned(),
                 response_digest: hypertrial_contracts::Digest::of_bytes(b"{}"),
+                response_bytes: 2,
             },
             cost: Cost::from_micro_dollars(5),
             attempts: 1,

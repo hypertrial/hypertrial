@@ -5,9 +5,9 @@
 use hypertrial_contracts::{Cost, RecordId, Text};
 use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
-    AllowRule, Attempt, CallError, Completion, Gateway, LogEvent, MemorySink, Message, Outcome,
-    Part, PriceTable, Provider, ProviderError, Request, Response, Role, Sleeper, TransferSink,
-    Usage, spend_so_far,
+    AllowRule, Attempt, CallError, Completion, Failure, Gateway, LogEvent, MemorySink, Message,
+    Outcome, Part, PriceTable, Provider, ProviderError, Request, Response, Role, Sleeper,
+    TransferSink, Usage, spend_so_far,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ impl Provider for Shared {
         self.0.encode(request)
     }
 
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
         self.0.exchange(attempt)
     }
 }

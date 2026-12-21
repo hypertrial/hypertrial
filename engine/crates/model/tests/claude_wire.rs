@@ -3,10 +3,10 @@
 
 mod support;
 
-use hypertrial_contracts::{Cost, RecordId};
+use hypertrial_contracts::{Cost, Digest, RecordId};
 use hypertrial_model::{
     AllowRule, CallError, ClaudeProvider, Completion, Gateway, LogEvent, MemorySink, Outcome,
-    PriceTable, Provider, ProviderError, RetryPolicy, Usage,
+    PriceTable, Provider, ProviderError, RequestId, RetryPolicy, TransferEntry, Usage,
 };
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};
@@ -107,7 +107,11 @@ fn a_success_reply_is_parsed_with_usage_request_id_and_digest() {
         }
     );
     assert_eq!(
-        completion.response.provider_request_id.as_deref(),
+        completion
+            .response
+            .provider_request_id
+            .as_ref()
+            .map(RequestId::as_str),
         Some("req_test_123")
     );
     assert_eq!(completion.response.message_id, "msg_01");
@@ -815,4 +819,302 @@ fn a_tls_handshake_with_a_plaintext_server_names_its_phrase_and_is_charged_the_w
     );
     assert_eq!(attempts, 1);
     assert_eq!(cost.micro_dollars(), worst.micro_dollars());
+}
+
+/// A reply with the request id header a provider sends with it.
+fn reply_with_id(status: u16, body: &str) -> Reply {
+    Reply::status_with(status, body, &[("request-id", "req_test_456")])
+}
+
+/// The one outcome entry a call that made one attempt wrote.
+fn sole_entry(sink: &MemorySink) -> TransferEntry {
+    let mut entries = sink.entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    entries.remove(0)
+}
+
+/// The entry records the reply's request id, and the digest and length of its body as received.
+fn assert_reply_facts(entry: &TransferEntry, body: &str) {
+    assert_eq!(entry.provider_request_id.as_deref(), Some("req_test_456"));
+    assert_eq!(
+        entry.response_digest,
+        Some(Digest::of_bytes(body.as_bytes()))
+    );
+    assert_eq!(
+        entry.response_bytes,
+        Some(u64::try_from(body.len()).expect("a body length fits"))
+    );
+}
+
+#[test]
+fn an_accepted_reply_logs_its_request_id_digest_and_length() {
+    let body = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":20}}"#;
+    let stub = Stub::start(vec![reply_with_id(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let completion = gateway.call(&request()).expect("completes");
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.outcome, Outcome::Succeeded);
+    assert_reply_facts(&entry, body);
+    assert_eq!(
+        entry.response_digest,
+        Some(completion.response.response_digest)
+    );
+}
+
+#[test]
+fn a_refused_reply_logs_its_request_id_digest_and_length() {
+    let body = r#"{"id":"msg_r","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[],"stop_reason":"refusal","usage":{"input_tokens":50,"output_tokens":3}}"#;
+    let stub = Stub::start(vec![reply_with_id(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(matches!(error, ProviderError::Refused { .. }), "{error:?}");
+    assert_reply_facts(&sole_entry(&sink), body);
+}
+
+#[test]
+fn a_truncated_reply_logs_its_request_id_digest_and_length() {
+    let body = r#"{"id":"msg_t","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\""}],"stop_reason":"max_tokens","usage":{"input_tokens":5,"output_tokens":256}}"#;
+    let stub = Stub::start(vec![reply_with_id(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Truncated { .. }),
+        "{error:?}"
+    );
+    assert_reply_facts(&sole_entry(&sink), body);
+}
+
+#[test]
+fn a_malformed_reply_logs_its_request_id_digest_and_length() {
+    let body = "not json at all";
+    let stub = Stub::start(vec![reply_with_id(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Malformed { .. }),
+        "{error:?}"
+    );
+    assert_reply_facts(&sole_entry(&sink), body);
+}
+
+#[test]
+fn a_reply_that_breaks_the_schema_logs_its_facts_but_not_its_text() {
+    // The schema wants a boolean answer. The gateway refuses the reply after the read, and the log keeps the digest and
+    // length of the body, never its text.
+    let body = serde_json::json!({
+        "id": "msg_s",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "{\"answer\": \"marker-not-a-boolean\"}"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    })
+    .to_string();
+    let stub = Stub::start(vec![reply_with_id(200, &body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Malformed { .. }),
+        "{error:?}"
+    );
+    let entry = sole_entry(&sink);
+    assert_reply_facts(&entry, &body);
+    let line = serde_json::to_string(&LogEvent::Outcome(entry)).expect("encodes");
+    assert!(!line.contains("marker-not-a-boolean"), "{line}");
+}
+
+#[test]
+fn an_error_status_reply_logs_its_request_id_digest_and_length() {
+    let cases = [
+        (
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}"#,
+        ),
+        (
+            429,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+        ),
+        (
+            500,
+            r#"{"type":"error","error":{"type":"api_error","message":"internal"}}"#,
+        ),
+    ];
+    for (status, body) in cases {
+        let stub = Stub::start(vec![reply_with_id(status, body)]);
+        let (gateway, sink) = single_attempt(&stub.base_url);
+        expect_provider_error(gateway.call(&request()));
+        assert_reply_facts(&sole_entry(&sink), body);
+    }
+}
+
+#[test]
+fn a_body_cut_short_logs_the_request_id_and_the_bytes_received() {
+    // The headers promise 500 bytes and carry a request id; the server sends six body bytes and closes.
+    let stub = Stub::start(vec![Reply::raw(
+        b"HTTP/1.1 200 OK\r\nrequest-id: req_test_456\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"id\":",
+    )]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Malformed { usage: None, .. }),
+        "{error:?}"
+    );
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.provider_request_id.as_deref(), Some("req_test_456"));
+    assert_eq!(entry.response_digest, Some(Digest::of_bytes(b"{\"id\":")));
+    assert_eq!(entry.response_bytes, Some(6));
+}
+
+#[test]
+fn a_transport_failure_with_no_response_logs_no_reply_facts() {
+    let (gateway, sink) = single_attempt(&closed_base_url());
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert!(
+        matches!(error, ProviderError::Transport { .. }),
+        "{error:?}"
+    );
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.provider_request_id, None);
+    assert_eq!(entry.response_digest, None);
+    assert_eq!(entry.response_bytes, None);
+}
+
+#[test]
+fn a_timeout_after_the_headers_logs_the_request_id_and_the_bytes_received() {
+    // The headers and six body bytes arrive, then the server stalls past the client's time limit.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nrequest-id: req_test_456\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"id\":",
+            );
+            let _ = stream.flush();
+            thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let (gateway, _, sink) =
+        gateway_with_timeout(&format!("http://{address}"), Duration::from_millis(300));
+    let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(error, ProviderError::Timeout);
+    assert_eq!(attempts, 1);
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.provider_request_id.as_deref(), Some("req_test_456"));
+    assert_eq!(entry.response_digest, Some(Digest::of_bytes(b"{\"id\":")));
+    assert_eq!(entry.response_bytes, Some(6));
+}
+
+#[test]
+fn each_attempt_of_a_retried_call_logs_its_own_reply_facts() {
+    let limited = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    let answer = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":20}}"#;
+    let stub = Stub::start(vec![
+        Reply::status_with(
+            429,
+            limited,
+            &[("request-id", "req_first"), ("retry-after", "0")],
+        ),
+        Reply::status_with(200, answer, &[("request-id", "req_second")]),
+    ]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    gateway
+        .call(&request())
+        .expect("the second attempt answers");
+    let entries = sink.entries();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].attempt, 1);
+    assert_eq!(entries[0].provider_request_id.as_deref(), Some("req_first"));
+    assert_eq!(
+        entries[0].response_digest,
+        Some(Digest::of_bytes(limited.as_bytes()))
+    );
+    assert_eq!(entries[1].attempt, 2);
+    assert_eq!(
+        entries[1].provider_request_id.as_deref(),
+        Some("req_second")
+    );
+    assert_eq!(
+        entries[1].response_digest,
+        Some(Digest::of_bytes(answer.as_bytes()))
+    );
+}
+
+#[test]
+fn a_reply_over_its_bound_logs_its_reply_facts() {
+    let body = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":9999}}"#;
+    let stub = Stub::start(vec![reply_with_id(200, body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    assert!(
+        matches!(
+            gateway.call(&request()),
+            Err(CallError::BoundExceeded { .. })
+        ),
+        "a reply over its bound is a bound violation"
+    );
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.outcome, Outcome::BoundExceeded);
+    assert_reply_facts(&entry, body);
+}
+
+#[test]
+fn every_status_the_provider_answers_with_logs_its_reply_facts() {
+    let body = r#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
+    for status in [401, 403, 413, 422, 503, 529] {
+        let stub = Stub::start(vec![reply_with_id(status, body)]);
+        let (gateway, sink) = single_attempt(&stub.base_url);
+        let (error, _, _) = expect_provider_error(gateway.call(&request()));
+        assert!(
+            !matches!(error, ProviderError::Transport { .. }),
+            "status {status}: {error:?}"
+        );
+        assert_reply_facts(&sole_entry(&sink), body);
+    }
+}
+
+#[test]
+fn a_body_over_the_read_limit_keeps_its_classification_and_the_bytes_up_to_the_limit() {
+    // The read keeps exactly the limit's worth of bytes, then fails. The classification is the same as before the facts.
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let body = "x".repeat(LIMIT + 1);
+    let stub = Stub::start(vec![reply_with_id(200, &body)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply is larger than the limit",
+            usage: None,
+            model: None,
+        }
+    );
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.provider_request_id.as_deref(), Some("req_test_456"));
+    assert_eq!(
+        entry.response_digest,
+        Some(Digest::of_bytes(&body.as_bytes()[..LIMIT]))
+    );
+    assert_eq!(
+        entry.response_bytes,
+        Some(u64::try_from(LIMIT).expect("fits"))
+    );
+}
+
+#[test]
+fn a_request_id_that_carries_the_key_is_logged_as_invalid_and_the_key_is_not_logged() {
+    let body = r#"{"id":"msg_01","type":"message","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":20}}"#;
+    let id_with_key = format!("req_{FAKE_KEY}");
+    let stub = Stub::start(vec![Reply::status_with(
+        200,
+        body,
+        &[("request-id", &id_with_key)],
+    )]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    gateway.call(&request()).expect("the answer completes");
+    let entry = sole_entry(&sink);
+    assert_eq!(entry.provider_request_id.as_deref(), Some("invalid"));
+    let line = serde_json::to_string(&LogEvent::Outcome(entry)).expect("encodes");
+    assert!(!line.contains(FAKE_KEY), "{line}");
 }
