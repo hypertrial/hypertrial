@@ -33,7 +33,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   the stub search cannot stub (a last name that is not public, a class, or a re-exported function, O75) is refused by
   name. It also applies the
   static part of the harness contract to each trace, in `validate::contract`: the rules that `harness.py` applies before a
-  run, each citing its lines, with names resolved through the package's classes and their bases. The rules that need a run
+  run, each citing its lines, with names resolved through the package's classes and their bases. A bare `raises` name that
+  the package index resolves to a class of the package that is certainly an exception is refused with its dotted name,
+  since a bare name is a builtin to the harness; a builtin exception's name is accepted (O77). The rules that need a run
   are left to the harness.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never

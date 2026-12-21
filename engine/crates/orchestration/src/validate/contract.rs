@@ -11,7 +11,7 @@
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
 
-use hypertrial_contracts::{Symbol, Trace};
+use hypertrial_contracts::{Expectation, Symbol, Trace};
 use hypertrial_repository::{
     Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
@@ -27,24 +27,85 @@ const MAX_DEPTH: usize = 256;
 /// The most bytes of a model's text that a refusal reason shows, the ellipsis included.
 const ECHO_BYTES: usize = 256;
 
-/// The builtin exception classes. Their constructor is `BaseException`'s, and `constructor_owned` refuses a constructor that
-/// is not the package's or the base object's (harness.py 347-356). A class on one of them is certainly refused, so no
-/// check can construct it.
-const BUILTIN_EXCEPTIONS: [&str; 14] = [
-    "BaseException",
-    "Exception",
+/// The names of the builtin exception classes of CPython 3.14: every name in `builtins` that subclasses `BaseException`,
+/// as `python3 -I` lists them on macOS (CPython 3.14.10). It serves two rules. `classify` reads a base of one of these
+/// names as a builtin exception, so a package class deriving from it is an exception whose constructor is the builtin's,
+/// which `constructor_owned` refuses (harness.py 347-356). And a bare `raises` name in this list is a builtin to the
+/// harness, so a package class of the same name does not make the name refused (O77). The list is pinned in code, not
+/// read at run time, and it is platform-dependent (`WindowsError` is absent here). An incomplete list errs toward
+/// refusing for the second rule, and toward accepting for the first: a base it omits is an unknown base.
+const BUILTIN_EXCEPTION_NAMES: [&str; 71] = [
     "ArithmeticError",
     "AssertionError",
     "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
     "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
     "KeyError",
+    "KeyboardInterrupt",
     "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
     "NotImplementedError",
     "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
     "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
     "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
     "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
     "ValueError",
+    "Warning",
+    "ZeroDivisionError",
+    "_IncompleteInputError",
 ];
 
 /// The imported classes the engine knows define neither `__init__` nor `__new__`, so their constructor is the base object's.
@@ -270,6 +331,22 @@ pub fn harness_contract_in(
             steps.len()
         ));
     }
+    // A bare `raises` name stands for a builtin to the harness (harness.py 426-435), so a package exception written bare is
+    // unresolved and its step is unattempted, which the run reports as an error (harness.py 767-768). Every such name of the
+    // trace is named in one reason, in step order, with the dotted form the harness resolves (O77).
+    let bare = bare_package_exceptions(hierarchy, trace);
+    if !bare.is_empty() {
+        let listed: Vec<String> = bare
+            .iter()
+            .map(|(number, written, qualified)| {
+                format!("step {number} `{}` (write `{qualified}`)", echo(written))
+            })
+            .collect();
+        return Err(format!(
+            "the {name} raises package exception classes by bare name, and a bare name stands for a builtin to the harness: {}",
+            listed.join("; ")
+        ));
+    }
     // The classes constructed so far in this trace, by resolved symbol. The harness keys its instances by class object,
     // and a trace starts with none (harness.py 641, bound[obj] at 376).
     let mut constructed: BTreeSet<String> = BTreeSet::new();
@@ -395,6 +472,54 @@ pub fn harness_contract_in(
         }
     }
     Ok(())
+}
+
+/// The bare `raises` names of `trace` that name an exception class of the package, as (step number from one, the name, the
+/// defining-module path the harness resolves). A name counts only when the engine is certain of it: it is not dotted and not
+/// a builtin exception name, it resolves to a class defined in the package, the class is not decorated by an unknown
+/// decorator, and its order names a builtin exception with no base the engine cannot see into (`certainly_exception`).
+/// Anything else is accepted, and the harness decides.
+fn bare_package_exceptions(
+    hierarchy: &mut Hierarchy<'_>,
+    trace: &Trace,
+) -> Vec<(usize, String, String)> {
+    let index = hierarchy.index;
+    let package = hierarchy.package;
+    let mut found = Vec::new();
+    for (number, step) in trace.steps().iter().enumerate() {
+        let Expectation::Raises(exception) = &step.expect else {
+            continue;
+        };
+        let written = exception.as_str();
+        if written.contains('.') || BUILTIN_EXCEPTION_NAMES.contains(&written) {
+            continue;
+        }
+        let Reached::Found(class, 1) = reached(index, package, &[written]) else {
+            continue;
+        };
+        if class.kind != SymbolKind::Class
+            || class.unknown_decorator
+            || !hierarchy.in_package(class.symbol.as_str())
+            || !certainly_exception(hierarchy, &class)
+        {
+            continue;
+        }
+        found.push((
+            number + 1,
+            written.to_owned(),
+            class.symbol.as_str().to_owned(),
+        ));
+    }
+    found
+}
+
+/// Whether `class` is certainly an exception class: its order is settled, it names a builtin exception, and no base of it is
+/// one the engine cannot see into, since such a base could make the class something else.
+fn certainly_exception(hierarchy: &mut Hierarchy<'_>, class: &Definition) -> bool {
+    hierarchy.order(class, 0).is_some_and(|order| {
+        order.iter().any(|node| matches!(node, Node::Exception(_)))
+            && !order.iter().any(|node| matches!(node, Node::Unknown(_)))
+    })
 }
 
 /// The first part of a dotted name that the harness refuses (harness.py 118-128, operation_name_ok). A part is a public
@@ -540,7 +665,7 @@ impl<'a> Hierarchy<'a> {
         }
         match text {
             "object" => Node::Object,
-            _ if BUILTIN_EXCEPTIONS.contains(&text) => Node::Exception(text.to_owned()),
+            _ if BUILTIN_EXCEPTION_NAMES.contains(&text) => Node::Exception(text.to_owned()),
             _ => unknown(),
         }
     }

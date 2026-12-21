@@ -1103,6 +1103,107 @@ fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
     );
 }
 
+/// The happy path's replies up to the checks stage, which the test scripts itself. `happy_rest` also scripts the happy checks
+/// reply, which would answer the first `checks` call before the test's own reply.
+fn model_before_checks() -> FakeModel {
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    model
+}
+
+#[test]
+fn a_bare_package_exception_in_any_trace_of_a_check_is_repaired_at_the_checks_stage() {
+    // A trace that names the package's exception class by its bare name is refused at the checks stage (O77), and the group's
+    // repair supplies the dotted name. Each trace is tried in turn.
+    let bare_body = trace(vec![
+        step(INIT, json!([1]), returns(Value::Null), json!([])),
+        step(ENQUEUE, json!(["a"]), returns(Value::Null), size(1)),
+        step(ENQUEUE, json!(["b"]), raises("QueueFull"), size(1)),
+    ]);
+    let bare_control = trace(vec![
+        step(INIT, json!([1]), returns(Value::Null), json!([])),
+        step(ENQUEUE, json!(["a"]), returns(Value::Null), json!([])),
+        step(ENQUEUE, json!(["b"]), raises("QueueFull"), json!([])),
+    ]);
+    let bare_witness = trace(vec![
+        step(INIT, json!([1]), returns(Value::Null), json!([])),
+        step(ENQUEUE, json!(["a"]), raises("QueueFull"), json!([])),
+    ]);
+    // Each role's bare name is at this step, and the refusal names its trace as the reason does.
+    for (role, trace_name, step_number, bad) in [
+        (
+            "body",
+            "the body",
+            3,
+            check_item(1, bare_body, enqueue_control(), enqueue_witness()),
+        ),
+        (
+            "failing_control",
+            "the failing control",
+            3,
+            check_item(1, enqueue_body(), bare_control, enqueue_witness()),
+        ),
+        (
+            "witness",
+            "the witness",
+            2,
+            check_item(1, enqueue_body(), enqueue_control(), bare_witness),
+        ),
+    ] {
+        let fixture = Fixture::new(&[]);
+        let model = model_before_checks();
+        script_checks(&model, &[json!({"checks": [bad]})]);
+        model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
+        let report = run(&fixture, &model, &Runner::default()).expect("build");
+        let refused = refusals_in(&report, "checks");
+        // The repair fixes the refusal, so it is not recorded.
+        assert_eq!(refused.len(), 0, "{role}: {refused:?}");
+        assert_eq!(report.checks.accepted, 1, "{role}: the repaired check");
+        let checks_requests: Vec<_> = model
+            .requests()
+            .into_iter()
+            .filter(|request| request.stage.as_str() == "checks")
+            .collect();
+        assert_eq!(checks_requests.len(), 2, "{role}: one call and its repair");
+        let expected = format!(
+            "{trace_name} raises package exception classes by bare name, and a bare name stands for a builtin to the harness: \
+             step {step_number} `QueueFull` (write `waiting_queue.QueueFull`)"
+        );
+        assert!(
+            checks_requests[1].parts.iter().any(|part| matches!(
+                part,
+                hypertrial_orchestration::ports::Part::Instruction(text) if text.contains(&expected)
+            )),
+            "{role}: the repair names the refusal and its dotted form, expected {expected:?}"
+        );
+    }
+}
+
 #[test]
 fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
     let fixture = Fixture::new(&[]);
@@ -2346,8 +2447,8 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/7, bumped in PR #281 when the repair
-    // request's labels changed (the first request's instruction and schema did not). The digest is re-pinned whenever they change.
+    // digest, so the version and the digest must change together. The version is checks/8: checks/7 came from PR #281, when the
+    // repair request's labels changed, and checks/8 when the instruction gained the dotted `raises` names (O77). The digest is re-pinned whenever they change.
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
@@ -2394,8 +2495,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/7",
-            "7523c873bfdcd3bfbf7b85e7a9bdd4736c12e81b369734b8254f52c11730cefd",
+            "checks/8",
+            "71b41e8139b65fc2f5da17bb25ac2a3196610e4dc1b4ce2a9ed39d4916bf8d63",
         ),
     ),
     (

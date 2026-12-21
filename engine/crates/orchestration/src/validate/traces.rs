@@ -696,7 +696,7 @@ class D(B, C):
     fn check_with(steps: Vec<Value>) -> Check {
         let control = json!({"steps": [
             construct(),
-            step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "QueueFull"}), json!([])),
+            step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "pkg.queue.QueueFull"}), json!([])),
         ]});
         let witness = json!({"steps": [construct(), enqueue("a")]});
         parse_check(
@@ -728,6 +728,273 @@ class D(B, C):
         assert_eq!(
             check_rules(&index(), "pkg", &subject(), &check_with(body)),
             Ok(())
+        );
+    }
+
+    /// A check with one `raises` step in each trace, each raising the name given for its trace. The control's and the
+    /// witness's arguments differ from the body's, so the traces differ.
+    fn check_raising(names: [&str; 3]) -> Check {
+        let raising = |args: Value, name: &str| {
+            step(
+                "WaitingQueue.enqueue",
+                args,
+                json!({"raises": name}),
+                json!([]),
+            )
+        };
+        let [body, control, witness] = names;
+        parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &json!({"steps": [construct(), raising(json!(["a"]), body)]}),
+            &json!({"steps": [construct(), raising(json!(["b"]), control)]}),
+            &json!({"steps": [construct(), raising(json!(["c"]), witness)]}),
+        )
+        .expect("a check the parser reads")
+    }
+
+    #[test]
+    fn a_bare_package_class_in_raises_is_refused_in_each_trace_with_its_dotted_name() {
+        // `QueueFull` is defined in `queue.py` and re-exported by the package's `__init__`, so the bare name resolves to it.
+        let dotted = "pkg.queue.QueueFull";
+        for (role, names) in [
+            ("body", ["QueueFull", dotted, dotted]),
+            ("failing control", [dotted, "QueueFull", dotted]),
+            ("witness", [dotted, dotted, "QueueFull"]),
+        ] {
+            let reason = check_rules(&index(), "pkg", &subject(), &check_raising(names))
+                .expect_err("the bare name is refused");
+            assert!(reason.contains(&format!("the {role} raises")), "{reason}");
+            assert!(
+                reason.contains(&format!("step 2 `QueueFull` (write `{dotted}`)")),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dotted_package_name_a_bare_builtin_and_a_bare_name_matching_nothing_are_accepted() {
+        // The defining module, the package's re-export and a dotted name without the package part all resolve for the harness.
+        assert_eq!(
+            check_rules(
+                &index(),
+                "pkg",
+                &subject(),
+                &check_raising(["pkg.queue.QueueFull", "pkg.QueueFull", "queue.QueueFull"]),
+            ),
+            Ok(())
+        );
+        // A bare builtin matches no package class, and a bare name that matches nothing is left to the runner.
+        assert_eq!(
+            check_rules(
+                &index(),
+                "pkg",
+                &subject(),
+                &check_raising(["ValueError", "NoSuchError", "pkg.queue.QueueFull"]),
+            ),
+            Ok(())
+        );
+    }
+
+    /// The package `pkg` with `queue.py` as in `index`, and `kinds` as `kinds.py`. `__init__` re-exports `names` from it, so a
+    /// bare name written for one of them resolves through the package.
+    fn index_with_kinds(names: &str, kinds: &str) -> SymbolIndex {
+        super::strict_subject_tests::index_of(&[
+            (
+                "pkg/__init__.py",
+                &format!(
+                    "from .queue import QueueFull, WaitingQueue\nfrom .kinds import {names}\n"
+                ),
+            ),
+            ("pkg/queue.py", QUEUE),
+            ("pkg/kinds.py", kinds),
+        ])
+    }
+
+    #[test]
+    fn a_bare_name_that_is_not_certainly_an_exception_class_is_accepted() {
+        // A class with no exception base, and a class whose base the engine cannot see into, may not be exceptions, so the
+        // harness decides (O77).
+        let index = index_with_kinds(
+            "Plain, Odd",
+            "class Plain:\n    pass\n\n\nclass Odd(external.Base):\n    pass\n",
+        );
+        for name in ["Plain", "Odd"] {
+            // The re-export resolves, so the rule is reached and the name is accepted for its class, not for a missing one.
+            let symbol = Symbol::new(&format!("pkg.{name}")).expect("a symbol");
+            assert!(
+                matches!(
+                    index.resolve(&symbol),
+                    hypertrial_repository::Resolution::Defined(_)
+                ),
+                "{name} resolves through the package"
+            );
+            assert_eq!(
+                check_rules(
+                    &index,
+                    "pkg",
+                    &subject(),
+                    &check_raising([name, "pkg.queue.QueueFull", "pkg.queue.QueueFull"])
+                ),
+                Ok(()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_class_with_an_unknown_decorator_is_accepted_and_an_undecorated_exception_is_refused()
+    {
+        let index = index_with_kinds(
+            "Wrapped, Exact",
+            "def decorate(cls):\n    return cls\n\n\n@decorate\nclass Wrapped(Exception):\n    pass\n\n\nclass Exact(Exception):\n    pass\n",
+        );
+        assert_eq!(
+            check_rules(
+                &index,
+                "pkg",
+                &subject(),
+                &check_raising(["Wrapped", "pkg.queue.QueueFull", "pkg.queue.QueueFull"])
+            ),
+            Ok(())
+        );
+        // `Exact` is certainly an exception, so the same index refuses it: the rule is applied to this index.
+        let reason = check_rules(
+            &index,
+            "pkg",
+            &subject(),
+            &check_raising(["Exact", "pkg.queue.QueueFull", "pkg.queue.QueueFull"]),
+        )
+        .expect_err("the bare name of an exception class is refused");
+        assert!(reason.contains("write `pkg.kinds.Exact`"), "{reason}");
+    }
+
+    #[test]
+    fn a_bare_name_of_a_builtin_exception_is_accepted_even_when_the_package_defines_a_class_of_that_name()
+     {
+        // The harness reads a bare name as a builtin, so the shadowing class does not make the name wrong (O77).
+        let index = index_with_kinds("ValueError", "class ValueError(Exception):\n    pass\n");
+        assert_eq!(
+            check_rules(
+                &index,
+                "pkg",
+                &subject(),
+                &check_raising(["ValueError", "pkg.queue.QueueFull", "pkg.queue.QueueFull"])
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_bare_name_re_exported_from_outside_the_package_is_accepted() {
+        // `Shared` is defined in another package of the snapshot and re-exported by `pkg`. The name resolves to a class outside
+        // the package, which the rule leaves to the harness (O77).
+        let index = super::strict_subject_tests::index_of(&[
+            (
+                "pkg/__init__.py",
+                "from .queue import QueueFull, WaitingQueue\nfrom other.errors import Shared\n",
+            ),
+            ("pkg/queue.py", QUEUE),
+            ("other/__init__.py", ""),
+            ("other/errors.py", "class Shared(Exception):\n    pass\n"),
+        ]);
+        let resolved = index.resolve(&Symbol::new("pkg.Shared").expect("a symbol"));
+        assert!(
+            matches!(&resolved, hypertrial_repository::Resolution::Defined(definition) if definition.symbol.as_str() == "other.errors.Shared"),
+            "the re-export resolves outside the package"
+        );
+        assert_eq!(
+            check_rules(
+                &index,
+                "pkg",
+                &subject(),
+                &check_raising(["Shared", "pkg.queue.QueueFull", "pkg.queue.QueueFull"])
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn every_bare_package_exception_of_a_trace_is_named_in_one_reason_in_step_order() {
+        let body = json!({"steps": [
+            construct(),
+            step("WaitingQueue.enqueue", json!(["a"]), json!({"raises": "QueueFull"}), json!([])),
+            enqueue("b"),
+            step("WaitingQueue.enqueue", json!(["c"]), json!({"raises": "QueueFull"}), json!([])),
+        ]});
+        let control = json!({"steps": [
+            construct(),
+            step("WaitingQueue.enqueue", json!(["d"]), json!({"raises": "pkg.queue.QueueFull"}), json!([])),
+        ]});
+        let witness = json!({"steps": [construct(), enqueue("e")]});
+        let check = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &body,
+            &control,
+            &witness,
+        )
+        .expect("a check the parser reads");
+        let reason = check_rules(&index(), "pkg", &subject(), &check).expect_err("refused");
+        assert!(
+            reason.contains(
+                "step 2 `QueueFull` (write `pkg.queue.QueueFull`); step 4 `QueueFull` (write `pkg.queue.QueueFull`)"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_bare_class_on_a_builtin_exception_outside_the_first_fourteen_is_refused() {
+        // `TimeoutError` is not among the fourteen builtin bases the engine first knew. A class on it is certainly an exception,
+        // so its bare name is refused like any other package exception (O77).
+        let index = index_with_kinds(
+            "QueueTimeout",
+            "class QueueTimeout(TimeoutError):\n    pass\n",
+        );
+        let reason = check_rules(
+            &index,
+            "pkg",
+            &subject(),
+            &check_raising(["QueueTimeout", "pkg.queue.QueueFull", "pkg.queue.QueueFull"]),
+        )
+        .expect_err("the bare name is refused");
+        assert!(
+            reason.contains("write `pkg.kinds.QueueTimeout`"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_constructor_of_a_class_on_a_builtin_exception_outside_the_first_fourteen_is_refused() {
+        // `constructor_owned` refuses the `__init__` a class inherits from a builtin exception (harness.py 347-356), and the
+        // engine now reads `TimeoutError` as such a base, so the static rule refuses the construction.
+        let index = index_with_kinds(
+            "QueueTimeout",
+            "class QueueTimeout(TimeoutError):\n    pass\n",
+        );
+        let body = json!({"steps": [
+            construct(),
+            enqueue("a"),
+            step("kinds.QueueTimeout.__init__", json!([1]), json!({"returns": null}), json!([])),
+        ]});
+        let control = json!({"steps": [
+            construct(),
+            step("WaitingQueue.enqueue", json!(["b"]), json!({"raises": "pkg.queue.QueueFull"}), json!([])),
+        ]});
+        let witness = json!({"steps": [construct(), enqueue("c")]});
+        let check = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &body,
+            &control,
+            &witness,
+        )
+        .expect("a check the parser reads");
+        let reason = check_rules(&index, "pkg", &subject(), &check).expect_err("refused");
+        assert!(
+            reason.contains("constructed by code outside the package"),
+            "{reason}"
         );
     }
 
@@ -1737,7 +2004,7 @@ class Pub(_Hidden):
     }
 
     /// An index of the given files, each a path under the source directory.
-    fn index_of(files: &[(&str, &str)]) -> SymbolIndex {
+    pub(super) fn index_of(files: &[(&str, &str)]) -> SymbolIndex {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let source = dir.path().join("source");
         for (path, text) in files {
