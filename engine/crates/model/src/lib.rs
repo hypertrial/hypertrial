@@ -43,7 +43,7 @@ pub use gateway::{
 };
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
-pub use provider::{Attempt, Provider, ProviderError};
+pub use provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts, RequestId};
 pub use request::{Included, InvalidRequest, MAX_OUTPUT_TOKENS, Message, Part, Request, Role};
 pub use response::{Response, StopReason, Usage};
 pub use transfer::{

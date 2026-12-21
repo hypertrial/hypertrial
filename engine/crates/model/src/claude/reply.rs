@@ -1,7 +1,7 @@
 //! Turns a Messages API reply into a [`Response`] or a [`ProviderError`]. These are pure functions over bytes, so they
 //! can be tested without a network. No input may panic: a reply that cannot be read is an error.
 
-use crate::provider::ProviderError;
+use crate::provider::{INVALID, ProviderError, ReplyFacts, SECRET_PREFIX, identifier};
 use crate::response::{Response, StopReason, Usage};
 use crate::strict;
 use hypertrial_contracts::Digest;
@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 use std::time::Duration;
 
 const MESSAGE: &str = "message";
-const SECRET_PREFIX: &str = "sk-ant-";
 const TEXT_LIMIT: usize = 500;
 
 /// Parses a 200 reply. `structured` says whether the request asked for JSON, which the answer must then parse as. The
@@ -17,7 +16,7 @@ const TEXT_LIMIT: usize = 500;
 pub(super) fn success(
     body: &[u8],
     structured: bool,
-    provider_request_id: Option<String>,
+    reply: &ReplyFacts,
     key: &str,
 ) -> Result<Response, ProviderError> {
     if leaks(&String::from_utf8_lossy(body), key) {
@@ -105,11 +104,18 @@ pub(super) fn success(
         json,
         stop_reason: StopReason::EndTurn,
         usage,
-        provider_request_id,
+        provider_request_id: reply.provider_request_id().cloned(),
         message_id,
         model,
-        response_digest: Digest::of_bytes(body),
+        response_digest: reply.response_digest(),
+        response_bytes: reply.response_bytes(),
     })
+}
+
+/// `success` for a body whose facts are computed here, for the tests.
+#[cfg(test)]
+fn success_of(body: &[u8], structured: bool, key: &str) -> Result<Response, ProviderError> {
+    success(body, structured, &ReplyFacts::new(None, body, key), key)
 }
 
 /// Maps a non-200 reply to an error. The provider's message is scrubbed of the key and shortened.
@@ -179,26 +185,6 @@ fn malformed(reason: &'static str, usage: Option<Usage>, model: Option<String>) 
 }
 
 /// The value used in place of a provider-supplied string that does not match the strict pattern.
-pub(crate) const INVALID: &str = "invalid";
-const IDENTIFIER_LIMIT: usize = 128;
-
-/// Accepts a provider-supplied identifier (message id, model, request id) only when it is short, made of ASCII letters,
-/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
-pub(crate) fn identifier(text: &str, key: &str) -> String {
-    let strict = !text.is_empty()
-        && text.len() <= IDENTIFIER_LIMIT
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-        && !text.contains(SECRET_PREFIX)
-        && (key.is_empty() || !text.contains(key));
-    if strict {
-        text.to_owned()
-    } else {
-        INVALID.to_owned()
-    }
-}
-
 /// Free text from a provider, such as an error message: scrubbed of the key, then kept only when it is printable ASCII
 /// with no key or key prefix left. Anything else is replaced by `invalid`.
 fn plain_text(text: &str, key: &str) -> String {
@@ -348,7 +334,7 @@ mod tests {
             bytes in prop::collection::vec(any::<u8>(), 0..512),
             structured in any::<bool>(),
         ) {
-            let _ = success(&bytes, structured, None, "");
+            let _ = success_of(&bytes, structured, "");
         }
 
         #[test]
@@ -357,7 +343,7 @@ mod tests {
             structured in any::<bool>(),
         ) {
             let bytes = serde_json::to_vec(&value).expect("JSON encodes");
-            let _ = success(&bytes, structured, None, "");
+            let _ = success_of(&bytes, structured, "");
         }
 
         #[test]
@@ -387,7 +373,7 @@ mod tests {
     #[test]
     fn a_plain_answer_parses() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
-        let response = success(body, false, Some("r".to_owned()), "").expect("parses");
+        let response = success_of(body, false, "").expect("parses");
         assert_eq!(response.text, "hi");
         assert_eq!(response.json, None);
         assert_eq!(response.usage.input_tokens, 3);
@@ -400,7 +386,7 @@ mod tests {
     #[test]
     fn a_null_cache_count_is_zero() {
         let body = br#"{"id":"m1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{}"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1,"cache_creation_input_tokens":null}}"#;
-        assert!(success(body, true, None, "").is_ok());
+        assert!(success_of(body, true, "").is_ok());
     }
 
     #[test]
@@ -438,7 +424,7 @@ mod key_echo_tests {
             reply("msg_1", &format!("claude-{KEY}"), "end_turn"),
             reply("msg_1", &format!("claude-{KEY}"), "refusal"),
         ] {
-            let refused = success(&body, false, None, KEY).expect_err("refused");
+            let refused = success_of(&body, false, KEY).expect_err("refused");
             assert!(
                 matches!(refused, ProviderError::Malformed { usage: Some(_), .. }),
                 "{refused:?}"
@@ -476,7 +462,7 @@ mod key_echo_tests {
     #[test]
     fn a_key_in_reply_text_or_a_structured_string_refuses_the_reply() {
         let plain = reply_with_text(&format!("answer {KEY}"));
-        let refused = success(&plain, false, None, KEY).expect_err("refused");
+        let refused = success_of(&plain, false, KEY).expect_err("refused");
         assert!(
             matches!(
                 refused,
@@ -491,13 +477,13 @@ mod key_echo_tests {
         assert!(!format!("{refused:?} {refused}").contains(KEY));
 
         let structured = reply_with_text(&format!(r#"{{"answer": "{KEY}"}}"#));
-        assert!(success(&structured, true, None, KEY).is_err());
+        assert!(success_of(&structured, true, KEY).is_err());
 
         // The key written with a JSON escape: the raw bytes do not contain it, the decoded answer does.
         let escaped = format!("\\u0073{}", &KEY[1..]);
         let body = reply_with_text(&format!(r#"{{"answer": "{escaped}"}}"#));
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
-        let refused = success(&body, true, None, KEY).expect_err("refused");
+        let refused = success_of(&body, true, KEY).expect_err("refused");
         assert!(!format!("{refused:?} {refused}").contains(KEY));
     }
 }
@@ -528,7 +514,7 @@ mod strict_tests {
         let body = format!(
             r#"{{"id":"msg_1","id":"msg_2","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#
         );
-        let error = success(body.as_bytes(), false, None, "").expect_err("refused");
+        let error = success_of(body.as_bytes(), false, "").expect_err("refused");
         assert_eq!(
             error,
             ProviderError::Malformed {
@@ -549,7 +535,7 @@ mod strict_tests {
             r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#
         );
         for body in [in_usage, in_block.into_bytes()] {
-            let error = success(&body, false, None, "").expect_err("refused");
+            let error = success_of(&body, false, "").expect_err("refused");
             assert_eq!(
                 error,
                 ProviderError::Malformed {
@@ -566,7 +552,7 @@ mod strict_tests {
         let top = reply(r#"{"answer":true,"answer":false}"#, USAGE);
         let nested = reply(r#"{"outer":{"k":[{"x":1,"x":2}]}}"#, USAGE);
         for body in [top, nested] {
-            let error = success(&body, true, None, "").expect_err("refused");
+            let error = success_of(&body, true, "").expect_err("refused");
             assert_eq!(
                 error,
                 ProviderError::Malformed {
@@ -585,19 +571,19 @@ mod strict_tests {
     #[test]
     fn free_text_is_not_parsed_so_its_keys_are_not_checked() {
         let text = r#"{"a":1,"a":2}"#;
-        let response = success(&reply(text, USAGE), false, None, "").expect("free text parses");
+        let response = success_of(&reply(text, USAGE), false, "").expect("free text parses");
         assert_eq!(response.text, text, "the text is kept exactly");
         assert_eq!(response.json, None);
     }
 
     #[test]
     fn a_structured_answer_nested_to_the_bound_parses_and_one_deeper_is_refused() {
-        let response = success(&reply(&nested(MAX_DEPTH), USAGE), true, None, "")
+        let response = success_of(&reply(&nested(MAX_DEPTH), USAGE), true, "")
             .expect("a structured answer at the bound parses");
         assert_eq!(response.text, nested(MAX_DEPTH));
         assert!(response.json.is_some());
 
-        let error = success(&reply(&nested(MAX_DEPTH + 1), USAGE), true, None, "")
+        let error = success_of(&reply(&nested(MAX_DEPTH + 1), USAGE), true, "")
             .expect_err("one level past the bound is refused");
         assert!(
             matches!(
@@ -618,7 +604,7 @@ mod strict_tests {
             r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","extra":{},"content":[{{"type":"text","text":"hi"}}],"stop_reason":"end_turn","usage":{USAGE}}}"#,
             nested(MAX_DEPTH)
         );
-        let error = success(body.as_bytes(), false, None, "").expect_err("refused");
+        let error = success_of(body.as_bytes(), false, "").expect_err("refused");
         assert_eq!(
             error,
             ProviderError::Malformed {
@@ -632,7 +618,7 @@ mod strict_tests {
     #[test]
     fn a_valid_structured_answer_keeps_its_exact_text_and_its_parse() {
         let text = r#"{"answer": true, "note": "a\"b", "n": 1.50}"#;
-        let response = success(&reply(text, USAGE), true, None, "").expect("parses");
+        let response = success_of(&reply(text, USAGE), true, "").expect("parses");
         assert_eq!(response.text, text);
         assert_eq!(
             response.json,
@@ -692,7 +678,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"thinking","thinking":"","signature":"sig_1"},{"type":"text","text":"{\"answer\":\"yes\",\"n\":3}"}"#,
         );
-        let response = success(&body, true, None, KEY).expect("the thinking block is skipped");
+        let response = success_of(&body, true, KEY).expect("the thinking block is skipped");
         assert_eq!(response.text, r#"{"answer":"yes","n":3}"#);
         assert_eq!(response.json, Some(json!({"answer": "yes", "n": 3})));
     }
@@ -702,7 +688,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"thinking","thinking":"first","signature":"s1"},{"type":"text","text":"a"},{"type":"thinking","thinking":"second","signature":"s2"},{"type":"text","text":"b"}"#,
         );
-        let response = success(&body, false, None, KEY).expect("parses");
+        let response = success_of(&body, false, KEY).expect("parses");
         assert_eq!(response.text, "ab");
     }
 
@@ -711,7 +697,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"redacted_thinking","data":"opaque-data"},{"type":"text","text":"hi"}"#,
         );
-        let response = success(&body, false, None, KEY).expect("the redacted block is skipped");
+        let response = success_of(&body, false, KEY).expect("the redacted block is skipped");
         assert_eq!(response.text, "hi");
         assert!(!response.text.contains("opaque-data"));
     }
@@ -724,7 +710,7 @@ mod thinking_tests {
             r#"{{"type":"thinking","thinking":"{escaped}","signature":"s"}},{{"type":"text","text":"hi"}}"#
         ));
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
-        let refused = success(&body, false, None, KEY).expect_err("refused");
+        let refused = success_of(&body, false, KEY).expect_err("refused");
         assert_eq!(
             refused,
             ProviderError::Malformed {
@@ -741,7 +727,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"thinking","thinking":"a","thinking":"b","signature":"s"},{"type":"text","text":"hi"}"#,
         );
-        let refused = success(&body, false, None, KEY).expect_err("refused");
+        let refused = success_of(&body, false, KEY).expect_err("refused");
         assert_eq!(
             refused,
             ProviderError::Malformed {
@@ -757,7 +743,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"tool_use","id":"toolu_1","name":"read","input":{}},{"type":"text","text":"hi"}"#,
         );
-        let refused = success(&body, false, None, KEY).expect_err("refused");
+        let refused = success_of(&body, false, KEY).expect_err("refused");
         assert_eq!(
             refused,
             ProviderError::Malformed {
@@ -779,7 +765,7 @@ mod thinking_tests {
         for body in [in_thinking, in_redacted] {
             // The raw bytes hold the key, so the whole-body check refuses the reply before the blocks are read.
             assert!(String::from_utf8_lossy(&body).contains(KEY));
-            let refused = success(&body, false, None, KEY).expect_err("refused");
+            let refused = success_of(&body, false, KEY).expect_err("refused");
             assert_eq!(
                 refused,
                 ProviderError::Malformed {
@@ -798,7 +784,7 @@ mod thinking_tests {
             r#"{"type":"thinking","thinking":"","signature":"s"}"#,
             "max_tokens",
         );
-        let error = success(&body, false, None, KEY).expect_err("truncated");
+        let error = success_of(&body, false, KEY).expect_err("truncated");
         assert_eq!(
             error,
             ProviderError::Truncated {
@@ -814,7 +800,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"thinking","thinking":"{\"answer\":\"yes\",\"n\":3}","signature":"s"}"#,
         );
-        let refused = success(&body, true, None, KEY).expect_err("refused");
+        let refused = success_of(&body, true, KEY).expect_err("refused");
         assert_eq!(
             refused,
             ProviderError::Malformed {
@@ -831,7 +817,7 @@ mod thinking_tests {
         let body = reply(
             r#"{"type":"thinking","thinking":"","signature":"s"},{"type":"redacted_thinking","data":"d"}"#,
         );
-        let refused = success(&body, true, None, KEY).expect_err("refused");
+        let refused = success_of(&body, true, KEY).expect_err("refused");
         assert_eq!(
             refused,
             ProviderError::Malformed {

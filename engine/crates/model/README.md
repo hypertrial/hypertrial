@@ -22,7 +22,12 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   declared inclusions are read from the `Source` parts (`Request::inclusions`), so they cannot differ from what is
   encoded.
 - `Provider` encodes a `Request` into the exact bytes it sends (`encode`) and makes one attempt (`exchange`). Its
-  `Attempt` has no public constructor.
+  `Attempt` has no public constructor. `exchange` returns the `Response`, or a `Failure` with the error and a `reply`
+  field that says what the HTTP reply carried, or `None` when none arrived. The field has no default, so a provider
+  states it for every failure, and `Failure::without_reply` is the explicit "no reply". A request id is a `RequestId`,
+  and only `RequestId::new` makes one, so the identifier rule applies on every path. `ReplyFacts` has private fields:
+  `ReplyFacts::new` computes the digest and length of a body the provider read, and `ReplyFacts::of_response` takes
+  them from an accepted `Response`, which the provider states. The gateway records what it is given.
 - `Gateway::open` takes the cap, the allow rule and a log path. It reads the log with the strict reader, builds the
   budget from the spend the log records, refuses every call id it holds, and appends every event to the same file. It
   is the only durable constructor. Before `open` returns, it syncs the log's directory to disk, so the entry of a log that `open` created is synced. The directory must already exist, and `open` does not create it. The open does not sync the directories above it: the caller syncs them before it opens the log. The CLI does, with `create_dir_durably` and `sync_dir`, on every live build. The log file is locked for the gateway's life, so a second open of it fails with `OpenError::Locked` and makes no call; the cap therefore holds per log file. The cap is enforced against the ledger at the log path, and it holds only while that path is left alone by everything except the gateway: whoever can move or delete the log while a gateway runs can start a second ledger at the old path, and the two ledgers together can exceed the cap. The holder's next call is refused, but that does not bound the spend of the new ledger. The log directory should be writable only by the user who runs the engine. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
@@ -93,8 +98,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
   panics the parser. A content block of type `thinking` or `redacted_thinking` is accepted and skipped: it does not
   contribute to `Response::text`, and no thinking text is stored. The key check and the strict parse still cover the whole
-  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. For a reply the
-  gateway accepts, the transfer log records the reply digest, which covers the whole body, thinking included. Any other
+  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. Whatever the outcome,
+  the transfer log records the facts of every HTTP reply the provider read: its request id, and the digest and length of
+  the body, thinking included (see "Transfer log format"). Any other
   block type that is not `text` is refused as malformed. A reply with no non-empty text, whether it has no `text` block or
   only empty ones, such as one with only thinking blocks, is refused as malformed for every request, structured or not,
   and its usage is charged when it reads, as for any malformed reply.
@@ -302,8 +308,25 @@ The transfer log is JSON lines, one event per line: `intent` (written and synced
 after an attempt, or once for a refused call, with attempt 0) and `cap_override`. `read_log` reads it strictly, and an
 unknown field is refused.
 
-An outcome records the fields of `TransferEntry`. Two are optional, and a line written before they existed reads as
-`None`:
+An outcome records the fields of `TransferEntry`. Three are optional, and a line written before they existed reads as
+`None`: `elapsed_ms`, `cause` and `response_bytes`. `response_bytes` is the one this change adds.
+
+- `provider_request_id`, `response_digest` and `response_bytes` are the reply facts of the attempt. They are set on
+  every outcome whose exchange read an HTTP reply, whatever the outcome: accepted, refused, truncated, malformed (a
+  schema mismatch, a reply that names another model, a reply cut short, or a reply over the read limit), a rejected
+  status (400, 401, 403, 404, 413, 422, 429, 503, 529 or any other), and a reply above its bound. Each attempt of a
+  retried call records its own reply. The provider sends the request id in its response headers. It is absent when the
+  provider sent none, and a value that is not a plausible identifier (or that carries the key) is recorded as `invalid`.
+  `response_digest` is the SHA-256 of the body bytes received, and `response_bytes` is their number. A body that could
+  not be read whole gives the digest and length of the bytes received, so the whole body's length is then not known: a
+  body cut short, a read that timed out after the headers, and a body over the read limit, for which the digest and
+  length cover the first bytes up to the limit (8 MiB), and the outcome is `malformed` as before. Nothing is set when no
+  HTTP reply arrived: a transport failure before a response, a timed-out lookup, a refused connection, or a credential
+  that could not be read. A refused call (attempt 0) and a budget stop have none. The raw body is not kept: the log holds
+  no provider text, so a refused reply is traced by its request id in the provider's console and by its digest and length.
+- `read_log` refuses a line with `response_bytes` and no `response_digest`. A line with a digest and no length reads: a
+  log written before the length existed holds exactly that, for every accepted and bound-exceeded outcome, and it must
+  still resume. A request id reads with or without a digest.
 
 - `elapsed_ms` (an integer): the milliseconds from before `exchange` to its return, by the monotonic clock. It is set on
   every attempt's outcome. It is absent on an attempt-0 outcome, a refused call or a budget stop, which made no exchange. It measures the time
@@ -313,12 +336,12 @@ An outcome records the fields of `TransferEntry`. Two are optional, and a line w
   `elapsed_ms`. It is absent on every other outcome.
 
 Both are omitted from the line when absent, so a refused call's line is the same bytes as before. A log
-written by this version holds `elapsed_ms` and `cause` on attempts, which a build made before this version refuses
-(its strict reader has no such fields). The v2 engine is not released, so that is not a migration. A run written by this
+written by this version holds `response_bytes` on attempts that read a reply, which a build made before this version
+refuses (its strict reader has no such field). The v2 engine is not released, so that is not a migration. A run written by this
 build therefore cannot be resumed or capped by an older build.
 
 The round trip is tested in `transfer.rs`: a line with the fields and a line without them each read back to the event
-that wrote them.
+that wrote them. The reply facts for each outcome kind are tested in `tests/claude_wire.rs` against the loopback stub.
 
 ## Limits
 

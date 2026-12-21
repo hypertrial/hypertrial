@@ -52,12 +52,16 @@ pub struct Response {
     pub stop_reason: StopReason,
     /// The tokens the call billed.
     pub usage: Usage,
-    /// The provider's request identifier from its response headers, when it sent one.
-    pub provider_request_id: Option<String>,
+    /// The provider's request identifier from its response headers, when it sent one. It is made by
+    /// [`RequestId::new`](crate::RequestId::new), so the identifier rule holds for it.
+    pub provider_request_id: Option<crate::provider::RequestId>,
     /// The provider's identifier for the message.
     pub message_id: String,
     /// The model the provider says answered. The gateway accepts the reply only when this is the requested model.
     pub model: String,
-    /// SHA-256 of the reply's bytes as received.
+    /// SHA-256 of the reply's bytes as received. The provider states it from the body it read, and the gateway records
+    /// it as given.
     pub response_digest: Digest,
+    /// The number of the reply's bytes, which `response_digest` covers. The provider states it, as for the digest.
+    pub response_bytes: u64,
 }

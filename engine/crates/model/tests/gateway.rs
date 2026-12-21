@@ -6,9 +6,10 @@ mod support;
 use hypertrial_contracts::{Cost, Digest, Provenance, RecordId, Text};
 use hypertrial_model::fake::{FakeProvider, Step};
 use hypertrial_model::{
-    AllowRule, Attempt, Budget, CallError, ClaudeProvider, FailureClass, Gateway, Included,
-    JsonLinesSink, MemorySink, MonotonicClock, Outcome, PriceTable, Provider, ProviderError,
-    RefusalReason, Request, Response, RetryPolicy, StopReason, TransferSink, Usage, total_cost,
+    AllowRule, Attempt, Budget, CallError, ClaudeProvider, Failure, FailureClass, Gateway,
+    Included, JsonLinesSink, MemorySink, MonotonicClock, Outcome, PriceTable, Provider,
+    ProviderError, RefusalReason, Request, Response, RetryPolicy, StopReason, TransferSink, Usage,
+    total_cost,
 };
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,7 +30,7 @@ impl Provider for Canned {
         Ok(format!("{{\"call\":\"{}\"}}", request.call_id).into_bytes())
     }
 
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
         Ok(Response {
             text: "{\"answer\": true}".to_owned(),
             json: Some(serde_json::json!({"answer": true})),
@@ -39,6 +40,7 @@ impl Provider for Canned {
             message_id: format!("msg-{}", attempt.number()),
             model: attempt.request().model.to_string(),
             response_digest: Digest::of_bytes(b"{\"answer\": true}"),
+            response_bytes: 16,
         })
     }
 }
@@ -641,11 +643,11 @@ impl Provider for Refused {
         Ok(format!("{{\"call\":\"{}\"}}", request.call_id).into_bytes())
     }
 
-    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, ProviderError> {
-        Err(ProviderError::Transport {
+    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
+        Err(Failure::without_reply(ProviderError::Transport {
             before_send: true,
             message: "the connection was refused",
-        })
+        }))
     }
 }
 
@@ -785,7 +787,7 @@ impl Provider for Unencodable {
         })
     }
 
-    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, _attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
         unreachable!("a request that does not encode is never sent")
     }
 }
@@ -975,5 +977,36 @@ fn a_rate_limit_whose_retry_the_budget_cannot_cover_is_charged_its_worst_case_an
         sink.entries().len(),
         1,
         "the one attempt is logged, and no retry is"
+    );
+}
+
+#[test]
+fn an_accepted_reply_from_a_provider_with_no_request_id_still_logs_its_digest_and_length() {
+    // `Canned` sends no request id. Its `Response` carries the digest and length of its body, so the accepted entry
+    // keeps them without a request id.
+    let sink = Arc::new(MemorySink::new());
+    let gateway = timed_gateway(
+        Box::new(Canned {
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_write_tokens: 0,
+                cache_read_tokens: 0,
+            },
+        }),
+        ONE_DOLLAR,
+        sink.clone(),
+        Script::new(&[0, 1]),
+    );
+    let completion = gateway.call(&request()).expect("completes");
+    let entries = sink.entries();
+    assert_eq!(entries[0].provider_request_id, None);
+    assert_eq!(
+        entries[0].response_digest,
+        Some(completion.response.response_digest)
+    );
+    assert_eq!(
+        entries[0].response_bytes,
+        Some(u64::try_from(completion.response.text.len()).expect("fits"))
     );
 }

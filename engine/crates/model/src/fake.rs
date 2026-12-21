@@ -5,11 +5,10 @@
 //! holds one value, or fails, and reads no Keychain and no environment variable.
 
 use crate::credentials::{CredentialError, SecretSource, SecretStore};
-use crate::provider::{Attempt, Provider, ProviderError};
+use crate::provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts};
 use crate::request::Request;
 use crate::response::{Response, StopReason, Usage};
 use crate::strict;
-use hypertrial_contracts::Digest;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,6 +76,13 @@ pub enum Step {
     },
     /// Fail with this error.
     Fail(ProviderError),
+    /// Fail with this error after an HTTP reply with these facts, as a status error or a refused reply would.
+    FailWithReply {
+        /// The error the attempt fails with.
+        error: ProviderError,
+        /// What the reply carried.
+        reply: ReplyFacts,
+    },
 }
 
 /// A provider that answers from a script.
@@ -142,7 +148,7 @@ impl Provider for FakeProvider {
         })
     }
 
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
         self.bodies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -153,22 +159,34 @@ impl Provider for FakeProvider {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front();
         match step {
-            None => Err(ProviderError::Malformed {
+            None => Err(Failure::without_reply(ProviderError::Malformed {
                 reason: "the fake provider has no scripted step",
                 usage: None,
                 model: None,
-            }),
-            Some(Step::Fail(error)) => Err(error),
+            })),
+            Some(Step::Fail(error)) => Err(Failure::without_reply(error)),
+            Some(Step::FailWithReply { error, reply }) => Err(Box::new(Failure {
+                error,
+                reply: Some(reply),
+            })),
             Some(Step::Answer { text, usage }) => {
+                // The fake's answer is an HTTP reply with a request id, whose body is the answer text.
+                let reply = ReplyFacts::new(Some("fake-request"), text.as_bytes(), "");
                 let structured = attempt.request().schema.is_some();
                 let json = if structured {
-                    Some(
-                        strict::parse_str(&text).map_err(|flaw| ProviderError::Malformed {
-                            reason: strict::answer_reason(flaw),
-                            usage: Some(usage),
-                            model: None,
-                        })?,
-                    )
+                    match strict::parse_str(&text) {
+                        Ok(json) => Some(json),
+                        Err(flaw) => {
+                            return Err(Box::new(Failure {
+                                error: ProviderError::Malformed {
+                                    reason: strict::answer_reason(flaw),
+                                    usage: Some(usage),
+                                    model: None,
+                                },
+                                reply: Some(reply),
+                            }));
+                        }
+                    }
                 } else {
                     None
                 };
@@ -176,10 +194,11 @@ impl Provider for FakeProvider {
                     json,
                     stop_reason: StopReason::EndTurn,
                     usage,
-                    provider_request_id: Some("fake-request".to_owned()),
+                    provider_request_id: reply.provider_request_id().cloned(),
                     message_id: "fake-message".to_owned(),
                     model: attempt.request().model.to_string(),
-                    response_digest: Digest::of_bytes(text.as_bytes()),
+                    response_digest: reply.response_digest(),
+                    response_bytes: reply.response_bytes(),
                     text,
                 })
             }
@@ -195,7 +214,8 @@ mod tests {
     use crate::gateway::{CallError, Gateway};
     use crate::pricing::PriceTable;
     use crate::request::{Message, Part, Role};
-    use crate::transfer::{MemorySink, Outcome};
+    use crate::transfer::{FailureClass, MemorySink, Outcome};
+    use hypertrial_contracts::Digest;
     use hypertrial_contracts::{Cost, RecordId, Text};
     use std::sync::Arc;
 
@@ -268,6 +288,49 @@ mod tests {
         let gateway = gateway.with_sleeper(Arc::new(NoWait));
         let completion = gateway.call(&request(None)).expect("the retry answers");
         assert_eq!(completion.attempts, 2);
+    }
+
+    #[test]
+    fn a_failure_after_an_http_reply_logs_the_reply_facts() {
+        let fake = FakeProvider::new("fake");
+        let status_body = br#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
+        fake.push(Step::FailWithReply {
+            error: ProviderError::Api {
+                status: 500,
+                message: "no".to_owned(),
+            },
+            reply: ReplyFacts::new(Some("req_fake_500"), status_body, ""),
+        });
+        fake.push(Step::FailWithReply {
+            error: ProviderError::Refused {
+                usage: None,
+                model: None,
+            },
+            reply: ReplyFacts::new(None, b"{}", ""),
+        });
+        let (gateway, sink, _) = gateway(fake);
+        // A status error is not retried, so each call makes one attempt.
+        assert!(gateway.call(&request(None)).is_err());
+        let mut second = request(None);
+        second.call_id = RecordId::new("fake-call-2").expect("id");
+        assert!(gateway.call(&second).is_err());
+
+        let entries = sink.entries();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].outcome, Outcome::Failed(FailureClass::Api));
+        assert_eq!(
+            entries[0].provider_request_id.as_deref(),
+            Some("req_fake_500")
+        );
+        assert_eq!(
+            entries[0].response_digest,
+            Some(Digest::of_bytes(status_body))
+        );
+        assert_eq!(entries[0].response_bytes, Some(status_body.len() as u64));
+        assert_eq!(entries[1].outcome, Outcome::Failed(FailureClass::Refused));
+        assert_eq!(entries[1].provider_request_id, None);
+        assert_eq!(entries[1].response_digest, Some(Digest::of_bytes(b"{}")));
+        assert_eq!(entries[1].response_bytes, Some(2));
     }
 
     #[test]
@@ -384,7 +447,7 @@ mod tests {
             self.0.encode(request)
         }
 
-        fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
             self.0.exchange(attempt)
         }
     }
