@@ -447,6 +447,14 @@ the parent passes to it. The facts descriptor is an unlinked temporary file, so 
 facts only after the executor exits with status 0, and alone prints the report. `json.dumps` is captured before the
 target is imported.
 
+**The pinned digest changed once, for lint only.** The harness's SHA-256 is now
+`19398bf111373387a38ddc34e3424f42dc52980d16cbe15dcc32d8bb77fdf6f9` (it was
+`7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`). The file was reformatted with the repository's
+locked ruff (0.17.5), so `ruff format --check` and `ruff check` pass. The two import-failure raises now use `from exc`
+(B904), and three `zip` calls take `strict=True` (B905). The run's behaviour is unchanged: the three `zip` calls follow
+length checks in `facts_problem`, so they cannot raise, and the raises keep their text. The harness hashes its own file at
+run time, so the digest had to change with the bytes.
+
 ## Threat model
 
 **The verdict is only as honest as the process that computes it.** The executor runs the target in the same process that
