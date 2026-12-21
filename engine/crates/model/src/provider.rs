@@ -4,7 +4,6 @@ use crate::request::Request;
 use crate::response::{Response, Usage};
 use hypertrial_contracts::Digest;
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// A model provider. It encodes a request into the exact bytes it sends, and makes one attempt at sending them.
@@ -29,16 +28,35 @@ pub trait Provider: Send + Sync {
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
-    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. Once it has read an HTTP
-    /// reply, it must call [`Attempt::note_reply`] with what it read, whatever the outcome, so the transfer log keeps it.
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError>;
+    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. A failure says what the
+    /// HTTP reply carried, if one arrived, in its [`Failure::reply`], so the transfer log keeps it whatever the outcome.
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>>;
+}
+
+/// A failed attempt: the error, and what the HTTP reply carried when one arrived. The `reply` field has no default, so a
+/// provider states it for every failure. [`Failure::without_reply`] states that none arrived. It is boxed in the result
+/// so that the result stays small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Why the attempt failed.
+    pub error: ProviderError,
+    /// What the HTTP reply carried, when the provider read one. `None` when no HTTP reply arrived.
+    pub reply: Option<ReplyFacts>,
+}
+
+impl Failure {
+    /// A failure with no HTTP reply: nothing was sent, or the connection failed before a response arrived. Boxed, as
+    /// [`Provider::exchange`] returns it.
+    pub fn without_reply(error: ProviderError) -> Box<Self> {
+        Box::new(Self { error, reply: None })
+    }
 }
 
 /// What an HTTP reply carried, as the transfer log records it: the provider's request id when it sent one, and the
 /// digest and length of the body bytes received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyFacts {
-    /// The provider's request id from the response headers, when it sent one. An implausible value is recorded as `invalid`.
+    /// The provider's request id from the response headers. A value that is not a plausible identifier is `invalid`.
     pub provider_request_id: Option<String>,
     /// The SHA-256 of the body bytes received.
     pub response_digest: Digest,
@@ -46,15 +64,40 @@ pub struct ReplyFacts {
     pub response_bytes: u64,
 }
 
-/// Where an attempt's reply facts are written. The gateway makes one per attempt and reads it after the attempt, so
-/// the facts reach the transfer log whatever the outcome. Nothing is written when no HTTP reply arrived.
-#[derive(Debug, Default)]
-pub(crate) struct ReplyNote(Mutex<Option<ReplyFacts>>);
+impl ReplyFacts {
+    /// The facts of one reply. `request_id` is the value of the request-id header, when the reply had one; `body` is the
+    /// body as read, possibly cut short or cut at the read limit; `key` is the secret the attempt was signed with. The
+    /// request id passes the identifier rule here, so every provider records it the same way: a value that is not short,
+    /// plain and free of the key and the key prefix is recorded as `invalid`.
+    pub fn new(request_id: Option<&str>, body: &[u8], key: &str) -> Self {
+        Self {
+            provider_request_id: request_id.map(|text| identifier(text, key)),
+            response_digest: Digest::of_bytes(body),
+            response_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        }
+    }
+}
 
-impl ReplyNote {
-    /// Takes the facts written so far. `None` when no HTTP reply was read.
-    pub(crate) fn take(&self) -> Option<ReplyFacts> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// The value used in place of a provider-supplied string that does not match the strict pattern.
+pub(crate) const INVALID: &str = "invalid";
+/// The prefix every API key starts with. A provider-supplied identifier must not contain it.
+pub(crate) const SECRET_PREFIX: &str = "sk-ant-";
+const IDENTIFIER_LIMIT: usize = 128;
+
+/// Accepts a provider-supplied identifier (request id, message id, model) only when it is short, made of ASCII letters,
+/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
+pub(crate) fn identifier(text: &str, key: &str) -> String {
+    let strict = !text.is_empty()
+        && text.len() <= IDENTIFIER_LIMIT
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        && !text.contains(SECRET_PREFIX)
+        && (key.is_empty() || !text.contains(key));
+    if strict {
+        text.to_owned()
+    } else {
+        INVALID.to_owned()
     }
 }
 
@@ -64,21 +107,14 @@ pub struct Attempt<'a> {
     request: &'a Request,
     body: &'a [u8],
     number: u32,
-    reply: &'a ReplyNote,
 }
 
 impl<'a> Attempt<'a> {
-    pub(crate) fn new(
-        request: &'a Request,
-        body: &'a [u8],
-        number: u32,
-        reply: &'a ReplyNote,
-    ) -> Self {
+    pub(crate) fn new(request: &'a Request, body: &'a [u8], number: u32) -> Self {
         Self {
             request,
             body,
             number,
-            reply,
         }
     }
 
@@ -95,17 +131,6 @@ impl<'a> Attempt<'a> {
     /// The attempt's number within its call: 1 for the first attempt, 2 for the first retry, and so on.
     pub fn number(&self) -> u32 {
         self.number
-    }
-
-    /// Records what an HTTP reply carried: its request id, when the provider sent one, and the bytes of its body as
-    /// received, which may be fewer than the whole body when the read failed. Call it once, after the body read.
-    pub fn note_reply(&self, provider_request_id: Option<String>, body: &[u8]) {
-        let facts = ReplyFacts {
-            provider_request_id,
-            response_digest: Digest::of_bytes(body),
-            response_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
-        };
-        *self.reply.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(facts);
     }
 }
 

@@ -60,4 +60,17 @@ pub struct Response {
     pub model: String,
     /// SHA-256 of the reply's bytes as received.
     pub response_digest: Digest,
+    /// The number of the reply's bytes, which `response_digest` covers.
+    pub response_bytes: u64,
+}
+
+impl Response {
+    /// What the reply carried, for the transfer log.
+    pub(crate) fn reply_facts(&self) -> crate::provider::ReplyFacts {
+        crate::provider::ReplyFacts {
+            provider_request_id: self.provider_request_id.clone(),
+            response_digest: self.response_digest,
+            response_bytes: self.response_bytes,
+        }
+    }
 }

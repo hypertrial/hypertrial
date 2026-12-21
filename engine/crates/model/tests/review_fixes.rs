@@ -351,7 +351,7 @@ impl Provider for Panics {
     fn exchange(
         &self,
         _attempt: hypertrial_model::Attempt<'_>,
-    ) -> Result<hypertrial_model::Response, ProviderError> {
+    ) -> Result<hypertrial_model::Response, Box<hypertrial_model::Failure>> {
         panic!("the provider panicked");
     }
 }
@@ -369,7 +369,7 @@ impl Provider for NoJson {
     fn exchange(
         &self,
         _attempt: hypertrial_model::Attempt<'_>,
-    ) -> Result<hypertrial_model::Response, ProviderError> {
+    ) -> Result<hypertrial_model::Response, Box<hypertrial_model::Failure>> {
         Ok(hypertrial_model::Response {
             text: "not json".to_owned(),
             json: None,
@@ -383,6 +383,7 @@ impl Provider for NoJson {
             message_id: "m".to_owned(),
             model: "claude-haiku-5-5".to_owned(),
             response_digest: hypertrial_contracts::Digest::of_bytes(b"not json"),
+            response_bytes: 8,
         })
     }
 }

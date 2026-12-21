@@ -8,7 +8,7 @@ mod endpoint;
 mod reply;
 
 use crate::credentials::{ApiKey, Credential};
-use crate::provider::{Attempt, Provider, ProviderError};
+use crate::provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts};
 use crate::request::{Message, Request, Role};
 use crate::response::Response;
 use crate::schema;
@@ -17,7 +17,6 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
-use ureq::http::HeaderValue;
 
 /// The Anthropic API base URL. The production provider sends the key only here.
 pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -200,7 +199,22 @@ impl Provider for ClaudeProvider {
         })
     }
 
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
+        // `send` sets the facts of the HTTP reply as soon as the body is read, so they are kept on every outcome that read
+        // one. A failure before the reply leaves them unset.
+        let mut reply = None;
+        self.send(attempt, &mut reply)
+            .map_err(|error| Box::new(Failure { error, reply }))
+    }
+}
+
+impl ClaudeProvider {
+    /// One attempt. `reply` receives the facts of the HTTP reply once its body has been read.
+    fn send(
+        &self,
+        attempt: Attempt<'_>,
+        reply: &mut Option<ReplyFacts>,
+    ) -> Result<Response, ProviderError> {
         // The name is looked up before anything else, so a name that does not resolve is reported as such and no sign-in
         // is read for a call that cannot reach the host.
         self.resolve_before_send(LOOKUP_LIMIT)?;
@@ -225,15 +239,17 @@ impl Provider for ClaudeProvider {
             .map_err(transport_error)?;
         // The status is read before the body, so a cut or oversized body keeps the status and its billing rule.
         let status = response.status().as_u16();
-        let request_id = request_id(response.headers().get("request-id"), secret);
+        let request_id = response
+            .headers()
+            .get("request-id")
+            .map(|value| value.to_str().unwrap_or("").to_owned());
         let retry_after = response
             .headers()
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        // The bytes are kept as far as the read got, so the transfer log can record what arrived when the read fails. The
-        // read is the same as `read_to_vec`, which discards them.
+        // The body is read whole, or as far as the read got, and its facts are set before the reply is classified.
         let mut body = Vec::new();
         let read = response
             .body_mut()
@@ -242,12 +258,17 @@ impl Provider for ClaudeProvider {
             .reader()
             .read_to_end(&mut body)
             .map_err(ureq::Error::from);
-        attempt.note_reply(request_id.clone(), &body);
+        let facts = ReplyFacts::new(request_id.as_deref(), &body, secret);
+        *reply = Some(facts.clone());
         match (status, read) {
-            (200, Ok(_)) => reply::success(&body, request.schema.is_some(), request_id, secret),
+            (200, Ok(_)) => reply::success(
+                &body,
+                request.schema.is_some(),
+                facts.provider_request_id,
+                secret,
+            ),
             (200, Err(error)) => Err(body_error(error)),
-            (_, Ok(_)) => Err(reply::failure(status, &body, retry_after, secret)),
-            (_, Err(_)) => Err(reply::failure(status, &[], retry_after, secret)),
+            (_, _) => Err(reply::failure(status, &body, retry_after, secret)),
         }
     }
 }
@@ -258,13 +279,6 @@ fn message_value(message: &Message) -> Value {
         Role::Assistant => "assistant",
     };
     json!({ "role": role, "content": message.content() })
-}
-
-/// The request id, kept only when it is at most 128 characters of ASCII letters, digits, `_`, `-`, `.` and `:`, and does
-/// not contain the key or the `sk-ant-` prefix. Anything else is recorded as `invalid`, so no header value reaches the log
-/// as written.
-fn request_id(value: Option<&HeaderValue>, key: &str) -> Option<String> {
-    value.map(|value| reply::identifier(value.to_str().unwrap_or(""), key))
 }
 
 /// Connection failures, each with its fixed phrase. `before_send` is true only where the failure is known to come before

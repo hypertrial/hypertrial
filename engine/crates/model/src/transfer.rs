@@ -173,15 +173,19 @@ pub struct TransferEntry {
     /// The sources the request includes.
     #[serde(deserialize_with = "de_inclusions")]
     pub inclusions: Vec<Included>,
-    /// The provider's request id. A value that is not a plausible id is recorded as `invalid`.
+    /// The provider's request id from the reply headers. A value that is not a plausible id is recorded as `invalid`. It
+    /// is absent when no HTTP reply arrived or the provider sent no id. The gateway writes it only with a digest, but
+    /// [`read_log`] accepts it alone, so a line that holds an id and no body facts still reads.
     #[serde(default)]
     pub provider_request_id: Option<String>,
-    /// The digest of the reply body, when an HTTP reply arrived. For a body that could not be read whole, it covers
-    /// the bytes received.
+    /// The SHA-256 of the reply body bytes received, when an HTTP reply arrived. A body that could not be read whole
+    /// covers the bytes received: a body cut short or timed out after its headers, and a body over the read limit, which
+    /// covers the first bytes up to that limit. Its classification is unchanged. Absent when no HTTP reply arrived.
     #[serde(default, deserialize_with = "de_opt_digest")]
     pub response_digest: Option<Digest>,
-    /// The number of reply body bytes received, which `response_digest` covers. Absent when no HTTP reply arrived, and
-    /// on a line written before this field existed.
+    /// The number of reply body bytes that `response_digest` covers. It is present exactly when `response_digest` is,
+    /// and [`read_log`] refuses a line that has one without the other. Absent on a line written before this field
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<u64>,
     /// The usage the provider reported, when it did.
@@ -386,7 +390,7 @@ impl fmt::Display for LogReadError {
 impl std::error::Error for LogReadError {}
 
 /// Reads a JSON-lines log strictly. Every line must be a complete event with no unknown fields and no object key repeated
-/// at any depth, and its nesting is bounded. A final line with no newline is a torn write and is reported, not skipped,
+/// at any depth, and its nesting is bounded. An outcome has a reply digest exactly when it has a reply length. A final line with no newline is a torn write and is reported, not skipped,
 /// and no partial line is merged with the next.
 pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
     let mut events = Vec::new();
@@ -410,6 +414,14 @@ pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
             line: number,
             reason: "the line is not a complete, valid event",
         })?;
+        if let LogEvent::Outcome(entry) = &event
+            && entry.response_digest.is_some() != entry.response_bytes.is_some()
+        {
+            return Err(LogReadError {
+                line: number,
+                reason: "the reply digest and its length are not both present",
+            });
+        }
         events.push(event);
     }
     Ok(events)
@@ -737,6 +749,39 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_digest_and_its_length_are_read_together() {
+        let mut both = match outcome("c11", 1, 4) {
+            LogEvent::Outcome(entry) => entry,
+            LogEvent::Intent(_) | LogEvent::CapOverride(_) => unreachable!(),
+        };
+        both.response_digest = Some(Digest::of_bytes(b"reply"));
+        both.response_bytes = Some(5);
+        let read = |entry: TransferEntry| {
+            let line = serde_json::to_string(&LogEvent::Outcome(entry)).expect("encodes");
+            read_log(&format!("{line}\n"))
+        };
+        assert_eq!(
+            read(both.clone()).expect("reads"),
+            vec![LogEvent::Outcome(both.clone())]
+        );
+
+        let mut digest_only = both.clone();
+        digest_only.response_bytes = None;
+        assert!(read(digest_only).is_err(), "a digest needs its length");
+
+        let mut length_only = both.clone();
+        length_only.response_digest = None;
+        assert!(read(length_only).is_err(), "a length needs its digest");
+
+        // A request id with no body facts reads: the log holds it whenever the provider sent one.
+        let mut id_only = both;
+        id_only.response_digest = None;
+        id_only.response_bytes = None;
+        id_only.provider_request_id = Some("req_1".to_owned());
+        assert!(read(id_only).is_ok());
+    }
+
+    #[test]
     fn an_outcome_round_trips_with_and_without_its_optional_fields() {
         // Without the fields, the line is the one a log written before they existed holds, and it reads back as None.
         let bare = outcome("c10", 1, 4);
@@ -756,6 +801,7 @@ mod tests {
         timed.outcome = Outcome::Failed(FailureClass::Transport);
         timed.elapsed_ms = Some(1_250);
         timed.cause = Some("the connection was refused".to_owned());
+        timed.response_digest = Some(Digest::of_bytes(b"reply"));
         timed.response_bytes = Some(42);
         let timed = LogEvent::Outcome(timed);
         let timed_line = serde_json::to_string(&timed).expect("encodes");

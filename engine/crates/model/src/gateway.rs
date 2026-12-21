@@ -8,7 +8,7 @@
 use crate::allow::AllowRule;
 use crate::budget::{Budget, BudgetError, Reservation};
 use crate::pricing::{Price, PriceError, PriceTable};
-use crate::provider::{Attempt, Billing, Provider, ProviderError, ReplyFacts, ReplyNote, Retry};
+use crate::provider::{Attempt, Billing, Failure, Provider, ProviderError, ReplyFacts, Retry};
 use crate::request::{Included, InvalidRequest, Request};
 use crate::response::{Response, Usage};
 use crate::schema;
@@ -756,17 +756,18 @@ impl Gateway {
                 return Err(error);
             }
             accounted = accounted.saturating_add(call.time_limit);
-            let note = ReplyNote::default();
-            let attempt = Attempt::new(call.request, call.body, number, &note);
+            let attempt = Attempt::new(call.request, call.body, number);
             let started = self.clock.now();
             let exchanged = self.provider.exchange(attempt);
             let elapsed_ms = u64::try_from(self.clock.now().saturating_sub(started).as_millis())
                 .unwrap_or(u64::MAX);
-            // What the provider read of the reply, if it read one. It is logged whatever the outcome is.
-            let reply = note.take();
-            let checked = match exchanged {
-                Ok(response) => call.check(response),
-                Err(error) => call.check_error(error),
+            // What the HTTP reply carried, when the provider read one. It is logged whatever the outcome is.
+            let (reply, checked) = match exchanged {
+                Ok(response) => (Some(response.reply_facts()), call.check(response)),
+                Err(failure) => {
+                    let Failure { error, reply } = *failure;
+                    (reply, call.check_error(error))
+                }
             };
             match checked {
                 Checked::Accepted(response, cost) => {

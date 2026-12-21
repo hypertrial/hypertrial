@@ -1,7 +1,7 @@
 //! Turns a Messages API reply into a [`Response`] or a [`ProviderError`]. These are pure functions over bytes, so they
 //! can be tested without a network. No input may panic: a reply that cannot be read is an error.
 
-use crate::provider::ProviderError;
+use crate::provider::{INVALID, ProviderError, SECRET_PREFIX, identifier};
 use crate::response::{Response, StopReason, Usage};
 use crate::strict;
 use hypertrial_contracts::Digest;
@@ -9,7 +9,6 @@ use serde_json::{Map, Value};
 use std::time::Duration;
 
 const MESSAGE: &str = "message";
-const SECRET_PREFIX: &str = "sk-ant-";
 const TEXT_LIMIT: usize = 500;
 
 /// Parses a 200 reply. `structured` says whether the request asked for JSON, which the answer must then parse as. The
@@ -109,6 +108,7 @@ pub(super) fn success(
         message_id,
         model,
         response_digest: Digest::of_bytes(body),
+        response_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
     })
 }
 
@@ -179,26 +179,6 @@ fn malformed(reason: &'static str, usage: Option<Usage>, model: Option<String>) 
 }
 
 /// The value used in place of a provider-supplied string that does not match the strict pattern.
-pub(crate) const INVALID: &str = "invalid";
-const IDENTIFIER_LIMIT: usize = 128;
-
-/// Accepts a provider-supplied identifier (message id, model, request id) only when it is short, made of ASCII letters,
-/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
-pub(crate) fn identifier(text: &str, key: &str) -> String {
-    let strict = !text.is_empty()
-        && text.len() <= IDENTIFIER_LIMIT
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-        && !text.contains(SECRET_PREFIX)
-        && (key.is_empty() || !text.contains(key));
-    if strict {
-        text.to_owned()
-    } else {
-        INVALID.to_owned()
-    }
-}
-
 /// Free text from a provider, such as an error message: scrubbed of the key, then kept only when it is printable ASCII
 /// with no key or key prefix left. Anything else is replaced by `invalid`.
 fn plain_text(text: &str, key: &str) -> String {

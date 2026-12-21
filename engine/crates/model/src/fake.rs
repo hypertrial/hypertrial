@@ -5,11 +5,10 @@
 //! holds one value, or fails, and reads no Keychain and no environment variable.
 
 use crate::credentials::{CredentialError, SecretSource, SecretStore};
-use crate::provider::{Attempt, Provider, ProviderError};
+use crate::provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts};
 use crate::request::Request;
 use crate::response::{Response, StopReason, Usage};
 use crate::strict;
-use hypertrial_contracts::Digest;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,7 +141,7 @@ impl Provider for FakeProvider {
         })
     }
 
-    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+    fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
         self.bodies
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -153,23 +152,30 @@ impl Provider for FakeProvider {
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front();
         match step {
-            None => Err(ProviderError::Malformed {
+            None => Err(Failure::without_reply(ProviderError::Malformed {
                 reason: "the fake provider has no scripted step",
                 usage: None,
                 model: None,
-            }),
-            Some(Step::Fail(error)) => Err(error),
+            })),
+            Some(Step::Fail(error)) => Err(Failure::without_reply(error)),
             Some(Step::Answer { text, usage }) => {
-                attempt.note_reply(Some("fake-request".to_owned()), text.as_bytes());
+                // The fake's answer is an HTTP reply with a request id, whose body is the answer text.
+                let reply = ReplyFacts::new(Some("fake-request"), text.as_bytes(), "");
                 let structured = attempt.request().schema.is_some();
                 let json = if structured {
-                    Some(
-                        strict::parse_str(&text).map_err(|flaw| ProviderError::Malformed {
-                            reason: strict::answer_reason(flaw),
-                            usage: Some(usage),
-                            model: None,
-                        })?,
-                    )
+                    match strict::parse_str(&text) {
+                        Ok(json) => Some(json),
+                        Err(flaw) => {
+                            return Err(Box::new(Failure {
+                                error: ProviderError::Malformed {
+                                    reason: strict::answer_reason(flaw),
+                                    usage: Some(usage),
+                                    model: None,
+                                },
+                                reply: Some(reply),
+                            }));
+                        }
+                    }
                 } else {
                     None
                 };
@@ -177,10 +183,11 @@ impl Provider for FakeProvider {
                     json,
                     stop_reason: StopReason::EndTurn,
                     usage,
-                    provider_request_id: Some("fake-request".to_owned()),
+                    provider_request_id: reply.provider_request_id,
                     message_id: "fake-message".to_owned(),
                     model: attempt.request().model.to_string(),
-                    response_digest: Digest::of_bytes(text.as_bytes()),
+                    response_digest: reply.response_digest,
+                    response_bytes: reply.response_bytes,
                     text,
                 })
             }
@@ -385,7 +392,7 @@ mod tests {
             self.0.encode(request)
         }
 
-        fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError> {
+        fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>> {
             self.0.exchange(attempt)
         }
     }
