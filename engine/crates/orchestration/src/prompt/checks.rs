@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/8";
+pub const PROMPT_VERSION: &str = "checks/9";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
@@ -139,7 +139,9 @@ For each obligation write one check with three traces. A trace is a list of step
 scalar arguments, states what the call returns or the name of the exception it raises, and lists the observations \
 expected after the call.\n\
 - body: a trace that tests the obligation.\n\
-- failing_control: a different trace that the code must fail, with an expectation the code does not meet.\n\
+- failing_control: a different trace that the code must fail, with an expectation the code does not meet. That \
+expectation must be at a step whose call is the obligation's subject or a member of it, as the paragraph below requires. \
+A disagreement only at a step that calls neither does not count, and the run then gives no verdict.\n\
 - witness: a trace that shows the case the obligation is about can occur.\n\
 \n\
 Write each operation relative to the package: `WaitingQueue.enqueue` names `{package}.WaitingQueue.enqueue`. Every \
