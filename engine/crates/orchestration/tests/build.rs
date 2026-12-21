@@ -2449,7 +2449,7 @@ fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
     // digest, so the version and the digest must change together. The version is checks/9: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), and checks/9 when
-    // it stated the control's disagreement rule (O78). The digest is re-pinned whenever they change.
+    // it stated the control's disagreement rule and the property read (O78, O79). The digest is re-pinned whenever they change.
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
@@ -2497,7 +2497,7 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
         "checks",
         (
             "checks/9",
-            "c5443241428ac6eb3c9fd52ef53522bd01d890098110b4952a686f6051f4f022",
+            "041204f5a3ba129d36cf9733e5a13b6eeeb1ff03852b60a45eb44753d62a9c28",
         ),
     ),
     (

@@ -3,10 +3,11 @@
 
 use super::contract::{
     Hierarchy, Named, Unsearchable, harness_contract_in, names_subject, resolve_call_in,
+    resolve_observation_in,
 };
 use super::{array, exact_keys, string};
 use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
-use hypertrial_repository::{Resolution, SymbolIndex};
+use hypertrial_repository::{Resolution, SymbolIndex, SymbolKind};
 use serde_json::{Map, Value, json};
 
 /// Decodes a trace as the model writes it into the trace [`parse_check`] reads. Every scalar is a node with a `kind` and
@@ -150,7 +151,8 @@ pub fn parse_check(
 
 /// The engine's own rules for a parsed check: the body differs from its failing control, every operation of every trace
 /// resolves to a definition inside `package`, the body, the failing control and the witness all call `subject` or a
-/// member of it, and each trace meets the static part of the harness contract (`harness_contract`). The subject and the
+/// member of it, or, when `subject` is a property, read it in an observation (O79), and each trace meets the static part
+/// of the harness contract (`harness_contract`). The subject and the
 /// operations are compared by the definitions they resolve to, so a call through the package's re-export of the subject
 /// counts. A subject the search cannot stub is refused whatever the traces do, as the stage skips it (O75). The rule is the
 /// engine's, so it can refuse a check the model wrote; it does not make the check true.
@@ -180,8 +182,9 @@ pub fn check_rules(
         return Err(format!("the subject {subject} is not checkable: {reason}"));
     }
     let strict = matches!(verdict, Some(Unsearchable::Refused(_)));
+    let property = is_certain_property(index, subject);
     for (name, trace) in traces(check) {
-        if !calls(&mut hierarchy, trace, &resolved, strict) {
+        if !calls(&mut hierarchy, trace, &resolved, strict, property) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }
         harness_contract_in(&mut hierarchy, name, trace)?;
@@ -208,12 +211,38 @@ fn resolved_subject(index: &SymbolIndex, subject: &Symbol) -> String {
 }
 
 /// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for. `subject` is the
-/// resolved symbol's text.
-fn calls(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str, strict: bool) -> bool {
+/// resolved symbol's text. When `property` is set, an observation that reads the subject counts too (O79).
+fn calls(
+    hierarchy: &mut Hierarchy<'_>,
+    trace: &Trace,
+    subject: &str,
+    strict: bool,
+    property: bool,
+) -> bool {
     trace.steps().iter().any(|step| {
-        resolve_call_in(hierarchy, step.call.operation.as_str())
-            .is_ok_and(|named| counts_as_call(&named, subject, strict))
+        let called = resolve_call_in(hierarchy, step.call.operation.as_str())
+            .is_ok_and(|named| counts_as_call(&named, subject, strict));
+        called
+            || (property
+                && step.observations.iter().any(|observation| {
+                    resolve_observation_in(hierarchy, observation.name.as_str())
+                        .is_some_and(|named| counts_as_call(&named, subject, strict))
+                }))
     })
+}
+
+/// Whether `subject` is certainly a property of a class of the package (O79). The index marks a property by its decorator. A
+/// decorator the engine does not know may replace the property, so such a subject is not certain, and its observations do
+/// not count.
+fn is_certain_property(index: &SymbolIndex, subject: &Symbol) -> bool {
+    match index.resolve(subject) {
+        Resolution::Defined(definition) => {
+            definition.kind == SymbolKind::Method
+                && definition.property
+                && !definition.unknown_decorator
+        }
+        _ => false,
+    }
 }
 
 /// Whether a resolved step counts as a call of `subject`. An unsettled step may stand for the subject, so it counts, unless
@@ -1179,6 +1208,86 @@ class D(B, C):
             &Symbol::new(subject).expect("a subject"),
             &check,
         )
+    }
+
+    #[test]
+    fn a_property_subject_read_in_an_observation_counts_in_each_trace() {
+        // O79: the subject is a property, so a step whose observation reads it counts as reaching the subject, in the body,
+        // the failing control and the witness alike.
+        let property = "pkg.queue.WaitingQueue.capacity";
+        let reading = |value: i64| {
+            vec![
+                construct(),
+                step(
+                    "WaitingQueue.enqueue",
+                    json!(["a"]),
+                    returns(),
+                    json!([observed("WaitingQueue.capacity", json!(value))]),
+                ),
+            ]
+        };
+        assert_eq!(
+            rules_for(property, reading(2), reading(3), reading(4)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_property_subject_with_neither_a_call_nor_a_read_is_refused() {
+        // A body that only reads another property, or only makes a call that is not the subject, does not reach it. The
+        // control and the witness read the subject, so only the body is refused.
+        let reading = vec![
+            construct(),
+            step(
+                "WaitingQueue.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([observed("WaitingQueue.capacity", json!(2))]),
+            ),
+        ];
+        let other_property = vec![
+            construct(),
+            step(
+                "WaitingQueue.enqueue",
+                json!(["a"]),
+                returns(),
+                json!([observed("WaitingQueue.size", json!(1))]),
+            ),
+        ];
+        assert_eq!(
+            rules_for(
+                "pkg.queue.WaitingQueue.capacity",
+                other_property,
+                reading.clone(),
+                reading.clone(),
+            ),
+            Err("the body does not call the subject pkg.queue.WaitingQueue.capacity".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_method_subject_read_in_an_observation_is_not_a_call() {
+        // A method is read as a bound method, which is not a value the harness returns, so an observation of a method does not
+        // reach the subject. Only a property subject takes its observations into account.
+        let reading_method = vec![
+            construct(),
+            step(
+                "queue.count_of",
+                json!(["a"]),
+                returns(),
+                json!([observed("WaitingQueue.enqueue", json!(1))]),
+            ),
+        ];
+        let enqueuing = vec![construct(), enqueue("a")];
+        assert_eq!(
+            rules_for(
+                "pkg.queue.WaitingQueue.enqueue",
+                reading_method,
+                enqueuing.clone(),
+                enqueuing,
+            ),
+            Err("the body does not call the subject pkg.queue.WaitingQueue.enqueue".to_owned())
+        );
     }
 
     #[test]

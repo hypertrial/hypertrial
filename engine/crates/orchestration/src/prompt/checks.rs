@@ -140,15 +140,16 @@ scalar arguments, states what the call returns or the name of the exception it r
 expected after the call.\n\
 - body: a trace that tests the obligation.\n\
 - failing_control: a different trace that the code must fail, with an expectation the code does not meet. That \
-expectation must be at a step whose call is the obligation's subject or a member of it, as the paragraph below requires. \
-A disagreement only at a step that calls neither does not count, and the run then gives no verdict.\n\
+expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the \
+code it calls, or, for a property subject, a step whose observation reads it. A disagreement at any other step does not \
+count, and the run then gives no verdict.\n\
 - witness: a trace that shows the case the obligation is about can occur.\n\
 \n\
 Write each operation relative to the package: `WaitingQueue.enqueue` names `{package}.WaitingQueue.enqueue`. Every \
 operation must be defined in the package. Each of the three traces must call the obligation's subject or a member of \
-it. The subject may be named through its defining module, such as `queue.WaitingQueue.enqueue`, or through the package, \
-such as `WaitingQueue.enqueue`, when the package re-exports it. Both name the same definition, so a call through either \
-calls the subject.\n\
+it, or, when the subject is a property, read it in an observation. The subject may be named through its defining \
+module, such as `queue.WaitingQueue.enqueue`, or through the package, such as `WaitingQueue.enqueue`, when the package \
+re-exports it. Both name the same definition, so a call through either calls the subject.\n\
 \n\
 The harness runs each trace in one process, step by step, against one import of the package. A trace that breaks one of \
 these rules makes the check fail or error, so write each trace to keep them. A trace has at most 200 steps.\n\

@@ -237,6 +237,41 @@ impl Named {
     }
 }
 
+/// What an observation reads, for the subject rule when the subject is a property (O79). It names the property the
+/// observation reads, as `resolve_call_in` names a method: the class attribute as written and the definition it reaches.
+/// A read of a method or of an instance attribute names no property, so it gives `None`, as does a name that is not a class
+/// attribute of the package. An order or a class the engine cannot settle is unsettled, so it may read any property.
+pub fn resolve_observation_in(hierarchy: &mut Hierarchy<'_>, observed: &str) -> Option<Named> {
+    let parts = relative_parts(hierarchy.package, observed);
+    let (attribute, prefix) = parts.split_last()?;
+    if prefix.is_empty() {
+        return None;
+    }
+    match reached(hierarchy.index, hierarchy.package, prefix) {
+        Reached::Found(class, count)
+            if count == prefix.len() && class.kind == SymbolKind::Class =>
+        {
+            // A decorator may replace the class, so what the observation reads is not settled.
+            if class.unknown_decorator {
+                return Some(Named::unsettled());
+            }
+            match hierarchy.member(&class, attribute) {
+                Member::Defined(definition) if definition.property => Some(Named {
+                    symbols: vec![
+                        format!("{}.{attribute}", class.symbol),
+                        definition.symbol.as_str().to_owned(),
+                    ],
+                    unsettled: false,
+                }),
+                Member::Unsettled => Some(Named::unsettled()),
+                Member::Defined(_) | Member::Outside(_) | Member::Missing => None,
+            }
+        }
+        Reached::Unsettled => Some(Named::unsettled()),
+        Reached::Found(..) | Reached::Missing => None,
+    }
+}
+
 /// The constructor of a class: its `__init__` and `__new__` must be the package's own or the base object's, as
 /// `constructor_owned` requires (harness.py 347-356). A builtin exception class on the order is certainly refused. The
 /// symbols name the class as written, and the `__init__` it reaches.
