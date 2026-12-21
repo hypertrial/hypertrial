@@ -284,7 +284,7 @@ fn success_report(
         "model_requested": model_requested,
         "model_echoed": completion.response.model,
         "stop_reason": completion.response.stop_reason,
-        "request_id": completion.response.provider_request_id,
+        "request_id": completion.response.provider_request_id.as_ref().map(hypertrial_model::RequestId::as_str),
         "usage": completion.response.usage,
         "cost_micro_dollars": completion.cost.micro_dollars(),
         "reserved_worst_case_micro_dollars": reserved.micro_dollars(),

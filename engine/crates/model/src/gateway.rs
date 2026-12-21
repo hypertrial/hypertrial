@@ -763,7 +763,10 @@ impl Gateway {
                 .unwrap_or(u64::MAX);
             // What the HTTP reply carried, when the provider read one. It is logged whatever the outcome is.
             let (reply, checked) = match exchanged {
-                Ok(response) => (Some(response.reply_facts()), call.check(response)),
+                Ok(response) => (
+                    Some(ReplyFacts::of_response(&response)),
+                    call.check(response),
+                ),
                 Err(failure) => {
                     let Failure { error, reply } = *failure;
                     (reply, call.check_error(error))
@@ -1059,9 +1062,11 @@ impl Base {
             system: self.system.clone(),
             schema: self.schema.clone(),
             inclusions: self.inclusions.clone(),
-            provider_request_id: reply.and_then(|facts| facts.provider_request_id.clone()),
-            response_digest: reply.map(|facts| facts.response_digest),
-            response_bytes: reply.map(|facts| facts.response_bytes),
+            provider_request_id: reply
+                .and_then(|facts| facts.provider_request_id())
+                .map(|id| id.as_str().to_owned()),
+            response_digest: reply.map(|facts| facts.response_digest()),
+            response_bytes: reply.map(|facts| facts.response_bytes()),
             usage: None,
             cost,
             outcome,

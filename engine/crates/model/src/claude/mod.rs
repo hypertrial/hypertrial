@@ -261,12 +261,7 @@ impl ClaudeProvider {
         let facts = ReplyFacts::new(request_id.as_deref(), &body, secret);
         *reply = Some(facts.clone());
         match (status, read) {
-            (200, Ok(_)) => reply::success(
-                &body,
-                request.schema.is_some(),
-                facts.provider_request_id,
-                secret,
-            ),
+            (200, Ok(_)) => reply::success(&body, request.schema.is_some(), &facts, secret),
             (200, Err(error)) => Err(body_error(error)),
             (_, _) => Err(reply::failure(status, &body, retry_after, secret)),
         }

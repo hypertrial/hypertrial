@@ -76,6 +76,13 @@ pub enum Step {
     },
     /// Fail with this error.
     Fail(ProviderError),
+    /// Fail with this error after an HTTP reply with these facts, as a status error or a refused reply would.
+    FailWithReply {
+        /// The error the attempt fails with.
+        error: ProviderError,
+        /// What the reply carried.
+        reply: ReplyFacts,
+    },
 }
 
 /// A provider that answers from a script.
@@ -158,6 +165,10 @@ impl Provider for FakeProvider {
                 model: None,
             })),
             Some(Step::Fail(error)) => Err(Failure::without_reply(error)),
+            Some(Step::FailWithReply { error, reply }) => Err(Box::new(Failure {
+                error,
+                reply: Some(reply),
+            })),
             Some(Step::Answer { text, usage }) => {
                 // The fake's answer is an HTTP reply with a request id, whose body is the answer text.
                 let reply = ReplyFacts::new(Some("fake-request"), text.as_bytes(), "");
@@ -183,11 +194,11 @@ impl Provider for FakeProvider {
                     json,
                     stop_reason: StopReason::EndTurn,
                     usage,
-                    provider_request_id: reply.provider_request_id,
+                    provider_request_id: reply.provider_request_id().cloned(),
                     message_id: "fake-message".to_owned(),
                     model: attempt.request().model.to_string(),
-                    response_digest: reply.response_digest,
-                    response_bytes: reply.response_bytes,
+                    response_digest: reply.response_digest(),
+                    response_bytes: reply.response_bytes(),
                     text,
                 })
             }
@@ -203,7 +214,8 @@ mod tests {
     use crate::gateway::{CallError, Gateway};
     use crate::pricing::PriceTable;
     use crate::request::{Message, Part, Role};
-    use crate::transfer::{MemorySink, Outcome};
+    use crate::transfer::{FailureClass, MemorySink, Outcome};
+    use hypertrial_contracts::Digest;
     use hypertrial_contracts::{Cost, RecordId, Text};
     use std::sync::Arc;
 
@@ -276,6 +288,49 @@ mod tests {
         let gateway = gateway.with_sleeper(Arc::new(NoWait));
         let completion = gateway.call(&request(None)).expect("the retry answers");
         assert_eq!(completion.attempts, 2);
+    }
+
+    #[test]
+    fn a_failure_after_an_http_reply_logs_the_reply_facts() {
+        let fake = FakeProvider::new("fake");
+        let status_body = br#"{"type":"error","error":{"type":"api_error","message":"no"}}"#;
+        fake.push(Step::FailWithReply {
+            error: ProviderError::Api {
+                status: 500,
+                message: "no".to_owned(),
+            },
+            reply: ReplyFacts::new(Some("req_fake_500"), status_body, ""),
+        });
+        fake.push(Step::FailWithReply {
+            error: ProviderError::Refused {
+                usage: None,
+                model: None,
+            },
+            reply: ReplyFacts::new(None, b"{}", ""),
+        });
+        let (gateway, sink, _) = gateway(fake);
+        // A status error is not retried, so each call makes one attempt.
+        assert!(gateway.call(&request(None)).is_err());
+        let mut second = request(None);
+        second.call_id = RecordId::new("fake-call-2").expect("id");
+        assert!(gateway.call(&second).is_err());
+
+        let entries = sink.entries();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].outcome, Outcome::Failed(FailureClass::Api));
+        assert_eq!(
+            entries[0].provider_request_id.as_deref(),
+            Some("req_fake_500")
+        );
+        assert_eq!(
+            entries[0].response_digest,
+            Some(Digest::of_bytes(status_body))
+        );
+        assert_eq!(entries[0].response_bytes, Some(status_body.len() as u64));
+        assert_eq!(entries[1].outcome, Outcome::Failed(FailureClass::Refused));
+        assert_eq!(entries[1].provider_request_id, None);
+        assert_eq!(entries[1].response_digest, Some(Digest::of_bytes(b"{}")));
+        assert_eq!(entries[1].response_bytes, Some(2));
     }
 
     #[test]

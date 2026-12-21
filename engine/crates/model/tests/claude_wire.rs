@@ -6,7 +6,7 @@ mod support;
 use hypertrial_contracts::{Cost, Digest, RecordId};
 use hypertrial_model::{
     AllowRule, CallError, ClaudeProvider, Completion, Gateway, LogEvent, MemorySink, Outcome,
-    PriceTable, Provider, ProviderError, RetryPolicy, TransferEntry, Usage,
+    PriceTable, Provider, ProviderError, RequestId, RetryPolicy, TransferEntry, Usage,
 };
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener};
@@ -107,7 +107,11 @@ fn a_success_reply_is_parsed_with_usage_request_id_and_digest() {
         }
     );
     assert_eq!(
-        completion.response.provider_request_id.as_deref(),
+        completion
+            .response
+            .provider_request_id
+            .as_ref()
+            .map(RequestId::as_str),
         Some("req_test_123")
     );
     assert_eq!(completion.response.message_id, "msg_01");

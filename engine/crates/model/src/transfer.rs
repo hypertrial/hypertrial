@@ -173,19 +173,20 @@ pub struct TransferEntry {
     /// The sources the request includes.
     #[serde(deserialize_with = "de_inclusions")]
     pub inclusions: Vec<Included>,
-    /// The provider's request id from the reply headers. A value that is not a plausible id is recorded as `invalid`. It
-    /// is absent when no HTTP reply arrived or the provider sent no id. The gateway writes it only with a digest, but
-    /// [`read_log`] accepts it alone, so a line that holds an id and no body facts still reads.
+    /// The provider's request id from the reply headers. A value that is not a plausible id is recorded as `invalid`.
+    /// It is absent when no HTTP reply arrived or the provider sent no id. The gateway writes it only with a digest,
+    /// and [`read_log`] reads it with or without one.
     #[serde(default)]
     pub provider_request_id: Option<String>,
     /// The SHA-256 of the reply body bytes received, when an HTTP reply arrived. A body that could not be read whole
-    /// covers the bytes received: a body cut short or timed out after its headers, and a body over the read limit, which
-    /// covers the first bytes up to that limit. Its classification is unchanged. Absent when no HTTP reply arrived.
+    /// covers the bytes received: a body cut short or timed out after its headers, and a body over the read limit,
+    /// which covers the first bytes up to that limit. Its classification is unchanged. Absent when no HTTP reply
+    /// arrived. A line written before `response_bytes` existed has a digest and no length, and it reads so.
     #[serde(default, deserialize_with = "de_opt_digest")]
     pub response_digest: Option<Digest>,
-    /// The number of reply body bytes that `response_digest` covers. It is present exactly when `response_digest` is,
-    /// and [`read_log`] refuses a line that has one without the other. Absent on a line written before this field
-    /// existed.
+    /// The number of reply body bytes that `response_digest` covers. The gateway writes it with the digest, and
+    /// [`read_log`] refuses a line with a length and no digest. A line with a digest and no length is a line written
+    /// before this field existed, and it reads with `None` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_bytes: Option<u64>,
     /// The usage the provider reported, when it did.
@@ -389,9 +390,10 @@ impl fmt::Display for LogReadError {
 
 impl std::error::Error for LogReadError {}
 
-/// Reads a JSON-lines log strictly. Every line must be a complete event with no unknown fields and no object key repeated
-/// at any depth, and its nesting is bounded. An outcome has a reply digest exactly when it has a reply length. A final line with no newline is a torn write and is reported, not skipped,
-/// and no partial line is merged with the next.
+/// Reads a JSON-lines log strictly. Every line must be a complete event with no unknown fields and no object key
+/// repeated at any depth, and its nesting is bounded. An outcome that has a reply length has a reply digest, though a
+/// digest may stand without a length, as in a line written before the length existed. A final line with no newline is a
+/// torn write and is reported, not skipped, and no partial line is merged with the next.
 pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
     let mut events = Vec::new();
     for (index, line) in text.split_inclusive('\n').enumerate() {
@@ -415,11 +417,12 @@ pub fn read_log(text: &str) -> Result<Vec<LogEvent>, LogReadError> {
             reason: "the line is not a complete, valid event",
         })?;
         if let LogEvent::Outcome(entry) = &event
-            && entry.response_digest.is_some() != entry.response_bytes.is_some()
+            && entry.response_digest.is_none()
+            && entry.response_bytes.is_some()
         {
             return Err(LogReadError {
                 line: number,
-                reason: "the reply digest and its length are not both present",
+                reason: "the reply length has no reply digest",
             });
         }
         events.push(event);
@@ -749,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_digest_and_its_length_are_read_together() {
+    fn a_reply_length_needs_its_digest_but_a_digest_may_stand_alone() {
         let mut both = match outcome("c11", 1, 4) {
             LogEvent::Outcome(entry) => entry,
             LogEvent::Intent(_) | LogEvent::CapOverride(_) => unreachable!(),
@@ -765,9 +768,13 @@ mod tests {
             vec![LogEvent::Outcome(both.clone())]
         );
 
+        // A line written before the length existed holds the digest alone, and it reads with no length.
         let mut digest_only = both.clone();
         digest_only.response_bytes = None;
-        assert!(read(digest_only).is_err(), "a digest needs its length");
+        assert_eq!(
+            read(digest_only.clone()).expect("reads"),
+            vec![LogEvent::Outcome(digest_only)]
+        );
 
         let mut length_only = both.clone();
         length_only.response_digest = None;
@@ -779,6 +786,24 @@ mod tests {
         id_only.response_bytes = None;
         id_only.provider_request_id = Some("req_1".to_owned());
         assert!(read(id_only).is_ok());
+    }
+
+    #[test]
+    fn a_line_written_before_the_length_existed_still_reads() {
+        // `main` writes an accepted outcome with a reply digest and no length. Its line has no `response_bytes`, so it
+        // must read, or a store written by `main` could not be resumed.
+        let mut accepted = match outcome("c12", 1, 4) {
+            LogEvent::Outcome(entry) => entry,
+            LogEvent::Intent(_) | LogEvent::CapOverride(_) => unreachable!(),
+        };
+        accepted.outcome = Outcome::Succeeded;
+        accepted.response_digest = Some(Digest::of_bytes(b"{\"answer\": true}"));
+        let line = serde_json::to_string(&LogEvent::Outcome(accepted.clone())).expect("encodes");
+        assert!(!line.contains("response_bytes"), "{line}");
+        assert_eq!(
+            read_log(&format!("{line}\n")).expect("a main-format line reads"),
+            vec![LogEvent::Outcome(accepted)]
+        );
     }
 
     #[test]

@@ -24,8 +24,10 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - `Provider` encodes a `Request` into the exact bytes it sends (`encode`) and makes one attempt (`exchange`). Its
   `Attempt` has no public constructor. `exchange` returns the `Response`, or a `Failure` with the error and a `reply`
   field that says what the HTTP reply carried, or `None` when none arrived. The field has no default, so a provider
-  states it for every failure, and `Failure::without_reply` is the explicit "no reply". `ReplyFacts::new` applies the
-  identifier rule, so every provider records the request id the same way.
+  states it for every failure, and `Failure::without_reply` is the explicit "no reply". A request id is a `RequestId`,
+  and only `RequestId::new` makes one, so the identifier rule applies on every path. `ReplyFacts` has private fields:
+  `ReplyFacts::new` computes the digest and length of a body the provider read, and `ReplyFacts::of_response` takes
+  them from an accepted `Response`, which the provider states. The gateway records what it is given.
 - `Gateway::open` takes the cap, the allow rule and a log path. It reads the log with the strict reader, builds the
   budget from the spend the log records, refuses every call id it holds, and appends every event to the same file. It
   is the only durable constructor. Before `open` returns, it syncs the log's directory to disk, so the entry of a log that `open` created is synced. The directory must already exist, and `open` does not create it. The open does not sync the directories above it: the caller syncs them before it opens the log. The CLI does, with `create_dir_durably` and `sync_dir`, on every live build. The log file is locked for the gateway's life, so a second open of it fails with `OpenError::Locked` and makes no call; the cap therefore holds per log file. The cap is enforced against the ledger at the log path, and it holds only while that path is left alone by everything except the gateway: whoever can move or delete the log while a gateway runs can start a second ledger at the old path, and the two ledgers together can exceed the cap. The holder's next call is refused, but that does not bound the spend of the new ledger. The log directory should be writable only by the user who runs the engine. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
@@ -322,9 +324,9 @@ An outcome records the fields of `TransferEntry`. Three are optional, and a line
   HTTP reply arrived: a transport failure before a response, a timed-out lookup, a refused connection, or a credential
   that could not be read. A refused call (attempt 0) and a budget stop have none. The raw body is not kept: the log holds
   no provider text, so a refused reply is traced by its request id in the provider's console and by its digest and length.
-- `read_log` refuses a line with `response_digest` and without `response_bytes`, or the reverse, since the two are
-  one fact. A request id with no digest reads, because the log holds one whenever the provider sent it, and the reader
-  does not need the digest to trust an id.
+- `read_log` refuses a line with `response_bytes` and no `response_digest`. A line with a digest and no length reads: a
+  log written before the length existed holds exactly that, for every accepted and bound-exceeded outcome, and it must
+  still resume. A request id reads with or without a digest.
 
 - `elapsed_ms` (an integer): the milliseconds from before `exchange` to its return, by the monotonic clock. It is set on
   every attempt's outcome. It is absent on an attempt-0 outcome, a refused call or a budget stop, which made no exchange. It measures the time
