@@ -173,6 +173,29 @@ The checklist in [the model crate's README](../engine/crates/model/README.md#bef
 
 The README is unchanged. Its list still applies: items 3, 4 (the Sonnet and Haiku echo), 6 and 7 are open. The empty `accepted_model_ids` list is supported for Opus 5.5 only, where the echo was exact; Sonnet 5.5 and Haiku 5.5 are unconfirmed.
 
+## Phase 1 comparison run: frozen inputs
+
+**Frozen on 2026-12-21, before the comparison run.** Owner, 2026-12-21: full approval to continue all work and to start a full run overnight.
+
+- **Engine:** `main` at `d2f7dd0` (#289), built with `cargo build --release --locked -p hypertrial-cli` on toolchain 1.100.1. Binary SHA-256 `7c005f20df5d953b38716f5d5fb60e344ef8c8c174f82bbad4b7c9a76d8a70d4`.
+- **Model:** `claude-opus-5-5`, `--model-mode live`, `--credentials ant`.
+- **Prices:** `engine/crates/model/data/prices.json`, SHA-256 `bd9b9f6f…7d2b` at `d2f7dd0`. Opus 5.5: $4 input, $20 output, $5 cache write and $0.40 cache read per million tokens. The cache prices are 1.25× and 0.1× input, set in v1 and not confirmed. The claude-api skill's table, read on 2026-12-21, gives $0.20 for an Opus 5.5 cache read, so a cache read is charged about twice the listed rate. That overstates recorded spend, never understates it. It is recorded here, not changed before the run.
+- **Cap:** $60 for engine model calls in Phase 1, decided on 2026-12-19. Spent before this run: $0.001404 on the live call and $4.504472 on three smoke builds, plus the earlier smoke against a separate $5 cap.
+- **Target:** waiting-queue revision 1 `246b8b2f94f7004707a42582b1560eba41178ea7`, package `waiting_queue`, runner image `sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3`, search cap 1000 stub runs (the engine's default; the owner has not set another).
+- **Cases:** the 11 cases of `targets/waiting-queue/v13-blinded` in `hypertrial-targets-eval`, three runs each.
+
+**Runs.**
+
+1. The `engine-change` plan in `hypertrial-targets-eval`: three builds of revision 1, then one `revise` per case and run. Its `plan.json` is committed there as the pre-registration before any spend. This gives Identity, Detection and False findings. Revise makes no model call, so its spend is recorded but has nothing to be compared with tonight (below).
+2. Three `build` runs on the export of the contradictory-requirement case, for Sources Disagree. `revise` runs no search and no Sources Disagree stage, so this bar cannot come from run 1.
+
+**Not measured in this run, with the reason.**
+
+- **Gaps: precondition fails.** The empty-requirement case's requirement is about the default capacity. Every subject a claim about it could name is one the engine does not stub: the constructor is `cannot_be_searched`, the capacity property is `not_applicable` (O79), and the class is not stubbable (O78). So no degenerate implementation can survive its claims, and, as the limit above says, the Gaps bar must be replaced. The replacement is the owner's decision and is not chosen here.
+- **Recheck cost: no baseline tonight.** The bar compares revise spend with the one-shot read's. The one-shot read needs the `claude` CLI, which the owner has not installed, so it does not run tonight. Revise spend is recorded and the comparison waits for the one-shot read.
+
+Results are recorded below against `d2f7dd0` when the runs finish.
+
 ## Corrections to the Notion page
 
 Found while writing this brief and applied to the page on 2026-12-18: the V2-004, V2-007 and V2-009 criteria, the origins of the SCL and IVL loops, where V11-014 applies, what v1 staleness follows, the Paper Review heading on trivial code, and the wording of step 1. Two items remain open:
