@@ -2447,8 +2447,12 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/8: checks/7 came from PR #281, when the
-    // repair request's labels changed, and checks/8 when the instruction gained the dotted `raises` names (O77). The digest is re-pinned whenever they change.
+    // digest, so the version and the digest must change together. The version is checks/9: checks/7 came from PR #281, when the
+    // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), and checks/9 when
+    // it stated the control's disagreement rule and the property read (O78, O79). The digest is re-pinned whenever they change.
+    // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
+    // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
+    // version is merged, any change to its text bumps the version.
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
@@ -2495,8 +2499,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "checks",
         (
-            "checks/8",
-            "71b41e8139b65fc2f5da17bb25ac2a3196610e4dc1b4ce2a9ed39d4916bf8d63",
+            "checks/9",
+            "649e8811a2a7894ef2cb46d241c0dec8f0ba16393cc726432568a1192392f646",
         ),
     ),
     (
@@ -6064,6 +6068,9 @@ struct Reading<'m> {
     refuse_at: Vec<usize>,
     /// The checks request (counted from 1) that is a repair and whose reply is malformed as a whole, or none.
     malform_at: Option<usize>,
+    /// The checks requests (counted from 1, repairs included) whose checks call the plain property `WaitingQueue.size` rather
+    /// than reading it, which the checks stage refuses (O79). A request not listed reads it.
+    call_property_at: Vec<usize>,
     /// The obligations of each subject the obligations stage writes, in the order it writes them.
     counts: Vec<(&'static str, usize)>,
     checks_requests: Cell<usize>,
@@ -6080,6 +6087,7 @@ impl<'m> Reading<'m> {
             stop_at: None,
             refuse_at: Vec::new(),
             malform_at: None,
+            call_property_at: Vec::new(),
             counts: SUBJECTS.to_vec(),
             checks_requests: Cell::new(0),
             stages: RefCell::new(Vec::new()),
@@ -6120,7 +6128,8 @@ impl ModelCalls for Reading<'_> {
                     json!({"checks": "malformed"})
                 } else {
                     let refuse = self.refuse_at.contains(&number);
-                    checks_answer(request, refuse)
+                    let property = self.call_property_at.contains(&number);
+                    checks_answer(request, refuse, property)
                 }
             }
         };
@@ -6197,7 +6206,8 @@ fn fidelity_answer(request: &ModelRequest) -> Value {
 }
 
 /// The checks of a request: one check for each obligation, numbered from 1. A refused reply numbers its first obligation 0.
-fn checks_answer(request: &ModelRequest, refuse: bool) -> Value {
+/// With `property`, a check of `WaitingQueue.size` calls the property instead of reading it.
+fn checks_answer(request: &ModelRequest, refuse: bool, property: bool) -> Value {
     let checks: Vec<Value> = obligations_of(request)
         .iter()
         .enumerate()
@@ -6207,7 +6217,7 @@ fn checks_answer(request: &ModelRequest, refuse: bool) -> Value {
             } else {
                 index as u64 + 1
             };
-            subject_check(subject, id, number)
+            subject_check(subject, id, number, property)
         })
         .collect();
     json!({"checks": checks})
@@ -6218,12 +6228,35 @@ fn checks_answer(request: &ModelRequest, refuse: bool) -> Value {
 /// constructed by its `__init__`. The body names the obligation by its identifier, so each check is distinct and can be
 /// matched to its obligation. The fake runner decides each outcome, so the traces need only be well formed and about the
 /// subject. A subject that no trace can call under the contract is refused by the engine's rules, so its group is repaired:
-/// `QueueFull` has no `__init__` of its own in the target, and `WaitingQueue.size` is a property, read as an observation.
-fn subject_check(subject: &str, obligation: &RecordId, number: u64) -> Value {
+/// `QueueFull` has no `__init__` of its own in the target, and `WaitingQueue.size` is a property, read as an observation. With
+/// `property`, the `size` checks call the property instead, which the stage refuses (O79).
+fn subject_check(subject: &str, obligation: &RecordId, number: u64, property: bool) -> Value {
     let name = subject
         .strip_prefix("waiting_queue.")
         .expect("a symbol of the package");
     let call = |arg: String| match name.rsplit_once('.') {
+        Some(("WaitingQueue", "size")) if property => trace(vec![
+            step(
+                "WaitingQueue.__init__",
+                json!([1]),
+                returns(Value::Null),
+                json!([]),
+            ),
+            step(
+                "WaitingQueue.size",
+                json!([arg]),
+                returns(Value::Null),
+                json!([]),
+            ),
+        ]),
+        // A property is read as an observation, never called (O79): the constructor step reads it, and carries the
+        // obligation's identifier as its argument.
+        Some(("WaitingQueue", "size")) => trace(vec![step(
+            "WaitingQueue.__init__",
+            json!([arg]),
+            returns(Value::Null),
+            size(0),
+        )]),
         // A member: construct the class first, then call the member on the instance.
         Some((class, member)) if member != "__init__" => trace(vec![
             step(
@@ -6592,6 +6625,45 @@ fn a_refused_item_in_one_group_repairs_that_group_only() {
         "the repair asks the group that was refused, with the same records"
     );
     assert_eq!(report.calls.attempted, 17);
+}
+
+#[test]
+fn a_checks_reply_that_calls_a_plain_property_subject_is_refused_and_its_repair_reads_it() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    // Without a repair before it, request 5 is the first group of the subject `WaitingQueue.size`, in ASKED_SIZES order. Its
+    // checks call the property, which the stage refuses (O79), so the group is repaired by request 6, which reads it.
+    reading.call_property_at = vec![5];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+
+    assert_eq!(report.stopped, None);
+    let asked = reading.asked.borrow();
+    assert_eq!(
+        asked.len(),
+        7,
+        "the refused group is repaired by one more call"
+    );
+    assert_eq!(
+        asked[5], asked[4],
+        "the repair asks the group that was refused, with the same records"
+    );
+    let refused: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| !item.contains("not checkable: "))
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "the repair reads the property, so no check is left refused: {refused:?}"
+    );
+    assert_eq!(report.checks.accepted, 20);
 }
 
 #[test]
