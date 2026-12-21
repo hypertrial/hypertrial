@@ -27,31 +27,13 @@ const MAX_DEPTH: usize = 256;
 /// The most bytes of a model's text that a refusal reason shows, the ellipsis included.
 const ECHO_BYTES: usize = 256;
 
-/// The builtin exception classes. Their constructor is `BaseException`'s, and `constructor_owned` refuses a constructor that
-/// is not the package's or the base object's (harness.py 347-356). A class on one of them is certainly refused, so no
-/// check can construct it.
-const BUILTIN_EXCEPTIONS: [&str; 14] = [
-    "BaseException",
-    "Exception",
-    "ArithmeticError",
-    "AssertionError",
-    "AttributeError",
-    "IndexError",
-    "KeyError",
-    "LookupError",
-    "NotImplementedError",
-    "OSError",
-    "RuntimeError",
-    "StopIteration",
-    "TypeError",
-    "ValueError",
-];
-
 /// The names of the builtin exception classes of CPython 3.14: every name in `builtins` that subclasses `BaseException`,
-/// as `python3 -I` lists them on macOS (CPython 3.14.10). A bare `raises` name in this list is a builtin to the harness,
-/// so a package class of the same name does not make the name refused (O77). The list is pinned in code, not read at run
-/// time, and it is platform-dependent (`WindowsError` is absent here). An incomplete list errs toward refusing: a name
-/// it omits is refused when the package defines a class of that name.
+/// as `python3 -I` lists them on macOS (CPython 3.14.10). It serves two rules. `classify` reads a base of one of these
+/// names as a builtin exception, so a package class deriving from it is an exception whose constructor is the builtin's,
+/// which `constructor_owned` refuses (harness.py 347-356). And a bare `raises` name in this list is a builtin to the
+/// harness, so a package class of the same name does not make the name refused (O77). The list is pinned in code, not
+/// read at run time, and it is platform-dependent (`WindowsError` is absent here). An incomplete list errs toward
+/// refusing for the second rule, and toward accepting for the first: a base it omits is an unknown base.
 const BUILTIN_EXCEPTION_NAMES: [&str; 71] = [
     "ArithmeticError",
     "AssertionError",
@@ -683,7 +665,7 @@ impl<'a> Hierarchy<'a> {
         }
         match text {
             "object" => Node::Object,
-            _ if BUILTIN_EXCEPTIONS.contains(&text) => Node::Exception(text.to_owned()),
+            _ if BUILTIN_EXCEPTION_NAMES.contains(&text) => Node::Exception(text.to_owned()),
             _ => unknown(),
         }
     }

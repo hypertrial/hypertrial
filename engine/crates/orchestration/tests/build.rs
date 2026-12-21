@@ -1154,17 +1154,24 @@ fn a_bare_package_exception_in_any_trace_of_a_check_is_repaired_at_the_checks_st
         step(INIT, json!([1]), returns(Value::Null), json!([])),
         step(ENQUEUE, json!(["a"]), raises("QueueFull"), json!([])),
     ]);
-    for (role, bad) in [
+    // Each role's bare name is at this step, and the refusal names its trace as the reason does.
+    for (role, trace_name, step_number, bad) in [
         (
             "body",
+            "the body",
+            3,
             check_item(1, bare_body, enqueue_control(), enqueue_witness()),
         ),
         (
             "failing_control",
+            "the failing control",
+            3,
             check_item(1, enqueue_body(), bare_control, enqueue_witness()),
         ),
         (
             "witness",
+            "the witness",
+            2,
             check_item(1, enqueue_body(), enqueue_control(), bare_witness),
         ),
     ] {
@@ -1183,13 +1190,16 @@ fn a_bare_package_exception_in_any_trace_of_a_check_is_repaired_at_the_checks_st
             .filter(|request| request.stage.as_str() == "checks")
             .collect();
         assert_eq!(checks_requests.len(), 2, "{role}: one call and its repair");
+        let expected = format!(
+            "{trace_name} raises package exception classes by bare name, and a bare name stands for a builtin to the harness: \
+             step {step_number} `QueueFull` (write `waiting_queue.QueueFull`)"
+        );
         assert!(
             checks_requests[1].parts.iter().any(|part| matches!(
                 part,
-                hypertrial_orchestration::ports::Part::Instruction(text)
-                    if text.contains("write `waiting_queue.QueueFull`")
+                hypertrial_orchestration::ports::Part::Instruction(text) if text.contains(&expected)
             )),
-            "{role}: the repair names the dotted form"
+            "{role}: the repair names the refusal and its dotted form, expected {expected:?}"
         );
     }
 }

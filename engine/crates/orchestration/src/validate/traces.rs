@@ -945,6 +945,60 @@ class D(B, C):
     }
 
     #[test]
+    fn a_bare_class_on_a_builtin_exception_outside_the_first_fourteen_is_refused() {
+        // `TimeoutError` is not among the fourteen builtin bases the engine first knew. A class on it is certainly an exception,
+        // so its bare name is refused like any other package exception (O77).
+        let index = index_with_kinds(
+            "QueueTimeout",
+            "class QueueTimeout(TimeoutError):\n    pass\n",
+        );
+        let reason = check_rules(
+            &index,
+            "pkg",
+            &subject(),
+            &check_raising(["QueueTimeout", "pkg.queue.QueueFull", "pkg.queue.QueueFull"]),
+        )
+        .expect_err("the bare name is refused");
+        assert!(
+            reason.contains("write `pkg.kinds.QueueTimeout`"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_constructor_of_a_class_on_a_builtin_exception_outside_the_first_fourteen_is_refused() {
+        // `constructor_owned` refuses the `__init__` a class inherits from a builtin exception (harness.py 347-356), and the
+        // engine now reads `TimeoutError` as such a base, so the static rule refuses the construction.
+        let index = index_with_kinds(
+            "QueueTimeout",
+            "class QueueTimeout(TimeoutError):\n    pass\n",
+        );
+        let body = json!({"steps": [
+            construct(),
+            enqueue("a"),
+            step("kinds.QueueTimeout.__init__", json!([1]), json!({"returns": null}), json!([])),
+        ]});
+        let control = json!({"steps": [
+            construct(),
+            step("WaitingQueue.enqueue", json!(["b"]), json!({"raises": "pkg.queue.QueueFull"}), json!([])),
+        ]});
+        let witness = json!({"steps": [construct(), enqueue("c")]});
+        let check = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &body,
+            &control,
+            &witness,
+        )
+        .expect("a check the parser reads");
+        let reason = check_rules(&index, "pkg", &subject(), &check).expect_err("refused");
+        assert!(
+            reason.contains("constructed by code outside the package"),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn a_call_through_the_packages_re_export_calls_the_subject() {
         // The smoke run's failure: `WaitingQueue.enqueue` resolves to `pkg.queue.WaitingQueue.enqueue` through
         // `__init__.py`, but the text of the two names differs.
