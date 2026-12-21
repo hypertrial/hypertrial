@@ -498,6 +498,55 @@ fn a_plain_property_is_a_property_but_not_a_cached_one() {
 }
 
 #[test]
+fn an_aliased_cached_property_is_not_certainly_a_property() {
+    // The alias is not a name the engine knows, so the decorator is unknown: the definition is neither a property nor cached,
+    // and the subject rule never reads it (O79).
+    let source = "from functools import cached_property as cp\n\nclass Box:\n    @cp\n    def total(self):\n        return 1\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/alias.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let found = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.alias.Box.total")
+        .expect("the method is indexed");
+    assert!(
+        !found.property,
+        "an aliased cached_property is not known as a property"
+    );
+    assert!(
+        !found.cached_property,
+        "an aliased cached_property is not known as cached"
+    );
+    assert!(found.unknown_decorator, "the alias is an unknown decorator");
+}
+
+#[test]
+fn a_cached_part_of_a_property_name_is_not_folded_into_the_property_chain() {
+    // `cached_property` is not a chain part, so a cached definition that shares a name with a property is not folded into
+    // it. Each keeps its own flags.
+    let source = "import functools\n\nclass Box:\n    @property\n    def size(self):\n        return 1\n\n    @functools.cached_property\n    def size(self):\n        return 2\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/chain.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let parts: Vec<_> = index
+        .definitions()
+        .filter(|d| d.symbol.as_str() == "demo.chain.Box.size")
+        .collect();
+    assert_eq!(parts.len(), 2, "the two definitions are not folded");
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|d| d.property && !d.cached_property)
+            .count(),
+        1,
+        "the property keeps its own flags"
+    );
+    assert_eq!(
+        parts.iter().filter(|d| d.cached_property).count(),
+        1,
+        "the cached part keeps its own flags"
+    );
+}
+
+#[test]
 fn a_class_records_its_receiver_subscripted_bases_and_unknown_decorators() {
     let source = "from .base import Base\n\nclass Named(Base[int]):\n    def __init__(this, n):\n        this.n = n\n\n    @staticmethod\n    def make():\n        return 1\n\n    @plugin.register\n    def hooked(self):\n        return 2\n\nclass Dynamic:\n    def __init__(self):\n        setattr(self, 'x', 1)\n\nclass Mapped:\n    def __init__(self):\n        self.__dict__['y'] = 1\n";
     let (_dir, snapshot) = snapshot_of(&[("src/demo/named.py", source)]);
