@@ -480,7 +480,21 @@ fn a_cached_property_is_a_property() {
             .find(|d| d.symbol.as_str() == symbol)
             .expect("the method is indexed");
         assert!(found.property, "{symbol} is a cached property");
+        assert!(found.cached_property, "{symbol} is marked as cached");
     }
+}
+
+#[test]
+fn a_plain_property_is_a_property_but_not_a_cached_one() {
+    let source = "class Box:\n    @property\n    def size(self):\n        return 1\n\n    @size.setter\n    def size(self, value):\n        pass\n";
+    let (_dir, snapshot) = snapshot_of(&[("src/demo/plain.py", source)]);
+    let index = SymbolIndex::build(&snapshot, &[&Python]).expect("indexes");
+    let found = index
+        .definitions()
+        .find(|d| d.symbol.as_str() == "demo.plain.Box.size")
+        .expect("the property chain is indexed");
+    assert!(found.property, "a folded property chain is a property");
+    assert!(!found.cached_property, "a property chain is not cached");
 }
 
 #[test]

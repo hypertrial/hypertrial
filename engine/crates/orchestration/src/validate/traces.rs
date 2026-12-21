@@ -151,11 +151,12 @@ pub fn parse_check(
 
 /// The engine's own rules for a parsed check: the body differs from its failing control, every operation of every trace
 /// resolves to a definition inside `package`, the body, the failing control and the witness all call `subject` or a
-/// member of it, or, when `subject` is a property, read it in an observation (O79), and each trace meets the static part
-/// of the harness contract (`harness_contract`). The subject and the
-/// operations are compared by the definitions they resolve to, so a call through the package's re-export of the subject
-/// counts. A subject the search cannot stub is refused whatever the traces do, as the stage skips it (O75). The rule is the
-/// engine's, so it can refuse a check the model wrote; it does not make the check true.
+/// member of it, or, when `subject` is a plain property, read it in an observation (O79), and each trace meets the static
+/// part of the harness contract (`harness_contract`). A step that calls a plain property subject is refused, since the
+/// harness does not call a property (O79). The subject and the operations are compared by the definitions they resolve
+/// to, so a call through the package's re-export of the subject counts. A subject the search cannot stub is refused
+/// whatever the traces do, as the stage skips it (O75). The rule is the engine's, so it can refuse a check the model
+/// wrote; it does not make the check true.
 pub fn check_rules(
     index: &SymbolIndex,
     package: &str,
@@ -184,6 +185,11 @@ pub fn check_rules(
     let strict = matches!(verdict, Some(Unsearchable::Refused(_)));
     let property = is_certain_property(index, subject);
     for (name, trace) in traces(check) {
+        if property && calls_property(&mut hierarchy, trace, &resolved) {
+            return Err(format!(
+                "the {name} calls {subject}, which is a property: the harness reads a property and does not call it, so read it in an observation"
+            ));
+        }
         if !calls(&mut hierarchy, trace, &resolved, strict, property) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }
@@ -231,18 +237,28 @@ fn calls(
     })
 }
 
-/// Whether `subject` is certainly a property of a class of the package (O79). The index marks a property by its decorator. A
-/// decorator the engine does not know may replace the property, so such a subject is not certain, and its observations do
-/// not count.
+/// Whether `subject` is certainly a plain property of a class of the package (O79): a method the index marks as a property,
+/// with no unknown decorator that may replace it, and not a `cached_property`. A cached property is a non-data descriptor,
+/// so an instance attribute of the same name shadows it and a read does not certainly run its getter.
 fn is_certain_property(index: &SymbolIndex, subject: &Symbol) -> bool {
     match index.resolve(subject) {
         Resolution::Defined(definition) => {
             definition.kind == SymbolKind::Method
                 && definition.property
+                && !definition.cached_property
                 && !definition.unknown_decorator
         }
         _ => false,
     }
+}
+
+/// Whether some settled step of `trace` calls `subject` itself, a plain property. The harness does not call a property: a
+/// non-callable value is left unattempted (harness.py 386-389), so such a step cannot give a verdict (O79).
+fn calls_property(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
+    trace.steps().iter().any(|step| {
+        resolve_call_in(hierarchy, step.call.operation.as_str())
+            .is_ok_and(|named| named.symbols.iter().any(|symbol| symbol == subject))
+    })
 }
 
 /// Whether a resolved step counts as a call of `subject`. An unsettled step may stand for the subject, so it counts, unless
@@ -484,8 +500,8 @@ class WaitingQueue:
 ";
 
     /// The inheritance and constructor shapes: a base and a subclass that inherits both its constructor and a method, a
-    /// class on `object`, a class whose base is outside the package, an instance attribute that shadows a method, and a
-    /// cached property.
+    /// class on `object`, a class whose base is outside the package, an instance attribute that shadows a method, a
+    /// cached property, a property a subclass inherits, and a property with an unknown decorator.
     const DERIVED: &str = "\
 import functools
 
@@ -516,6 +532,10 @@ class Plain(object):
         return self.count * 2
 
 
+class PlainChild(Plain):
+    pass
+
+
 class Stale(QueueFull):
     def refresh(self):
         return 1
@@ -541,6 +561,16 @@ class Lazy:
     @functools.cached_property
     def total(self):
         return self.n
+
+
+class Gauged:
+    def __init__(self):
+        self._level = 0
+
+    @register
+    @property
+    def level(self):
+        return self._level
 ";
 
     /// The bases and decorators the engine cannot see into, and the shapes it can: an `ABC` base, a subscripted package
@@ -1234,17 +1264,21 @@ class D(B, C):
 
     #[test]
     fn a_property_subject_with_neither_a_call_nor_a_read_is_refused() {
-        // A body that only reads another property, or only makes a call that is not the subject, does not reach it. The
-        // control and the witness read the subject, so only the body is refused.
-        let reading = vec![
-            construct(),
-            step(
-                "WaitingQueue.enqueue",
-                json!(["a"]),
-                returns(),
-                json!([observed("WaitingQueue.capacity", json!(2))]),
-            ),
-        ];
+        // A trace that only reads another property does not reach the subject. Each trace is refused in its own position,
+        // with the other two valid, so each refusal is the one under test. The traces differ by value, as the body and the
+        // failing control must.
+        let subject = "pkg.queue.WaitingQueue.capacity";
+        let reading = |value: i64| {
+            vec![
+                construct(),
+                step(
+                    "WaitingQueue.enqueue",
+                    json!(["a"]),
+                    returns(),
+                    json!([observed("WaitingQueue.capacity", json!(value))]),
+                ),
+            ]
+        };
         let other_property = vec![
             construct(),
             step(
@@ -1255,13 +1289,19 @@ class D(B, C):
             ),
         ];
         assert_eq!(
-            rules_for(
-                "pkg.queue.WaitingQueue.capacity",
-                other_property,
-                reading.clone(),
-                reading.clone(),
-            ),
+            rules_for(subject, other_property.clone(), reading(3), reading(4)),
             Err("the body does not call the subject pkg.queue.WaitingQueue.capacity".to_owned())
+        );
+        assert_eq!(
+            rules_for(subject, reading(2), other_property.clone(), reading(4)),
+            Err(
+                "the failing control does not call the subject pkg.queue.WaitingQueue.capacity"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            rules_for(subject, reading(2), reading(3), other_property),
+            Err("the witness does not call the subject pkg.queue.WaitingQueue.capacity".to_owned())
         );
     }
 
@@ -1287,6 +1327,107 @@ class D(B, C):
                 enqueuing,
             ),
             Err("the body does not call the subject pkg.queue.WaitingQueue.enqueue".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_call_of_a_plain_property_subject_is_refused_at_the_stage() {
+        // The harness leaves a call of a property unattempted, so a step that calls the subject is refused, with the
+        // observation form as the reason (O79).
+        let reading = |value: i64| {
+            vec![
+                construct(),
+                step(
+                    "WaitingQueue.enqueue",
+                    json!(["a"]),
+                    returns(),
+                    json!([observed("WaitingQueue.capacity", json!(value))]),
+                ),
+            ]
+        };
+        let calling = vec![
+            construct(),
+            step(
+                "WaitingQueue.capacity",
+                json!([]),
+                json!({"returns": 2}),
+                json!([]),
+            ),
+        ];
+        assert_eq!(
+            rules_for(
+                "pkg.queue.WaitingQueue.capacity",
+                calling,
+                reading(3),
+                reading(4)
+            ),
+            Err(
+                "the body calls pkg.queue.WaitingQueue.capacity, which is a property: the harness reads a property and does not call it, so read it in an observation".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_cached_property_subject_read_in_an_observation_is_not_a_call() {
+        // A cached property is a non-data descriptor, so an observation does not certainly reach it (O79). With no call
+        // of it, the body is refused as before.
+        let reading = |value: i64| {
+            vec![step(
+                "derived.Lazy.__init__",
+                json!([]),
+                returns(),
+                json!([observed("derived.Lazy.total", json!(value))]),
+            )]
+        };
+        assert_eq!(
+            rules_for("pkg.derived.Lazy.total", reading(1), reading(2), reading(3)),
+            Err("the body does not call the subject pkg.derived.Lazy.total".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_property_inherited_by_a_subclass_counts_when_it_is_observed_through_the_subclass() {
+        // `PlainChild` inherits `Plain.doubled`, so an observation of `PlainChild.doubled` reads the base's property, and the
+        // subject is the base's definition.
+        let reading = |value: i64| {
+            vec![step(
+                "derived.PlainChild.__init__",
+                json!([]),
+                returns(),
+                json!([observed("derived.PlainChild.doubled", json!(value))]),
+            )]
+        };
+        assert_eq!(
+            rules_for(
+                "pkg.derived.Plain.doubled",
+                reading(2),
+                reading(3),
+                reading(4)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_property_with_an_unknown_decorator_is_not_certain_so_its_observation_is_not_a_call() {
+        // A decorator the engine does not know may replace the property, so the subject is not certainly a property, and
+        // its observation does not count (O79).
+        let reading = |value: i64| {
+            vec![step(
+                "derived.Gauged.__init__",
+                json!([]),
+                returns(),
+                json!([observed("derived.Gauged.level", json!(value))]),
+            )]
+        };
+        assert_eq!(
+            rules_for(
+                "pkg.derived.Gauged.level",
+                reading(0),
+                reading(1),
+                reading(2)
+            ),
+            Err("the body does not call the subject pkg.derived.Gauged.level".to_owned())
         );
     }
 

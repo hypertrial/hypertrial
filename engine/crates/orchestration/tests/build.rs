@@ -2497,7 +2497,7 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
         "checks",
         (
             "checks/9",
-            "041204f5a3ba129d36cf9733e5a13b6eeeb1ff03852b60a45eb44753d62a9c28",
+            "aab02a5c66c34caa95ffa423eea0aaf839aa4987e931a93d553b962b841a591e",
         ),
     ),
     (
@@ -6225,6 +6225,14 @@ fn subject_check(subject: &str, obligation: &RecordId, number: u64) -> Value {
         .strip_prefix("waiting_queue.")
         .expect("a symbol of the package");
     let call = |arg: String| match name.rsplit_once('.') {
+        // A property is read as an observation, never called (O79): the constructor step reads it, and carries the
+        // obligation's identifier as its argument.
+        Some(("WaitingQueue", "size")) => trace(vec![step(
+            "WaitingQueue.__init__",
+            json!([arg]),
+            returns(Value::Null),
+            size(0),
+        )]),
         // A member: construct the class first, then call the member on the instance.
         Some((class, member)) if member != "__init__" => trace(vec![
             step(

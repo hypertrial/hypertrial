@@ -309,6 +309,15 @@ fn is_property(decorators: &[Expr]) -> bool {
     })
 }
 
+/// Whether a decorator makes the definition a `cached_property`: `cached_property`, bare or as `functools.cached_property`.
+fn is_cached_property(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|decorator| match decorator {
+        Expr::Name(name) => name.id.as_str() == "cached_property",
+        Expr::Attribute(attribute) => attribute.attr.as_str() == "cached_property",
+        _ => false,
+    })
+}
+
 /// Whether some decorator is one the engine does not recognize. The recognized ones are the property parts, `staticmethod`,
 /// `classmethod` and `overload`, by name or as an attribute.
 fn unknown_decorator(decorators: &[Expr]) -> bool {
@@ -482,6 +491,9 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
             continue;
         }
         let property = members.iter().any(|record| record.definition.property);
+        let cached = members
+            .iter()
+            .any(|record| record.definition.cached_property);
         let unknown = members
             .iter()
             .any(|record| record.definition.unknown_decorator);
@@ -505,6 +517,7 @@ fn fold_chains(records: Vec<Record>) -> Vec<Record> {
         if let Some(record) = slots[first].as_mut() {
             record.definition.lines = lines;
             record.definition.property = property;
+            record.definition.cached_property = cached;
             record.definition.unknown_decorator = unknown;
             record.chain = true;
         }
@@ -542,6 +555,7 @@ impl Scanner<'_> {
                     kind: SymbolKind::Module,
                     asynchronous: false,
                     property: false,
+                    cached_property: false,
                     bases: Vec::new(),
                     instance_attributes: Vec::new(),
                     unknown_decorator: false,
@@ -728,6 +742,7 @@ impl Scanner<'_> {
                 kind,
                 asynchronous: head.asynchronous,
                 property: is_property(head.decorators),
+                cached_property: is_cached_property(head.decorators),
                 bases: Vec::new(),
                 instance_attributes: Vec::new(),
                 unknown_decorator: unknown_decorator(head.decorators),

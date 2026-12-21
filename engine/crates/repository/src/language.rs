@@ -30,6 +30,10 @@ pub struct Definition {
     /// Whether the definition is a property: a method marked `@property`, or a part of a property chain (a setter, getter
     /// or deleter). A property is read as an attribute, so no call names one.
     pub property: bool,
+    /// Whether the definition is a `cached_property`, which is also a property. It is a non-data descriptor: an instance
+    /// attribute of the same name shadows it, and its getter runs once per instance, so a read does not certainly run it.
+    /// False for other kinds.
+    pub cached_property: bool,
     /// The explicit base classes of a class, as dotted text, in order. A base that is not a dotted name is an empty
     /// string. Empty for other kinds.
     pub bases: Vec<String>,
