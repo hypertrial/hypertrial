@@ -93,8 +93,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
   panics the parser. A content block of type `thinking` or `redacted_thinking` is accepted and skipped: it does not
   contribute to `Response::text`, and no thinking text is stored. The key check and the strict parse still cover the whole
-  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. For a reply the
-  gateway accepts, the transfer log records the reply digest, which covers the whole body, thinking included. Any other
+  body, thinking blocks included, so a duplicate key, or the key in a thinking block, refuses the reply. Whatever the outcome,
+  the transfer log records the facts of every HTTP reply the provider read: its request id, and the digest and length of
+  the body, thinking included (see "Transfer log format"). Any other
   block type that is not `text` is refused as malformed. A reply with no non-empty text, whether it has no `text` block or
   only empty ones, such as one with only thinking blocks, is refused as malformed for every request, structured or not,
   and its usage is charged when it reads, as for any malformed reply.
@@ -302,8 +303,19 @@ The transfer log is JSON lines, one event per line: `intent` (written and synced
 after an attempt, or once for a refused call, with attempt 0) and `cap_override`. `read_log` reads it strictly, and an
 unknown field is refused.
 
-An outcome records the fields of `TransferEntry`. Two are optional, and a line written before they existed reads as
-`None`:
+An outcome records the fields of `TransferEntry`. Three are optional, and a line written before they existed reads as
+`None`: `elapsed_ms`, `cause` and `response_bytes`.
+
+- `provider_request_id`, `response_digest` and `response_bytes` are the reply facts of the attempt. They are set on
+  every outcome whose exchange read an HTTP reply, whatever the outcome: accepted, refused, truncated, malformed (a
+  schema mismatch, a reply that names another model, or a reply cut short), a rejected status (400, 401, 403, 404, 413,
+  422, 429, 503, 529 or any other), and a reply above its bound. The provider sends the request id from its response
+  headers. It is absent when the provider sent none, and a value that is not a plausible identifier is recorded as `invalid`. `response_digest` is the SHA-256 of the body bytes received, and
+  `response_bytes` is their number. A body that could not be read whole (the connection closed early, or the read timed
+  out) gives the digest and length of the bytes received, so the whole body's length is then not known. Nothing is set when
+  no HTTP reply arrived: a transport failure before a response, a timed-out lookup, a refused connection, or a credential
+  that could not be read. A refused call (attempt 0) and a budget stop have none. The raw body is not kept: the log holds
+  no provider text, so a refused reply is traced by its request id in the provider's console and by its digest and length.
 
 - `elapsed_ms` (an integer): the milliseconds from before `exchange` to its return, by the monotonic clock. It is set on
   every attempt's outcome. It is absent on an attempt-0 outcome, a refused call or a budget stop, which made no exchange. It measures the time
@@ -313,12 +325,12 @@ An outcome records the fields of `TransferEntry`. Two are optional, and a line w
   `elapsed_ms`. It is absent on every other outcome.
 
 Both are omitted from the line when absent, so a refused call's line is the same bytes as before. A log
-written by this version holds `elapsed_ms` and `cause` on attempts, which a build made before this version refuses
+written by this version holds `elapsed_ms`, `cause` and, on attempts that read a reply, the reply facts, which a build made before this version refuses
 (its strict reader has no such fields). The v2 engine is not released, so that is not a migration. A run written by this
 build therefore cannot be resumed or capped by an older build.
 
 The round trip is tested in `transfer.rs`: a line with the fields and a line without them each read back to the event
-that wrote them.
+that wrote them. The reply facts for each outcome kind are tested in `tests/claude_wire.rs` against the loopback stub.
 
 ## Limits
 

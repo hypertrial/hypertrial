@@ -176,9 +176,14 @@ pub struct TransferEntry {
     /// The provider's request id. A value that is not a plausible id is recorded as `invalid`.
     #[serde(default)]
     pub provider_request_id: Option<String>,
-    /// The digest of the reply, when one arrived.
+    /// The digest of the reply body, when an HTTP reply arrived. For a body that could not be read whole, it covers
+    /// the bytes received.
     #[serde(default, deserialize_with = "de_opt_digest")]
     pub response_digest: Option<Digest>,
+    /// The number of reply body bytes received, which `response_digest` covers. Absent when no HTTP reply arrived, and
+    /// on a line written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_bytes: Option<u64>,
     /// The usage the provider reported, when it did.
     #[serde(default)]
     pub usage: Option<Usage>,
@@ -662,6 +667,7 @@ mod tests {
             inclusions: Vec::new(),
             provider_request_id: None,
             response_digest: None,
+            response_bytes: None,
             usage: None,
             cost: Cost::from_micro_dollars(cost),
             outcome: Outcome::Succeeded,
@@ -737,6 +743,7 @@ mod tests {
         let bare_line = serde_json::to_string(&bare).expect("encodes");
         assert!(!bare_line.contains("elapsed_ms"), "{bare_line}");
         assert!(!bare_line.contains("cause"), "{bare_line}");
+        assert!(!bare_line.contains("response_bytes"), "{bare_line}");
         assert_eq!(
             read_log(&format!("{bare_line}\n")).expect("reads"),
             vec![bare]
@@ -749,9 +756,14 @@ mod tests {
         timed.outcome = Outcome::Failed(FailureClass::Transport);
         timed.elapsed_ms = Some(1_250);
         timed.cause = Some("the connection was refused".to_owned());
+        timed.response_bytes = Some(42);
         let timed = LogEvent::Outcome(timed);
         let timed_line = serde_json::to_string(&timed).expect("encodes");
         assert!(timed_line.contains(r#""elapsed_ms":1250"#), "{timed_line}");
+        assert!(
+            timed_line.contains(r#""response_bytes":42"#),
+            "{timed_line}"
+        );
         assert!(
             timed_line.contains(r#""cause":"the connection was refused""#),
             "{timed_line}"

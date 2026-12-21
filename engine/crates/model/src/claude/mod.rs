@@ -15,7 +15,7 @@ use crate::schema;
 use endpoint::{Endpoint, Lookup, Resolve, system_resolve};
 use serde_json::{Value, json};
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::time::Duration;
 use ureq::http::HeaderValue;
 
@@ -232,15 +232,21 @@ impl Provider for ClaudeProvider {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
+        // The bytes are kept as far as the read got, so the transfer log can record what arrived when the read fails. The
+        // read is the same as `read_to_vec`, which discards them.
+        let mut body = Vec::new();
         let read = response
             .body_mut()
             .with_config()
             .limit(MAX_REPLY_BYTES)
-            .read_to_vec();
+            .reader()
+            .read_to_end(&mut body)
+            .map_err(ureq::Error::from);
+        attempt.note_reply(request_id.clone(), &body);
         match (status, read) {
-            (200, Ok(body)) => reply::success(&body, request.schema.is_some(), request_id, secret),
+            (200, Ok(_)) => reply::success(&body, request.schema.is_some(), request_id, secret),
             (200, Err(error)) => Err(body_error(error)),
-            (_, Ok(body)) => Err(reply::failure(status, &body, retry_after, secret)),
+            (_, Ok(_)) => Err(reply::failure(status, &body, retry_after, secret)),
             (_, Err(_)) => Err(reply::failure(status, &[], retry_after, secret)),
         }
     }

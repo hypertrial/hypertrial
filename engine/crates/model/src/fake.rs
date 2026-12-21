@@ -160,6 +160,7 @@ impl Provider for FakeProvider {
             }),
             Some(Step::Fail(error)) => Err(error),
             Some(Step::Answer { text, usage }) => {
+                attempt.note_reply(Some("fake-request".to_owned()), text.as_bytes());
                 let structured = attempt.request().schema.is_some();
                 let json = if structured {
                     Some(

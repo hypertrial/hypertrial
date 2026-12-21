@@ -2,7 +2,9 @@
 
 use crate::request::Request;
 use crate::response::{Response, Usage};
+use hypertrial_contracts::Digest;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// A model provider. It encodes a request into the exact bytes it sends, and makes one attempt at sending them.
@@ -27,8 +29,33 @@ pub trait Provider: Send + Sync {
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
-    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry.
+    /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. Once it has read an HTTP
+    /// reply, it must call [`Attempt::note_reply`] with what it read, whatever the outcome, so the transfer log keeps it.
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, ProviderError>;
+}
+
+/// What an HTTP reply carried, as the transfer log records it: the provider's request id when it sent one, and the
+/// digest and length of the body bytes received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyFacts {
+    /// The provider's request id from the response headers, when it sent one. An implausible value is recorded as `invalid`.
+    pub provider_request_id: Option<String>,
+    /// The SHA-256 of the body bytes received.
+    pub response_digest: Digest,
+    /// The number of body bytes received.
+    pub response_bytes: u64,
+}
+
+/// Where an attempt's reply facts are written. The gateway makes one per attempt and reads it after the attempt, so
+/// the facts reach the transfer log whatever the outcome. Nothing is written when no HTTP reply arrived.
+#[derive(Debug, Default)]
+pub(crate) struct ReplyNote(Mutex<Option<ReplyFacts>>);
+
+impl ReplyNote {
+    /// Takes the facts written so far. `None` when no HTTP reply was read.
+    pub(crate) fn take(&self) -> Option<ReplyFacts> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 /// One attempt at sending a request. Only the gateway creates one.
@@ -37,14 +64,21 @@ pub struct Attempt<'a> {
     request: &'a Request,
     body: &'a [u8],
     number: u32,
+    reply: &'a ReplyNote,
 }
 
 impl<'a> Attempt<'a> {
-    pub(crate) fn new(request: &'a Request, body: &'a [u8], number: u32) -> Self {
+    pub(crate) fn new(
+        request: &'a Request,
+        body: &'a [u8],
+        number: u32,
+        reply: &'a ReplyNote,
+    ) -> Self {
         Self {
             request,
             body,
             number,
+            reply,
         }
     }
 
@@ -61,6 +95,17 @@ impl<'a> Attempt<'a> {
     /// The attempt's number within its call: 1 for the first attempt, 2 for the first retry, and so on.
     pub fn number(&self) -> u32 {
         self.number
+    }
+
+    /// Records what an HTTP reply carried: its request id, when the provider sent one, and the bytes of its body as
+    /// received, which may be fewer than the whole body when the read failed. Call it once, after the body read.
+    pub fn note_reply(&self, provider_request_id: Option<String>, body: &[u8]) {
+        let facts = ReplyFacts {
+            provider_request_id,
+            response_digest: Digest::of_bytes(body),
+            response_bytes: u64::try_from(body.len()).unwrap_or(u64::MAX),
+        };
+        *self.reply.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(facts);
     }
 }
 
