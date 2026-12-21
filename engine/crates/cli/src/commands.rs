@@ -946,4 +946,46 @@ mod tests {
         assert!(resolved.ends_with("real/not-yet/deeper"), "{resolved:?}");
         assert!(resolved.starts_with(std::fs::canonicalize(&real).expect("canonical")));
     }
+
+    #[test]
+    fn the_transfer_log_of_a_relative_state_is_the_log_of_the_absolute_state() {
+        // The state is the one the parser hands the command, so the log is derived from what `build_command` derives it
+        // from. Live mode cannot run in the end-to-end tests, so the path is checked here.
+        use super::transfer_log;
+        use crate::args::{Command, parse};
+        let words = [
+            "build",
+            "--repo",
+            "/r",
+            "--revision",
+            "abc",
+            "--package",
+            "p",
+            "--state",
+            "relative-state",
+            "--target",
+            "t",
+            "--image",
+            "i",
+            "--model",
+            "m",
+            "--max-dollars",
+            "1",
+        ]
+        .map(std::ffi::OsString::from);
+        let state = match parse(&words).expect("the arguments parse") {
+            Command::Build(build) => build.state,
+            other => panic!("not a build: {other:?}"),
+        };
+        let cwd = std::env::current_dir().expect("the working directory");
+        let log = transfer_log(&state, "t");
+        assert!(log.is_absolute(), "{log:?}");
+        assert_eq!(log, transfer_log(&cwd.join("relative-state"), "t"));
+        assert_eq!(
+            log,
+            cwd.join("relative-state")
+                .join("transfer-logs")
+                .join("t.jsonl")
+        );
+    }
 }
