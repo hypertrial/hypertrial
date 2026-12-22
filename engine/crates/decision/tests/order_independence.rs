@@ -79,6 +79,7 @@ proptest! {
         let mut values = fixture_values();
         let mut doc = value_of(&values, "source-spec-capacity");
         doc["id"] = serde_json::json!("source-spec-capacity-b");
+        doc["path"] = serde_json::json!("docs/spec-b.md");
         values.push(doc);
         let mut claim = value_of(&values, "claim-full-rejects");
         claim["id"] = serde_json::json!("claim-full-rejects-b");

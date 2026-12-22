@@ -1,5 +1,5 @@
 //! Stage S9: Sources Disagree. The decision crate names each pair of stated claims on one subject that cite different
-//! documents or tests. One `sources-disagree/1` call is made for each pair. The model judges whether the two passages it
+//! documents or tests. One `sources-disagree/2` call is made for each pair. The model judges whether the two passages it
 //! names can both hold, and each passage must be a real passage of the file its claim cites (S1's citation check). A pair
 //! the model judges to disagree is listed as a suspected item that names both sources. It is never a finding: the decision
 //! crate has no finding kind for it (open decision O3), and orchestration must not mint verdicts.
@@ -13,7 +13,7 @@ use crate::validate::citations::{self, Cite};
 use crate::validate::{exact_keys, string, text};
 use hypertrial_contracts::{Network, Record, RecordId, RelPath};
 use hypertrial_decision::{Candidate, source_candidates};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// A judged candidate: the two claims, the file each claim cites, and the model's reading of the two passages.
 pub(crate) struct Judgement {
@@ -57,19 +57,25 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
             ))));
         };
         let paths = (one.path.clone(), two.path.clone());
-        // Two passages of one file are not a disagreement between sources, and a call would name one file twice.
+        // The decision crate names only pairs of sources in different files, so two passages of one file here is a fault of
+        // the decision crate, not of the model.
         if paths.0 == paths.1 {
-            continue;
+            return Err(Halt::Failed(BuildError::Invariant(format!(
+                "candidate sources {} and {} are both in {}",
+                sources.0, sources.1, paths.0
+            ))));
         }
         let prompt =
             sources_disagree::prompt(&inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
+        let label = format!("pair {} {}", claims.0, claims.1);
         let judged = run.gather(
             sources_disagree::STAGE,
             &prompt,
             &mut out,
             &|value, _info| {
-                let judgement = validate_judgement(inventory, value, &claims, &paths)?;
-                Ok(vec![("reply".to_owned(), Ok(judgement))])
+                let fields = shape(value)?;
+                let judgement = judge(inventory, &fields, &claims, &paths);
+                Ok(vec![(label.clone(), judgement)])
             },
         )?;
         for judgement in judged {
@@ -84,13 +90,16 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
     Ok(out)
 }
 
-/// The shape of a reply: whether the passages disagree, the question they raise, and one passage from each file.
-fn validate_judgement(
-    inventory: &Inventory,
-    value: &Value,
-    claims: &(RecordId, RecordId),
-    paths: &(RelPath, RelPath),
-) -> Result<Judgement, String> {
+/// The shape of a reply: whether the passages disagree, the question they raise, and the two passages. A fault here is a
+/// fault of the whole reply, and it stops the stage after the repair.
+struct Shape<'a> {
+    disagree: bool,
+    statement: &'a str,
+    first: &'a Value,
+    second: &'a Value,
+}
+
+fn shape(value: &Value) -> Result<Shape<'_>, String> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(
         object,
@@ -102,17 +111,37 @@ fn validate_judgement(
         .and_then(Value::as_bool)
         .ok_or("disagree is not a boolean")?;
     let statement = string(object, "statement")?;
-    let statement = if disagree {
-        text(statement)?.as_str().to_owned()
+    Ok(Shape {
+        disagree,
+        statement,
+        first: object
+            .get("first")
+            .ok_or("the reply has no first passage")?,
+        second: object
+            .get("second")
+            .ok_or("the reply has no second passage")?,
+    })
+}
+
+/// The judgement of one pair. A statement the text check refuses, a passage that fails its citation check, or a passage in the
+/// wrong file, refuses only this pair.
+fn judge(
+    inventory: &Inventory,
+    fields: &Shape<'_>,
+    claims: &(RecordId, RecordId),
+    paths: &(RelPath, RelPath),
+) -> Result<Judgement, String> {
+    let statement = if fields.disagree {
+        text(fields.statement)?.as_str().to_owned()
     } else {
         String::new()
     };
-    passage(inventory, object, "first", &paths.0)?;
-    passage(inventory, object, "second", &paths.1)?;
+    passage(inventory, fields.first, "first", &paths.0)?;
+    passage(inventory, fields.second, "second", &paths.1)?;
     Ok(Judgement {
         claims: claims.clone(),
         paths: paths.clone(),
-        disagree,
+        disagree: fields.disagree,
         statement,
     })
 }
@@ -120,13 +149,10 @@ fn validate_judgement(
 /// One passage of a reply, checked as a citation is, and required to lie in the file its claim cites.
 fn passage(
     inventory: &Inventory,
-    object: &Map<String, Value>,
+    value: &Value,
     key: &str,
     expected: &RelPath,
 ) -> Result<Cite, String> {
-    let value = object
-        .get(key)
-        .ok_or_else(|| format!("the reply has no {key} passage"))?;
     let cite = citations::check(&inventory.snapshot, &inventory.roles, value)?;
     if &cite.path != expected {
         return Err(format!(

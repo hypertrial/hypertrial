@@ -1,7 +1,7 @@
 //! Stage S3: obligations, the parts of what a claim requires of the code. A claim's obligations are judged by the fidelity
 //! stage before any of them is written.
 
-use super::{Prompt, PromptError, included, record_part};
+use super::{Prompt, PromptError, Repair, included, record_part};
 use hypertrial_contracts::{Record, RelPath};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -61,6 +61,7 @@ pub fn prompt(
         instruction,
         parts,
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

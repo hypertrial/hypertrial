@@ -7,7 +7,7 @@ use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfe
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{ModelCallError, ModelRequest, Part};
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, Repair};
 use crate::store::{JournalEntry, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use serde_json::{Value, json};
@@ -260,6 +260,8 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
+            // Whether the reply holds any item at all. A repair that yields none does not answer a deferred whole-reply refusal.
+            let repair_yielded = !checked.is_empty();
             let mut refused: Vec<(String, String)> = Vec::new();
             let mut accepted_now: BTreeSet<String> = BTreeSet::new();
             for (item, result) in checked {
@@ -274,6 +276,28 @@ impl Run<'_> {
                     Err(reason) => refused.push((item, reason)),
                 }
             }
+            // The claims repair (`Repair::RefusedClaims`) names each refused claim by its label. A label that names a claim is asked
+            // once, however many items of the reply carry it, and the first of them gives the reason. A position label (`claims[i]`)
+            // names no claim the model can identify, so its refusal is recorded now and is not sent for repair; with nothing left
+            // to repair, no repair call is made.
+            if attempt == 0 && prompt.repair == Repair::RefusedClaims {
+                let mut seen = BTreeSet::new();
+                refused.retain(|(item, _)| seen.insert(item.clone()));
+                let (positional, fixable): (Vec<_>, Vec<_>) = std::mem::take(&mut refused)
+                    .into_iter()
+                    .partition(|(item, _)| item.starts_with("claims["));
+                refused = fixable;
+                for (item, reason) in positional {
+                    let item = record_item(&item);
+                    let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                    out.rejected.push(Rejected {
+                        stage: stage.to_owned(),
+                        item,
+                        reason,
+                        record: Some(record.to_string()),
+                    });
+                }
+            }
             // A refusal is recorded only when the repair does not fix it. The refusals of the first reply wait for the repair
             // (`deferred`). At the repair, a deferred refusal is written unless the repair accepts or refuses its label: an
             // accepted label is fixed, and a refused one is written once, as the repair's own refusal. A reply-level refusal
@@ -283,11 +307,7 @@ impl Run<'_> {
                     .iter()
                     .map(|(item, reason)| (item.clone(), reason.clone(), reply.value.clone()))
                     .collect();
-                let refusals: Vec<String> = refused
-                    .iter()
-                    .map(|(item, reason)| format!("{item}: {reason}"))
-                    .collect();
-                request = prompt.repair_request(&refusals, self.next_call()?)?;
+                request = prompt.repair_request(&refused, self.next_call()?)?;
                 continue;
             }
             // The labels of the deferred refusals. A repair that refuses one of them again is recorded once, as the repair's
@@ -301,12 +321,19 @@ impl Run<'_> {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();
                 for (item, reason, value) in std::mem::take(&mut deferred) {
-                    if item == "reply"
-                        || accepted_now.contains(&item)
-                        || refused_now.contains(&item)
-                    {
+                    // A whole reply refused is answered by a repair that yields an item. A position label (`claims[i]`) names
+                    // no claim, so a repair's item at that position does not answer it: only a label that names a claim does.
+                    let answered = if item == "reply" {
+                        repair_yielded
+                    } else if item.starts_with("claims[") {
+                        false
+                    } else {
+                        accepted_now.contains(&item) || refused_now.contains(&item)
+                    };
+                    if answered {
                         continue;
                     }
+                    let item = record_item(&item);
                     let record = self.refusal_record(stage, &item, &reason, &value)?;
                     out.rejected.push(Rejected {
                         stage: stage.to_owned(),
@@ -317,17 +344,19 @@ impl Run<'_> {
                 }
             }
             for (item, reason) in refused {
-                // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
-                // not recorded. Only a label that names a group is compared: a position such as `claims[2]` may name another
+                // A repair that refuses an obligation or a claim the first reply accepted does not undo it, so the refusal is not
+                // recorded. Only a label that names a group or a claim is compared: a position such as `claims[2]` may name another
                 // item in the repair. A label the first reply also refused is not dropped here, since its deferred copy is
                 // not written: this refusal is its one record.
                 if attempt == 1
-                    && names_group(&item)
+                    && (names_group(&item) || names_claim(&item))
+                    && earlier.contains(&item)
                     && earlier.contains(&item)
                     && !deferred_labels.contains(&item)
                 {
                     continue;
                 }
+                let item = record_item(&item);
                 let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
                 out.rejected.push(Rejected {
                     stage: stage.to_owned(),
@@ -363,6 +392,24 @@ impl Run<'_> {
 /// identifiers of the checks stage (`obligation <id>`) are not group numbers.
 fn names_group(label: &str) -> bool {
     label.starts_with("check ")
+}
+
+/// The longest item a rejected record carries, in bytes. A label holds the model's own text, so a longer one is cut and marked
+/// with its length: the same label always gives the same item.
+const MAX_ITEM_BYTES: usize = 512;
+
+/// A label as a rejected record names it, at most `MAX_ITEM_BYTES` long.
+fn record_item(label: &str) -> String {
+    if label.len() <= MAX_ITEM_BYTES {
+        return label.to_owned();
+    }
+    let marker = format!("...[{} bytes]", label.len());
+    format!("{}{marker}", bounded(label, MAX_ITEM_BYTES - marker.len()))
+}
+
+/// Whether an item label names a claim: a claim's label is a JSON array of its subject, condition and guarantee.
+fn names_claim(label: &str) -> bool {
+    label.starts_with('[')
 }
 
 /// The format name of a rejected-output record.

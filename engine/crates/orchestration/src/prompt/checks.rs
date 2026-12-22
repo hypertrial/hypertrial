@@ -1,7 +1,7 @@
 //! Stage S4: checks. For each obligation, a trace that tests it, a failing control, and a witness that the case occurs.
 //! A trace is data. A pinned harness runs it, and no model code runs.
 
-use super::{Prompt, PromptError, included, record_part};
+use super::{Prompt, PromptError, Repair, included, record_part};
 use hypertrial_contracts::{Record, RelPath};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -127,6 +127,7 @@ pub fn prompt(
         instruction: instruction(package),
         parts,
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

@@ -115,11 +115,30 @@ pub(crate) fn validate_reply(
         .enumerate()
         .map(|(index, item)| {
             (
-                format!("claims[{index}]"),
+                claim_label(item, index),
                 check_item(inventory, basis, item, info),
             )
         })
         .collect())
+}
+
+/// The label of one claim of a reply: its subject, condition and guarantee as a JSON array, which the repair names it by,
+/// or its position when the claim has no subject, condition or guarantee text. The array keeps the three fields apart, so
+/// no two claims with different fields share a label.
+fn claim_label(value: &Value, index: usize) -> String {
+    let fields = value.as_object().and_then(|object| {
+        Some([
+            object.get("subject")?.as_str()?,
+            object.get("condition")?.as_str()?,
+            object.get("guarantee")?.as_str()?,
+        ])
+    });
+    match fields {
+        Some(fields) => {
+            serde_json::to_string(&fields).unwrap_or_else(|_| format!("claims[{index}]"))
+        }
+        None => format!("claims[{index}]"),
+    }
 }
 
 /// One claim: its fields, its subject, its citations checked against the snapshot and the basis, and its assumptions.

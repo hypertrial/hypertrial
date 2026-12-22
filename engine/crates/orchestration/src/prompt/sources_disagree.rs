@@ -2,7 +2,7 @@
 //! documents or tests. The model says whether their passages cannot both hold, and it names one passage from each file.
 //! Each passage is checked against its file as a citation is (S1), so the question names real text from both sources.
 
-use super::{Prompt, PromptError, included, record_part};
+use super::{Prompt, PromptError, Repair, included, record_part};
 use hypertrial_contracts::{Record, RelPath};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "sources-disagree";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "sources-disagree/1";
+pub const PROMPT_VERSION: &str = "sources-disagree/2";
 
 /// The schema of the reply: whether the two passages disagree, the question a reader must settle, and one passage from each
 /// file.
@@ -21,8 +21,8 @@ pub fn schema() -> Value {
         "required": ["path", "start", "end", "quote"],
         "properties": {
             "path": {"type": "string"},
-            "start": {"type": "integer", "minimum": 1},
-            "end": {"type": "integer", "minimum": 1},
+            "start": {"type": "integer"},
+            "end": {"type": "integer"},
             "quote": {"type": "string"}
         }
     });
@@ -56,6 +56,7 @@ pub fn prompt(
             included(snapshot, files.1)?,
         ],
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

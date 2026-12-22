@@ -1,6 +1,6 @@
 //! Stage S2: dependencies between claims. Claim A depends on claim B when A relies on B's guarantee.
 
-use super::{Prompt, PromptError, record_part};
+use super::{Prompt, PromptError, Repair, record_part};
 use hypertrial_contracts::Record;
 use serde_json::{Value, json};
 
@@ -44,6 +44,7 @@ pub fn prompt(claims: &[Record]) -> Result<Prompt, PromptError> {
         instruction: INSTRUCTION.to_owned(),
         parts,
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

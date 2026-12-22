@@ -2442,8 +2442,10 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
     let report = &stdout_of(&run)["report"];
     assert_eq!(report["error"]["stage"], "claims-stated");
     // The rate-limited attempt was answered, so the gateway charges it the worst case until the price table confirms that
-    // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge.
-    assert_eq!(report["error"]["spent"], "0.005508", "{report}");
+    // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge. The worst case
+    // is priced on the request's bytes, so the sentence that claims-stated/2 added to its instruction (30 bytes, 4 micro-dollars
+    // at the cache-write rate) is the whole change from the earlier 0.005508.
+    assert_eq!(report["error"]["spent"], "0.005512", "{report}");
     assert_eq!(
         stub.authorizations(),
         [format!("Bearer {TOKEN}")],

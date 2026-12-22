@@ -24,12 +24,27 @@ use std::fmt::Write as _;
 /// The most output tokens one stage call may produce.
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
 
+/// How a repair request asks for corrections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repair {
+    /// The whole reply is asked again: the model sends the complete corrected JSON.
+    Complete,
+    /// Only the refused claims are asked again. The model sends a corrected version of each claim it can fix and omits the
+    /// rest. The prompt asks it to send no other claim, which the engine does not enforce. The claims stages use it, so the
+    /// claims of the first reply that the repair does not mention are kept.
+    RefusedClaims,
+}
+
+/// The longest reason a repair request carries, in characters. A reason may hold the model's own text, so a longer one is
+/// cut. A label is never cut: it names the item the repair must correct.
+const MAX_REASON_CHARS: usize = 400;
+
 /// One stage's prompt, before the port sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     /// The stage that makes the call.
     pub stage: &'static str,
-    /// The version of the prompt, such as `claims-stated/1`.
+    /// The version of the prompt, such as `claims-stated/2`.
     pub prompt_version: &'static str,
     /// The instruction text the engine writes.
     pub instruction: String,
@@ -37,6 +52,8 @@ pub struct Prompt {
     pub parts: Vec<Part>,
     /// The JSON Schema the reply must match.
     pub schema: Value,
+    /// How a repair request of this prompt asks for corrections.
+    pub repair: Repair,
 }
 
 impl Prompt {
@@ -49,18 +66,32 @@ impl Prompt {
         self.request_with(&[], call)
     }
 
-    /// The request with one repair instruction appended. It names each refusal, so the model can correct its reply.
+    /// The request with one repair instruction appended. It names each refused item by its label and gives its reason, so
+    /// the model can correct its reply. A whole reply refused (`reply`) names no item, so its repair asks for the complete
+    /// reply again, whatever the stage's repair.
     pub fn repair_request(
         &self,
-        refusals: &[String],
+        refused: &[(String, String)],
         call: RecordId,
     ) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
-        let mut text = String::from(
-            "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n",
-        );
-        for reason in refusals {
+        let mode = if refused.iter().any(|(item, _)| item == "reply") {
+            Repair::Complete
+        } else {
+            self.repair
+        };
+        let mut text = String::from(match mode {
+            Repair::Complete => {
+                "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
+            }
+            Repair::RefusedClaims => {
+                "Your previous reply refused these claims, each listed with its label (its subject, condition and guarantee) and the reason it was refused. Reply again with JSON only, matching the schema. Include a corrected version of each listed claim you can correct. Keep its subject, condition and guarantee unless the reason says one of them is wrong or does not match, and correct what the reason names. Omit a claim you cannot correct. Include no other claim:\n"
+            }
+        });
+        for (item, reason) in refused {
             text.push_str("- ");
-            text.push_str(reason);
+            text.push_str(&one_line(item));
+            text.push_str(": ");
+            text.push_str(&reason_line(reason));
             text.push('\n');
         }
         self.request_with(&[Part::Instruction(text)], call)
@@ -83,6 +114,27 @@ impl Prompt {
             max_output_tokens: MAX_OUTPUT_TOKENS,
         })
     }
+}
+
+/// Text as one line of a repair request: newlines escaped.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .flat_map(|ch| match ch {
+            '\n' => vec!['\\', 'n'],
+            '\r' => vec!['\\', 'r'],
+            other => vec![other],
+        })
+        .collect()
+}
+
+/// A reason as one line of a repair request: one line, cut to `MAX_REASON_CHARS` characters.
+fn reason_line(reason: &str) -> String {
+    let escaped = one_line(reason);
+    if escaped.chars().count() <= MAX_REASON_CHARS {
+        return escaped;
+    }
+    let cut: String = escaped.chars().take(MAX_REASON_CHARS).collect();
+    format!("{cut}...")
 }
 
 /// A prompt could not be built: a file could not be read from the snapshot, or a record could not be encoded.
@@ -165,5 +217,21 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
         SymbolKind::Function => "function",
         SymbolKind::Method => "method",
         _ => "symbol",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_REASON_CHARS, one_line, reason_line};
+
+    #[test]
+    fn a_reason_is_one_line_and_cut_and_a_label_is_kept_whole() {
+        assert_eq!(one_line("a\nb\rc"), "a\\nb\\rc");
+        let long = "x".repeat(MAX_REASON_CHARS * 2);
+        let cut = reason_line(&long);
+        assert_eq!(cut.chars().count(), MAX_REASON_CHARS + 3);
+        assert!(cut.ends_with("..."));
+        let label = "y".repeat(MAX_REASON_CHARS * 2);
+        assert_eq!(one_line(&label), label);
     }
 }

@@ -8,7 +8,9 @@ use crate::carry::CarryoverReport;
 use crate::error::DecisionError;
 use crate::index::Chains;
 use crate::search::{SearchOutcome, SearchVerdict};
-use hypertrial_contracts::{Basis, Cites, Network, Record, RecordId, Revision, SourceRole, Symbol};
+use hypertrial_contracts::{
+    Basis, Cites, Network, Record, RecordId, RelPath, Revision, SourceRole, Symbol,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A counted finding.
@@ -35,14 +37,14 @@ pub enum Finding {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Candidate {
-    /// Two stated claims on the same subject cite different documents or tests, and may disagree. The condition text is not
-    /// compared, so a candidate is a pair to read, not a contradiction.
+    /// Two stated claims on the same subject cite documents or tests in different files, and may disagree. The condition text
+    /// is not compared, so a candidate is a pair to read, not a contradiction.
     SourcesDisagree {
         /// The shared subject.
         subject: Symbol,
         /// The two claims, in identifier order.
         claims: (RecordId, RecordId),
-        /// One document or test cited by each claim, in the same order, and different from each other.
+        /// One document or test cited by each claim, in the same order, the two in different files.
         sources: (RecordId, RecordId),
     },
 }
@@ -92,14 +94,16 @@ pub fn survivor_findings(
     Ok(findings)
 }
 
-/// The Sources Disagree candidates of `current`: pairs of stated claims on one subject that cite different documents or
-/// tests. Sorted.
+/// The Sources Disagree candidates of `current`: pairs of stated claims on one subject that cite documents or tests in
+/// different files. Sorted.
 pub fn source_candidates(current: &Network) -> Vec<Candidate> {
     let mut roles: BTreeMap<&RecordId, SourceRole> = BTreeMap::new();
+    let mut paths: BTreeMap<&RecordId, &RelPath> = BTreeMap::new();
     let mut cites: BTreeMap<&RecordId, BTreeSet<&RecordId>> = BTreeMap::new();
     for record in current.records() {
         if let Record::Source(source) = record {
             roles.insert(record.id(), source.role);
+            paths.insert(record.id(), &source.path);
         }
     }
     for record in current.records() {
@@ -126,10 +130,12 @@ pub fn source_candidates(current: &Network) -> Vec<Candidate> {
     for (subject, claims) in groups {
         for (i, (first, first_sources)) in claims.iter().enumerate() {
             for (second, second_sources) in &claims[i + 1..] {
+                // The first pair whose sources are two different files. Two passages of one file are not a disagreement
+                // between sources, so a claim pair whose sources are one file has no candidate pair.
                 let pair = first_sources
                     .iter()
                     .flat_map(|a| second_sources.iter().map(move |b| (*a, *b)))
-                    .find(|(a, b)| a != b);
+                    .find(|(a, b)| paths.get(a) != paths.get(b));
                 if let Some((a, b)) = pair {
                     candidates.push(Candidate::SourcesDisagree {
                         subject: subject.clone(),
