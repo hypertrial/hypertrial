@@ -97,6 +97,15 @@ impl Prompt {
         self.request_with(&[Part::Instruction(text)], call)
     }
 
+    /// The prompt sent once more after its answer reached the output limit (O87): the same prompt, with one sentence added to
+    /// its instruction. The claims stages use it. Its request has a key of its own, so the first request's answer is not
+    /// replayed for it.
+    pub fn after_cut(&self) -> Prompt {
+        let mut prompt = self.clone();
+        prompt.instruction.push_str(AFTER_CUT);
+        prompt
+    }
+
     fn request_with(
         &self,
         extra: &[Part],
@@ -115,6 +124,9 @@ impl Prompt {
         })
     }
 }
+
+/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87).
+const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 30 claims, the most important first.\n";
 
 /// Text as one line of a repair request: newlines escaped.
 fn one_line(text: &str) -> String {

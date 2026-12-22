@@ -121,6 +121,10 @@ fn echo(
             call: request.call.clone(),
             reason,
         }),
+        Err(ModelCallError::Truncated { charged, .. }) => Err(ModelCallError::Truncated {
+            call: request.call.clone(),
+            charged,
+        }),
         Err(stop @ ModelCallError::BudgetStop { .. }) => Err(stop),
     }
 }

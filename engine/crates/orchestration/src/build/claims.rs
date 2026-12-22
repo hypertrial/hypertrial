@@ -2,13 +2,13 @@
 //! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
 //! with it.
 
-use super::call::{Checked, Keyed};
+use super::call::{Checked, Gathered, Keyed, Validate};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
-use super::state::{StageOut, State};
-use super::{Run, Step};
+use super::state::{Rejected, StageOut, State};
+use super::{Halt, Run, Step};
 use crate::ports::IdKind;
-use crate::prompt::{claims_inferred, claims_stated};
+use crate::prompt::{Prompt, claims_inferred, claims_stated};
 use crate::validate::citations::{self, Cite};
 use crate::validate::{array, exact_keys, string, subjects, text};
 use hypertrial_contracts::{
@@ -56,9 +56,13 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         &inventory.package,
         &files,
     )?;
-    let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
-        validate_reply(inventory, Basis::Stated, value, info)
-    })?;
+    let items = gather_claims(
+        run,
+        claims_stated::STAGE,
+        &prompt,
+        &mut out,
+        &|value, info| validate_reply(inventory, Basis::Stated, value, info),
+    )?;
     write(
         run,
         inventory,
@@ -82,11 +86,13 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             &inventory.package,
             &file,
         )?;
-        items.extend(
-            run.gather(claims_inferred::STAGE, &prompt, &mut out, &|value, info| {
-                validate_reply(inventory, Basis::Inferred, value, info)
-            })?,
-        );
+        items.extend(gather_claims(
+            run,
+            claims_inferred::STAGE,
+            &prompt,
+            &mut out,
+            &|value, info| validate_reply(inventory, Basis::Inferred, value, info),
+        )?);
     }
     write(
         run,
@@ -98,6 +104,42 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
         &mut out,
     )?;
     Ok(out)
+}
+
+/// Gathers the claims of one prompt (S1a, S1b). An answer cut off at the output limit is not split, since its claims are not
+/// items of their own. The request is sent once more with one sentence added, which asks for at most 30 claims, the most
+/// important first, and that answer is kept. Its rejected list entry says that claims may be missing (O87). A second cut-off
+/// stops the stage, and both requests are voided, so a resume asks again.
+fn gather_claims(
+    run: &mut Run<'_>,
+    stage: &'static str,
+    prompt: &Prompt,
+    out: &mut StageOut,
+    validate: &Validate<'_, Candidate>,
+) -> Step<Vec<Candidate>> {
+    let first = match run.gather(stage, prompt, out, validate)? {
+        Gathered::Items(items) => return Ok(items),
+        Gathered::Cut(keys) => keys,
+    };
+    match run.gather(stage, &prompt.after_cut(), out, validate)? {
+        Gathered::Items(items) => {
+            out.rejected.push(Rejected {
+                stage: stage.to_owned(),
+                item: "reply".to_owned(),
+                reason: "the answer reached the output limit, so claims may be missing".to_owned(),
+                record: None,
+            });
+            Ok(items)
+        }
+        Gathered::Cut(second) => {
+            run.void(&first)?;
+            run.void(&second)?;
+            Err(Halt::Stop {
+                stage,
+                reason: "the answer reached the output limit twice".to_owned(),
+            })
+        }
+    }
 }
 
 /// The shape of a reply: a list of claims.

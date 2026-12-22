@@ -2,7 +2,7 @@
 //! their `derives` edges. S3f judges every claim's obligations: only those judged `part_of_claim` are written. A claim whose
 //! obligations do not cover it gets one re-derivation, and is listed if it is still not covered.
 
-use super::call::{Checked, Keyed};
+use super::call::{Checked, Keyed, ask_group};
 use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
@@ -68,13 +68,19 @@ pub(crate) fn derive(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         if owned.is_empty() {
             continue;
         }
-        let numbered = numbered_claims(&owned);
-        let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, &owned, None)?;
-        derived.extend(run.gather(
+        derived.extend(ask_group(
+            run,
             prompt_obligations::STAGE,
-            &prompt,
             &mut out,
-            &|value, info| validate_derivations(&numbered, value, info),
+            &owned,
+            &|claim: &Record| format!("claim {}", claim.id()),
+            &|run, group, out| {
+                let numbered = numbered_claims(group);
+                let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, group, None)?;
+                run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
+                    validate_derivations(&numbered, value, info)
+                })
+            },
         )?);
     }
     let held = materialise(run, derived)?;
@@ -293,9 +299,11 @@ fn judge_claim(
     let obligations: Vec<Record> = held.iter().map(|pair| pair.obligation.clone()).collect();
     let prompt = fidelity::prompt(&Record::Claim(claim.clone()), &obligations)?;
     let count = held.len();
-    let mut judgements = run.gather(fidelity::STAGE, &prompt, out, &|value, info| {
-        validate_judgement(count, value, info)
-    })?;
+    let mut judgements = run
+        .gather(fidelity::STAGE, &prompt, out, &|value, info| {
+            validate_judgement(count, value, info)
+        })?
+        .items(fidelity::STAGE)?;
     Ok(judgements.pop())
 }
 
@@ -373,10 +381,20 @@ fn rederive(
         return Ok(Vec::new());
     };
     let owned = vec![Record::Claim(claim.clone())];
-    let numbered = numbered_claims(&owned);
-    let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, &owned, Some(missing))?;
-    let derived = run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
-        validate_derivations(&numbered, value, info)
-    })?;
+    let derived = ask_group(
+        run,
+        prompt_obligations::STAGE,
+        out,
+        &owned,
+        &|record: &Record| format!("claim {}", record.id()),
+        &|run, group, out| {
+            let numbered = numbered_claims(group);
+            let prompt =
+                prompt_obligations::prompt(&inventory.snapshot, &file, group, Some(missing))?;
+            run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
+                validate_derivations(&numbered, value, info)
+            })
+        },
+    )?;
     materialise(run, derived)
 }
