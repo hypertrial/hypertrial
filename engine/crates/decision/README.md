@@ -170,11 +170,17 @@ new network gives a network that validates.
 
 | Output | Type | Counted in a bar? |
 | --- | --- | --- |
-| Behavior Changed | `Finding::BehaviorChanged` from `carry_findings` | Yes, as a finding |
+| Behavior Changed | `Finding::BehaviorChanged` from `carry_findings(previous, report)`, each changed check with its obligation (`ChangedCheck`) | Yes, as a finding |
 | Proposed missing claim (survivor) | `Finding::ProposedMissingClaim` from `survivor_findings` | Yes, as a finding |
 | Sources Disagree | `Candidate::SourcesDisagree` from `source_candidates` | No: a candidate is unjudged |
 | Orphans | `CarryoverReport::orphans()` | No: a listing |
 | Evidence gaps | `hypertrial_evidence::Evidence::gaps` | No: a listing |
+
+**The obligation of a changed check (O89).** `carry_findings` names, for each changed check of a claim, the obligation it stands
+for: the claim's obligation with the lowest identifier that the check discharges, read in `previous`. Orchestration copies
+the sentences of the claim and of those obligations, and decides nothing. A changed check that discharges no obligation of
+its claim in `previous` is `DecisionError::ChangedCheckWithoutObligation`. `carry_over` lists a check as changed only when it
+discharges one of the claim's obligations, so that error means `previous` is not the network the report was carried from.
 
 **The V2-004 gate.** An inferred claim raises no finding against the revision it was inferred from. A stated claim, taken from docs or tests, may: the gate does not suppress its Behavior Changed or proposed-missing-claim finding. (The brief's V2-004 calls a disagreement between stated sources Sources Disagree; this crate lists those only as the unjudged candidates below, never as a finding.) The gate is applied to both findings. `inferred_from` is the `to_revision` of the claim's `succeeds`
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
