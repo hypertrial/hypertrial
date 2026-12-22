@@ -196,7 +196,7 @@ The README is unchanged. Its list still applies: items 3, 4 (the Sonnet and Haik
 
 ### Results against `d2f7dd0` (2026-12-22)
 
-Both runs ran on 2026-12-21 and 2026-12-22 with the frozen inputs above. Run 1 was scored with `htev eval score` after a blind adjudication: a separate agent, given only the template and the sealed key, filled in the verdicts. The commands and the adjudicator's inputs are recorded in `ADJUDICATION.md` with the run's files. The evaluator's procedure is `scoring/README.md` of `hypertrial-targets-eval` at `main` `8d0b7b6` (the commit the run used, as squashed), section "The engine-change condition" (line 796). Below, "the evaluator's README" means that file.
+Both runs ran on 2026-12-21 and 2026-12-22 with the frozen inputs above. Run 1 was scored with `htev eval score` after a blind adjudication: a separate agent, told to read only the template, the sealed key (`sealed.json`) and the public case list (`public.json`), filled in the verdicts. The commands and the adjudicator's inputs are recorded in `ADJUDICATION.md` with the run's files. The evaluator's procedure is `scoring/README.md` of `hypertrial-targets-eval` at `main` `8d0b7b6` (the commit the run used, as squashed), section "The engine-change condition" (line 796). Below, "the evaluator's README" means that file.
 
 | Measure | Result | Evidence |
 | --- | --- | --- |
