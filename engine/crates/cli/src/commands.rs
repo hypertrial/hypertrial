@@ -692,8 +692,8 @@ pub fn verify(args: &Verify) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        Failure, cannot_run, live_models, live_preflight_with, resolve, state_entry_holder,
-        store_failure, usage, valid_target,
+        Failure, cannot_run, live_models, live_preflight_with, resolve, revise_failure,
+        state_entry_holder, store_failure, usage, valid_target,
     };
     use crate::args::{Credentials, ModelMode};
     use crate::env::ModelSetup;
@@ -702,6 +702,7 @@ mod tests {
     use hypertrial_model::{AntProfile, Credential};
     use hypertrial_orchestration::Error as StoreError;
     use hypertrial_orchestration::ports::IdKind;
+    use hypertrial_orchestration::revise::ReviseError;
     use std::cell::RefCell;
     use std::io;
     use std::path::PathBuf;
@@ -844,6 +845,31 @@ mod tests {
         assert_eq!(usage_error.code, 2);
         assert_eq!(cannot_run("x").code, 1);
         assert_eq!(usage("x").code, 2);
+    }
+
+    #[test]
+    fn a_revise_refused_under_another_environment_is_a_cannot_run_error() {
+        use hypertrial_contracts::Digest;
+        use hypertrial_orchestration::report::Environment;
+        let environment = |harness: &[u8], image: &str| Environment {
+            harness_sha256: Digest::of_bytes(harness),
+            image_id: image.to_owned(),
+        };
+        let failure = revise_failure(
+            ReviseError::Environment {
+                base: Revision::new(&"0".repeat(40)).expect("revision"),
+                recorded: Some(Box::new(environment(b"recorded", "image-a"))),
+                runner: Box::new(environment(b"runner", "image-a")),
+                successor: None,
+            },
+            "revise",
+        );
+        assert_eq!(failure.code, 1);
+        assert!(
+            failure.message.starts_with("revise: the checks of base "),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]

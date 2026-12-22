@@ -13,16 +13,25 @@ use hypertrial_contracts::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A check that changed, with the obligation of its claim that it stands for (O89).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChangedCheck {
+    /// The check.
+    pub check: RecordId,
+    /// The obligation the check stands for: the claim's obligation with the lowest identifier that the check discharges.
+    pub obligation: RecordId,
+}
+
 /// A counted finding.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Finding {
-    /// A claim that carries over has a check that passed before and fails now. The checks are sorted.
+    /// A claim that carries over has a check that passed before and fails now. The checks are sorted by identifier.
     BehaviorChanged {
         /// The claim.
         claim: RecordId,
-        /// The checks that changed.
-        checks: Vec<RecordId>,
+        /// The checks that changed, each with its obligation.
+        checks: Vec<ChangedCheck>,
     },
     /// An implementation survives a claim, so the claim does not catch it, and a missing claim is proposed.
     ProposedMissingClaim {
@@ -50,17 +59,62 @@ pub enum Candidate {
 }
 
 /// The findings of a carry-over. Each claim with a changed check is raised once, unless the V2-004 gate holds it back.
-pub fn carry_findings(report: &CarryoverReport) -> Vec<Finding> {
-    report
+///
+/// `previous` is the network the report was carried from. Each changed check is given the obligation it stands for: the
+/// claim's obligation with the lowest identifier that the check discharges (O89). Fails with
+/// [`DecisionError::UnknownRecord`] when a claim of the report is not in `previous`, and with
+/// [`DecisionError::ChangedCheckWithoutObligation`] when a changed check discharges no obligation of its claim in
+/// `previous`. `carry_over` lists a check as changed only when it discharges one of its claim's obligations, so the second
+/// error is reached only when `previous` is not the network the report was carried from.
+pub fn carry_findings(
+    previous: &Network,
+    report: &CarryoverReport,
+) -> Result<Vec<Finding>, DecisionError> {
+    let chains = Chains::new(previous);
+    let mut findings = Vec::new();
+    for claim in report
         .claims()
         .iter()
         .filter(|claim| !claim.behavior_changed.is_empty())
         .filter(|claim| raises(claim.basis, &claim.inferred_from, report.revision()))
-        .map(|claim| Finding::BehaviorChanged {
+    {
+        let checks = claim
+            .behavior_changed
+            .iter()
+            .map(|check| {
+                Ok(ChangedCheck {
+                    check: check.clone(),
+                    obligation: obligation_of(&chains, &claim.claim, check)?,
+                })
+            })
+            .collect::<Result<Vec<_>, DecisionError>>()?;
+        findings.push(Finding::BehaviorChanged {
             claim: claim.claim.clone(),
-            checks: claim.behavior_changed.clone(),
+            checks,
+        });
+    }
+    Ok(findings)
+}
+
+/// The lowest-identifier obligation of `claim` that `check` discharges, in `chains`.
+fn obligation_of(
+    chains: &Chains<'_>,
+    claim: &RecordId,
+    check: &RecordId,
+) -> Result<RecordId, DecisionError> {
+    if !chains.claims.contains_key(claim) {
+        return Err(DecisionError::UnknownRecord(claim.clone()));
+    }
+    chains
+        .obligations(claim)
+        .iter()
+        .find(|obligation| chains.checks(obligation).contains(&check))
+        .copied()
+        .cloned()
+        .ok_or_else(|| DecisionError::ChangedCheckWithoutObligation {
+            claim: claim.clone(),
+            check: check.clone(),
         })
-        .collect()
 }
 
 /// The findings of the survivors of `outcomes`, judged against `current`. Survivors of a claim whose basis gate holds it

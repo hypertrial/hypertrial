@@ -13,7 +13,7 @@ use hypertrial_orchestration::fake::CounterNonce;
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
 };
-use hypertrial_orchestration::report::{EngineReport, stored_report};
+use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::revise::{
     AmbiguityEntry, CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry,
     Ports, ReviseError, ReviseReport, check, revise,
@@ -1223,6 +1223,13 @@ impl Ledger for Crashing<'_> {
 
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, StoreError> {
         self.inner.successors(network)
+    }
+
+    fn environment(
+        &self,
+        revision: &Revision,
+    ) -> Result<Option<hypertrial_orchestration::report::Environment>, StoreError> {
+        self.inner.environment(revision)
     }
 }
 
@@ -2589,4 +2596,236 @@ fn a_repeated_revise_after_a_check_of_the_revised_revision_is_already_applied() 
         "the repeated revise names the checked head"
     );
     assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The environment of the base's checks (O88)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A runner that checks as `inner` does and reports `environment`, as a runner under another harness or image does.
+struct Under<'a> {
+    inner: &'a dyn CheckRunner,
+    environment: RunEnvironment,
+}
+
+impl CheckRunner for Under<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.environment.clone()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// The environment of `all_pass`, the one the bootstrap check records.
+fn recorded_environment() -> RunEnvironment {
+    RunEnvironment {
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "image-test".to_owned(),
+    }
+}
+
+fn another_harness() -> RunEnvironment {
+    RunEnvironment {
+        harness_sha256: Digest::of_bytes(b"another harness"),
+        image_id: "image-test".to_owned(),
+    }
+}
+
+fn another_image() -> RunEnvironment {
+    RunEnvironment {
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "image-other".to_owned(),
+    }
+}
+
+#[test]
+fn a_revise_under_another_harness_is_refused_before_any_check_and_leaves_the_store_byte_identical()
+{
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let before = stored_bytes(&ws);
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_harness(),
+    };
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner).expect_err("refused");
+    let ReviseError::Environment {
+        base: named,
+        recorded,
+        runner: runner_environment,
+        successor,
+    } = &error
+    else {
+        panic!("an environment refusal, got {error}");
+    };
+    assert_eq!(named, &base_revision);
+    assert_eq!(
+        recorded.as_deref(),
+        Some(&Environment::from(recorded_environment()))
+    );
+    assert_eq!(**runner_environment, Environment::from(another_harness()));
+    assert_eq!(successor, &None);
+    assert_eq!(inner.runs(), 0, "no check ran");
+    assert_eq!(
+        stored_bytes(&ws),
+        before,
+        "nothing was written, ids.json included"
+    );
+}
+
+#[test]
+fn a_revise_under_another_image_is_refused_and_leaves_the_store_byte_identical() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let before = stored_bytes(&ws);
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_image(),
+    };
+    let error = run_revise(&ws, &base_revision, &base, &change, &runner).expect_err("refused");
+    assert!(
+        matches!(error, ReviseError::Environment { .. }),
+        "got {error}"
+    );
+    assert_eq!(inner.runs(), 0, "no check ran");
+    assert_eq!(stored_bytes(&ws), before);
+}
+
+#[test]
+fn after_a_check_under_the_new_environment_a_revise_under_it_runs() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_harness(),
+    };
+    let checked = check_with(&ws, &base_revision, &base, &runner).expect("check");
+    assert_eq!(checked.environment, Environment::from(another_harness()));
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert!(!revised.already_applied);
+    assert_eq!(revised.check_runs, 2);
+    assert_eq!(
+        revised.environment,
+        Some(Environment::from(another_harness()))
+    );
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+#[test]
+fn a_no_op_under_another_harness_still_returns_the_base_environment() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "base");
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_harness(),
+    };
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("no-op");
+    assert!(report.already_applied);
+    assert_eq!(report.check_runs, 0);
+    assert_eq!(
+        report.environment,
+        Some(Environment::from(recorded_environment()))
+    );
+}
+
+#[test]
+fn an_already_applied_change_under_another_harness_returns_the_recorded_environment() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let first = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    let again = change_tree(&ws.scratch("change-again"), "comment");
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_harness(),
+    };
+    let repeated = run_revise(&ws, &base_revision, &base, &again, &runner).expect("repeated");
+    assert!(repeated.already_applied);
+    assert_eq!(repeated.check_runs, 0);
+    assert_eq!(repeated.network, first.network);
+    assert_eq!(
+        repeated.environment,
+        Some(Environment::from(recorded_environment())),
+        "the environment of the revision's own head, not the runner's"
+    );
+    assert_eq!(inner.runs(), 0, "no check ran");
+}
+
+#[test]
+fn a_stored_report_without_the_environment_is_not_recorded_and_is_read_unchanged() {
+    let ws = Workspace::new();
+    let (base_revision, base, network, _) = checked_base(&ws);
+    // The report of the check, as a store from before the field was added would hold it: the same bytes without the key.
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&stored_report(&ws.store, &base_revision).expect("report"))
+            .expect("JSON");
+    value.as_object_mut().expect("object").remove("environment");
+    let old = serde_json_canonicalizer::to_vec(&value).expect("canonical");
+    let digest = ws.store.put_report(&old).expect("report stored");
+    write_head_by_hand(&ws, &base_revision, &network, Some(&digest));
+
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+    assert_eq!(
+        stored_report(&ws.store, &base_revision).expect("report"),
+        old,
+        "report returns it unchanged"
+    );
+    assert_eq!(
+        Ledger::environment(&ws.store, &base_revision).expect("environment"),
+        None
+    );
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let error = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect_err("refused");
+    assert!(
+        matches!(error, ReviseError::Environment { recorded: None, .. }),
+        "not recorded, got {error}"
+    );
+}
+
+#[test]
+fn a_base_with_a_successor_under_another_harness_is_told_to_build_in_a_new_state_directory() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let base_network = ws
+        .store
+        .head(&base_revision)
+        .expect("head")
+        .expect("a head");
+    // A revise from the base gives the base a successor, which `check` refuses to rewrite.
+    let first = change_tree(&ws.scratch("change"), "comment");
+    run_revise(&ws, &base_revision, &base, &first, &all_pass()).expect("revise");
+    let successor = ws.store.successors(&base_network).expect("successors");
+    assert_eq!(successor.len(), 1);
+
+    let second = change_tree(&ws.scratch("change-two"), "regression");
+    let inner = all_pass();
+    let runner = Under {
+        inner: &inner,
+        environment: another_harness(),
+    };
+    let error = run_revise(&ws, &base_revision, &base, &second, &runner).expect_err("refused");
+    let message = error.to_string();
+    assert!(
+        matches!(&error, ReviseError::Environment { successor: Some(named), .. } if named == &successor[0]),
+        "got {error}"
+    );
+    assert!(message.contains("new state directory"), "{message}");
+    assert!(message.contains("harness"), "{message}");
+    assert!(!message.contains("run `check`"), "{message}");
 }

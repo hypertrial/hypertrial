@@ -512,6 +512,14 @@ pub enum ModelCallError {
         /// Why it was not sent.
         reason: &'static str,
     },
+    /// The answer reached the output limit before it ended, so nothing of it is usable. `charged` is what the answer cost,
+    /// which is charged in full. A stage that can recover from it (O87) asks again; the others stop.
+    Truncated {
+        /// The call whose answer was cut off.
+        call: RecordId,
+        /// The cost of the cut-off answer.
+        charged: Cost,
+    },
 }
 
 impl fmt::Display for ModelCallError {
@@ -521,6 +529,7 @@ impl fmt::Display for ModelCallError {
             Self::Refused { .. } => f.write_str("the model refused the request"),
             Self::Failed { .. } => f.write_str("the model call failed"),
             Self::NotSent { .. } => f.write_str("the model call was not sent"),
+            Self::Truncated { .. } => f.write_str("the model answer reached the output limit"),
         }
     }
 }

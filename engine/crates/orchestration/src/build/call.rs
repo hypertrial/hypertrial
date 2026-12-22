@@ -1,13 +1,14 @@
 //! Model calls. A call is answered from the index when the same request completed before. Otherwise its intent is
 //! journaled, the port is called, and the reply is validated item by item. A reply with refused items gets one repair
 //! retry, which names the refusals. A call that is not sent, refused or fails stops the stage: nothing of the stage is journaled as
-//! complete, and a resumed build runs the stage again under new call identifiers.
+//! complete, and a resumed build runs the stage again under new call identifiers. An answer cut off at the output limit
+//! does not stop the stages that recover from it (O87): its request is indexed as cut off, and the stage takes the recovery path.
 
 use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfer};
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{ModelCallError, ModelRequest, Part};
-use crate::prompt::{Prompt, Repair};
+use crate::prompt::{self, Prompt, Repair};
 use crate::store::{JournalEntry, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use serde_json::{Value, json};
@@ -26,6 +27,54 @@ pub(crate) type Checked<T> = Result<Vec<(String, Result<T, String>)>, String>;
 /// A validator of a reply: the items it checks, with the call that answered.
 pub(crate) type Validate<'v, T> = dyn Fn(&Value, &CallInfo) -> Checked<T> + 'v;
 
+/// The request of one group of items, which gathers its items (O87).
+pub(crate) type Ask<'a, I, T> = dyn Fn(&mut Run<'_>, &[I], &mut StageOut) -> Step<Gathered<T>> + 'a;
+
+/// The outcome of one request: its reply, or its answer cut off at the output limit in a stage that recovers from it (O87).
+pub(crate) enum Asked {
+    Reply(Reply),
+    /// The answer was cut off. Its request is indexed as cut off under `key`.
+    Cut {
+        key: String,
+    },
+}
+
+/// What a gather made of its requests.
+pub(crate) enum Gathered<T> {
+    /// The accepted items, of the first reply and of its repair.
+    Items(Vec<T>),
+    /// Nothing of the group is usable: its answer reached the output limit, or so did the repair of a reply refused as a
+    /// whole (O87). Names the requests that were cut off, by key, so a stage that gives up can void them.
+    Cut(Vec<String>),
+}
+
+impl<T> Gathered<T> {
+    /// The items of a stage that does not recover from a cut-off answer. Such a stage stops on one, so none reaches it.
+    pub(crate) fn items(self, stage: &'static str) -> Step<Vec<T>> {
+        match self {
+            Self::Items(items) => Ok(items),
+            Self::Cut(_) => Err(Halt::Failed(BuildError::Invariant(format!(
+                "stage {stage} was cut off, and it does not recover from that"
+            )))),
+        }
+    }
+}
+
+/// The reason an item carries when its answer reached the output limit and nothing of it was kept (O87).
+const CUT_REASON: &str = "the answer reached the output limit";
+
+/// Whether a stage recovers from an answer cut off at the output limit (O87). Its answers are long, so it can be asked in
+/// smaller groups or again. The other stages stop, as they do for any call that fails.
+fn recovers(stage: &str) -> bool {
+    matches!(
+        stage,
+        prompt::checks::STAGE
+            | prompt::obligations::STAGE
+            | prompt::claims_stated::STAGE
+            | prompt::claims_inferred::STAGE
+    )
+}
+
 impl Run<'_> {
     /// The identifier of the next call of the run, `call-<run>-<n>`. Calls are numbered in the order they begin, so `n`
     /// is the number of intents the journal holds, plus one.
@@ -40,8 +89,10 @@ impl Run<'_> {
     ///
     /// The request must carry the next call identifier, as [`Run::next_call`] gives it. A call that is not sent, because
     /// the port stops it before the send (a budget stop, or a call it reports as not sent), is journaled as `not_sent` with no
-    /// charge.
-    pub(crate) fn ask(&mut self, stage: &'static str, request: &ModelRequest) -> Step<Reply> {
+    /// charge. An answer cut off at the output limit is journaled as failed with its charge, and in a stage that recovers
+    /// from it (O87) it is indexed as cut off and returned as [`Asked::Cut`]. A cut-off answer that is indexed is not asked
+    /// again: a resume takes the same recovery path, and settles its transfer at the charge the index recorded.
+    pub(crate) fn ask(&mut self, stage: &'static str, request: &ModelRequest) -> Step<Asked> {
         let key = request_key(request)?;
         if let Some((call, log)) = self.index.reply(&key) {
             let reply = reply_from_payload(&self.store.get_log(&log)?)?;
@@ -63,7 +114,20 @@ impl Run<'_> {
                 )?;
             }
             self.replayed += 1;
-            return Ok(reply);
+            return Ok(Asked::Reply(reply));
+        }
+        if let Some((call, charged)) = self.index.cut(&key) {
+            // A cut-off answer is indexed before its transfer, so a run killed between the two has an intent with no transfer.
+            // It is settled here at the recorded charge, and the request is not asked again.
+            if !recovers(stage) {
+                return Err(Halt::Failed(BuildError::Journal(format!(
+                    "request {key} is indexed as cut off, but stage {stage} does not recover from that"
+                ))));
+            }
+            if !self.settled(&call)? {
+                self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
+            }
+            return Ok(Asked::Cut { key });
         }
         let call = self.next_call()?;
         if request.call != call {
@@ -139,10 +203,10 @@ impl Run<'_> {
                     TransferOutcome::Replied,
                     reply.cost,
                 )?;
-                Ok(Reply {
+                Ok(Asked::Reply(Reply {
                     value: reply.value,
                     info,
-                })
+                }))
             }
             Err(ModelCallError::BudgetStop { .. }) => {
                 self.not_sent(&call, stage, "the budget stopped a call before it was sent")
@@ -170,6 +234,32 @@ impl Run<'_> {
                     reason: format!("call {call} failed: {reason}"),
                 })
             }
+            Err(ModelCallError::Truncated {
+                call: echoed,
+                charged,
+            }) => {
+                let recovering = recovers(stage);
+                if recovering {
+                    self.index.append(
+                        &self.dir,
+                        &json!({
+                            "kind": "truncated",
+                            "key": key,
+                            "call": call.as_str(),
+                            "charged": charged.to_string(),
+                        }),
+                    )?;
+                }
+                self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
+                check_echo(&call, &echoed)?;
+                if recovering {
+                    return Ok(Asked::Cut { key });
+                }
+                Err(Halt::Stop {
+                    stage,
+                    reason: format!("call {call} failed: {CUT_REASON}"),
+                })
+            }
             Err(ModelCallError::NotSent {
                 call: echoed,
                 reason,
@@ -183,7 +273,7 @@ impl Run<'_> {
     }
 
     /// Closes a call that was not sent: its transfer is `not_sent` with no charge, and the stage stops.
-    fn not_sent(&self, call: &RecordId, stage: &'static str, reason: &str) -> Step<Reply> {
+    fn not_sent<T>(&self, call: &RecordId, stage: &'static str, reason: &str) -> Step<T> {
         self.settle(
             call,
             stage,
@@ -228,7 +318,7 @@ impl Run<'_> {
         prompt: &Prompt,
         out: &mut StageOut,
         validate: &Validate<'_, T>,
-    ) -> Step<Vec<T>> {
+    ) -> Step<Gathered<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
@@ -239,26 +329,42 @@ impl Run<'_> {
         let mut deferred: Vec<(String, String, Value)> = Vec::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
+        // The requests of this gather whose answer was cut off, by key.
+        let mut cut: Vec<String> = Vec::new();
         for attempt in 0..2 {
             // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
             // the same repair accepts: the snapshot is taken before this attempt's items are read.
             let earlier = accepted_labels.clone();
             sent.push(request_key(&request)?);
-            let reply = self.ask(stage, &request)?;
-            let checked = match validate(&reply.value, &reply.info) {
-                Ok(checked) => checked,
-                // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused call.
-                // Its replies are voided, so a resume asks the stage again under new call identifiers.
-                Err(shape) if attempt == 1 => {
-                    for key in &sent {
-                        self.index.void(&self.dir, key)?;
-                    }
-                    return Err(Halt::Stop {
-                        stage,
-                        reason: format!("the repaired reply is still malformed: {shape}"),
-                    });
+            let (answer, checked) = match self.ask(stage, &request)? {
+                Asked::Reply(reply) => {
+                    let checked = match validate(&reply.value, &reply.info) {
+                        Ok(checked) => checked,
+                        // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused
+                        // call. Its replies are voided, so a resume asks the stage again under new call identifiers.
+                        Err(shape) if attempt == 1 => {
+                            for key in &sent {
+                                self.index.void(&self.dir, key)?;
+                            }
+                            return Err(Halt::Stop {
+                                stage,
+                                reason: format!("the repaired reply is still malformed: {shape}"),
+                            });
+                        }
+                        Err(shape) => vec![("reply".to_owned(), Err(shape))],
+                    };
+                    (reply.value, checked)
                 }
-                Err(shape) => vec![("reply".to_owned(), Err(shape))],
+                Asked::Cut { key } => {
+                    cut.push(key);
+                    // The first request has no reply to repair, so the group is cut. So is the repair of a reply refused as a
+                    // whole: nothing was accepted, and that reply's refusal is not recorded (O87). Otherwise a repair that is
+                    // cut off yields nothing, and the first reply's refusals are recorded below with their first reasons.
+                    if attempt == 0 || deferred.iter().any(|(item, _, _)| item == "reply") {
+                        return Ok(Gathered::Cut(cut));
+                    }
+                    (Value::Null, Vec::new())
+                }
             };
             // Whether the reply holds any item at all. A repair that yields none does not answer a deferred whole-reply refusal.
             let repair_yielded = !checked.is_empty();
@@ -289,7 +395,7 @@ impl Run<'_> {
                 refused = fixable;
                 for (item, reason) in positional {
                     let item = record_item(&item);
-                    let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                    let record = self.refusal_record(stage, &item, &reason, &answer)?;
                     out.rejected.push(Rejected {
                         stage: stage.to_owned(),
                         item,
@@ -305,7 +411,7 @@ impl Run<'_> {
             if !refused.is_empty() && attempt == 0 {
                 deferred = refused
                     .iter()
-                    .map(|(item, reason)| (item.clone(), reason.clone(), reply.value.clone()))
+                    .map(|(item, reason)| (item.clone(), reason.clone(), answer.clone()))
                     .collect();
                 request = prompt.repair_request(&refused, self.next_call()?)?;
                 continue;
@@ -357,7 +463,7 @@ impl Run<'_> {
                     continue;
                 }
                 let item = record_item(&item);
-                let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                let record = self.refusal_record(stage, &item, &reason, &answer)?;
                 out.rejected.push(Rejected {
                     stage: stage.to_owned(),
                     item,
@@ -367,7 +473,7 @@ impl Run<'_> {
             }
             break;
         }
-        Ok(items)
+        Ok(Gathered::Items(items))
     }
 
     /// Stores the record of one refused item under `rejected/`, and returns its digest. The record holds the stage, the item,
@@ -376,16 +482,75 @@ impl Run<'_> {
     fn refusal_record(&self, stage: &str, item: &str, reason: &str, reply: &Value) -> Step<Digest> {
         let reply_bytes = serde_json_canonicalizer::to_vec(reply)
             .map_err(|error| BuildError::Invariant(error.to_string()))?;
+        self.put_refusal(
+            stage,
+            item,
+            reason,
+            json!(Digest::of_bytes(&reply_bytes).to_string()),
+        )
+    }
+
+    /// Stores the record of one refused item under `rejected/`. `reply` is the digest of the reply the refusal came from, or
+    /// null when the engine kept no reply, as for an item whose answer was cut off (O87).
+    fn put_refusal(&self, stage: &str, item: &str, reason: &str, reply: Value) -> Step<Digest> {
         let bytes = serde_json_canonicalizer::to_vec(&json!({
             "format": REJECTED_FORMAT,
             "stage": stage,
             "item": item,
             "reason": bounded(reason, MAX_REASON_BYTES),
-            "reply": Digest::of_bytes(&reply_bytes).to_string(),
+            "reply": reply,
         }))
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
         Ok(self.store.put_rejected(&bytes)?)
     }
+
+    /// Voids the replies and the cut-off answers of the requests named by `keys`, so a resume asks them again.
+    pub(crate) fn void(&mut self, keys: &[String]) -> Step<()> {
+        for key in keys {
+            self.index.void(&self.dir, key)?;
+        }
+        Ok(())
+    }
+}
+
+/// Asks one group of a stage that recovers from a cut-off answer (O87). `ask` makes the group's request and gathers its items.
+/// A cut-off answer splits the group into two halves, the first the larger, and each half is asked as a group of its own, so
+/// that it is numbered and repaired on its own. A group of one item is refused, named by `label`, and gives no items, so the
+/// stage goes on.
+pub(crate) fn ask_group<I, T>(
+    run: &mut Run<'_>,
+    stage: &'static str,
+    out: &mut StageOut,
+    group: &[I],
+    label: &dyn Fn(&I) -> String,
+    ask: &Ask<'_, I, T>,
+) -> Step<Vec<T>> {
+    match ask(run, group, out)? {
+        Gathered::Items(items) => Ok(items),
+        Gathered::Cut(_) => {
+            if let [only] = group {
+                refuse_cut(run, stage, out, label(only))?;
+                return Ok(Vec::new());
+            }
+            let (first, second) = group.split_at(group.len().div_ceil(2));
+            let mut items = ask_group(run, stage, out, first, label, ask)?;
+            items.extend(ask_group(run, stage, out, second, label, ask)?);
+            Ok(items)
+        }
+    }
+}
+
+/// Refuses one item whose answer was cut off down to it. The engine kept no reply, so the record holds a null reply and its
+/// bytes are the same on a resume (O87).
+fn refuse_cut(run: &Run<'_>, stage: &'static str, out: &mut StageOut, item: String) -> Step<()> {
+    let record = run.put_refusal(stage, &item, CUT_REASON, Value::Null)?;
+    out.rejected.push(Rejected {
+        stage: stage.to_owned(),
+        item,
+        reason: CUT_REASON.to_owned(),
+        record: Some(record.to_string()),
+    });
+    Ok(())
 }
 
 /// Whether an item label names a group of the checks stage (`check N`), which keeps its meaning across a repair. The record

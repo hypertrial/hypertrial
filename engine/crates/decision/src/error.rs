@@ -54,6 +54,15 @@ pub enum DecisionError {
     },
     /// Two runs were supplied for one implementation.
     DuplicateRun(String),
+    /// A changed check discharges no obligation that its claim derives, in the network the findings are judged against. The
+    /// carry-over lists a check as changed only when it discharges one, so this means the network is not the one the
+    /// carry-over was made from.
+    ChangedCheckWithoutObligation {
+        /// The claim whose changed check has no obligation.
+        claim: RecordId,
+        /// The changed check.
+        check: RecordId,
+    },
     /// A record could not be built from its parts, which a valid input does not cause.
     Invalid(InvalidValue),
     /// A record's canonical bytes could not be produced.
@@ -107,6 +116,10 @@ impl fmt::Display for DecisionError {
             Self::DuplicateRun(implementation) => {
                 write!(f, "two runs were supplied for {implementation}")
             }
+            Self::ChangedCheckWithoutObligation { claim, check } => write!(
+                f,
+                "check {check} changed for claim {claim}, but it discharges no obligation of that claim"
+            ),
             Self::Invalid(error) => write!(f, "a record could not be built: {error}"),
             Self::Canonical(message) => {
                 write!(f, "canonical bytes could not be produced: {message}")

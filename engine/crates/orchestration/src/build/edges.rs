@@ -35,9 +35,11 @@ pub(crate) fn derive(run: &mut Run<'_>, state: &State) -> Step<StageOut> {
     }
     let numbered: Vec<RecordId> = claims.iter().map(|claim| claim.id().clone()).collect();
     let prompt = prompt::edges::prompt(&claims)?;
-    let mut items = run.gather(prompt::edges::STAGE, &prompt, &mut out, &|value, info| {
-        validate_reply(&numbered, value, info)
-    })?;
+    let mut items = run
+        .gather(prompt::edges::STAGE, &prompt, &mut out, &|value, info| {
+            validate_reply(&numbered, value, info)
+        })?
+        .items(prompt::edges::STAGE)?;
     items.sort_by_key(|edge| edge.key());
     let mut accepted: BTreeMap<RecordId, BTreeSet<RecordId>> = BTreeMap::new();
     for edge in items {

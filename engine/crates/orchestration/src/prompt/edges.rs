@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "edges";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "edges/1";
+pub const PROMPT_VERSION: &str = "edges/2";
 
 /// The schema of the reply: a list of pairs of claim numbers, `from` depends on `to`.
 pub fn schema() -> Value {
@@ -23,8 +23,8 @@ pub fn schema() -> Value {
                     "additionalProperties": false,
                     "required": ["from", "to"],
                     "properties": {
-                        "from": {"type": "integer", "minimum": 1},
-                        "to": {"type": "integer", "minimum": 1}
+                        "from": {"type": "integer"},
+                        "to": {"type": "integer"}
                     }
                 }
             }

@@ -9,6 +9,7 @@ use super::state::{
     Survivor, Suspected,
 };
 use super::{BuildError, Run, Search};
+use crate::report::Environment;
 use crate::store::Notice;
 use hypertrial_contracts::{Basis, ClaimStatus, Cost, Digest, Record, RecordId, Revision};
 use serde::Serialize;
@@ -23,6 +24,12 @@ pub struct BuildReport {
     pub run: RecordId,
     /// The digest of the network manifest, or `None` when the build stopped before the network was written.
     pub network: Option<Digest>,
+    /// The environment the run recorded in its `run` line: the harness and the image its checks ran under. It is the
+    /// run's, not the runner's, so a resume under another runner reports the environment that made the results. A build
+    /// writes its `run` line before its first stage, so a build that stopped after it reports the environment. `None` only
+    /// when the run's `run` line records none, which is a run started before the environment was recorded; a resume of such
+    /// a run is refused before any call, so no report of a build that ran under this code is `None`.
+    pub environment: Option<Environment>,
     /// The claims in the state, by status and basis, and the claim items refused.
     pub claims: ClaimCounts,
     /// The obligations written, the ones dropped, the claims they do not cover, and the obligations no check tests.
@@ -216,6 +223,7 @@ pub(crate) fn assemble(
         revision: run.revision.clone(),
         run: run.dir.id().clone(),
         network,
+        environment: recorded_environment(run)?,
         claims,
         obligations: ObligationCounts {
             written,
@@ -263,6 +271,18 @@ pub(crate) fn assemble(
         },
         stopped,
     })
+}
+
+/// The environment the run's `run` line records, or `None` when it records none.
+fn recorded_environment(run: &Run<'_>) -> Result<Option<Environment>, BuildError> {
+    let Some((harness, image)) = run.index.environment() else {
+        return Ok(None);
+    };
+    Ok(Some(Environment {
+        harness_sha256: Digest::from_hex(harness)
+            .map_err(|error| BuildError::Invariant(error.to_string()))?,
+        image_id: image.to_owned(),
+    }))
 }
 
 fn count(state: &State, name: &str) -> u64 {

@@ -2,7 +2,7 @@
 //! a witness, each a trace. A check is parsed by the contracts crate and checked against the symbol index. Checks are held,
 //! not written, until the execute stage (S5) runs them.
 
-use super::call::{Checked, Keyed};
+use super::call::{Checked, Keyed, ask_group};
 use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
@@ -96,26 +96,36 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
             continue;
         }
         for group in groups(&owned) {
-            let records: Vec<Record> = group
-                .iter()
-                .map(|obligation| Record::Obligation((*obligation).clone()))
-                .collect();
-            let numbered: Vec<(RecordId, Symbol)> = group
-                .iter()
-                .map(|obligation| {
-                    (
-                        obligation.common.id.clone(),
-                        obligation.statement().subject.clone(),
-                    )
-                })
-                .collect();
-            let prompt =
-                prompt_checks::prompt(&inventory.snapshot, &file, &records, &inventory.package)?;
-            proposals.extend(run.gather(
+            proposals.extend(ask_group(
+                run,
                 prompt_checks::STAGE,
-                &prompt,
                 &mut out,
-                &|value, info| validate_reply(inventory, &numbered, value, info),
+                &group,
+                &|obligation: &&Obligation| format!("obligation {}", obligation.common.id),
+                &|run, group, out| {
+                    let records: Vec<Record> = group
+                        .iter()
+                        .map(|obligation| Record::Obligation((*obligation).clone()))
+                        .collect();
+                    let numbered: Vec<(RecordId, Symbol)> = group
+                        .iter()
+                        .map(|obligation| {
+                            (
+                                obligation.common.id.clone(),
+                                obligation.statement().subject.clone(),
+                            )
+                        })
+                        .collect();
+                    let prompt = prompt_checks::prompt(
+                        &inventory.snapshot,
+                        &file,
+                        &records,
+                        &inventory.package,
+                    )?;
+                    run.gather(prompt_checks::STAGE, &prompt, out, &|value, info| {
+                        validate_reply(inventory, &numbered, value, info)
+                    })
+                },
             )?);
         }
     }

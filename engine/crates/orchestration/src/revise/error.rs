@@ -1,6 +1,7 @@
 //! The errors of the check and revision loops.
 
 use crate::Error as StoreError;
+use crate::report::Environment;
 use hypertrial_contracts::{Digest, RecordId, Revision};
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
@@ -46,6 +47,20 @@ pub enum ReviseError {
     },
     /// The changed tree is at the revision of the base.
     SameRevision(Revision),
+    /// The base's checks were made under another environment than this runner's, or their environment is not recorded.
+    /// Behavior Changed compares a result at the base with one at the new revision, so a difference of harness or image
+    /// may be the environment's and not the change's. Nothing was run or committed.
+    Environment {
+        /// The base revision, whose head records the environment.
+        base: Revision,
+        /// The environment the base's head records, or `None` when it records none. Boxed to keep `ReviseError` small.
+        recorded: Option<Box<Environment>>,
+        /// The environment of this runner. Boxed to keep `ReviseError` small.
+        runner: Box<Environment>,
+        /// The digest of a stored network whose `previous` is the base's head, when one exists. `check` refuses such a
+        /// revision, so the base cannot be checked under this runner.
+        successor: Option<Digest>,
+    },
     /// The check runner is unavailable. Nothing was committed: no network and no head were written, and the command can be
     /// run again once the runner is back.
     Unavailable {
@@ -77,6 +92,30 @@ impl fmt::Display for ReviseError {
             ),
             Self::SameRevision(revision) => {
                 write!(f, "the change is at the base revision {revision}")
+            }
+            Self::Environment {
+                base,
+                recorded,
+                runner,
+                successor,
+            } => {
+                match recorded {
+                    Some(recorded) => write!(
+                        f,
+                        "the checks of base {base} ran under {recorded}, and this runner is {runner}"
+                    )?,
+                    None => write!(
+                        f,
+                        "the environment of base {base} is not recorded, and this runner is {runner}"
+                    )?,
+                }
+                match successor {
+                    None => write!(f, "; run `check` on {base} under this runner first"),
+                    Some(successor) => write!(
+                        f,
+                        "; {base} has the successor network {successor}, and `check` refuses a revision that has one, so build the base in a new state directory under this runner"
+                    ),
+                }
             }
             Self::Unavailable { check, reason } => write!(
                 f,

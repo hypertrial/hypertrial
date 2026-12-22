@@ -6,8 +6,8 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 ## What exists
 
 - **Build** (`src/build/`). Stages S0 to S9 of the build loop, offline against the ports. A build runs as a run
-  (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply and each
-  completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
+  (`runs/<run>/`): its journal records each model call's intent and transfer, and its index records each reply, each answer
+  cut off at the output limit (a `truncated` line, O87), each completed stage, and each check as it completes. A stopped build resumes from its run, named by `BuildInput::resume`
   (the CLI exposes it as `--resume RUN`). A completed run is not run again. A resume reads its
   journal and its index with a torn last line left out, and its next append to either file removes that line; the
   build's report carries the removal as a notice (`BuildReport::notices`). A resume refuses an index line it cannot read
@@ -38,6 +38,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   since a bare name is a builtin to the harness; a builtin exception's name is accepted (O77). A plain property subject (O79) is reached by an observation
   that reads it, and a settled call of it is refused by name, since the harness reads a property and never calls it.
   The rules that need a run are left to the harness.
+  The stage schemas hold no bound (no `minItems`, `maxItems`, `minimum` or `maximum`), since the gateway refuses a whole
+  reply for one bound (O86). The stage's validator refuses the one item that breaks it: an empty or over-long trace, a number
+  outside the list, or a fidelity judgement that is wrong in its content.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never
   mints a verdict.
@@ -58,6 +61,12 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   their inputs. The steps, the held-claim rule and the symbol states are in section 3 of the spec. A change applied to
   a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
   refuses a head that a stored network names as its previous.
+  Each check and revise report carries the environment of its runner (`report::Environment`: the harness digest and the
+  image, O88). A no-op or an already applied revise carries the environment its head records, not its runner's. A build's
+  report carries the environment its run recorded, not its runner's, so a replay-only resume under another runner still
+  reports the environment that made the results (O35); it is `null` only for a run that recorded none. `revise` refuses, with `ReviseError::Environment`, a base whose head records another environment or none,
+  after the no-op and already-applied returns and before any check runs, so nothing is written. `Ledger::environment`
+  reads the environment a head records: from its stored report, or from a build's run manifest.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
 - **`verify`** and **`report`** through the `hypertrial` binary (`engine/crates/cli`), which open the store read-only.
   `verify` checks every index line with `IndexRules`. `report` checks only what it reads: the `complete` entry that names the head's network and its manifest, and the
@@ -79,7 +88,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
 | `NonceSource` | `next_nonce() -> String` | Never derived from the target. |
 | `IdSource` | `allocate(IdKind) -> Result<RecordId, Error>` | `Store` implements it. `IdKind` covers every record kind, `res` and `run`. |
 | `CheckRunner` | `environment() -> RunEnvironment`, `run_check(&Snapshot, &Check, &CheckInputs) -> Result<CheckOutcome, CheckRunError>`, `run_stub(&Snapshot, &Check, &Stub) -> Result<StubOutcome, CheckRunError>` (refuses by default) | An error means the check did not run. With `unavailable` set, the runner is down: the build and the search stop, no result or outcome is recorded for the check, and only its begun entry stays, so `--resume` runs it again under the same identifiers. `revise` and `check` return `ReviseError::Unavailable` before they write a network or a head. An outage at a later check of `revise` leaves the logs of the checks that finished, which no result names: `verify` reports each as `unreferenced log: no referenced result names it`, a notice, and a rerun commits (O42). |
-| `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }`, `Failed { call, charged }` or `NotSent { call, reason }`. Orchestration does not estimate cost. |
+| `ModelCalls` | `worst_case(&ModelRequest) -> Result<Cost, ModelCallError>`, `call(&ModelRequest) -> Result<ModelReply, ModelCallError>` | `worst_case` sends nothing: the adapter returns the worst case the model crate reserves. `ModelCallError` is `BudgetStop { spent }`, `Refused { call, charged }`, `Failed { call, charged }`, `Truncated { call, charged }` (an answer that reached the output limit, charged in full) or `NotSent { call, reason }`. Orchestration does not estimate cost. |
 
 The data types are `RunEnvironment`, `CheckInputs`, `CheckOutcome`, `CheckRunError`, `Part` (with `Included`, which
 carries the digest of the bytes it sends), `ModelRequest`, `ModelReply` and `IdKind`.
@@ -136,6 +145,8 @@ journal with `journal_entries_tolerant` and its index with `index_lines_tolerant
 and its next append removes the line. `index_lines` still refuses a torn last line. A transfer with
 `TransferOutcome::NotSent` (a call the port reports as not sent, or one stopped before any send) must have zero charge, and
 the journal refuses one that does.
+A `truncated` index line holds a cut-off answer's `key`, `call` and `charged`; it is written before the call's transfer, and
+only the checks, obligations and claims stages write one. `void` removes a key from both the replies and the cut-off answers (O87).
 
 ## Guarantees
 

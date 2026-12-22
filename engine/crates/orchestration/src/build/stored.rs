@@ -15,7 +15,7 @@ use super::search::FORMULA;
 use super::state::StageStatus;
 use super::{BuildError, Halt};
 use crate::Error;
-use crate::report::{EngineReport, FORMAT, LIMITS};
+use crate::report::{EngineReport, Environment, FORMAT, LIMITS};
 use crate::store::{RunManifest, Store};
 use hypertrial_contracts::Digest;
 use serde_json::Value;
@@ -59,6 +59,10 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         run: Some(manifest.run.clone()),
         revision: manifest.revision.clone(),
         network: Some(manifest.network),
+        environment: Some(Environment {
+            harness_sha256: manifest.harness_sha256,
+            image_id: manifest.image_id.clone(),
+        }),
         spent_usd: manifest.spent,
         findings: Vec::new(),
         suspected,

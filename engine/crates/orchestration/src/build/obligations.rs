@@ -2,7 +2,7 @@
 //! their `derives` edges. S3f judges every claim's obligations: only those judged `part_of_claim` are written. A claim whose
 //! obligations do not cover it gets one re-derivation, and is listed if it is still not covered.
 
-use super::call::{Checked, Keyed};
+use super::call::{Checked, Keyed, ask_group};
 use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
@@ -68,13 +68,19 @@ pub(crate) fn derive(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         if owned.is_empty() {
             continue;
         }
-        let numbered = numbered_claims(&owned);
-        let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, &owned, None)?;
-        derived.extend(run.gather(
+        derived.extend(ask_group(
+            run,
             prompt_obligations::STAGE,
-            &prompt,
             &mut out,
-            &|value, info| validate_derivations(&numbered, value, info),
+            &owned,
+            &|claim: &Record| format!("claim {}", claim.id()),
+            &|run, group, out| {
+                let numbered = numbered_claims(group);
+                let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, group, None)?;
+                run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
+                    validate_derivations(&numbered, value, info)
+                })
+            },
         )?);
     }
     let held = materialise(run, derived)?;
@@ -293,13 +299,18 @@ fn judge_claim(
     let obligations: Vec<Record> = held.iter().map(|pair| pair.obligation.clone()).collect();
     let prompt = fidelity::prompt(&Record::Claim(claim.clone()), &obligations)?;
     let count = held.len();
-    let mut judgements = run.gather(fidelity::STAGE, &prompt, out, &|value, info| {
-        validate_judgement(count, value, info)
-    })?;
+    let mut judgements = run
+        .gather(fidelity::STAGE, &prompt, out, &|value, info| {
+            validate_judgement(count, value, info)
+        })?
+        .items(fidelity::STAGE)?;
     Ok(judgements.pop())
 }
 
-/// The shape of a fidelity reply: one verdict per numbered obligation, and whether the claim is covered.
+/// The shape of a fidelity reply: one verdict per numbered obligation, and whether the claim is covered. The three fields are
+/// read whole, so a field of the wrong type refuses the reply. A judgement that is wrong in its content (a number outside the
+/// list, judged twice, left out, an unknown verdict, or no `missing` text for an uncovered claim) refuses the one item
+/// `judgements` (O86).
 fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<Judgement> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(
@@ -312,8 +323,24 @@ fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<
         .and_then(Value::as_bool)
         .ok_or("`claim_covered` is not true or false")?;
     let missing = string(object, "missing")?.to_owned();
+    let judgements = array(object, "judgements")?;
+    let judgement = verdicts_of(count, judgements).and_then(|verdicts| {
+        if !covered && missing.trim().is_empty() {
+            return Err("the claim is not covered, but missing is empty".to_owned());
+        }
+        Ok(Judgement {
+            covered,
+            verdicts,
+            missing: missing.clone(),
+        })
+    });
+    Ok(vec![("judgements".to_owned(), judgement)])
+}
+
+/// The verdict of each obligation, from the judgements of a reply. Each obligation is judged exactly once.
+fn verdicts_of(count: usize, judgements: &[Value]) -> Result<Vec<&'static str>, String> {
     let mut verdicts: Vec<Option<&'static str>> = vec![None; count];
-    for item in array(object, "judgements")? {
+    for item in judgements {
         let judgement = item.as_object().ok_or("a judgement is not an object")?;
         exact_keys(judgement, &["obligation", "verdict"], "a judgement")?;
         let number = usize::try_from(integer(judgement, "obligation")?)
@@ -333,24 +360,13 @@ fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<
         }
         verdicts[slot] = Some(verdict);
     }
-    let verdicts = verdicts
+    verdicts
         .into_iter()
         .enumerate()
         .map(|(index, verdict)| {
             verdict.ok_or_else(|| format!("obligation {} has no judgement", index + 1))
         })
-        .collect::<Result<Vec<&'static str>, String>>()?;
-    if !covered && missing.trim().is_empty() {
-        return Err("the claim is not covered, but missing is empty".to_owned());
-    }
-    Ok(vec![(
-        "judgements".to_owned(),
-        Ok(Judgement {
-            covered,
-            verdicts,
-            missing,
-        }),
-    )])
+        .collect()
 }
 
 /// The one re-derivation of an uncovered claim: its obligations again, with the reason they were not enough.
@@ -365,10 +381,20 @@ fn rederive(
         return Ok(Vec::new());
     };
     let owned = vec![Record::Claim(claim.clone())];
-    let numbered = numbered_claims(&owned);
-    let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, &owned, Some(missing))?;
-    let derived = run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
-        validate_derivations(&numbered, value, info)
-    })?;
+    let derived = ask_group(
+        run,
+        prompt_obligations::STAGE,
+        out,
+        &owned,
+        &|record: &Record| format!("claim {}", record.id()),
+        &|run, group, out| {
+            let numbered = numbered_claims(group);
+            let prompt =
+                prompt_obligations::prompt(&inventory.snapshot, &file, group, Some(missing))?;
+            run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
+                validate_derivations(&numbered, value, info)
+            })
+        },
+    )?;
     materialise(run, derived)
 }
