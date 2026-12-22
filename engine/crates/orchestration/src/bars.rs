@@ -272,7 +272,12 @@ mod tests {
             },
             findings: vec![FindingEntry::BehaviorChanged {
                 claim: id("clm-0002"),
+                sentence: "pkg.f: when the queue is full, enqueue rejects the item.".to_owned(),
                 checks: vec![id("chk-0002")],
+                obligations: vec![
+                    "Obligation for pkg.f: when the queue is full, the item is rejected."
+                        .to_owned(),
+                ],
             }],
             gaps: Vec::new(),
             check_runs: 2,
