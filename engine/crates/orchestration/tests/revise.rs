@@ -34,6 +34,10 @@ const CHECK_ENQUEUE: &str = "chk-enqueue-full";
 const CHECK_SIZE: &str = "chk-size-reports";
 const CLAIM_ENQUEUE: &str = "clm-enqueue-rejects";
 const CLAIM_SIZE: &str = "clm-size-reports";
+/// The sentences the base network's enqueue claim and its obligation render to (`Sentence::for_claim` and
+/// `Sentence::for_obligation`).
+const ENQUEUE_SENTENCE: &str = "waiting_queue.queue.WaitingQueue.enqueue: when the queue is full, enqueue rejects the new item and leaves the size unchanged.";
+const ENQUEUE_OBLIGATION_SENTENCE: &str = "Obligation for waiting_queue.queue.WaitingQueue.enqueue: when the queue is full, the size after enqueue equals the size before.";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Fixtures and workspaces
@@ -766,7 +770,9 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
         report.findings,
         vec![FindingEntry::BehaviorChanged {
             claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
         }]
     );
     assert_eq!(
@@ -777,6 +783,63 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
     let network = load(&ws, &report.revision);
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
     assert_eq!(status_of(&network, CLAIM_SIZE), ClaimStatus::Corroborated);
+}
+
+#[test]
+fn behavior_changed_finding_carries_the_stored_sentences_of_its_claim_and_obligations() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let network = load(&ws, &report.revision);
+
+    let [
+        FindingEntry::BehaviorChanged {
+            claim,
+            sentence,
+            checks,
+            obligations,
+        },
+    ] = report.findings.as_slice()
+    else {
+        panic!("one finding, got {:?}", report.findings);
+    };
+    let Some(Record::Claim(stored)) = network.get(claim) else {
+        panic!("{claim} is not a claim of the network");
+    };
+    assert_eq!(sentence, stored.sentence().as_str(), "byte for byte");
+    assert_eq!(sentence, ENQUEUE_SENTENCE);
+
+    // The obligations of the claim, through its derives edges. Each check gives the obligation it discharges, in the
+    // order of `checks`.
+    let derived: Vec<&RecordId> = network
+        .records()
+        .filter_map(|record| match record {
+            Record::Derives(edge) if edge.from.id() == claim => Some(edge.to.id()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checks.len(), obligations.len());
+    for (check, text) in checks.iter().zip(obligations) {
+        let discharged = network
+            .records()
+            .find_map(|record| match record {
+                Record::Discharges(edge)
+                    if edge.from.id() == check && derived.contains(&edge.to.id()) =>
+                {
+                    Some(edge.to.id())
+                }
+                _ => None,
+            })
+            .expect("the check discharges an obligation of the claim");
+        let Some(Record::Obligation(stored)) = network.get(discharged) else {
+            panic!("{discharged} is not an obligation of the network");
+        };
+        assert_eq!(text, stored.sentence().as_str(), "{check}");
+    }
+    assert_eq!(obligations, &[ENQUEUE_OBLIGATION_SENTENCE.to_owned()]);
 }
 
 #[test]
@@ -950,7 +1013,9 @@ fn a_counting_failed_body_is_behavior_changed() {
         report.findings,
         vec![FindingEntry::BehaviorChanged {
             claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
         }]
     );
     assert_eq!(report.identity.carried, claim_ids());

@@ -58,11 +58,12 @@ use crate::ports::{CheckRunner, NonceSource};
 use crate::report::EngineReport;
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use hypertrial_contracts::{
-    Check, CheckResult, Claim, Cost, Digest, Network, Record, RecordId, Revision, Symbol,
+    Check, CheckResult, Claim, Cost, Digest, Network, Obligation, Record, RecordId, Revision,
+    Symbol,
 };
 use hypertrial_decision::{
-    Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings,
-    carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
+    Ambiguity, CarryClass, CarryoverReport, Corroboration, Finding, OrphanReason, RevisionFacts,
+    carry_findings, carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
 };
 use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
@@ -440,17 +441,7 @@ fn assemble(
         change.index,
     )?;
 
-    let findings = carry_findings(&carry)
-        .into_iter()
-        .map(|finding| match finding {
-            Finding::BehaviorChanged { claim, checks } => {
-                Ok(FindingEntry::BehaviorChanged { claim, checks })
-            }
-            _ => Err(ReviseError::Internal(
-                "a finding kind this loop does not know".to_owned(),
-            )),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let findings = findings_of(&carry, change.base_network)?;
     let mut orphans = Vec::new();
     let mut removed = Vec::new();
     for claim in carry.claims() {
@@ -482,6 +473,79 @@ fn assemble(
         downgraded: applied.lapsed,
         gaps,
     })
+}
+
+/// The counted findings of `carry`, each with the sentence of its claim and, for each changed check, the sentence of the
+/// obligation that check discharges (O81). Sentences are copied from the records of the base network, `base`, and are
+/// never re-rendered. A finding raised for an orphan names a base claim, so the base network covers both kinds of finding.
+///
+/// The obligation given for a check is one of the claim's own: the obligations the claim derives (`derives` edges) that
+/// the check discharges (`discharges` edges). When a check discharges several of them, the one with the lowest identifier
+/// is given, so the choice is deterministic; the others are not listed. Decision lists a changed check only when it
+/// discharges an obligation the claim derives, so a check with none of them is an internal error.
+fn findings_of(carry: &CarryoverReport, base: &Network) -> Result<Vec<FindingEntry>, ReviseError> {
+    let mut claims: BTreeMap<&RecordId, &Claim> = BTreeMap::new();
+    let mut obligations: BTreeMap<&RecordId, &Obligation> = BTreeMap::new();
+    let mut derives: BTreeMap<&RecordId, BTreeSet<&RecordId>> = BTreeMap::new();
+    let mut discharges: BTreeMap<&RecordId, BTreeSet<&RecordId>> = BTreeMap::new();
+    for record in base.records() {
+        match record {
+            Record::Claim(claim) => {
+                claims.insert(&claim.common.id, claim);
+            }
+            Record::Obligation(obligation) => {
+                obligations.insert(&obligation.common.id, obligation);
+            }
+            Record::Derives(edge) => {
+                derives
+                    .entry(edge.from.id())
+                    .or_default()
+                    .insert(edge.to.id());
+            }
+            Record::Discharges(edge) => {
+                discharges
+                    .entry(edge.from.id())
+                    .or_default()
+                    .insert(edge.to.id());
+            }
+            _ => {}
+        }
+    }
+    carry_findings(carry)
+        .into_iter()
+        .map(|finding| match finding {
+            Finding::BehaviorChanged { claim, checks } => {
+                let record = claims.get(&claim).ok_or_else(|| {
+                    ReviseError::Internal(format!("the claim {claim} of a finding is not in the network"))
+                })?;
+                let own = derives.get(&claim).cloned().unwrap_or_default();
+                let mut obligation_sentences = Vec::with_capacity(checks.len());
+                for check in &checks {
+                    let obligation = discharges
+                        .get(check)
+                        .into_iter()
+                        .flatten()
+                        .find(|obligation| own.contains(*obligation))
+                        .and_then(|obligation| obligations.get(obligation))
+                        .ok_or_else(|| {
+                            ReviseError::Internal(format!(
+                                "the check {check} of a finding on {claim} discharges no obligation of that claim"
+                            ))
+                        })?;
+                    obligation_sentences.push(obligation.sentence().as_str().to_owned());
+                }
+                Ok(FindingEntry::BehaviorChanged {
+                    claim: claim.clone(),
+                    sentence: record.sentence().as_str().to_owned(),
+                    checks,
+                    obligations: obligation_sentences,
+                })
+            }
+            _ => Err(ReviseError::Internal(
+                "a finding kind this loop does not know".to_owned(),
+            )),
+        })
+        .collect()
 }
 
 /// The claims whose outcome was counted, and the lapsed ones. Both are sorted, as decision sorts its outcomes.

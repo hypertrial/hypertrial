@@ -157,8 +157,14 @@ pub enum FindingEntry {
     BehaviorChanged {
         /// The claim.
         claim: RecordId,
+        /// The claim's sentence, copied from its record in the base network and never re-rendered (O81).
+        sentence: String,
         /// The checks that changed, sorted.
         checks: Vec<RecordId>,
+        /// For each check in `checks`, in the same order: the sentence of the obligation of `claim` that the check
+        /// discharges, read in the base network (O81). A check that discharges several of the claim's obligations gives
+        /// the one with the lowest identifier. The rule is in `findings_of` in `revise/mod.rs`.
+        obligations: Vec<String>,
     },
 }
 
