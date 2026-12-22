@@ -114,6 +114,13 @@ The hypothesis under test, not a settled design:
 | Gaps | On the 1.1.0 empty-requirement case, a survivor is reported as a proposed missing claim in at least 2 of 3 runs. Each of the five degenerate implementations is reported per claim as fails or survives |
 | Sources Disagree | On the contradictory-requirement case, where two documents disagree, a Sources Disagree finding naming both documents is reported in at least 2 of 3 runs, the 1.1.0 result. The page defines Sources Disagree as code against docs and tests, so this extends it to document against document. Added after review and accepted by the owner on 2026-12-18 |
 
+**Change to two bars, 2026-12-22 (owner decision).** Phase 1 records Gaps and Recheck cost as not measured (see the results below). From Phase 2A on, the two bars are these instead, as set in [the plan](v2-plan.md#phase-2a-detect-defects-in-changed-code):
+
+- **Gaps** is replaced. The empty-requirement case cannot be measured, because the search cannot test any claim about the default capacity (see the corrections of 2026-12-22 below). The replacement is a new seeded weak requirement on a method the search can test. It is measured at Gate 2A: the weak requirement is proposed as a missing claim in at least 2 of 3 runs.
+- **Recheck cost** becomes cost per confirmed defect. The model spend across the sealed changes, divided by the defects confirmed in them, is no higher than the one-shot read's, with detection at least the one-shot read's. It is first measured at Gate 2A. Each gate records it, and it triggers no fix round before the replay.
+
+The other bars are unchanged, and the Phase 1 results above stay as recorded.
+
 Two limits on these bars, found in review:
 
 - The variants were written to seed defects, not to rename or move symbols, and they were not checked for either. The cohort is likely to test identity weakly, so a pass here does not show that identity survives refactoring

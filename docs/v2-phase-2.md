@@ -1,116 +1,254 @@
-# Hypertrial v2 Phase 2 brief: the full claim lifecycle
+# Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
-Draft, 2026-12-19. Not yet accepted by the owner. Phase 2 does not start until Phase 1's results are recorded.
+Status: scope accepted by the owner on 2026-12-22. Phase 2 starts after the Phase 1 gate decision.
 
-Scope for Phase 2 of [the plan](v2-plan.md), ending in `2.0.0-alpha.2`. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here.
+Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).
 
-**Decided** marks an owner decision. Requirement readings were checked on 2026-12-19 against the Notion page "v2 — A Living, Checked Specification". **Assumed** now marks only what that page leaves open: the seeded sets' home, the adjudicator, how decisions and rulings land, the preservation check, triage classes, windows and track records, implied claims, clock inputs and the deep tier's trigger.
+**Decided** marks an owner decision. **Assumed** marks what the owner has not yet decided. Items under [Deferred](#deferred) are not part of Phase 2.
+
+## Owner decisions
+
+**Decided 2026-12-22.** The owner accepted all nine open decisions of the 2026-12-19 draft, as recommended, with one dated revision allowed after the first live run.
+
+1. **Thresholds.** 20 answered findings before a category can earn blocking. The 80%, 10%, 30-point and 16-of-20 bars apply to the deferred parts. The dated revision above applies to these.
+2. **Switch-off window.** The last 20 answered findings, per finding kind. A category is re-enabled when the owner lists it again in `settings`.
+3. **Blocking findings and the attention budget.** No exemption.
+4. **Document-against-document Sources Disagree** needs an executable disagreement.
+5. **Past fixes.** Use the fixes waiting-queue has, and report the count.
+6. **`actor`** is the GitHub login.
+7. **Seeded sets** live in `hypertrial-targets-eval`.
+8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. This is deferred with the challenge (see [Deferred](#deferred)).
+9. **Proposed and rejected claims.** Acceptance makes a proposed claim `observed`. A rejected claim needs no status.
 
 ## The question
 
-Phase 1 asks whether a network is worth keeping. Phase 2 asks whether a person can rely on it:
+Phase 2A asks whether the engine finds defects in changed code, with checks it writes for that code. Phase 2B asks whether a person can rely on it:
 
 1. **Approval.** Can a claim be approved, amended and ruled on without an approved claim silently losing strength?
 2. **Blocking.** Does a finding block only when an approved claim fails an executable check, with a reproducer, in a category that has earned it?
-3. **Trust in the checks.** Do a second model family and mutants catch bad and trivial claims?
-4. **Attention.** Do triage, the attention budget and the switch-off keep what reaches the person worth reading?
+3. **Attention.** Do triage, the attention budget and the switch-off keep what reaches the person worth reading?
+
+Trust in the checks (a second model family and mutants) is deferred.
 
 ## Inputs and frozen things
 
 - **Target and revision 1.** As Phase 1: `hypertrial/waiting-queue` at `246b8b2f94f7004707a42582b1560eba41178ea7`.
 - **Engine base.** The `2.0.0-alpha.1` tag, recorded here before any run.
-- **Seeded sets**, written by an agent with no access to the engine, then frozen by digest here: planted bad claims, triage failures, trivial claims, weakenings. **Assumed:** they live in `hypertrial-targets-eval`.
-- **Past-fix mutants** are not written: V2-008 takes them from the repository's own bug fixes, reversed.
-- **Decided:** the owner fills roles A to E. OpenAI GPT is the challenger. No model-written code executes. The owner's dollar cap is recorded here with models and prices before any live call. **Assumed:** one blind adjudicator, as in Phase 1.
+- **Seeded sets** are written by an agent with no access to the engine, then frozen by digest in `hypertrial-targets-eval`. 2A uses sets A and B (see 2A). 2B uses the triage set (20 failures, five per class) and the weakening set.
+- **Past-fix mutants** are deferred with mutant scoring.
+- **Models and prices.** The owner's limit for each phase is in the plan. Models, prices and the limit are recorded here before any live call.
+- **Roles.** The owner fills roles A to E, with the delegations in [the plan](v2-plan.md#delegated-work). No model-written code executes.
 
-## Scope
+## Phase 2A: detect defects in changed code
 
-| Requirement | Built in Phase 2 | Crate |
+### Design
+
+Phase 2A changes `revise` and adds no record types. Revise has no model call today.
+
+**Diagnose first, at $0.** For the five silent cases of the first run (v13b-01, 04, 05, 06 and 10), use the stored networks to classify each miss: no claim on the changed code, a claim with no check, or a check that misses the change.
+
+**Design.** `revise` gains a model step after the stored checks run:
+
+1. **Select.** Take the changed symbols from `apply_change` (`repository/src/change.rs`), and the claims whose subject or `reached` code they touch, including obligations listed as gaps.
+2. **Fill missing claims.** For a changed symbol with no claim, run the claim stages on the **base** revision, so an inferred claim never judges the code it came from (V2-004).
+3. **Write checks** from those claims' obligations, giving the model the diff. Reuse the checks stage, its repair rule and its validators (`build/checks.rs`, `build/call.rs`, `validate/`).
+4. **Run on both revisions.** A check counts only if it passes on the base with a failing control and a witness. If it then fails on the change, it is Behavior Changed. If it fails on the base, it is not a finding against the change.
+5. **Rerun Sources Disagree** on touched claims when documents or tests changed.
+6. **Keep** the new checks in the network for later revisions.
+
+### Rules
+
+- A model writes checks as data only. The existing validators accept or refuse them. No model code runs.
+- The counting rule in step 4 is decided by the `decision` crate. The record keeps the facts: the control's outcome and whether the witness was reached.
+- The new step runs only under the new model and budget flags on `revise`. `--no-new-checks` keeps today's behaviour.
+- The phase limit is enforced by the model crate. A call whose worst case exceeds what remains is refused before it is sent.
+
+### Files
+
+Paths are under `engine/crates/`.
+
+- `orchestration/src/revise/extend.rs` (new): selection, filling, new checks and both revisions.
+- `orchestration/src/ports.rs` and `orchestration/src/revise/mod.rs`: a model port (`ModelCalls`) added to revise's `Ports`.
+- `decision/src/{carry,finding}.rs`: `judge_proposals` and the finding kinds.
+- `cli/src/{args,commands}.rs`: model and budget flags on `revise`, and `--no-new-checks`.
+
+**Fix alongside:**
+
+- `make check` green on `main`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The first 2A verification confirms the rest.
+- The schema minimums that still stop a build. Their options are O80 in `docs/v2-orchestration.md`, which the owner chooses.
+- Refusing `revise` across harness versions.
+- Moving the check-to-obligation rule into `decision`.
+
+### Evaluation
+
+- A blind author with no engine access writes two sealed sets, A and B, on waiting-queue and ledger. Each set has 8 defects, 3 healthy or sound changes and 1 weak requirement on a method the search can test. Set B is opened only for a fix round.
+- Build ledger once first, as an unscored trial.
+- The owner installs and signs in to the `claude` CLI before Gate 2A. The pre-G3 probe then runs, and the tool-using agent runs at the gate with no bar. Its spend counts against 2A's limit.
+- The change-based baselines in `hypertrial-targets-eval` need ledger support for prompts and the VM image.
+
+### Gate 2A
+
+Three runs per case, blind adjudication.
+
+| Measure | Bar |
+| --- | --- |
+| Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
+| False findings | None in at least 8 of 9 healthy runs |
+| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)) |
+| Recheck cost | Cost per confirmed defect no higher than the one-shot read's, counted only where Detection is at least the one-shot read's. Recorded at every gate; no fix round before the replay |
+| Tool-using agent | Reported beside the others. No bar |
+
+## Phase 2B: slim lifecycle and review page
+
+### Scope
+
+| Requirement | Built in Phase 2B | Crate |
 | --- | --- | --- |
-| V2-002 | An inferred claim reaches `approved` only by a person: B's approval or C's ruling | `decision` |
-| V2-003 | Status `approved`. B approves corroborated claims; C's ruling needs no passing check | `contracts`, `decision` |
-| V2-005 | A direct weakening needs B. A semantic-dependency change needs a preservation check or B | `contracts`, `decision` |
-| V2-006 | OpenAI provider. Every claim challenged; passing means `plausible` only | `model`, `orchestration` |
-| V2-008 | Correctness first, equivalent mutants removed, margin over trivial claims, past fixes in the pool | `adapters`, `orchestration`, `decision` |
+| V2-002 | An inferred claim reaches `approved` only by a person: the owner's approval, or a ruling | `decision` |
+| V2-003 | Status `approved`. Approval needs a corroborated claim. A ruling needs no passing check | `contracts`, `decision` |
+| V2-005 | A direct weakening needs an approval decision. A semantic-dependency change needs a preservation check or an approval decision | `contracts`, `decision` |
 | V2-013 | Each failure classed harness, mapping, model or code before it is reported | `orchestration`, `decision` |
 | V2-014 | Minimized reproducer, fresh rerun, rank, two reviews with the first blind, suggested fix | `orchestration` |
-| V2-016 | Only Breaks an Approved Claim blocks, with a reproducer and a category track record | `contracts`, `decision` |
+| V2-016 | Only Breaks an Approved Claim blocks, with a reproducer and a category that has earned blocking | `contracts`, `decision` |
 | V2-018 | Fix and Not useful on every finding; a category over 10% Not useful is off until revised | `contracts`, `decision` |
-| V2-019 | Fast tier on touched claims, deep tier on all, spend toward high-risk, uncertain claims | `decision`, `orchestration` |
-| V2-021 | A model is adopted at a step only if better on replayed past bugs at equal cost | `model` |
-| V2-022 | Findings sent to the owner per week stay within A's budget | `decision` |
-| V2-023 | Only what A allows is sent; every transfer logged | `contracts`, `model` |
+| V2-019 | Fast tier on touched claims, deep tier on command | `decision`, `orchestration` |
+| V2-022 | Findings sent to the owner per week stay within the owner's budget | `decision` |
+| V2-023 | Only what the owner allows is sent; every transfer logged | `contracts`, `model` |
 | V2-024 | Claims kept approved, review time, action rate per category, missed bugs | `evidence` |
 | Loops | Ruling: each answer at C approves the claim. Amendment: claim problems return to the build loop | `orchestration` |
 
-## Record changes
+### Record changes
 
 Relative to `engine/crates/contracts` today, whose rules hold: every field required, integers only, closed vocabularies, strict parsing, no clock.
 
 **Changed.**
 
-- `provenance` gains a third form, `{person: {role, actor}}`, `role` in `a|b|c|d|e`. The model form gains `provider` (`anthropic|openai`).
+- `provenance` gains a person form, `{person: {role, actor}}`, with `role` in `a|b|c|d|e`, and a delegated form for approvals and drafts under [the plan](v2-plan.md#delegated-work).
 - Claim `status` gains `approved`.
 - `depends_on` gains `uses`: a sorted, non-empty list of obligation ids the `to` claim derives.
 - `result` gains `tier` (`fast|deep`).
-- A check's `body`, `failing_control` and `witness` become a tagged union with one variant today, `trace`, so Phase 3 can add a proof variant without a schema change after the freeze.
+- A check's `body`, `failing_control` and `witness` become a tagged union with one variant today, `trace`, so a later phase can add a proof variant without a schema change after the freeze.
 
 **New nodes.**
 
 | Node | Fields | Validation |
 | --- | --- | --- |
-| `decision` | `kind` (`approve`, `reject`, `weaken`, `ruling`), `claim_digest`, `assumption_digests`, `reason`, `seconds` | Person provenance: role `b`, or `c` for `ruling`. B approves assumptions with the claim. A `ruling` answers one finding |
-| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. The page's three kinds: a survivor stays a `proposed` claim for B. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
+| `decision` | `kind` (`approve`, `reject`, `weaken`, `ruling`), `claim_digest`, `assumption_digests`, `reason`, `seconds` | Person provenance: role `b`, or `c` for `ruling`. The owner approves assumptions with the claim. A `ruling` answers one finding |
+| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. A survivor stays a `proposed` claim for the owner. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
 | `triage` | `class` (`harness`, `mapping`, `model`, `code`) | One per failed result |
 | `confirmation` | `minimized` (trace), `fresh_outcome`, `rank`, `suggested_fix` | One per finding |
 | `review` | `ordinal`, `blind`, `verdict` (`confirmed`, `rejected`) | Two per finding, the first blind, differing in `call` or `actor` |
-| `challenge` | `verdict` (`plausible`, `refuted`, `inconclusive`), `counterexample` (trace) | Model provenance; `provider` differs from the claim's. `refuted` needs a counterexample (**Assumed**) |
-| `mutant` | `origin` (`operator`, `past_fix`), `target`, `patch_digest`, `equivalence` (`distinct`, `equivalent`, `unknown`) | |
 | `feedback` | `verdict` (`fix`, `not_useful`), `seconds` | Person provenance. One per finding |
-| `settings` | `findings_per_week`, `phase_cap_usd`, `deep_cap_usd`, `send` (source roles), `high_risk` (subject prefixes), `enabled` (finding kinds) | Person provenance, role `a`. At most one per network |
+| `settings` | `findings_per_week`, `send` (source roles), `high_risk` (subject prefixes), `enabled` (finding kinds) | Person provenance, role `a`. At most one per network |
 | `measure` | `name` (`claims_kept_approved`, `review_seconds`, `action_rate`, `missed_bugs`), `category`, `value`, `of` | Engine provenance |
 
-**New edges.** `decides` (decision → claim), `concerns` (finding → claim), `classifies` (triage → result), `confirms` (confirmation → finding), `reviews` (review → finding), `challenges` (challenge → claim), `answers` (feedback or ruling → finding), `mutant_run` (check → mutant, with `outcome`, `control_outcome`, `witness_reached`, `log_digest`).
+**New edges.** `decides` (decision → claim), `concerns` (finding → claim), `classifies` (triage → result), `confirms` (confirmation → finding), `reviews` (review → finding), `answers` (feedback or ruling → finding).
 
-**Network rules added.** An `approved` claim has a `decides` edge from an `approve`, `weaken` or `ruling` decision naming its digest. A `ruling` decision's claim has a `result` with method `ruling`. Rates are stored as counts. The caller supplies `week` and `seconds`, since the engine has no clock (**Assumed**).
+**Approval identity.** `revise/restamp.rs` rewrites the revision of every claim, which changes its digest. Approvals therefore name a digest that ignores revision and status. This lands before any approval code.
 
-## Decision rules
+**Network rules added.** An `approved` claim has a `decides` edge from an `approve`, `weaken` or `ruling` decision naming its digest. A `ruling` decision's claim has a `result` with method `ruling`. Rates are stored as counts. The caller supplies `week` and `seconds`, since the engine has no clock.
+
+### Decision rules
 
 Pure, deterministic and sorted, as the rest of `decision`.
 
-- **Approval (V2-002, V2-003).** `approve` is legal on a `corroborated` claim whose digest, ignoring status and revision, equals `claim_digest`. `ruling` is legal on `observed` or `corroborated`: the one route to `approved` without a passing check. **Assumed:** `reject` changes no status; B's acceptance makes a `proposed` claim `observed`; a ruling of "bug" approves the claim the finding concerns, and "intended" approves it as amended.
-- **Weakening (V2-005).** Changing an approved claim's statement, or dropping or altering an obligation it derives, is rejected unless B's `weaken` decision names the new digest. The claim then stays `approved`. **Assumed:** the engine does not judge direction, so every such change counts.
-- **Dependencies (V2-005).** An approved claim's semantic dependencies are the obligations its `uses` name, transitively, and its assumptions. A change to one is rejected unless it carries a preservation check or B's decision, and every affected approved claim is listed. **Assumed:** the check is that every counting check of the affected claim that passed before still passes.
-- **Sources Disagree.** A stated, unapproved claim whose counting check fails at the revision it was stated from (V2-004). The document-against-document form accepted in Phase 1 names both sources. **Assumed:** it needs one claim's counting check to pass while the other's fails; other pairs stay candidates.
-- **Triage (V2-013).** Every failed counting result is classed before a finding is raised. Only `code` becomes a finding. `model` returns to the build loop, not to C. **Assumed:** until Phase 3's shared model, `model` means the claim, obligation or check is wrong and `mapping` means the trace does not fit the subject; `harness` and `mapping` are listed for E.
-- **Blocking (V2-016).** A finding blocks when its kind is `breaks_approved_claim`, the failing run counts, the same check passed before, its reproducer fails on the fresh rerun, and its category has earned blocking. A ruling-approved claim has no earlier pass, so it cannot block (**Decided**). **Assumed:** a category earns blocking at 20 answered findings, none `not_useful`.
-- **Switch-off (V2-018).** Per category, over the last 20 answered findings: off when more than 10% are `not_useful`. Unanswered findings count only in the action rate, as ignored. No category is exempt. Rank orders by category fix rate. **Assumed:** category is finding kind; the window; "revised" means A lists it in `enabled` again; the page's hygiene-gate filter, a Phase 3 gate, is read as "has a confirmation".
-- **Score (V2-008).** Only a claim whose checks pass is scored: its kills over `distinct` mutants minus the trivial set's. **Assumed:** a claim is implied when another kills every mutant it kills; it is left unranked.
-- **Attention budget (V2-022).** Findings are shown by `rank`, blocking first, up to `findings_per_week`. The page exempts nothing: the rest are `deferred`, listed, and do not block.
-- **Spend router (V2-019).** The fast tier selects checks whose results the change makes stale; the deep tier selects all. Model spend goes first to `high_risk` claims without a fresh passing result. A call whose estimate exceeds the remaining cap is refused. **Assumed:** the deep tier runs on command.
-- **Upgrade (V2-021).** A candidate replaces the current model at a step only when, replaying the target's past bugs from recorded step inputs, it does better at no higher cost, with the one-read baseline reported on the same replay. **Assumed:** "better" is more bugs detected with no more false findings.
+- **Approval (V2-002, V2-003).** `approve` is legal on a `corroborated` claim whose digest, ignoring status and revision, equals `claim_digest`. `ruling` is legal on `observed` or `corroborated`: the one route to `approved` without a passing check. `reject` changes no status. The owner's acceptance makes a `proposed` claim `observed` (decision 9). A ruling of "bug" approves the claim the finding concerns, and "intended" approves it as amended.
+- **Weakening (V2-005).** Changing an approved claim's statement, or dropping or altering an obligation it derives, is rejected unless the owner's `weaken` decision names the new digest. The claim then stays `approved`. The engine does not judge direction, so every such change counts.
+- **Dependencies (V2-005).** An approved claim's semantic dependencies are the obligations its `uses` name, transitively, and its assumptions. A change to one is rejected unless it carries a preservation check or the owner's decision, and every affected approved claim is listed. The check is that every counting check of the affected claim that passed before still passes.
+- **Sources Disagree.** A stated, unapproved claim whose counting check fails at the revision it was stated from (V2-004). The document-against-document form names both sources and needs an executable disagreement (decision 4).
+- **Triage (V2-013).** Every failed counting result is classed before a finding is raised. Only `code` becomes a finding. `model` returns to the build loop, not to C. Until the shared model exists, `model` means the claim, obligation or check is wrong, and `mapping` means the trace does not fit the subject. `harness` and `mapping` are listed for the owner.
+- **Blocking (V2-016).** A finding blocks when its kind is `breaks_approved_claim`, the failing run counts, the same check passed before, its reproducer fails on the fresh rerun, and its category has earned blocking. A category earns blocking at 20 answered findings, none `not_useful` (decision 1). A ruling-approved claim has no earlier pass, so it cannot block.
+- **Switch-off (V2-018).** Per category, over the last 20 answered findings: off when more than 10% are `not_useful` (decision 1). Unanswered findings count only in the action rate, as ignored. No category is exempt. Rank orders by category fix rate. A category is re-enabled when the owner lists it in `settings.enabled` again (decision 2).
+- **Attention budget (V2-022).** Findings are shown by `rank`, blocking first, up to `findings_per_week`. Nothing is exempt (decision 3): the rest are `deferred`, listed, and do not block.
+- **Spend router (V2-019).** The fast tier selects checks whose results the change makes stale. The deep tier selects all, and runs on command. Model spend goes first to `high_risk` claims without a fresh passing result. A call whose estimate exceeds the remaining cap is refused.
 
-## Verification
+### Verification
 
-Bars are fixed before any live run. Every threshold is a proposal until the owner accepts it.
+Bars are fixed before any live run.
 
 | Measure | Pass bar | Computed from |
 | --- | --- | --- |
 | Records | Every new record validates; every refusal above has a test | `contracts` tests |
 | Approval | No sequence of operations yields an `approved` claim without a matching decision | Property test |
-| Weakening | Every seeded weakening and dependency change rejected without B, with affected claims listed; no seeded preserving edit rejected | Seeded edits, offline |
+| Weakening | Every seeded weakening and dependency change rejected without the owner's decision, with affected claims listed; no seeded preserving edit rejected | Seeded edits, offline |
 | Blocking | Blocks only under the rule | Property test |
-| Challenger catch rate | At least 80% of 20 planted bad claims `refuted` with a counterexample the harness reproduces; at most 10% of 20 sound claims refuted; 2 of 3 runs | `challenge` records, live |
-| Mutant kill margin | Corroborated claims' kill rate exceeds the trivial set's by 30 points over `distinct` mutants; every past-fix mutant killed | `mutant_run` edges, Docker |
 | Triage accuracy | At least 16 of 20 seeded failures, five per class, classed correctly; no `code` failure classed `harness`; no `model` failure reaches C | `triage` records, blind adjudicator |
 | Switch-off and budget | Scripted feedback sequences give the exact expected state | Offline test |
-| Upgrade replay | Replaying recorded steps with the same model reproduces every record digest; a planted regressing model is rejected | Recorded transcripts, offline |
 | Measures | The four V2-024 measures recorded for every run | `measure` records |
 | Cap | Spend stays under the cap; the router refuses the first call that would exceed it | Transfer log |
 
-## Schema freeze
+### Review page
 
-The last change of the phase, through the contracts lane:
+- A `hypertrial serve` command on 127.0.0.1, with one page in `ui/`. The `ui/` directory does not exist yet.
+- The page has a claims inbox grouped and ranked by agents, a findings list with evidence, and the buttons approve, reject, intended, bug, Fix and Not useful.
+- The session and CSRF approach comes from `duke/packages/server/src/auth.ts`, and parts of `duke/packages/web/src/ClaimWorkspace.tsx` and `duke/packages/web/src/DecisionDialog.tsx`. `duke/` is not edited.
+- The same actions exist as CLI commands.
+
+### Gate 2B
+
+- Property tests: no approval without a matching decision, and nothing blocks outside the rule.
+- Every seeded weakening is refused.
+- At least 16 of 20 seeded failures are triaged correctly, and no code failure is called a harness failure.
+- The Set A rerun shows no detection loss.
+- The owner completes one real session of at most 30 minutes on waiting-queue, and its time is recorded.
+
+### Work items
+
+One pull request each, on disjoint directories. Contracts items run one at a time in one lane. The live items share the one live lane.
+
+| Item | Directory | Live |
+| --- | --- | --- |
+| A1 `make check` green, harness lint, schema minimums, `revise` harness-version refusal, check-to-obligation rule | `orchestration`, `decision` | |
+| A2 selection and filling on the base (`extend.rs`, model port) | `orchestration` | Model |
+| A3 new checks on both revisions, counting rule | `orchestration`, `decision` | Model |
+| A4 Sources Disagree on touched claims | `orchestration` | Model |
+| A5 `revise` flags and `--no-new-checks` | `cli` | |
+| A6 seeded sets A and B; ledger unscored trial | `hypertrial-targets-eval` | Model |
+| C1 person provenance, delegated form, `approved`, `decision`, `decides`, approval digest | `contracts` | |
+| C2 `finding`, `triage`, `confirmation`, `review`, `feedback` and their edges | `contracts` | |
+| C3 `depends_on.uses`, `result.tier` | `contracts` | |
+| C4 `settings`, `measure` | `contracts` | |
+| C4a check content as a tagged union, variant `trace` (before any freeze) | `contracts` | |
+| D1 approval and ruling (after C1) | `decision` | |
+| D2 weakening and dependencies (after C3) | `decision` | |
+| D3 triage routing, findings, blocking (after C2) | `decision` | |
+| D4 switch-off, attention budget, router (after C4) | `decision` | |
+| O1 ruling and amendment loops | `orchestration` | |
+| O2 triage and confirmation | `orchestration` | Model |
+| E1 measures | `evidence` | |
+| X1 CLI commands for decisions, feedback and settings | `cli` | |
+| U1 `hypertrial serve` and the review page in `ui/` | `cli`, `ui` | |
+
+The schema freeze is not a 2B item (see [Deferred](#deferred)).
+
+## Deferred
+
+**Moved past 2.0.0 on 2026-12-22, and not part of Phase 2.** These are the designed rules, kept here so that nothing is lost. None of them is built in Phase 2, and the plan does not depend on them for 2.0.0 (see [the plan](v2-plan.md#not-in-this-plan)).
+
+### Second-model challenge (V2-006)
+
+- **Scope.** OpenAI provider behind the `model` interface, with a planted-bad-claim set and its catch rate. Every claim challenged. Passing means `plausible` only.
+- **Records.** `challenge` (`verdict` `plausible|refuted|inconclusive`, `counterexample` (trace); model provenance, with `provider` differing from the claim's). `refuted` needs a counterexample (Assumed). `challenges` edge (challenge → claim).
+- **Bars.** At least 80% of 20 planted bad claims `refuted` with a counterexample the harness reproduces; at most 10% of 20 sound claims refuted; 2 of 3 runs. The supervised OpenAI call and the phase cap are set when the offline end-to-end passes (decision 8).
+- **Work items.** M1 OpenAI provider (one supervised call), O3 challenge loop.
+
+### Mutants and scoring (V2-008)
+
+- **Scope.** Correctness first, equivalent mutants removed, margin over trivial claims, past fixes in the pool.
+- **Records.** `mutant` (`origin` `operator|past_fix`, `target`, `patch_digest`, `equivalence` `distinct|equivalent|unknown`); `mutant_run` edge (check → mutant, with `outcome`, `control_outcome`, `witness_reached`, `log_digest`).
+- **Rules.** Only a claim whose checks pass is scored: its kills over `distinct` mutants minus the trivial set's. A claim is implied when another kills every mutant it kills; it is left unranked. Past fixes are taken from the repository's own bug fixes, reversed, and are not written by hand.
+- **Bar.** Corroborated claims' kill rate exceeds the trivial set's by 30 points over `distinct` mutants; every past-fix mutant killed.
+- **Work items.** O4 mutant loop and implied claims, mutant application in the Python harness (`adapters`, item A1 of the 2026-12-19 draft), and the score part of D4.
+
+### Model-upgrade replay (V2-021)
+
+- **Rule.** A candidate replaces the current model at a step only when, replaying the target's past bugs from recorded step inputs, it does better at no higher cost, with the one-read baseline reported on the same replay. "Better" is more bugs detected with no more false findings (Assumed).
+- **Bar.** Replaying recorded steps with the same model reproduces every record digest; a planted regressing model is rejected.
+- **Work items.** M2 step recording and upgrade replay.
+
+### Schema freeze
+
+The record schema is frozen after the Iceberg-Go replay, in Phase 5 of the plan, not at the end of this phase as the 2026-12-18 plan had it. When it is frozen, it goes through the contracts lane:
 
 1. Add `schema` (integer, `1`) to every record.
 2. Commit a golden corpus, one record per type with its digest, under `contracts/tests/frozen/v1/`.
@@ -118,51 +256,12 @@ The last change of the phase, through the contracts lane:
 4. Add `migrate(record, from, to)`. **Migration test:** the Phase 1 fixture `waiting_queue.json` migrates to version 1, validates as a network, and every `to_digest` is recomputed.
 5. Remove "unstable" from the crate READMEs, then tag.
 
-The tagged union for check content (C4a) lands first, so the frozen `check` has room for a proof variant. After the freeze, a change to golden bytes fails unless it adds a version directory and a migration.
+After the freeze, a change to golden bytes fails unless it adds a version directory and a migration. The tagged union for check content (C4a) lands in 2B, before the freeze, so the frozen `check` has room for a proof variant.
 
-## Out of scope
+### Out of scope
 
-Proofs, Lean and the shared model (V2-009, V2-011, V2-027), refinement and trusted base (V2-025, V2-026), posting findings in code review (V2-015), upstream reports (V2-017), spec mutants (V2-007), the web app, Go, the gap cohort (V2-028), sandboxed model-written tests, and CI gating of live repositories.
+Proofs, Lean and the shared model (V2-009, V2-011, V2-027), refinement and trusted base (V2-025, V2-026), posting findings in code review (V2-015), upstream reports (V2-017), spec mutants (V2-007), the web app beyond the review page, Go, the gap cohort (V2-028), sandboxed model-written tests, and CI gating of live repositories.
 
-## Work items
+## Done
 
-One pull request each, on disjoint directories. Contracts items run one at a time in one lane. "Docker" and "Model" items share the one live lane.
-
-| Item | Directory | Live |
-| --- | --- | --- |
-| C1 person provenance, `provider`, `approved`, `decision`, `decides` | `contracts` | |
-| C2 `finding`, `triage`, `confirmation`, `review`, `feedback` and their edges | `contracts` | |
-| C3 `challenge`, `mutant`, `mutant_run`, `depends_on.uses`, `result.tier` | `contracts` | |
-| C4 `settings`, `measure` | `contracts` | |
-| C4a check content as a tagged union, variant `trace` (before C5) | `contracts` | |
-| C5 schema freeze and migration (last) | `contracts` | |
-| D1 approval and ruling (after C1) | `decision` | |
-| D2 weakening and dependencies (after C3) | `decision` | |
-| D3 triage routing, findings, blocking (after C2) | `decision` | |
-| D4 switch-off, score, attention budget, router (after C4) | `decision` | |
-| M1 OpenAI provider | `model` | One supervised call |
-| M2 step recording and upgrade replay | `model` | |
-| M3 settings enforced on transfers | `model` | |
-| O1 ruling and amendment loops | `orchestration` | |
-| O2 triage and confirmation | `orchestration` | Model |
-| O3 challenge loop | `orchestration` | Model |
-| O4 mutant loop and implied claims | `orchestration` | Docker |
-| A1 mutant application in the Python harness, accepted by E | `adapters` | Docker |
-| E1 measures | `evidence` | |
-| X1 CLI commands for decisions, feedback and settings | `cli` | |
-
-Items are sequential within a crate. C1 and the seeded sets can start now; `model`, `orchestration`, `adapters` and `cli` items wait for their Phase 1 crate to merge.
-
-## Open decisions for the owner
-
-1. **Thresholds** (80% and 10%, 30 points, 16 of 20, 20 findings to earn blocking). Recommended: accept, revise once with a dated note after the first run.
-2. **Switch-off window, category and "revised".** Recommended: 20 answered findings, by kind, re-enabled by A.
-3. **Blocking findings and the attention budget.** Recommended: no exemption, as the page reads.
-4. **Document-against-document Sources Disagree needs an executable disagreement.** Recommended: accept.
-5. **Past fixes.** waiting-queue may hold few. Recommended: use what it has and report the count.
-6. **`actor` value.** Recommended: the GitHub login.
-7. **Where seeded sets live.** Recommended: `hypertrial-targets-eval`.
-8. **Phase cap and the supervised OpenAI call.** Recommended: set both when the offline end-to-end passes.
-9. **Proposed and rejected claims.** Recommended: acceptance makes a proposed claim `observed`; a rejected claim needs no status.
-
-**Done** when every bar has a recorded result against a named commit, the four questions have written answers, and the freeze tests pass on the tagged commit.
+Phase 2 is done when Gate 2A and Gate 2B each have every bar recorded against a named commit, and the questions above have written answers. The schema freeze is not part of Phase 2.
