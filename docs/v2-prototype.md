@@ -228,12 +228,25 @@ For reference only, not a v2 bar: on the contradictory and vacuous specification
 
 The owner chose to fix the engine and rerun rather than record Phase 1 as finished on the result above. Three read-only investigations of the stored runs found:
 
-- **Claim sentences.** Revise has each carried claim in hand when it writes its report but writes only the claim and check IDs. Fixed by O81 in `docs/v2-orchestration.md`.
-- **Malformed replies.** The two "shorter than the schema allows" stops were refused by the model gateway's schema check (`minItems` on `citations`) before the stage's own repair round could run, so one uncited claim discarded every claim in the reply. The unmatched quote at `sources-disagree` was treated as a fault of the whole reply, so a failed repair stopped the build. Fixed by O82 and O83.
-- **Sources Disagree.** The result row above is wrong about the input: the three builds were base builds of the healthy revision, whose sources agree (every reply was "do not disagree"). The contradiction exists only in v13b-02's changed revision, which only `revise` saw, and revise makes no model call and has no Sources Disagree stage. So the stage was never shown the case. The owner chose to measure it by a fresh build of v13b-02's changed revision, three times, with no change to revise. A latent pairing fault found on the way is fixed by O84.
+- **Claim sentences.** Revise has each carried claim in hand when it writes its report but writes only the claim and check IDs. Specified by O81 in `docs/v2-orchestration.md`.
+- **Malformed replies.** The two "shorter than the schema allows" stops were refused by the model gateway's schema check (`minItems` on `citations`) before the stage's own repair round could run, so one uncited claim discarded every claim in the reply. The unmatched quote at `sources-disagree` was treated as a fault of the whole reply, so a failed repair stopped the build. Specified by O82 and O83.
+- **Sources Disagree.** The result row above is wrong about the input: the three builds were base builds of the healthy revision, whose sources agree (every reply was "do not disagree"). The contradiction exists only in v13b-02's changed revision, which only `revise` saw, and revise makes no model call and has no Sources Disagree stage. So the stage was never shown the case. The owner chose to measure it by a fresh build of v13b-02's changed revision, three times, with no change to revise. A latent pairing fault found on the way is specified by O84.
 - **The five silent defect cases** (v13b-01, 04, 05, 06, 10) are a coverage limit, not a fault in revise: every check of revision 1 was rerun against the changed code and passed, and none exercises the changed behaviour (for example `__len__` and the cross-operation obligations, which have no check and are listed as gaps). The owner chose to record this as a limit of rerunning existing checks and to take writing new checks for changed code into Phase 2. The rerun does not change revise for it.
 
-The rerun uses the frozen inputs above, with the engine at the commit that carries O81 to O84 and the evaluator extended to build v13b-02's changed revision. It is a fresh run, adjudicated blind with the claim sentences, and its results are recorded below this section beside the first run's, which stay as they are.
+**Rerun procedure.** The rerun uses the frozen inputs above except where listed here, and is pre-registered in the evaluator before it starts, naming the engine commit (the one carrying O81 to O84) and the evaluator commit:
+
+- Every build uses a fresh store: the three base builds of revision 1, and three builds of v13b-02's changed revision. Nothing is reused from the first run, since O82 and O83 change prompt versions and resume does not re-ask a completed stage.
+- The 30 revise runs of v13b-00, 01 and 03 to 10 run against the new bases. v13b-02 is built, not revised.
+- A build that stops is resumed once with `--engine-resume`, as in the first run, and the stop is recorded as a deviation. If it stops again, that run is an error, and Sources Disagree for that run counts as not reported.
+- The adjudication is blind, as before, and the template now carries each finding's claim and obligation sentences.
+- Expected spend: about $1.60 a build, six builds, so about $10. The cap stays $60 cumulative; about $12.94 is spent.
+
+**Bars for the rerun.** They are the bars above, applied as follows, decided 2026-12-22:
+
+- Detection: the five defects that produced nothing stay in the count as misses. Recording them as a coverage limit explains them; it does not exclude them.
+- Sources Disagree: the engine reports a disagreement only as a `suspected[]` item, and whether it gains a finding kind is open (O36). As in the first run, a `suspected[]` item naming both documents counts for the bar. The owner may read the bar more strictly.
+
+The results are recorded below this section, beside the first run's, which stay as they are.
 
 ## Corrections to the Notion page
 
