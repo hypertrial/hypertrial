@@ -87,7 +87,7 @@ Dollar splits are estimates. Unspent money rolls forward. Dates are latest accep
 | 5 | Schema freeze and full web app | Set after "go" | | alpha.5 |
 | 6 | Lean proofs and trust graph, then 2.0.0 | Set after "go" | | alpha.6, 2.0.0 |
 
-The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The $60 cumulative cap is Phase 1's own cap (`docs/v2-prototype.md`). The rerun must stay under both that cap and the $20 close-out limit. Each later phase uses its own limit from the phase table. The engine's `--max-dollars` caps the cumulative spend recorded in a target's store, so a run's cap is what that store has already spent plus the part of the phase limit given to that run. The phase's brief states it.
+The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The $60 cumulative cap is Phase 1's own cap (`docs/v2-prototype.md`). The rerun must stay under both that cap and the $20 close-out limit. Each later phase uses its own limit from the phase table. The engine's `--max-dollars` caps the cumulative spend in a target's transfer log, so a run's cap is what that log already holds plus the part of the phase limit given to that run. The phase's brief states it. A build in a fresh state folder starts a new log, so in evaluation runs the evaluator's own `--max-dollars` holds the total, and it keeps charging for builds that were set aside.
 
 If work runs late, cut in this order: attention-budget tuning, deep-tier scheduling, pull requests from 30 down to 20. Never cut the baselines, the blind cases or the feasibility trial.
 
@@ -109,7 +109,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
-3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, because the laptop had to be closed. The plan was to resume it with the evaluator's `--engine-resume`. The evaluator refused, since the killed build had left no base record, so the store was set aside with the evaluator's `--engine-discard` and built again at 16:44 UTC, before any run had a result. Then run the remaining runs. Record the stop and this route as deviations in `docs/v2-prototype.md`.
+3. Restart the rerun after its stop at 08:21 UTC on 2026-12-22, then run the remaining runs. Record the stop, and how the first base build was restarted, as deviations beside the results in `docs/v2-prototype.md`.
 4. Blind adjudication, `htev eval score`, and the results beside the first run's in `docs/v2-prototype.md`. Flag v13b-02 as not held out.
 5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR, once the rerun's result is recorded.
 6. Update the Notion design and evaluation pages, checked by a second agent. Tag `2.0.0-alpha.1` after the owner's gate decision. Then start the Phase 2 session.

@@ -127,7 +127,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 
 **Changed.**
 
-- `provenance` gains a person form, `{person: {role, actor}}`, with `role` in `a|b|c|d|e`. It also gains a delegated form, accepted for `approve` only (see Decision rules), with the same fields as today's model form: `model`, `prompt_version`, `call` and `cost_usd` (**Assumed**).
+- `provenance` gains a person form, `{person: {role, actor}}`, with `role` in `a|b|c|d|e`. It also gains a delegated form, accepted for `approve` only (see Decision rules), with the same fields as today's model form: `model`, `prompt_version`, `call` and `cost_usd` (**Assumed**). The call id is the attribution: an agent has no identity beyond the model, prompt and call that produced its approval.
 - Claim `status` gains `approved`.
 - `depends_on` gains `uses`: a sorted, non-empty list of obligation ids the `to` claim derives.
 - `result` gains `tier` (`fast|deep`).
