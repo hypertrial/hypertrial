@@ -9,7 +9,7 @@ Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../
 - **The engine** builds a claims network for a small Python target, rechecks a change against it, and reports. It has run end to end with the live model and the runner VM, but builds still stop often: in the rerun, two of three base builds stopped and one did not recover.
 - **Phase 1's result.** Identity holds on the cohort. Detection fails: one of six seeded defects. Sources Disagree passes on a case that is not held out. False findings is not met as written: 6 of 6 completed runs were clean, but one run is an error and two were not run, and the bar needs 8 of 9. Gaps and Recheck cost are not measured.
 - **Why Detection fails.** `revise` only reruns checks that already exist. Five of the six defects are in behaviour that no check exercises. New checks for changed code are the first work of Phase 2A, and nothing else in Phase 2 starts until Gate 2A passes.
-- **The owner's gate decision and the `2.0.0-alpha.1` tag** come after this document is merged. Phase 2 does not start before them. If the tag is missing, ask.
+- **The owner closed Phase 1 on 2026-12-22**, and the tag `2.0.0-alpha.1` (`6c9d290`) is pushed. Phase 2 has started.
 
 ## Start of Phase 2A
 
@@ -23,7 +23,7 @@ Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../
 
 - **Separate roles.** The agent that wrote a change never reviews or verifies it. Reviewers and verifiers never fix code. Verify only after a clean review, on the exact tip with `main` merged in.
 - **One writer per file.** Each writer has its own worktree, scratch directory and `CARGO_TARGET_DIR`.
-- **Spend.** Phase 2A's limit is $60 and Phase 2B's is $25. The reserve needs the owner's yes. The evaluator starts a build only if a run's whole budget is left under its `--max-dollars`, and it charges a discarded build its full budget. Allow for that when setting the value.
+- **Spend.** The plan's limits are $60 for Phase 2A and $25 for Phase 2B. Each needs the owner's yes before the first call it pays for, and Phase 2A's has not been given yet. The reserve needs the owner's yes. The evaluator starts a build only if a run's whole budget is left under its `--max-dollars`, and it charges a discarded build its full budget. Allow for that when setting the value.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`), one agent at a time. Do not stop or reconfigure it, and do not remove containers, volumes or images an agent did not create. Building pinned images in it is allowed since 2026-12-22. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds sealed cases.
 - **Credentials.** Live builds use `--credentials ant`, the owner's Console sign-in. Agents never read keys, tokens or credential files.
@@ -73,7 +73,7 @@ Carried over from the first session's handoff of 2026-12-20, and not looked at a
 
 ## Waiting for the owner
 
-- The Phase 1 gate decision, and then the tag.
+- Approval of [the Phase 2 brief](v2-phase-2.md) and of Phase 2A's limit. No model call before that.
 - Two readings of the bars. Phase 1 counts a `suspected[]` item for Sources Disagree, and the owner may read that bar more strictly. A search verdict that was not evaluated fails the Gaps bar.
 - Installing and signing in to the `claude` CLI, before Gate 2A. The pre-G3 probe and both model baselines need it.
 - The items marked "For the owner" that are still open in [the orchestration design](v2-orchestration.md).

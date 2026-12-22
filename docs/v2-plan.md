@@ -31,7 +31,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Phase 2 brief | All nine recommendations accepted, with one dated revision allowed after the first live run | |
 | Schema freeze | After the replay (Phase 5), not at the end of Phase 2 | Freeze at the end of the 2026-12-18 Phase 2 |
 | Merging and standing steps | Without asking, the orchestrating agent merges accepted pull requests in `engine/`, `ui/`, `docs/` and `hypertrial-targets-eval`, pushes phase tags after the owner's gate decision, builds pinned container images and updates Notion pages. See [Merging](#merging) | Merging |
-| Sessions and deadline | One new session per phase, Opus 5.5 at medium effort, as the owner asked on 2026-12-19. An Iceberg-Go result by the end of December 2027 | |
+| Sessions and deadline | One new session per phase, Opus 5.6 at high effort (the owner's instruction later on 2026-12-22; it was Opus 5.5 at medium effort, as asked on 2026-12-19). This is about the Claude Code sessions only: the model the engine calls stays `claude-opus-5-5` unless the owner changes it. An Iceberg-Go result by the end of December 2027 | |
 
 ### Still in force from 2026-12-18
 
@@ -46,7 +46,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Backends | Tests and traces until the replay. Lean comes after it (Phase 6) |
 | Ruling | An answer at C approves the claim as a person's ruling. It cannot block until an executable check passes |
 | Roles A to E | The owner fills them. Agents propose the model and harness, and the owner accepts. The delegations are listed under [Delegated work](#delegated-work) |
-| Adjudication | One blind adjudicator, as in Phase 1, for the gates before the replay. The replay uses two blind agents (see the 2026-12-22 table) |
+| Adjudication | One blind adjudicator, as in Phase 1, for the gates before the replay (the 2026-12-18 text said this for the prototype only; see [the additions](#added-by-the-orchestrating-agent)). The replay uses two blind agents (see the 2026-12-22 table) |
 | Replay history | One Iceberg-Go subsystem's merged pull requests over a fixed window, frozen before any run |
 | Stale Notion pages | Brought in line before engine work |
 | Versions | Each phase ends in a tag `2.0.0-alpha.N`, numbered by the phase map |
@@ -104,6 +104,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 This document is an edited version of the text the owner approved on 2026-12-22, not a copy. Wording, file references and explanations differ, and rules still in force from the 2026-12-18 plan are carried over. The additions below go further: they set a rule, a condition or a piece of work that neither text has. The list was made by comparing this document with both texts on 2026-12-22. An addition it misses has the same standing: the owner has not approved it, and can change it.
 
+- **Adjudication.** One blind adjudicator for every gate before the replay. The 2026-12-18 text said so for the prototype only, so the "Still in force" row above extends it.
 - **Gate rule.** Each sealed set other than set B is opened once, at the gate that uses it, after its digest is frozen.
 - **Limits.** The $300 excludes spend before 2026-12-22, and the $20 close-out limit includes the base build that was stopped that day. Spend within an approved phase limit needs no further approval. This is how the agent reads the approved "phase by phase". Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
 - **Phase 2A.** The "Rules" block. Under "Fix alongside", how the remaining schema minimums are handled, and recovery from an answer that reaches the output limit. Re-running a tool-using agent run that fails because of the runner VM.
@@ -121,7 +122,9 @@ This document is an edited version of the text the owner approved on 2026-12-22,
 - **Phase 0, setup.** The plan was committed, and the ten-crate workspace is under `engine/crates/`. The Phase 0 items are listed in the 2026-12-18 version of this plan, in git history; their status is not restated here.
 - **Phase 1, prototype on waiting-queue.** The scope and pass bars are in [`docs/v2-prototype.md`](v2-prototype.md). The first comparison run and the rerun are recorded there, with their results and deviations.
 
-## Phase 1 close-out (current)
+## Phase 1 close-out (done)
+
+The owner closed Phase 1 on 2026-12-22, and the tag `2.0.0-alpha.1` was pushed at `6c9d290` the same day. The steps below are kept as they were approved.
 
 Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evaluator refused the resume in step 3, so the orchestrating agent discarded the interrupted build and built it again, without asking first ([deviations](v2-prototype.md#rerun-results-against-cd885e6-2026-12-22)). One base build is an error, and ten of the 33 runs have no result, as the results record.
 
@@ -160,7 +163,7 @@ Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evalu
 - `decision/src/{carry,finding}.rs`: `judge_proposals` and the finding kinds.
 - `cli/src/{args,commands}.rs`: model and budget flags on `revise`, and `--no-new-checks`.
 
-**Fix alongside:**
+**Fix alongside** (the last four are specified by O86 to O89 in `docs/v2-orchestration.md`):
 
 - `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
