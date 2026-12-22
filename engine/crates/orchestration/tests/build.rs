@@ -8910,3 +8910,201 @@ fn a_repair_of_a_reply_refused_as_a_whole_that_is_cut_off_asks_the_group_again_w
     assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
     assert_eq!(report.checks.accepted, 20);
 }
+
+#[test]
+fn a_one_item_group_refused_as_a_whole_whose_repair_is_cut_off_is_refused_once_with_a_null_reply() {
+    // The second checks group has one obligation. Its first reply is refused as a whole, so nothing is accepted and no
+    // `reply` refusal is recorded. Its repair is cut off, so the group is refused as its one item, with a null reply.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.whole_at = vec![2];
+    reading.cut_at = vec![3];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(asked_sizes(&reading), [5, 1, 1, 4, 4, 5, 1]);
+    let checks = refusals_in(&report, "checks");
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(
+        checks[0].ends_with(": the answer reached the output limit"),
+        "{checks:?}"
+    );
+    assert_eq!(report.checks.accepted, 19);
+    let rejected = report
+        .rejected
+        .iter()
+        .find(|item| item.reason == "the answer reached the output limit")
+        .expect("the refusal");
+    assert!(rejected.item.starts_with("obligation "), "{rejected:?}");
+    let digest = Digest::from_hex(rejected.record.as_deref().expect("a record")).expect("digest");
+    let record: Value =
+        serde_json::from_slice(&fixture.store.get_rejected(&digest).expect("the record"))
+            .expect("JSON");
+    assert!(record["reply"].is_null(), "{record}");
+    assert_eq!(record["item"], rejected.item.as_str());
+}
+
+#[test]
+fn a_claims_reply_refused_as_a_whole_whose_repair_is_cut_off_has_no_reply_refusal_and_one_missing_claims_entry()
+ {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-malformed",
+            10_000,
+            json!({"claims": "malformed"}),
+        ),
+    );
+    model.script("claims-stated", truncated("call-stated-repair"));
+    model.script(
+        "claims-stated",
+        ok("call-stated-again", 10_000, stated_reply()),
+    );
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "claims-stated"),
+        ["reply: the answer reached the output limit, so claims may be missing".to_owned()]
+    );
+}
+
+#[test]
+fn a_claims_inferred_answer_cut_off_once_names_its_file_in_the_missing_claims_entry() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script("claims-inferred", truncated("call-inferred-cut"));
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "claims-inferred"),
+        ["reply: the answer for waiting_queue/__init__.py reached the output limit, so claims may be missing from it".to_owned()]
+    );
+}
+
+#[test]
+fn a_resume_of_a_five_item_group_refused_as_a_whole_and_cut_off_asks_only_the_missing_groups() {
+    // The first group's reply is refused as a whole and its repair is cut off, so the group is split into 3 and 2. The build
+    // stops at the third group, and the resume asks only the groups that have no reply.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.whole_at = vec![1];
+    first.cut_at = vec![2];
+    first.stop_at = Some(6);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    assert_eq!(stopped.stopped.clone().expect("stopped").stage, "checks");
+    assert_eq!(asked_sizes(&first), [5, 5, 3, 2, 1, 4]);
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(asked_sizes(&rest), [4, 4, 5, 1]);
+    assert_eq!(refusals_in(&resumed, "checks"), Vec::<String>::new());
+    assert_eq!(resumed.checks.accepted, 20);
+}
+
+#[test]
+fn an_uninterrupted_cut_off_build_and_a_killed_and_resumed_one_give_the_same_network_and_rejected_records()
+ {
+    // The build is killed in its tenth check run, as in the test of the same network without a cut-off answer. A kill in a
+    // check run makes no model call, so the resumed run's call identifiers are the uninterrupted run's. (A budget stop at a
+    // model call changes the network, as O28 records, so it is not used here.)
+    let rejected_of = |report: &BuildReport| {
+        report
+            .rejected
+            .iter()
+            .map(|item| {
+                (
+                    item.stage.clone(),
+                    item.item.clone(),
+                    item.reason.clone(),
+                    item.record.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let cut_off = |report: &BuildReport| {
+        rejected_of(report)
+            .into_iter()
+            .filter(|(_, _, reason, _)| reason == "the answer reached the output limit")
+            .count()
+    };
+    // Each run has its own model, since a fake model's scripted replies are used up by the run that asks for them.
+    fn cut_at_two(model: &FakeModel) -> Reading<'_> {
+        let mut reading = Reading::new(model);
+        reading.cut_at = vec![2];
+        reading
+    }
+    let clean_model = thirty_five_model();
+    let killed_model = thirty_five_model();
+    let uninterrupted = Fixture::new(&[]);
+    let clean_checks = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let clean = run_on(
+        &uninterrupted,
+        &cut_at_two(&clean_model),
+        &clean_checks,
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(cut_off(&clean), 1, "one cut-off refusal");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: Some(10),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(&fixture, &cut_at_two(&killed_model), &killer, &nonces, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let resumed = run_on(
+        &fixture,
+        &cut_at_two(&killed_model),
+        &resumer,
+        &nonces,
+        Some(&run),
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, clean.network);
+    assert_eq!(rejected_of(&resumed), rejected_of(&clean));
+}

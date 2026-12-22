@@ -61,6 +61,7 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         claims_stated::STAGE,
         &prompt,
         &mut out,
+        None,
         &|value, info| validate_reply(inventory, Basis::Stated, value, info),
     )?;
     write(
@@ -91,6 +92,7 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             claims_inferred::STAGE,
             &prompt,
             &mut out,
+            Some(&file),
             &|value, info| validate_reply(inventory, Basis::Inferred, value, info),
         )?);
     }
@@ -115,6 +117,7 @@ fn gather_claims(
     stage: &'static str,
     prompt: &Prompt,
     out: &mut StageOut,
+    file: Option<&RelPath>,
     validate: &Validate<'_, Candidate>,
 ) -> Step<Vec<Candidate>> {
     let first = match run.gather(stage, prompt, out, validate)? {
@@ -123,10 +126,18 @@ fn gather_claims(
     };
     match run.gather(stage, &prompt.after_cut(), out, validate)? {
         Gathered::Items(items) => {
+            // A request about one file names it, so that the entries of several files can be told apart.
+            let reason = match file {
+                Some(file) => format!(
+                    "the answer for {} reached the output limit, so claims may be missing from it",
+                    file.as_str()
+                ),
+                None => "the answer reached the output limit, so claims may be missing".to_owned(),
+            };
             out.rejected.push(Rejected {
                 stage: stage.to_owned(),
                 item: "reply".to_owned(),
-                reason: "the answer reached the output limit, so claims may be missing".to_owned(),
+                reason,
                 record: None,
             });
             Ok(items)
