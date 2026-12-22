@@ -793,7 +793,9 @@ fn behavior_changed_finding_carries_the_stored_sentences_of_its_claim_and_obliga
     let change = change_tree(&ws.scratch("change"), "regression");
     let runner = judged_by_source();
     let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
-    let network = load(&ws, &report.revision);
+    // The sentences come from the base network's records. The parser refuses a stored sentence that differs from the
+    // sentence regenerated from its statement, so the stored sentence is that rendering.
+    let network = load(&ws, &base_revision);
 
     let [
         FindingEntry::BehaviorChanged {
@@ -862,6 +864,48 @@ fn removed_subject_is_listed_as_an_orphan_and_kept_in_the_network() {
     let network = load(&ws, &report.revision);
     assert!(network.get(&id(CLAIM_ENQUEUE)).is_some());
     assert_eq!(status_of(&network, CLAIM_ENQUEUE), ClaimStatus::Observed);
+}
+
+#[test]
+fn an_orphan_whose_changed_check_fails_is_a_finding_with_its_base_sentences() {
+    // The enqueue method is removed, so clm-enqueue-rejects is an orphan. Its check runs and fails, which the decision
+    // rule counts as a changed check on the orphan. The raise gate admits it, since the claim is stated.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+
+    let change = change_tree(&ws.scratch("change"), "removed");
+    let runner = Scripted::new(|_, check, inputs| {
+        let outcome = if check.common.id.as_str() == CHECK_ENQUEUE {
+            RunOutcome::Failed
+        } else {
+            RunOutcome::Passed
+        };
+        Ok(ran(check, inputs, outcome))
+    });
+    let report = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+
+    assert_eq!(report.identity.orphans.len(), 1);
+    assert_eq!(report.identity.orphans[0].claim, id(CLAIM_ENQUEUE));
+    assert_eq!(
+        report.identity.orphans[0].behavior_changed,
+        vec![id(CHECK_ENQUEUE)]
+    );
+    // The sentences are those of the base network's records. In this fixture the new network's records render the same
+    // text, because the statements are unchanged, so the equality shows the content and not the source of the text.
+    let base_network = load(&ws, &base_revision);
+    let Some(Record::Claim(stored)) = base_network.get(&id(CLAIM_ENQUEUE)) else {
+        panic!("the claim is not in the base network");
+    };
+    assert_eq!(stored.sentence().as_str(), ENQUEUE_SENTENCE);
+    assert_eq!(
+        report.findings,
+        vec![FindingEntry::BehaviorChanged {
+            claim: id(CLAIM_ENQUEUE),
+            sentence: ENQUEUE_SENTENCE.to_owned(),
+            checks: vec![id(CHECK_ENQUEUE)],
+            obligations: vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()],
+        }]
+    );
 }
 
 #[test]
@@ -2468,6 +2512,35 @@ fn a_check_names_the_network_it_re_checked_as_its_previous() {
 }
 
 #[test]
+fn a_repeated_revise_of_a_regression_is_already_applied_with_the_same_findings() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let runner = judged_by_source();
+    let first = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert_eq!(first.findings.len(), 1, "{:?}", first.findings);
+
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let again = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-again"),
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect("repeated revise");
+    assert!(again.already_applied);
+    assert_eq!(again.check_runs, 0);
+    assert_eq!(again.findings, first.findings);
+}
+
+#[test]
 fn a_repeated_revise_after_a_check_of_the_revised_revision_is_already_applied() {
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);
@@ -2503,6 +2576,13 @@ fn a_repeated_revise_after_a_check_of_the_revised_revision_is_already_applied() 
     .expect("repeated revise");
     assert!(again.already_applied);
     assert_eq!(again.check_runs, 0);
+    // The check above replaced the stored results with passing ones, and the rebuilt report reads the stored results. So
+    // the finding that `first` raised is not in `again`: the stored network no longer shows the change.
+    assert!(
+        !first.findings.is_empty(),
+        "the first revise raised a finding"
+    );
+    assert!(again.findings.is_empty(), "{:?}", again.findings);
     assert_eq!(
         Some(again.network),
         ws.store.head(&first.revision).expect("head"),

@@ -62,8 +62,8 @@ use hypertrial_contracts::{
     Symbol,
 };
 use hypertrial_decision::{
-    Ambiguity, CarryClass, CarryoverReport, Corroboration, Finding, OrphanReason, RevisionFacts,
-    carry_findings, carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
+    Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings,
+    carry_over, check_succeeds, corroborate_all, corroborate_built, succeeds_edges,
 };
 use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
@@ -441,7 +441,7 @@ fn assemble(
         change.index,
     )?;
 
-    let findings = findings_of(&carry, change.base_network)?;
+    let findings = findings_of(carry_findings(&carry), change.base_network)?;
     let mut orphans = Vec::new();
     let mut removed = Vec::new();
     for claim in carry.claims() {
@@ -483,7 +483,7 @@ fn assemble(
 /// the check discharges (`discharges` edges). When a check discharges several of them, the one with the lowest identifier
 /// is given, so the choice is deterministic; the others are not listed. Decision lists a changed check only when it
 /// discharges an obligation the claim derives, so a check with none of them is an internal error.
-fn findings_of(carry: &CarryoverReport, base: &Network) -> Result<Vec<FindingEntry>, ReviseError> {
+fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntry>, ReviseError> {
     let mut claims: BTreeMap<&RecordId, &Claim> = BTreeMap::new();
     let mut obligations: BTreeMap<&RecordId, &Obligation> = BTreeMap::new();
     let mut derives: BTreeMap<&RecordId, BTreeSet<&RecordId>> = BTreeMap::new();
@@ -511,7 +511,7 @@ fn findings_of(carry: &CarryoverReport, base: &Network) -> Result<Vec<FindingEnt
             _ => {}
         }
     }
-    carry_findings(carry)
+    findings
         .into_iter()
         .map(|finding| match finding {
             Finding::BehaviorChanged { claim, checks } => {
@@ -952,7 +952,10 @@ fn origin_of(snapshot: &Snapshot) -> Result<NetworkOrigin, ReviseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hypertrial_contracts::RelPath;
+    use hypertrial_contracts::{
+        Basis, CheckRef, ClaimRef, ClaimStatus, Common, Derives, Discharges, ObligationRef,
+        Provenance, RelPath, Statement, Text,
+    };
 
     #[test]
     fn a_subject_too_many_hops_to_settle_is_a_subject_ambiguous_orphan_reason() {
@@ -979,5 +982,165 @@ mod tests {
                 cause: AmbiguityEntry::DynamicModule { path }
             }
         );
+    }
+
+    const CLAIM_A: &str = "pkg.a: when the queue is full, enqueue rejects the item.";
+    const OBLIGATION_2: &str = "Obligation for pkg.a: when the queue is full, the size is kept.";
+    const OBLIGATION_3: &str = "Obligation for pkg.a: when the queue is full, the item is held.";
+
+    fn id(text: &str) -> RecordId {
+        RecordId::new(text).expect("id")
+    }
+
+    fn common(text: &str, revision: &Revision) -> Common {
+        Common {
+            id: id(text),
+            revision: revision.clone(),
+            provenance: Provenance::Engine,
+        }
+    }
+
+    fn statement(subject: &str, guarantee: &str) -> Statement {
+        Statement {
+            subject: Symbol::new(subject).expect("symbol"),
+            condition: Text::new("the queue is full").expect("text"),
+            guarantee: Text::new(guarantee).expect("text"),
+        }
+    }
+
+    /// A check record from the contracts fixture, with identifier `text` at `revision`.
+    fn check_at(text: &str, revision: &Revision) -> Record {
+        let fixture = include_str!("../../../contracts/tests/fixtures/waiting_queue.json");
+        let values: Vec<serde_json::Value> = serde_json::from_str(fixture).expect("fixture");
+        let mut value = values
+            .into_iter()
+            .find(|value| value["type"] == "check")
+            .expect("fixture check");
+        value["id"] = text.into();
+        value["revision"] = revision.as_str().into();
+        value["provenance"] = "engine".into();
+        Record::from_value(&value).expect("check record")
+    }
+
+    /// Claim `clm-a` (subject `pkg.a`) derives `obl-0002` and `obl-0003`. Claim `clm-b` (subject `pkg.b`) derives `obl-0001`,
+    /// which has the lowest identifier. Check `chk-c` discharges `obl-0001` and `obl-0002`; `chk-d` discharges `obl-0002`
+    /// and `obl-0003`; `chk-e` discharges `obl-0003`; `chk-f` discharges only `obl-0001`, which is not a claim-a obligation.
+    fn two_claims() -> Network {
+        let revision = Revision::new(&"a".repeat(40)).expect("revision");
+        let claim = |text: &str, subject: &str| {
+            Record::Claim(
+                Claim::new(
+                    common(text, &revision),
+                    Symbol::new(subject).expect("symbol"),
+                    Basis::Stated,
+                    ClaimStatus::Observed,
+                    statement(subject, "enqueue rejects the item"),
+                )
+                .expect("claim"),
+            )
+        };
+        let obligation = |text: &str, subject: &str, guarantee: &str| {
+            Record::Obligation(Obligation::new(
+                common(text, &revision),
+                statement(subject, guarantee),
+            ))
+        };
+        let derives = |text: &str, from: &str, to: &str| {
+            Record::Derives(Derives {
+                common: common(text, &revision),
+                from: ClaimRef::new(id(from)),
+                to: ObligationRef::new(id(to)),
+            })
+        };
+        let discharges = |text: &str, from: &str, to: &str| {
+            Record::Discharges(Discharges {
+                common: common(text, &revision),
+                from: CheckRef::new(id(from)),
+                to: ObligationRef::new(id(to)),
+            })
+        };
+        Network::new(vec![
+            claim("clm-a", "pkg.a"),
+            claim("clm-b", "pkg.b"),
+            obligation("obl-0001", "pkg.b", "the size is kept"),
+            obligation("obl-0002", "pkg.a", "the size is kept"),
+            obligation("obl-0003", "pkg.a", "the item is held"),
+            derives("der-b1", "clm-b", "obl-0001"),
+            derives("der-a2", "clm-a", "obl-0002"),
+            derives("der-a3", "clm-a", "obl-0003"),
+            check_at("chk-c", &revision),
+            check_at("chk-d", &revision),
+            check_at("chk-e", &revision),
+            check_at("chk-f", &revision),
+            discharges("dis-c1", "chk-c", "obl-0001"),
+            discharges("dis-c2", "chk-c", "obl-0002"),
+            discharges("dis-d2", "chk-d", "obl-0002"),
+            discharges("dis-d3", "chk-d", "obl-0003"),
+            discharges("dis-e3", "chk-e", "obl-0003"),
+            discharges("dis-f1", "chk-f", "obl-0001"),
+        ])
+        .expect("network")
+    }
+
+    fn finding(checks: &[&str]) -> Finding {
+        Finding::BehaviorChanged {
+            claim: id("clm-a"),
+            checks: checks.iter().map(|check| id(check)).collect(),
+        }
+    }
+
+    #[test]
+    fn a_check_that_also_discharges_another_claims_lower_id_obligation_gives_the_claims_own() {
+        // chk-c discharges obl-0001, which belongs to clm-b and has the lower identifier. The claim's own obligation is
+        // given.
+        let findings = findings_of(vec![finding(&["chk-c"])], &two_claims()).expect("findings");
+        assert_eq!(
+            findings,
+            vec![FindingEntry::BehaviorChanged {
+                claim: id("clm-a"),
+                sentence: CLAIM_A.to_owned(),
+                checks: vec![id("chk-c")],
+                obligations: vec![OBLIGATION_2.to_owned()],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_check_that_discharges_two_of_its_claims_obligations_gives_the_lowest_identifier() {
+        // chk-d discharges obl-0002 and obl-0003, both of clm-a. The lower identifier is given.
+        let findings = findings_of(vec![finding(&["chk-d"])], &two_claims()).expect("findings");
+        let [FindingEntry::BehaviorChanged { obligations, .. }] = findings.as_slice() else {
+            panic!("one finding, got {findings:?}");
+        };
+        assert_eq!(obligations, &[OBLIGATION_2.to_owned()]);
+    }
+
+    #[test]
+    fn obligations_line_up_with_checks_in_their_order() {
+        let findings =
+            findings_of(vec![finding(&["chk-c", "chk-e"])], &two_claims()).expect("findings");
+        let [
+            FindingEntry::BehaviorChanged {
+                checks,
+                obligations,
+                ..
+            },
+        ] = findings.as_slice()
+        else {
+            panic!("one finding, got {findings:?}");
+        };
+        assert_eq!(checks, &vec![id("chk-c"), id("chk-e")]);
+        assert_eq!(
+            obligations,
+            &vec![OBLIGATION_2.to_owned(), OBLIGATION_3.to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_changed_check_with_no_obligation_of_its_claim_is_an_internal_error() {
+        // chk-f discharges only obl-0001, which clm-b derives, not clm-a.
+        let error = findings_of(vec![finding(&["chk-f"])], &two_claims())
+            .expect_err("no obligation of the claim");
+        assert!(matches!(error, ReviseError::Internal(_)), "{error:?}");
     }
 }
