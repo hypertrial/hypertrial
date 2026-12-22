@@ -3127,6 +3127,25 @@ fn each_prompt_is_pinned_to_its_version() {
     assert_eq!(seen.len(), PINNED_PROMPTS.len());
 }
 
+#[test]
+fn the_claims_stated_instruction_states_each_version_of_conflicting_files() {
+    // The digest pin does not show that the instruction says this, so the sentence is checked on its own.
+    let fixture = Fixture::new(&[]);
+    let model = happy_model();
+    run(&fixture, &model, &Runner::default()).expect("build");
+    let stated = model
+        .requests()
+        .into_iter()
+        .find(|request| request.stage.as_str() == "claims-stated")
+        .expect("a claims-stated request");
+    let sentence = "When files say different things about the same behaviour, state each version as its own claim citing only its own file; do not reconcile, merge or drop either, since differing versions are not repeats.";
+    assert!(
+        instruction_text(&stated).contains(sentence),
+        "the instruction lacks the conflicting-versions sentence: {}",
+        instruction_text(&stated)
+    );
+}
+
 /// The version and digest of each stage's first prompt, as the build sends it for the fixture.
 const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
@@ -3146,8 +3165,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "claims-stated",
         (
-            "claims-stated/2",
-            "1cd561f67f8ba63568229ebd023853b06aab323db2524a2a22384a7f0548c8a8",
+            "claims-stated/3",
+            "a828ac12fe576b62149fa2745baa198e256c3a851e3af0979895d85e860d9de2",
         ),
     ),
     (

@@ -428,7 +428,7 @@ mod tests {
         ModelRequest {
             call: call(id),
             stage: Text::new("claims-stated").expect("stage"),
-            prompt_version: Text::new("claims-stated/2").expect("prompt"),
+            prompt_version: Text::new("claims-stated/3").expect("prompt"),
             parts: vec![
                 Part::Instruction("Name the claims.".to_owned()),
                 Part::Included(Included::new(
