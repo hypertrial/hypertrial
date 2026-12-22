@@ -50,6 +50,35 @@ Phase 2A changes `revise` and adds no record types. Revise has no model call tod
 
 **Diagnose first, at $0.** For the five silent cases of the first run (v13b-01, 04, 05, 06 and 10), use the stored networks to classify each miss: no claim on the changed code, a claim with no check, or a check that misses the change.
 
+**Diagnosis, 2026-12-22 ($0).** Done from the stored networks of both Phase 1 runs, by an agent that writes no engine code. All five misses are of the third kind, in every network: a claim covers the behaviour, a check is attached, it ran on the changed code, and it passed. Two of the five can be written as a trace today. The other three cannot, whatever the model writes: two need more than the 200 steps a trace may have, and one needs an operation that traces lack.
+
+**Proposed change to this phase, 2026-12-22. Waits for the owner.** The design below stands, with the changes in this block.
+
+*Wider traces come first.* Checks stay data, and no model code runs. The trace gains:
+
+| Addition | Why |
+| --- | --- |
+| Repeat a block of steps a stated number of times, with integer values that depend on the round | Two of the five misses |
+| Assign a value to a public attribute, and expect success or a named exception | One of the five misses |
+| Read `len()` of an object | No miss depended on it, but no claim about length can be checked today |
+| Lists, maps with text keys, and bytes, as arguments and results | Ledger |
+| Keep the result of a call, then pass it as an argument or read a field of it | Ledger |
+
+The last two are needed because ledger's public functions take a database connection, a mapping or bytes. Without them almost nothing in ledger can be checked, and half of the gate would measure that limit and not detection. Phase 3 lists lists, maps and objects as arguments for Go, so this brings that part forward. It changes the content of `check`, through the contracts lane, and adds no record type. It lands before the gate's base builds, because O88 refuses a base checked under another harness.
+
+*The new step in `revise`:*
+
+- **Select** by the claim's subject first. That found a sufficient claim in every case. Claims whose `reached` code changed come second, within the budget, because they multiply the work by up to about six. A claim about a class is selected when one of its members changed. Import lines get no claims.
+- **Write new checks for obligations that already have a passing check**, not only for gaps. Serving only gaps would have caught none of the five. The model gets the diff, and is asked for inputs on which the old and new code could differ.
+- **"Cannot be expressed" is an answer.** The model gives a reason, and the obligation is listed as a gap. Today it writes a substitute, which is accepted, and the claim is marked corroborated by a check that does not test it.
+- **Each new check is compared with its obligation** before it counts: does it set up the stated condition and observe the stated guarantee? A check that does not is refused.
+- **The control and the witness are judged on the base run only**, and the changed revision is judged on the body. A real defect can make a control pass or a witness fail on the changed code, and today that loses the finding. The rule is decided in `decision`, for stored checks too.
+- **The skips made for the stub search (O75) do not apply here**, since `revise` runs no stub search. What the harness itself refuses is still refused.
+
+*Scope of the sealed sets* (**Assumed**). A defect breaks behaviour that the healthy commit has, and shows when the package's public functions are called in one process and one thread. Timing, crash and network effects are out. The target's own tests still pass. Each set has 4 defects on each target, 2 healthy or sound changes on waiting-queue and 1 on ledger, and its weak requirement is on waiting-queue. The author is not told what traces can express.
+
+*Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. No ledger build has been made. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out), so a build may cost several times more. The unscored ledger build comes first, with its own $10 cap, and the gate's expected cost is then recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change, so the Recheck cost bar will probably be missed. It is recorded, and triggers no fix round.
+
 **Design.** `revise` gains a model step after the stored checks run:
 
 1. **Select.** Take the changed symbols from `apply_change` (`repository/src/change.rs`), and the claims whose subject or `reached` code they touch, including obligations listed as gaps.
@@ -205,6 +234,7 @@ One pull request each, on disjoint directories. Contracts items run one at a tim
 | Item | Directory | Live |
 | --- | --- | --- |
 | A1 `make check` green, harness lint, schema minimums, `revise` harness-version refusal, check-to-obligation rule, output-limit recovery | `orchestration`, `decision` | |
+| A1b wider traces: `check` content (contracts lane), harness, validators and prompt. Proposed, waits for the owner | `contracts`, `adapters`, `orchestration` | |
 | A2 selection and filling on the base (`extend.rs`, model port) | `orchestration` | Model |
 | A3 new checks on both revisions, counting rule | `orchestration`, `decision` | Model |
 | A4 Sources Disagree on touched claims | `orchestration` | Model |
