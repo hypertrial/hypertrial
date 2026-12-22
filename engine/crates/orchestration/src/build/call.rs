@@ -7,7 +7,7 @@ use super::journal::{CallInfo, Reply, reply_from_payload, reply_payload, transfe
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{ModelCallError, ModelRequest, Part};
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, Repair};
 use crate::store::{JournalEntry, TransferOutcome};
 use hypertrial_contracts::{Cost, Digest, RecordId, Text};
 use serde_json::{Value, json};
@@ -276,6 +276,28 @@ impl Run<'_> {
                     Err(reason) => refused.push((item, reason)),
                 }
             }
+            // The claims repair (`Repair::RefusedClaims`) names each refused claim by its label. A label that names a claim is asked
+            // once, however many items of the reply carry it, and the first of them gives the reason. A position label (`claims[i]`)
+            // names no claim the model can identify, so its refusal is recorded now and is not sent for repair; with nothing left
+            // to repair, no repair call is made.
+            if attempt == 0 && prompt.repair == Repair::RefusedClaims {
+                let mut seen = BTreeSet::new();
+                refused.retain(|(item, _)| seen.insert(item.clone()));
+                let (positional, fixable): (Vec<_>, Vec<_>) = std::mem::take(&mut refused)
+                    .into_iter()
+                    .partition(|(item, _)| item.starts_with("claims["));
+                refused = fixable;
+                for (item, reason) in positional {
+                    let item = record_item(&item);
+                    let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
+                    out.rejected.push(Rejected {
+                        stage: stage.to_owned(),
+                        item,
+                        reason,
+                        record: Some(record.to_string()),
+                    });
+                }
+            }
             // A refusal is recorded only when the repair does not fix it. The refusals of the first reply wait for the repair
             // (`deferred`). At the repair, a deferred refusal is written unless the repair accepts or refuses its label: an
             // accepted label is fixed, and a refused one is written once, as the repair's own refusal. A reply-level refusal
@@ -322,12 +344,13 @@ impl Run<'_> {
                 }
             }
             for (item, reason) in refused {
-                // A repair that refuses an obligation the first reply accepted does not undo that check, so the refusal is
-                // not recorded. Only a label that names a group is compared: a position such as `claims[2]` may name another
+                // A repair that refuses an obligation or a claim the first reply accepted does not undo it, so the refusal is not
+                // recorded. Only a label that names a group or a claim is compared: a position such as `claims[2]` may name another
                 // item in the repair. A label the first reply also refused is not dropped here, since its deferred copy is
                 // not written: this refusal is its one record.
                 if attempt == 1
-                    && names_group(&item)
+                    && (names_group(&item) || names_claim(&item))
+                    && earlier.contains(&item)
                     && earlier.contains(&item)
                     && !deferred_labels.contains(&item)
                 {
@@ -382,6 +405,11 @@ fn record_item(label: &str) -> String {
     }
     let marker = format!("...[{} bytes]", label.len());
     format!("{}{marker}", bounded(label, MAX_ITEM_BYTES - marker.len()))
+}
+
+/// Whether an item label names a claim: a claim's label is a JSON array of its subject, condition and guarantee.
+fn names_claim(label: &str) -> bool {
+    label.starts_with('[')
 }
 
 /// The format name of a rejected-output record.

@@ -84,7 +84,7 @@ impl Prompt {
                 "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
             }
             Repair::RefusedClaims => {
-                "Your previous reply refused these claims, each listed with its label (its subject, condition and guarantee) and the reason it was refused. Reply again with JSON only, matching the schema. Include a corrected version of each listed claim you can correct. Keep its subject, condition and guarantee unless the reason says one of them is not valid, and correct what the reason names. Omit a claim you cannot correct. Include no other claim:\n"
+                "Your previous reply refused these claims, each listed with its label (its subject, condition and guarantee) and the reason it was refused. Reply again with JSON only, matching the schema. Include a corrected version of each listed claim you can correct. Keep its subject, condition and guarantee unless the reason says one of them is wrong or does not match, and correct what the reason names. Omit a claim you cannot correct. Include no other claim:\n"
             }
         });
         for (item, reason) in refused {
