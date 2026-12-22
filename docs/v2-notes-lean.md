@@ -1,5 +1,7 @@
 # Phase 3 Lean backend: design notes
 
+> Phase numbers, as of 2026-12-22: this is Phase 6 (Lean and trust graph) in [the plan](v2-plan.md), and the schema freeze it mentions is Phase 5, after the Iceberg-Go replay (Phase 4). Sections below keep the old numbers.
+
 Investigation notes, 2026-12-19, read-only. Not a specification: the Phase 3 brief decides. Guesses are marked.
 
 ## Consequences for earlier phases
