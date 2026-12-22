@@ -214,7 +214,7 @@ For reference only, not a v2 bar: on the contradictory and vacuous specification
 **Corrections to the frozen text, 2026-12-22.**
 
 - "The earlier smoke against a separate $5 cap" was two smoke builds: $4.109853 by the ledger, which overstates the 2026-12-20 build by about $0.13.
-- Gaps: "no degenerate implementation can survive its claims" was wrong. The search cannot test any claim about the default capacity (it reports them inconclusive). The frozen text cites O78 for the class not being stubbable; that is O75, shape (4), owner decision 12. The property is O79. All three are in `docs/v2-orchestration.md`, so whether a degenerate implementation survives cannot be confirmed. The bar cannot be measured as written either way, and its replacement stays the owner's decision.
+- Gaps: "no degenerate implementation can survive its claims" was wrong. The search cannot test any claim about the default capacity (it reports them inconclusive). The frozen text cites O78 for the class not being stubbable; that is O75, shape (4), owner decision 12. The property is O79. All three are in `docs/v2-orchestration.md`. So whether a degenerate implementation survives cannot be confirmed. The bar cannot be measured as written either way, and its replacement stays the owner's decision.
 
 **Deviations.**
 
