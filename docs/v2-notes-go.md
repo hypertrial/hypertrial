@@ -1,6 +1,6 @@
 # Go targets in Phase 5: design notes
 
-> Phase numbers, as of 2026-12-22: this is Phase 3 (Go support) in [the plan](v2-plan.md). The owner chose tree-sitter-go for the host parser on 2026-12-22 (section 2). Sections below keep the old numbers.
+> Phase numbers, as of 2026-12-22: this is Phase 3 (Go support) in [the plan](v2-plan.md). The owner chose tree-sitter-go for the host parser on 2026-12-22 (see the plan's decisions), which settles the recommendation in section 2. Sections below keep the old numbers.
 
 Investigation notes, 2026-12-19, read-only. Not a specification: the Phase 5 brief decides. Guesses are marked.
 

@@ -2,7 +2,7 @@
 
 Draft, 2026-12-18; updated 2026-12-21 (see the Phase 1 cap, model and live call section). The owner accepted its scope and four decisions on 2026-12-18. An independent review on 2026-12-18 led to the changes marked below. This is the scope for step 1 of the Notion page "v2 — A Living, Checked Specification" (approved 2026-12-18): prototype the engine in Rust on waiting-queue. That page holds the design and the requirements V2-001 to V2-028. This brief says which of them the prototype must meet, on what inputs, and how it is judged. [design.md](design.md) and [v1.1-design.md](v1.1-design.md) remain the specification for the released Python engine.
 
-**Note, 2026-12-22 (not part of the frozen text below).** The schema freeze is now after the Iceberg-Go replay, not at the end of Phase 2 as the Scope and Records sections say. The tool-using agent (G3) now first runs at Gate 2A, not in Phase 5, as the Inputs section and the Phase 1 scope say. Phase numbers in this brief are the 2026-12-18 numbers. The replanned order is in [the plan](v2-plan.md).
+**Note, 2026-12-22 (not part of the frozen text below).** The schema freeze is now after the Iceberg-Go replay, where the introduction below says the end of Phase 2. The tool-using agent (G3) now first runs at Gate 2A, where the inputs below say Phase 5. Phase numbers in this brief are the 2026-12-18 numbers. The replanned order is in [the plan](v2-plan.md).
 
 Items marked **Decided** were settled by the owner on 2026-12-18.
 

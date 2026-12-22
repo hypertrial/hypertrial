@@ -77,7 +77,7 @@ Paths are under `engine/crates/`.
 
 **Fix alongside:**
 
-- `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). On 2026-12-22 the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
+- `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
 - An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is an engine weakness. It is not a rerun result.
 - Refusing `revise` across harness versions.
@@ -98,7 +98,7 @@ Three runs per case, blind adjudication. Before the replay, only Detection and F
 | --- | --- |
 | Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
 | False findings | None in at least 8 of 9 healthy runs |
-| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)). Recorded pass or fail; no fix round before the replay |
+| Gaps | Set A's seeded weak requirement (set B's in a fix round), on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)). Recorded pass or fail; no fix round before the replay |
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's; recorded, no fix round |
 | Tool-using agent | Reported beside the others. No bar |
 
@@ -148,7 +148,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 
 **New edges.** `decides` (decision → claim), `concerns` (finding → claim), `classifies` (triage → result), `confirms` (confirmation → finding), `reviews` (review → finding), `answers` (feedback or ruling → finding).
 
-**Approval identity.** `revise/restamp.rs` rewrites the revision of every claim, which changes its digest. Approvals therefore name a digest that ignores revision and status. This lands before any approval code.
+**Approval identity.** `revise/restamp.rs` rewrites the revision of every claim, which changes its digest. Approvals therefore name a digest that ignores revision and status. The digest function belongs in `contracts`, beside `digest` in `record.rs`; the restamping it must survive is in `orchestration`. This lands before any approval code.
 
 **Network rules added.** An `approved` claim has a `decides` edge from an `approve`, `weaken` or `ruling` decision naming its digest. A `ruling` decision's claim has a `result` with method `ruling`. Rates are stored as counts. The caller supplies `week` and `seconds`, since the engine has no clock (**Assumed**).
 
@@ -176,7 +176,7 @@ Bars are fixed before any live run.
 | Records | Every new record validates; every refusal above has a test | `contracts` tests |
 | Approval | No sequence of operations yields an `approved` claim without a matching decision | Property test |
 | Delegation | A delegated approval is refused in every case the rules list, and only for `approve`; no inferred claim is approved by delegation | Property test |
-| Weakening | Every seeded weakening and dependency change rejected without the owner's decision, with affected claims listed; no seeded preserving edit rejected | Seeded edits, offline |
+| Weakening | Every sealed weakening and dependency change rejected without the owner's decision, with affected claims listed; no sealed preserving edit rejected | Sealed edits, offline |
 | Blocking | Blocks only under the rule | Property test |
 | Triage accuracy | At least 16 of 20 sealed triage failures, five per class, classed correctly; no `code` failure classed `harness`; no `model` failure reaches C | `triage` records, blind adjudicator |
 | Switch-off and budget | Scripted feedback sequences give the exact expected state | Offline test |

@@ -25,7 +25,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Money | $300 of model spend from 2026-12-22 to the end of the replay, approved phase by phase. Spend within an approved phase limit needs no further approval. Using the $20 reserve needs the owner's yes at that time | Budget per phase, set by the owner |
 | Baselines | The one-shot read and the tool-using agent run from the first gate, Gate 2A. The owner installs and signs in to the `claude` CLI before then | Tool-using agent moved to the 2026-12-18 Phase 5 on 2026-12-21 |
 | Replay | Iceberg-Go `types.go`, `literals.go`, `transforms.go`, `partitions.go` and `schema.go`. 20 to 30 merged pull requests. Two blind agents judge; the owner settles splits | Two blind reviewers plus a third |
-| What "go" means | At the same budget, Hypertrial catches bugs that both baselines miss, with no more false findings | |
+| What "go" means | At the same budget, Hypertrial catches bugs that both baselines miss, with no more false findings and no higher cost per confirmed bug. The full rule is in [Phase 4](#phase-4-iceberg-go-replay) | |
 | Test code | Data-only traces. A sandboxed test design comes to the owner only if traces fall short | |
 | Go parser and hosted CI | tree-sitter for Go. No hosted engine check. CI files stay with the owner | |
 | Phase 2 brief | All nine recommendations accepted, with one dated revision allowed after the first live run | |
@@ -109,7 +109,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
-3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, with `--engine-resume`. Then run the remaining runs. Record the stop as a deviation.
+3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, with `--engine-resume`, or set it aside with `--engine-discard` and rebuild it if the evaluator refuses the resume. Then run the remaining runs. Record the stop, and the route taken, as a deviation.
 4. Blind adjudication, `htev eval score`, and the results beside the first run's in `docs/v2-prototype.md`. Flag v13b-02 as not held out.
 5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR, once the rerun's result is recorded.
 6. Update the Notion design and evaluation pages, checked by a second agent. Tag `2.0.0-alpha.1` after the owner's gate decision. Then start the Phase 2 session.
@@ -144,7 +144,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 **Fix alongside:**
 
-- `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). On 2026-12-22 the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
+- `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
 - An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `engine/crates/orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is an engine weakness. It is not a rerun result.
 - Refusing `revise` across harness versions.
@@ -154,7 +154,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 - A blind author with no engine access writes two sealed sets, A and B, on waiting-queue and ledger. Each set has 8 defects, 3 healthy or sound changes and 1 weak requirement on a method the search can test. Set B is opened only for a fix round.
 - Build ledger once first, as an unscored trial.
-- The owner installs and signs in to the `claude` CLI before Gate 2A. The pre-G3 probe then runs, and the tool-using agent runs at Gate 2A. Its probe and runs count against 2A's limit.
+- The owner installs and signs in to the `claude` CLI before Gate 2A. The pre-G3 probe then runs, and the tool-using agent runs at Gate 2A. Its probe and runs count against 2A's limit. Any of its runs that fails because of the runner VM is re-run (`htev eval run --redo` in `hypertrial-targets-eval`) before scoring.
 - The change-based baselines in `hypertrial-targets-eval` need ledger support for prompts and the VM image.
 
 **Gate 2A** (three runs per case, blind adjudication)
@@ -163,7 +163,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 | --- | --- |
 | Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
 | False findings | None in at least 8 of 9 healthy runs |
-| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar that Phase 1 could not measure. Recorded pass or fail; no fix round before the replay |
+| Gaps | Set A's seeded weak requirement (set B's in a fix round), on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar that Phase 1 could not measure. Recorded pass or fail; no fix round before the replay |
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's; recorded, no fix round |
 | Tool-using agent | Reported beside the others. No bar |
 
@@ -243,7 +243,7 @@ With 20 to 30 changes the intervals will be wide. The report says what the sampl
 
 Each gets its own brief and limit then. After the freeze they can overlap, since they touch different directories.
 
-- **Phase 5.** Freeze the record schema with a version field, golden files and a migration test. Include the proof variant and trusted-base records, so Phase 6 needs no migration. Grow the review page into the six screens, with Vitest and Playwright.
+- **Phase 5.** Freeze the record schema with a version field, golden files and a migration test. Include the proof variant and trusted-base records, so Phase 6 needs no migration. Grow the review page into the six screens, with Vitest and Playwright on recorded responses. The app reads and writes through the engine only.
 - **Phase 6.** Carried over from the 2026-12-18 plan, with the proof rules: a deterministic hygiene gate before every proof (V2-009), with trusted-base axioms allowed (the Lean notes, section 2, limit these to owner-accepted trusted-base modules); refute before prove, with witnesses (V2-010); and cost-based proof selection for high-risk claims. Also put one checker interface over traces and Lean. Port v1's proof checks (`proof_lean.py`, `proof_checker.py`), add one Lean model shared by proofs and trace checks, then refinement edges and trusted-base nodes. Start with the spike in [`docs/v2-notes-lean.md`](v2-notes-lean.md). Adding Lean must change no claim identity, approval or schema.
 - **2.0.0** when the Phase 5 and Phase 6 gates pass and the owner approves the release. The gate criteria for Phases 5 and 6 are set in their briefs.
 
@@ -285,7 +285,7 @@ Anything that touches v1, CI configuration, `AGENTS.md`, `PROJECT_AGENT.md`, `te
 - **Spec first.** Each phase starts with a brief, `docs/v2-phase-N.md` (scope by requirement ID, record changes, pass bars, exit criterion), reviewed and merged before code. Phase 1's brief is `docs/v2-prototype.md`. Phase 2's is `docs/v2-phase-2.md`.
 - **Pipeline per change.** `implementer` writes, `test-engineer` adds tests, `code-reviewer` reviews, `verifier` runs the gates. Findings go back to the implementer. No agent reviews its own work, and two agents never write the same files at once.
 - **One PR per coherent change**, merged under the rule above.
-- **Gates.** `make check` covers `engine/` and `ui/` as well as v1. Docker-dependent tests run through a v2 equivalent of `scripts/verify-docker`, and a change that needs the runner is incomplete without it.
+- **Gates.** `make check` and `make ci` cover `engine/` and `ui/` as well as v1. Docker-dependent tests run through a v2 equivalent of `scripts/verify-docker`, and a change that needs the runner is incomplete without it.
 - **Spend.** No comparison run starts without that phase's limit, and its frozen revision, models and prices recorded in the brief.
 
 ## Limits that stay
@@ -318,6 +318,7 @@ Also standing, and not new in 2026-12-22:
 
 - **Traces cannot express everything.** v1's known limit: tuples, identity, concurrency. Gaps this causes are reported as coverage gaps, not hidden. Sandboxed model-written tests stay a later option behind the checker interface.
 - **Identity may not survive refactoring.** The Phase 1 cohort tests it weakly, so the Phase 3 trial and the replay's real pull requests are the first real test.
+- **The executable model and harness for the replay subsystem may take months.** CCF's trace mapping took about two engineer-months. The Phase 3 trial gives the first measure of this.
 - **One person in five roles** makes review time and use measures a single-subject result. The report says so.
 - **The v1 freeze leaves #240 and #241 unaudited on `main`.** The baseline is the tag, so this does not affect comparisons.
 
