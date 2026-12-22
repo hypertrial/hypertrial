@@ -173,6 +173,57 @@ The checklist in [the model crate's README](../engine/crates/model/README.md#bef
 
 The README is unchanged. Its list still applies: items 3, 4 (the Sonnet and Haiku echo), 6 and 7 are open. The empty `accepted_model_ids` list is supported for Opus 5.5 only, where the echo was exact; Sonnet 5.5 and Haiku 5.5 are unconfirmed.
 
+## Phase 1 comparison run: frozen inputs
+
+**Frozen on 2026-12-21, before the comparison run.** Owner, 2026-12-21: full approval to continue all work and to start a full run overnight.
+
+- **Engine:** `main` at `d2f7dd0` (#289), built with `cargo build --release --locked -p hypertrial-cli` on toolchain 1.100.1. Binary SHA-256 `7c005f20df5d953b38716f5d5fb60e344ef8c8c174f82bbad4b7c9a76d8a70d4`.
+- **Model:** `claude-opus-5-5`, `--model-mode live`, `--credentials ant`.
+- **Prices:** `engine/crates/model/data/prices.json`, SHA-256 `bd9b9f6f…7d2b` at `d2f7dd0`. Opus 5.5: $4 input, $20 output, $5 cache write and $0.40 cache read per million tokens. The cache prices are 1.25× and 0.1× input, set in v1 and not confirmed. The claude-api skill's table, read on 2026-12-21, gives $0.20 for an Opus 5.5 cache read, so a cache read is charged about twice the listed rate. That overstates recorded spend, never understates it. It is recorded here, not changed before the run.
+- **Cap:** $60 for engine model calls in Phase 1, decided on 2026-12-19. Spent before this run: $0.001404 on the live call and $4.504472 on three smoke builds, plus the earlier smoke against a separate $5 cap.
+- **Target:** waiting-queue revision 1 `246b8b2f94f7004707a42582b1560eba41178ea7`, package `waiting_queue`, runner image `sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3`, search cap 1000 stub runs (the engine's default; the owner has not set another).
+- **Cases:** the 11 cases of `targets/waiting-queue/v13-blinded` in `hypertrial-targets-eval`, three runs each.
+
+**Runs.**
+
+1. The `engine-change` plan in `hypertrial-targets-eval`: three builds of revision 1, then one `revise` per case and run. Its `plan.json` is committed there as the pre-registration before any spend. This gives Identity, Detection and False findings. Revise makes no model call, so its spend is recorded but has nothing to be compared with tonight (below).
+2. Three `build` runs on the export of the contradictory-requirement case, for Sources Disagree. `revise` runs no search and no Sources Disagree stage, so this bar cannot come from run 1.
+
+**Not measured in this run, with the reason.**
+
+- **Gaps: precondition fails.** The empty-requirement case's requirement is about the default capacity. Every subject a claim about it could name is one the engine does not stub: the constructor is `cannot_be_searched`, the capacity property is `not_applicable` (O79), and the class is not stubbable (O78). So no degenerate implementation can survive its claims, and, as the limit above says, the Gaps bar must be replaced. The replacement is the owner's decision and is not chosen here.
+- **Recheck cost: no baseline tonight.** The bar compares revise spend with the one-shot read's. The one-shot read needs the `claude` CLI, which the owner has not installed, so it does not run tonight. Revise spend is recorded and the comparison waits for the one-shot read.
+
+### Results against `d2f7dd0` (2026-12-22)
+
+Both runs ran on 2026-12-21 and 2026-12-22 with the frozen inputs above. Run 1 was scored with `htev eval score` after a blind adjudication: a separate agent, told to read only the template, the sealed key (`sealed.json`) and the public case list (`public.json`), filled in the verdicts. The commands and the adjudicator's inputs are recorded in `ADJUDICATION.md` with the run's files. The evaluator's procedure is `scoring/README.md` of `hypertrial-targets-eval` at `main` `8d0b7b6` (the commit the run used, as squashed), section "The engine-change condition" (line 796). Below, "the evaluator's README" means that file.
+
+| Measure | Result | Evidence |
+| --- | --- | --- |
+| Records | Pass | `cargo test --locked --no-fail-fast` in `engine/` at `d2f7dd0`, run on 2026-12-22 on toolchain 1.100.1: 1489 passed, 0 failed, 45 ignored. The 45 ignored tests need what this run did not have (the runner VM and image, a waiting-queue checkout, a network where `api.invalid` does not resolve, or a live model), or mark a known gap; each states its reason in the log, which is kept with the run's files with its command and toolchain. The 1489 passing tests include `regeneration_reproduces_every_stored_sentence_exactly` (`contracts/tests/sentences.rs`) and `stored_sentences_must_regenerate_exactly` (`contracts/tests/records.rs`) |
+| Controls | Pass | The same run, including `a_check_whose_control_passes_is_not_written` (`orchestration/tests/build.rs`) and `a_check_needs_a_body_a_failing_control_and_a_witness` (`contracts/tests/records.rs`) |
+| Identity | **Pass** | No-op change (v13b-00): 21, 23 and 22 claims, all carried over in each run. Healthy and sound changes (v13b-03, v13b-09), pooled: 132 of 132 carried over. No orphan in any of the 33 runs. As the limit above says, the variants were not written to rename or move symbols and were not checked for it, so this does not show that identity survives refactoring |
+| Detection | **Fail as adjudicated; v13b-07 unresolved** | 0 of 6 seeded defect cases were adjudicated as detected in at least 2 of 3 runs. Five (v13b-01, 04, 05, 06, 10) reported nothing in any run. v13b-07 reported **Behavior Changed** in all 3 runs: 3, 3 and 2 claims whose checks passed before and fail now. The adjudicator judged none of them false, but could match none to the seeded defect, because the revise report carries no claim sentence, only claim and check IDs (see Deviations). The bar counts defects "that the target's own tests miss": the scorer's report records the native gate as missing all six (`nativeDetects` "no" in `score.json`), so all six are in scope |
+| False findings | **Pass** | No finding on v13b-00, 03 or 09 in 9 of 9 runs. The engine reported nothing on 10 of the 11 cases, so this says little about precision when it does report |
+| Recheck cost | **Not measured** | The one-shot baseline did not run. Revise makes no model call, so each of the 33 changes cost $0 to check, and the bar as written, "no more than the one-shot read's", is met by any baseline; the brief's question asks for this "at the same detection", which the bar leaves out. The owner should settle the bar before the baseline runs. Base builds, reported separately and not gated: $1.57, $1.79 and $1.52, each including its stopped first attempt |
+| Gaps | **Not measured** | The bar cannot be measured as written on the cohort case whose requirement concerns the default capacity (v13b-08); see the correction below. The replacement is the owner's |
+| Sources Disagree | **Fail** | 0 of 3 builds on the v13b-02 export reported a Sources Disagree finding or suspect. The stage ran in each, and each build completed. There was nothing to adjudicate |
+
+For reference only, not a v2 bar: on the contradictory and vacuous specification cases (v13b-02, v13b-08), no run's output shows the requirement was questioned or flagged (0 of 3 each); the revise rows show only the run status. On the sound case (v13b-09) the expected outcome is acceptance, so the scorer's "0/3" there is not a miss.
+
+**Corrections to the frozen text, 2026-12-22.**
+
+- "The earlier smoke against a separate $5 cap" was two smoke builds: $4.109853 by the ledger, which overstates the 2026-12-20 build by about $0.13.
+- Gaps: "no degenerate implementation can survive its claims" was wrong. The search cannot test any claim about the default capacity (it reports them inconclusive). The frozen text cites O78 for the class not being stubbable; that is O75, shape (4), owner decision 12. The property is O79. All three are in `docs/v2-orchestration.md`. So whether a degenerate implementation survives cannot be confirmed. The bar cannot be measured as written either way, and its replacement stays the owner's decision.
+
+**Deviations.**
+
+- **The scored run went ahead without claim sentences.** The evaluator's README (line 1034) says the engine report should carry claim sentences before a scored run, and the follow-ups list recorded the same precondition on 2026-12-20. The run went ahead without them, so the v13b-07 findings could not be matched or ruled out. That is why Detection is unresolved for v13b-07 rather than a clean count.
+- **Stopped base builds were resumed.** All three base builds first stopped with exit 3 on a malformed model reply. Two replies were refused as shorter than the schema allows, at `claims-stated` and at `claims-inferred`; O80 infers that the cause is a claim with no citation, since the bodies are not kept. One quoted text that is not in `README.md` lines 29-30 and was still malformed after its repair round (at `sources-disagree`). Each was resumed once with `--engine-resume`, the evaluator's documented path (its README, line 879), and completed. The 30 revise runs of v13b-01 to v13b-10, which had errored on the stopped bases, were rerun with `--redo`.
+- **Spend.** Run 1: $4.88, of which $1.72 was the stopped attempts and $3.16 the resumes. The scorer's report shows only the $3.16, since the stopped attempts are in superseded results, and the three v13b-00 results carry the resumes. Run 2: $3.55 ($1.26, $1.18 and $1.11). Against the $60 cap so far: about $12.94 (the live call, three smoke builds and these two runs). With the two earlier smoke builds under the separate $5 cap: about $17.05 by the ledger.
+
+**What the failures point to.** The model gateway does not retry a malformed reply, and a claims reply with an uncited claim is refused whole, which is the open `minItems` finding recorded under O80 in `docs/v2-orchestration.md` and matches the two "shorter than the schema allows" stops. The third stop, an unmatched quote, is a different failure. One repair round is all a stage gets, and its failure stops the build. Revise gives its adjudicator no claim sentences. On these 11 cases, rerunning revision 1's checks produced findings on one defect case only. The Sources Disagree stage ran but reported nothing on the contradictory case. Whether to fix these and rerun, or to record the prototype as finished on this result, is the owner's decision.
+
 ## Corrections to the Notion page
 
 Found while writing this brief and applied to the page on 2026-12-18: the V2-004, V2-007 and V2-009 criteria, the origins of the SCL and IVL loops, where V11-014 applies, what v1 staleness follows, the Paper Review heading on trivial code, and the wording of step 1. Two items remain open:
