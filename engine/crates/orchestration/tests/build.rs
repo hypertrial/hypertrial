@@ -811,12 +811,9 @@ fn citation_lines_outside_the_file_are_refused() {
     model.script("claims-stated", ok("call-b", 1_000, reply));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    // The first reply and the repair refuse the same claim, and each refusal is recorded with its own reason.
-    assert_eq!(refused.len(), 2, "{refused:?}");
-    assert!(
-        refused.iter().all(|item| item.contains("40")),
-        "{refused:?}"
-    );
+    // The repair refuses the same claim again, so its refusal is the one record.
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("40"), "{refused:?}");
     assert_eq!(report.claims.stated, 0);
 }
 
@@ -890,8 +887,8 @@ fn model_supplied_basis_id_sentence_and_status_are_refused() {
     model.script("claims-stated", ok("call-b", 1_000, reply));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    // The first reply and the repair refuse the same claim, and each refusal is recorded with its own reason.
-    assert_eq!(refused.len(), 2, "{refused:?}");
+    // The repair refuses the same claim again, so its refusal is the one record.
+    assert_eq!(refused.len(), 1, "{refused:?}");
     for field in ["basis", "id", "sentence", "status"] {
         assert!(
             refused
@@ -1772,13 +1769,13 @@ fn an_uncited_claim_still_uncited_after_the_repair_is_rejected_and_the_cited_cla
     happy_rest(&model);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     assert_eq!(report.stopped, None, "{:?}", report.stopped);
-    // The uncited claim is written twice: once with its first-reply reason and once with the repair's refusal.
+    // The repair refuses the same claim again, so its refusal is the one record.
     let refused = rejected_in(&report, "claims-stated");
-    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused.len(), 1, "{refused:?}");
     assert!(
-        refused.iter().all(|item| item.starts_with(
+        refused[0].starts_with(
             "claim waiting_queue.WaitingQueue.enqueue (the queue is empty; enqueue appends the new item): the claim has no citation"
-        )),
+        ),
         "{refused:?}"
     );
     assert_eq!(report.claims.stated, 1, "the cited claim is kept");
@@ -3902,7 +3899,7 @@ fn a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault() {
         .iter()
         .filter(|item| item.stage == "missing-claim")
         .collect();
-    assert_eq!(refused.len(), 2, "{:?}", report.rejected);
+    assert_eq!(refused.len(), 1, "{:?}", report.rejected);
     let hex = refused[0]
         .record
         .clone()

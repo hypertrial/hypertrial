@@ -233,9 +233,9 @@ impl Run<'_> {
     }
 
     /// Runs a prompt as [`Run::gather`] does, except that a repair replaces the first reply. The items kept are the repair's
-    /// accepted items, so an item the repair re-words is not kept twice. A first-reply refusal is written to `rejected/` unless
-    /// the repair accepts its label, and the repair's own refusals are written as well. The claims stages use it, since their
-    /// repair asks for the complete corrected answer.
+    /// accepted items, so an item the repair re-words is not kept twice. A refused item is one record: when the repair refuses
+    /// its label again, the record is the repair's refusal, and when the repair omits the label, the record is the first-reply
+    /// refusal. The claims stages use it, since their repair asks for the complete corrected answer.
     pub(crate) fn gather_replacing<T: Keyed>(
         &mut self,
         stage: &'static str,
@@ -330,11 +330,9 @@ impl Run<'_> {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();
                 for (item, reason, value) in std::mem::take(&mut deferred) {
-                    // A replacing repair writes a first-reply refusal the repair does not accept, even when it refuses the
-                    // same label again: the first reply's reason and the repair's reason are both recorded.
                     if item == "reply"
                         || accepted_now.contains(&item)
-                        || (!replace && refused_now.contains(&item))
+                        || refused_now.contains(&item)
                     {
                         continue;
                     }
