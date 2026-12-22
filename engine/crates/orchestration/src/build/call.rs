@@ -260,6 +260,8 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
+            // Whether the reply holds any item at all. A repair that yields none does not answer a deferred whole-reply refusal.
+            let repair_yielded = !checked.is_empty();
             let mut refused: Vec<(String, String)> = Vec::new();
             let mut accepted_now: BTreeSet<String> = BTreeSet::new();
             for (item, result) in checked {
@@ -283,11 +285,7 @@ impl Run<'_> {
                     .iter()
                     .map(|(item, reason)| (item.clone(), reason.clone(), reply.value.clone()))
                     .collect();
-                let refusals: Vec<String> = refused
-                    .iter()
-                    .map(|(item, reason)| format!("{item}: {reason}"))
-                    .collect();
-                request = prompt.repair_request(&refusals, self.next_call()?)?;
+                request = prompt.repair_request(&refused, self.next_call()?)?;
                 continue;
             }
             // The labels of the deferred refusals. A repair that refuses one of them again is recorded once, as the repair's
@@ -301,12 +299,19 @@ impl Run<'_> {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();
                 for (item, reason, value) in std::mem::take(&mut deferred) {
-                    if item == "reply"
-                        || accepted_now.contains(&item)
-                        || refused_now.contains(&item)
-                    {
+                    // A whole reply refused is answered by a repair that yields an item. A position label (`claims[i]`) names
+                    // no claim, so a repair's item at that position does not answer it: only a label that names a claim does.
+                    let answered = if item == "reply" {
+                        repair_yielded
+                    } else if item.starts_with("claims[") {
+                        false
+                    } else {
+                        accepted_now.contains(&item) || refused_now.contains(&item)
+                    };
+                    if answered {
                         continue;
                     }
+                    let item = record_item(&item);
                     let record = self.refusal_record(stage, &item, &reason, &value)?;
                     out.rejected.push(Rejected {
                         stage: stage.to_owned(),
@@ -328,6 +333,7 @@ impl Run<'_> {
                 {
                     continue;
                 }
+                let item = record_item(&item);
                 let record = self.refusal_record(stage, &item, &reason, &reply.value)?;
                 out.rejected.push(Rejected {
                     stage: stage.to_owned(),
@@ -363,6 +369,19 @@ impl Run<'_> {
 /// identifiers of the checks stage (`obligation <id>`) are not group numbers.
 fn names_group(label: &str) -> bool {
     label.starts_with("check ")
+}
+
+/// The longest item a rejected record carries, in bytes. A label holds the model's own text, so a longer one is cut and marked
+/// with its length: the same label always gives the same item.
+const MAX_ITEM_BYTES: usize = 512;
+
+/// A label as a rejected record names it, at most `MAX_ITEM_BYTES` long.
+fn record_item(label: &str) -> String {
+    if label.len() <= MAX_ITEM_BYTES {
+        return label.to_owned();
+    }
+    let marker = format!("...[{} bytes]", label.len());
+    format!("{}{marker}", bounded(label, MAX_ITEM_BYTES - marker.len()))
 }
 
 /// The format name of a rejected-output record.

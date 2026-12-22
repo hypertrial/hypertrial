@@ -30,14 +30,14 @@ pub enum Repair {
     /// The whole reply is asked again: the model sends the complete corrected JSON.
     Complete,
     /// Only the refused claims are asked again. The model sends a corrected version of each claim it can fix and omits the
-    /// rest, and it sends no other claim. The claims stages use it, so the claims of the first reply that the repair does not
-    /// mention are kept.
+    /// rest. The prompt asks it to send no other claim, which the engine does not enforce. The claims stages use it, so the
+    /// claims of the first reply that the repair does not mention are kept.
     RefusedClaims,
 }
 
-/// The longest refusal line a repair request carries, in characters. A refusal names its item by a label that holds the
-/// model's own text, so a longer line is cut.
-const MAX_REFUSAL_CHARS: usize = 400;
+/// The longest reason a repair request carries, in characters. A reason may hold the model's own text, so a longer one is
+/// cut. A label is never cut: it names the item the repair must correct.
+const MAX_REASON_CHARS: usize = 400;
 
 /// One stage's prompt, before the port sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,23 +66,32 @@ impl Prompt {
         self.request_with(&[], call)
     }
 
-    /// The request with one repair instruction appended. It names each refusal, so the model can correct its reply.
+    /// The request with one repair instruction appended. It names each refused item by its label and gives its reason, so
+    /// the model can correct its reply. A whole reply refused (`reply`) names no item, so its repair asks for the complete
+    /// reply again, whatever the stage's repair.
     pub fn repair_request(
         &self,
-        refusals: &[String],
+        refused: &[(String, String)],
         call: RecordId,
     ) -> Result<ModelRequest, hypertrial_contracts::InvalidValue> {
-        let mut text = String::from(match self.repair {
+        let mode = if refused.iter().any(|(item, _)| item == "reply") {
+            Repair::Complete
+        } else {
+            self.repair
+        };
+        let mut text = String::from(match mode {
             Repair::Complete => {
                 "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
             }
             Repair::RefusedClaims => {
-                "Your previous reply refused these claims, each listed with its subject, condition and guarantee and the reason it was refused. Reply again with JSON only, matching the schema. Include a corrected version of each listed claim you can correct, with the same subject, condition and guarantee, and omit a claim you cannot correct. Include no other claim:\n"
+                "Your previous reply refused these claims, each listed with its label (its subject, condition and guarantee) and the reason it was refused. Reply again with JSON only, matching the schema. Include a corrected version of each listed claim you can correct. Keep its subject, condition and guarantee unless the reason says one of them is not valid, and correct what the reason names. Omit a claim you cannot correct. Include no other claim:\n"
             }
         });
-        for reason in refusals {
+        for (item, reason) in refused {
             text.push_str("- ");
-            text.push_str(&refusal_line(reason));
+            text.push_str(&one_line(item));
+            text.push_str(": ");
+            text.push_str(&reason_line(reason));
             text.push('\n');
         }
         self.request_with(&[Part::Instruction(text)], call)
@@ -107,20 +116,24 @@ impl Prompt {
     }
 }
 
-/// A refusal as one line of a repair request: newlines escaped, and cut to `MAX_REFUSAL_CHARS` characters.
-fn refusal_line(reason: &str) -> String {
-    let escaped: String = reason
-        .chars()
+/// Text as one line of a repair request: newlines escaped.
+fn one_line(text: &str) -> String {
+    text.chars()
         .flat_map(|ch| match ch {
             '\n' => vec!['\\', 'n'],
             '\r' => vec!['\\', 'r'],
             other => vec![other],
         })
-        .collect();
-    if escaped.chars().count() <= MAX_REFUSAL_CHARS {
+        .collect()
+}
+
+/// A reason as one line of a repair request: one line, cut to `MAX_REASON_CHARS` characters.
+fn reason_line(reason: &str) -> String {
+    let escaped = one_line(reason);
+    if escaped.chars().count() <= MAX_REASON_CHARS {
         return escaped;
     }
-    let cut: String = escaped.chars().take(MAX_REFUSAL_CHARS).collect();
+    let cut: String = escaped.chars().take(MAX_REASON_CHARS).collect();
     format!("{cut}...")
 }
 
@@ -209,14 +222,16 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REFUSAL_CHARS, refusal_line};
+    use super::{MAX_REASON_CHARS, one_line, reason_line};
 
     #[test]
-    fn a_refusal_line_is_one_line_and_bounded() {
-        assert_eq!(refusal_line("a\nb\rc"), "a\\nb\\rc");
-        let long = "x".repeat(MAX_REFUSAL_CHARS * 2);
-        let line = refusal_line(&long);
-        assert_eq!(line.chars().count(), MAX_REFUSAL_CHARS + 3);
-        assert!(line.ends_with("..."));
+    fn a_reason_is_one_line_and_cut_and_a_label_is_kept_whole() {
+        assert_eq!(one_line("a\nb\rc"), "a\\nb\\rc");
+        let long = "x".repeat(MAX_REASON_CHARS * 2);
+        let cut = reason_line(&long);
+        assert_eq!(cut.chars().count(), MAX_REASON_CHARS + 3);
+        assert!(cut.ends_with("..."));
+        let label = "y".repeat(MAX_REASON_CHARS * 2);
+        assert_eq!(one_line(&label), label);
     }
 }
