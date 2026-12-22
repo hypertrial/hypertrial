@@ -120,7 +120,7 @@ The hypothesis under test, not a settled design:
 
 - **Gaps** is replaced. The empty-requirement case cannot be measured, because the search cannot test any claim about the default capacity (see the corrections of 2026-12-22 below). The replacement is a new seeded weak requirement on a method the search can test. It is measured at Gate 2A: the weak requirement is proposed as a missing claim in at least 2 of 3 runs. It is recorded pass or fail, and it triggers no fix round before the replay.
 - **Recheck cost** becomes: cost per confirmed defect no higher than the one-shot read's; recorded, no fix round. It is first measured at Gate 2A, and each gate records it.
-- **Phase 1 cap.** The $60 cumulative cap is Phase 1's own cap. It bounds the rerun together with the $20 close-out limit in [the plan](v2-plan.md). Each later phase uses its own limit from the plan's phase table, set as the engine's cap in that phase's brief.
+- **Phase 1 cap.** The $60 cumulative cap is Phase 1's own cap. The rerun must stay under both that cap and the $20 close-out limit in [the plan](v2-plan.md). Later phases use their own limits from the plan, because the owner approved a limit for each phase on 2026-12-22.
 
 The other bars are unchanged, and the Phase 1 results below stay as recorded.
 

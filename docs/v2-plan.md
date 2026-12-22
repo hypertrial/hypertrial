@@ -74,7 +74,7 @@ Tags follow the new numbers: `2.0.0-alpha.1` at Phase 1 close-out, `alpha.2` at 
 
 ## Phases, limits and latest dates
 
-Dollar splits are estimates. Unspent money rolls forward. Dates are latest acceptable, not forecasts. The $300 excludes spend before 2026-12-22, including the roughly $13 already spent against Phase 1's $60 cap. The $20 close-out limit covers all rerun spend since 2026-12-22, including the interrupted first attempt.
+Dollar splits are estimates. Unspent money rolls forward. Dates are latest acceptable, not forecasts. The $300 excludes spend before 2026-12-22, including the roughly $13 already spent against Phase 1's $60 cap. The $20 close-out limit covers all rerun spend since 2026-12-22, including the first base build that was stopped at the owner's request that day at 08:21 UTC.
 
 | Phase | Delivers | Limit | Latest | Tag |
 | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ Dollar splits are estimates. Unspent money rolls forward. Dates are latest accep
 | 5 | Schema freeze and full web app | Set after "go" | | alpha.5 |
 | 6 | Lean proofs and trust graph, then 2.0.0 | Set after "go" | | alpha.6, 2.0.0 |
 
-The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The $60 cumulative cap is Phase 1's own cap (`docs/v2-prototype.md`). It bounds the rerun together with the $20 close-out limit. Each later phase uses its own limit from the phase table, set as the engine's cap in that phase's brief.
+The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The $60 cumulative cap is Phase 1's own cap (`docs/v2-prototype.md`). The rerun must stay under both that cap and the $20 close-out limit. Each later phase uses its own limit from the phase table. The engine's `--max-dollars` caps the cumulative spend recorded in a target's store, so a run's cap is what that store has already spent plus the part of the phase limit given to that run. The phase's brief states it.
 
 If work runs late, cut in this order: attention-budget tuning, deep-tier scheduling, pull requests from 30 down to 20. Never cut the baselines, the blind cases or the feasibility trial.
 
@@ -109,7 +109,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
-3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, with `--engine-resume`, or set it aside with `--engine-discard` and rebuild it if the evaluator refuses the resume. Then run the remaining runs. Record the stop, and the route taken, as a deviation.
+3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, because the laptop had to be closed. The plan was to resume it with the evaluator's `--engine-resume`. The evaluator refused, since the killed build had left no base record, so the store was set aside with the evaluator's `--engine-discard` and built again at 16:44 UTC, before any run had a result. Then run the remaining runs. Record the stop and this route as deviations in `docs/v2-prototype.md`.
 4. Blind adjudication, `htev eval score`, and the results beside the first run's in `docs/v2-prototype.md`. Flag v13b-02 as not held out.
 5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR, once the rerun's result is recorded.
 6. Update the Notion design and evaluation pages, checked by a second agent. Tag `2.0.0-alpha.1` after the owner's gate decision. Then start the Phase 2 session.
@@ -146,7 +146,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 - `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
-- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `engine/crates/orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is an engine weakness. It is not a rerun result.
+- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `engine/crates/orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun.
 - Refusing `revise` across harness versions.
 - Moving the check-to-obligation rule into `decision`.
 
@@ -244,7 +244,7 @@ With 20 to 30 changes the intervals will be wide. The report says what the sampl
 Each gets its own brief and limit then. After the freeze they can overlap, since they touch different directories.
 
 - **Phase 5.** Freeze the record schema with a version field, golden files and a migration test. Include the proof variant and trusted-base records, so Phase 6 needs no migration. Grow the review page into the six screens, with Vitest and Playwright on recorded responses. The app reads and writes through the engine only.
-- **Phase 6.** Carried over from the 2026-12-18 plan, with the proof rules: a deterministic hygiene gate before every proof (V2-009), with trusted-base axioms allowed (the Lean notes, section 2, limit these to owner-accepted trusted-base modules); refute before prove, with witnesses (V2-010); and cost-based proof selection for high-risk claims. Also put one checker interface over traces and Lean. Port v1's proof checks (`proof_lean.py`, `proof_checker.py`), add one Lean model shared by proofs and trace checks, then refinement edges and trusted-base nodes. Start with the spike in [`docs/v2-notes-lean.md`](v2-notes-lean.md). Adding Lean must change no claim identity, approval or schema.
+- **Phase 6.** Carried over from the 2026-12-18 plan, with the proof rules: a deterministic hygiene gate before every proof (V2-009), with trusted-base axioms allowed; refute before prove, with witnesses (V2-010); and cost-based proof selection for high-risk claims. Also put one checker interface over traces and Lean. Port v1's proof checks (`proof_lean.py`, `proof_checker.py`), add one Lean model shared by proofs and trace checks, then refinement edges and trusted-base nodes. Start with the spike in [`docs/v2-notes-lean.md`](v2-notes-lean.md). Its section 2 recommends limiting those axioms to trusted-base modules the owner has accepted, which is not yet decided. Adding Lean must change no claim identity, approval or schema.
 - **2.0.0** when the Phase 5 and Phase 6 gates pass and the owner approves the release. The gate criteria for Phases 5 and 6 are set in their briefs.
 
 **After a "no-go":** the orchestrating agent writes up why, with a recommendation to narrow or stop. Phases 5 and 6 do not start.
@@ -260,7 +260,7 @@ Decided 2026-12-22. Agents may do these parts of the owner's human roles:
 
 The owner keeps every other approval and every other ruling.
 
-- **Delegated approvals.** Accepted for `approve` only. A delegated approval is refused unless the claim is stated, every source it cites is documentation, the claim quotes that documentation directly, and its subject is not in `settings.high_risk`. An inferred claim is never approved by delegation, so V2-002 and V2-003 are met with this one exception. Each accepted delegated approval is recorded with delegated provenance, not as the owner's, and is listed for the owner to undo.
+- **Delegated approvals.** Accepted for `approve` only. A delegated approval covers only claims quoted directly from documentation. The exact test is in [the Phase 2 brief](v2-phase-2.md#decision-rules), where the orchestrator's additions are marked Assumed. An inferred claim is never approved by delegation, so V2-002 and V2-003 are met with this one exception. Each accepted delegated approval is recorded with delegated provenance, not as the owner's, and is listed for the owner to undo.
 - **Drafted rulings.** Drafts are not decisions. One finding in five hides its draft until the owner answers. Only the owner's ruling is recorded, as a `ruling` decision. The report shows how often the drafts changed the owner's answer.
 - **Reporting.** Every result is reported with and without the delegated approvals, as the replay report requires.
 

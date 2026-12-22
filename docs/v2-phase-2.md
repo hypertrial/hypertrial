@@ -1,6 +1,6 @@
 # Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
-Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's and may change in the dated revision. Phase 2 starts after the Phase 1 gate decision.
+Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 starts after the Phase 1 gate decision.
 
 Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).
 
@@ -19,7 +19,7 @@ Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end o
 5. **Past fixes.** Use the fixes waiting-queue has, and report the count.
 6. **`actor`** is the GitHub login.
 7. **Seeded sets** live in `hypertrial-targets-eval`.
-8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. This is deferred with the challenge (see [Deferred](#deferred)).
+8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. The phase limits approved on 2026-12-22 replace the first part. The OpenAI call is deferred with the challenge (see [Deferred](#deferred)).
 9. **Proposed and rejected claims.** Acceptance makes a proposed claim `observed`. A rejected claim needs no status.
 
 ## The question
@@ -79,7 +79,7 @@ Paths are under `engine/crates/`.
 
 - `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
-- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is an engine weakness. It is not a rerun result.
+- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun.
 - Refusing `revise` across harness versions.
 - Moving the check-to-obligation rule into `decision`.
 
@@ -127,7 +127,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 
 **Changed.**
 
-- `provenance` gains a person form, `{person: {role, actor}}`, with `role` in `a|b|c|d|e`. It also gains a delegated form. The delegated form is accepted for `approve` only (see Decision rules).
+- `provenance` gains a person form, `{person: {role, actor}}`, with `role` in `a|b|c|d|e`. It also gains a delegated form, accepted for `approve` only (see Decision rules), with the same fields as today's model form: `model`, `prompt_version`, `call` and `cost_usd` (**Assumed**).
 - Claim `status` gains `approved`.
 - `depends_on` gains `uses`: a sorted, non-empty list of obligation ids the `to` claim derives.
 - `result` gains `tier` (`fast|deep`).
@@ -143,7 +143,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 | `confirmation` | `minimized` (trace), `fresh_outcome`, `rank`, `suggested_fix` | One per finding |
 | `review` | `ordinal`, `blind`, `verdict` (`confirmed`, `rejected`) | Two per finding, the first blind, differing in `call` or `actor` |
 | `feedback` | `verdict` (`fix`, `not_useful`), `seconds` | Person provenance. One per finding |
-| `settings` | `findings_per_week`, `phase_cap_usd`, `deep_cap_usd`, `send` (source roles), `high_risk` (subject prefixes), `enabled` (finding kinds) | Person provenance, role `a`, set by the owner. At most one per network |
+| `settings` | `findings_per_week`, `phase_cap_usd`, `deep_cap_usd`, `send` (source roles), `high_risk` (subject prefixes), `enabled` (finding kinds) | Person provenance, role `a`, set by the owner. At most one per network. **Assumed:** `phase_cap_usd` is the phase limit's share for this target, not a cumulative figure, and `deep_cap_usd` is the part of it one deep-tier run may spend |
 | `measure` | `name` (`claims_kept_approved`, `review_seconds`, `action_rate`, `missed_bugs`), `category`, `value`, `of` | Engine provenance |
 
 **New edges.** `decides` (decision → claim), `concerns` (finding → claim), `classifies` (triage → result), `confirms` (confirmation → finding), `reviews` (review → finding), `answers` (feedback or ruling → finding).
@@ -157,7 +157,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 Pure, deterministic and sorted, as the rest of `decision`.
 
 - **Approval (V2-002, V2-003).** `approve` is legal on a `corroborated` claim whose digest, ignoring status and revision, equals `claim_digest`. `ruling` is legal on `observed` or `corroborated`: the one route to `approved` without a passing check. `reject` changes no status. The owner's acceptance makes a `proposed` claim `observed` (decision 9). A ruling of "bug" approves the claim the finding concerns, and "intended" approves it as amended (**Assumed**).
-- **Delegated approval.** Delegated provenance is accepted for `approve` only. A delegated approval is refused unless the claim is stated, every source it cites is documentation, the claim quotes that documentation directly, and its subject is not in `settings.high_risk`. An inferred claim can therefore never be approved by delegation. Each accepted delegated approval is listed for the owner to undo, and every result is reported with and without them. Drafted rulings are not decisions: only the owner's ruling is recorded, as a `ruling` decision.
+- **Delegated approval.** Delegated provenance is accepted for `approve` only. It covers only claims quoted directly from documentation (decided 2026-12-22). **Assumed:** that means the claim is stated, every source it cites is documentation, and its statement occurs in a cited passage, matched as whole words after whitespace is normalised, as citations are today. **Assumed:** it is also refused when the claim's subject is in `settings.high_risk` or the claim rests on an assumption, since only the owner approves assumptions. An inferred claim can therefore never be approved by delegation. Each accepted delegated approval is listed for the owner to undo, and every result is reported with and without them. Drafted rulings are not decisions: only the owner's ruling is recorded, as a `ruling` decision. **Assumed:** drafts are kept in a log outside the network, so the report can count how often a draft changed the owner's answer.
 - **Weakening (V2-005).** Changing an approved claim's statement, or dropping or altering an obligation it derives, is rejected unless the owner's `weaken` decision names the new digest. The claim then stays `approved`. **Assumed:** the engine does not judge direction, so every such change counts.
 - **Dependencies (V2-005).** An approved claim's semantic dependencies are the obligations its `uses` name, transitively, and its assumptions. A change to one is rejected unless it carries a preservation check or the owner's decision, and every affected approved claim is listed. **Assumed:** the check is that every counting check of the affected claim that passed before still passes.
 - **Sources Disagree.** A stated, unapproved claim whose counting check fails at the revision it was stated from (V2-004). The document-against-document form names both sources and needs an executable disagreement (decision 4). **Assumed:** the executable disagreement is a pair rule. One claim's counting check passes while the other's fails. Other pairs stay candidates.
