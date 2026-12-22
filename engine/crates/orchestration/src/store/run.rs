@@ -619,11 +619,14 @@ impl Store {
 /// The rules a run's index is read by. `build --resume` admits each line with them as it loads the index, and `verify`
 /// admits each line the same way, so the two cannot disagree: a store `verify` passes is one a resume reads. A line is
 /// admitted when its kind is known and its fields are of the types the resume reads, and when it does not repeat an
-/// entry the index may name only once. A `void` takes back a reply, so the request may be answered again.
+/// entry the index may name only once. A `void` takes back a reply or a cut-off answer, so the request may be answered
+/// again.
 #[derive(Debug, Default)]
 pub(crate) struct IndexRules {
     runs: usize,
     replies: BTreeSet<String>,
+    /// The requests whose answer reached the output limit (O87). A request is answered by one reply or one cut-off answer.
+    cut: BTreeSet<String>,
     stages: BTreeSet<String>,
     begun: BTreeSet<String>,
     checks: BTreeSet<String>,
@@ -659,6 +662,22 @@ impl IndexRules {
                 if !self.replies.insert(key.to_owned()) {
                     return Err(format!("request {key} has two replies"));
                 }
+                if self.cut.contains(key) {
+                    return Err(format!("request {key} has a reply and a cut-off answer"));
+                }
+            }
+            "truncated" => {
+                let key = text(entry, "key")?;
+                RecordId::new(text(entry, "call")?)
+                    .map_err(|_| "a call identifier is not valid".to_owned())?;
+                Cost::parse(text(entry, "charged")?)
+                    .map_err(|_| "a charge is not valid".to_owned())?;
+                if !self.cut.insert(key.to_owned()) {
+                    return Err(format!("request {key} has two cut-off answers"));
+                }
+                if self.replies.contains(key) {
+                    return Err(format!("request {key} has a reply and a cut-off answer"));
+                }
             }
             "stage" => {
                 let stage = text(entry, "stage")?;
@@ -668,7 +687,9 @@ impl IndexRules {
                 }
             }
             "void" => {
-                self.replies.remove(text(entry, "key")?);
+                let key = text(entry, "key")?;
+                self.replies.remove(key);
+                self.cut.remove(key);
             }
             "check_begun" => {
                 let check = text(entry, "check")?;

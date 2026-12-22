@@ -187,6 +187,15 @@ pub fn map_call_error(
             call: call.clone(),
             charged: cost,
         },
+        // The answer reached the output limit. It is charged its usage, as before, and a stage that can recover asks again (O87).
+        CallError::Provider {
+            error: ProviderError::Truncated { .. },
+            cost,
+            ..
+        } => ModelCallError::Truncated {
+            call: call.clone(),
+            charged: cost,
+        },
         CallError::Provider { error, cost, .. } => ModelCallError::Failed {
             call: call.clone(),
             charged: cost,
@@ -475,6 +484,7 @@ mod tests {
         Refused(u64),
         Failed(u64),
         NotSent,
+        Truncated(u64),
     }
 
     fn shape(error: ModelCallError, expected_call: &RecordId) -> Mapped {
@@ -492,6 +502,10 @@ mod tests {
                 assert_eq!(&call, expected_call, "a call not sent names its call");
                 assert!(!reason.is_empty(), "a call not sent says why");
                 Mapped::NotSent
+            }
+            ModelCallError::Truncated { call, charged } => {
+                assert_eq!(&call, expected_call, "a cut-off answer names its call");
+                Mapped::Truncated(charged.micro_dollars())
             }
             other => panic!("the port has no other error: {other:?}"),
         }
@@ -564,6 +578,19 @@ mod tests {
                     17,
                 ),
                 Mapped::Refused(17),
+            ),
+            (
+                "an answer that reached the output limit, charged its usage",
+                attempts(
+                    ProviderError::Truncated {
+                        usage: None,
+                        model: None,
+                    },
+                    1,
+                    Vec::new(),
+                    61,
+                ),
+                Mapped::Truncated(61),
             ),
             (
                 "a credential that could not be read before any send",

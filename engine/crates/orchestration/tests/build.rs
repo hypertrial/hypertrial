@@ -3058,9 +3058,10 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/9: checks/7 came from PR #281, when the
-    // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), and checks/9 when
-    // it stated the control's disagreement rule and the property read (O78, O79). The digest is re-pinned whenever they change.
+    // digest, so the version and the digest must change together. The version is checks/10: checks/7 came from PR #281, when the
+    // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
+    // it stated the control's disagreement rule and the property read (O78, O79), and checks/10 when the schema lost its
+    // step bounds (O86). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3151,8 +3152,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/9",
-            "649e8811a2a7894ef2cb46d241c0dec8f0ba16393cc726432568a1192392f646",
+            "checks/10",
+            "70d0504a20650de3266b1afbe22c4eb77d57010f6cf0214e9829a022afc60d8e",
         ),
     ),
     (
@@ -3172,22 +3173,22 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "edges",
         (
-            "edges/1",
-            "da6bfd3b41aea7e3086a2bea66e30cc24095e6f4a1b30f1a9eb45b1077ad4810",
+            "edges/2",
+            "3dabdfe75c92003b9a21499b4df2d9063e36f939a3a4c99b848218b76f20757b",
         ),
     ),
     (
         "fidelity",
         (
-            "fidelity/1",
-            "f8c614a3c35afded9d6507d676d2e54b6662dabba4b06b48faa172a2dad54076",
+            "fidelity/2",
+            "3e9b3d4284cf9e5774263b94aa140a6beae5e2b35ddc76b608790cfac360fd17",
         ),
     ),
     (
         "obligations",
         (
-            "obligations/1",
-            "5deb688b19602939dad9e1085f437a5adb8fb218adaf3f86c3b08769f897162f",
+            "obligations/2",
+            "8efb60a46382d1f7ae10d8346521fd2352fe9a4f0d0020a09e0cda34fe1980a3",
         ),
     ),
     (
@@ -6996,6 +6997,15 @@ struct Reading<'m> {
     /// The checks requests (counted from 1, repairs included) whose checks call the plain property `WaitingQueue.size` rather
     /// than reading it, which the checks stage refuses (O79). A request not listed reads it.
     call_property_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose first body is an empty trace (O86). A request not listed
+    /// has a body of its own.
+    empty_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose first body is 201 steps long (O86).
+    long_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose answer reaches the output limit (O87).
+    cut_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose reply is malformed as a whole (O87).
+    whole_at: Vec<usize>,
     /// The obligations of each subject the obligations stage writes, in the order it writes them.
     counts: Vec<(&'static str, usize)>,
     checks_requests: Cell<usize>,
@@ -7013,6 +7023,10 @@ impl<'m> Reading<'m> {
             refuse_at: Vec::new(),
             malform_at: None,
             call_property_at: Vec::new(),
+            empty_at: Vec::new(),
+            long_at: Vec::new(),
+            cut_at: Vec::new(),
+            whole_at: Vec::new(),
             counts: SUBJECTS.to_vec(),
             checks_requests: Cell::new(0),
             stages: RefCell::new(Vec::new()),
@@ -7049,12 +7063,20 @@ impl ModelCalls for Reading<'_> {
                         spent: Cost::from_micro_dollars(0),
                     });
                 }
-                if repair && self.malform_at == Some(number) {
+                if self.cut_at.contains(&number) {
+                    return Err(ModelCallError::Truncated {
+                        call: request.call.clone(),
+                        charged: Cost::from_micro_dollars(CUT_CHARGE),
+                    });
+                }
+                if self.whole_at.contains(&number) || (repair && self.malform_at == Some(number)) {
                     json!({"checks": "malformed"})
                 } else {
                     let refuse = self.refuse_at.contains(&number);
                     let property = self.call_property_at.contains(&number);
-                    checks_answer(request, refuse, property)
+                    let empty = self.empty_at.contains(&number);
+                    let long = self.long_at.contains(&number);
+                    checks_answer(request, refuse, property, empty, long)
                 }
             }
         };
@@ -7131,9 +7153,16 @@ fn fidelity_answer(request: &ModelRequest) -> Value {
 }
 
 /// The checks of a request: one check for each obligation, numbered from 1. A refused reply numbers its first obligation 0.
-/// With `property`, a check of `WaitingQueue.size` calls the property instead of reading it.
-fn checks_answer(request: &ModelRequest, refuse: bool, property: bool) -> Value {
-    let checks: Vec<Value> = obligations_of(request)
+/// With `property`, a check of `WaitingQueue.size` calls the property instead of reading it. With `empty` or `long`, the first
+/// check's body is an empty trace or one of 201 steps (O86).
+fn checks_answer(
+    request: &ModelRequest,
+    refuse: bool,
+    property: bool,
+    empty: bool,
+    long: bool,
+) -> Value {
+    let mut checks: Vec<Value> = obligations_of(request)
         .iter()
         .enumerate()
         .map(|(index, (id, subject))| {
@@ -7145,6 +7174,15 @@ fn checks_answer(request: &ModelRequest, refuse: bool, property: bool) -> Value 
             subject_check(subject, id, number, property)
         })
         .collect();
+    if let Some(first) = checks.first_mut() {
+        if empty {
+            first["body"] = json!({"steps": []});
+        }
+        if long {
+            let step_of_init = step(INIT, json!([1]), returns(Value::Null), json!([]));
+            first["body"] = trace(vec![step_of_init; 201]);
+        }
+    }
     json!({"checks": checks})
 }
 
@@ -8071,4 +8109,1002 @@ fn the_unsearchable_obligations_of_a_completed_checks_stage_survive_a_resume() {
             "{queue_full}"
         );
     }
+}
+
+/// A model for the O86 tests: the stages are scripted as given, so a test can answer an edges or obligations reply and its
+/// repair. Fidelity and checks are the happy path's.
+fn model_with_stages(edges: &[Value], obligations: &[Value]) -> FakeModel {
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    for reply in edges {
+        model.script("edges", ok("call-edges", 2_000, reply.clone()));
+    }
+    for reply in obligations {
+        model.script("obligations", ok("call-obligations", 6_000, reply.clone()));
+    }
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    script_checks(&model, &happy_checks());
+    model
+}
+
+#[test]
+fn an_empty_trace_refuses_its_check_item_and_the_repair_is_accepted() {
+    // O86: the schema no longer bounds `steps`, so an empty body reaches the validator. It refuses that one check, and the
+    // repair of the group, which asks the same obligations again, is accepted.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.empty_at = vec![1];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 20, "every obligation is checked");
+    let sizes: Vec<usize> = reading.asked.borrow().iter().map(Vec::len).collect();
+    assert_eq!(
+        sizes,
+        [5, 5, 1, 4, 4, 5, 1],
+        "the first group is asked twice"
+    );
+}
+
+#[test]
+fn an_empty_or_long_trace_that_the_repair_repeats_is_recorded_and_the_rest_of_the_group_is_kept() {
+    // The first check of the first group is refused as an item, once for an empty trace and once for one of 201 steps, and the
+    // repair repeats the refusal. Its refusal is recorded once under its check number, and the other four checks of the group
+    // are kept: the build completes with 19 and 19 accepted checks.
+    for (empty, reason) in [(true, "at least one step"), (false, "201 steps")] {
+        let fixture = Fixture::new(&[]);
+        let model = thirty_five_model();
+        let mut reading = Reading::new(&model);
+        if empty {
+            reading.empty_at = vec![1, 2];
+        } else {
+            reading.long_at = vec![1, 2];
+        }
+        let report = run_on(
+            &fixture,
+            &reading,
+            &Runner::default(),
+            &CounterNonce::default(),
+            None,
+        )
+        .expect("build");
+        assert_eq!(report.stopped, None);
+        let refused = refusals_in(&report, "checks");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("check 1: "), "{refused:?}");
+        assert!(refused[0].contains(reason), "{refused:?}");
+        assert_eq!(report.checks.accepted, 19, "{refused:?}");
+    }
+}
+
+#[test]
+fn an_obligation_numbered_zero_is_refused_as_an_item_and_the_repair_is_accepted() {
+    // O86: `claim` is not bounded in the schema, so a claim numbered 0 is refused as one obligation, and the repair (the
+    // complete list) is accepted. Nothing is recorded.
+    let fixture = Fixture::new(&[]);
+    let mut bad = obligations_reply();
+    bad["obligations"][0]["claim"] = json!(0);
+    let model = model_with_stages(&[edges_reply(&[(1, 2)])], &[bad, obligations_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(rejected_in(&report, "obligations"), Vec::<String>::new());
+    assert_eq!(report.obligations.written, 2);
+    assert_eq!(
+        model
+            .requests()
+            .iter()
+            .filter(|request| request.stage.as_str() == "obligations")
+            .count(),
+        2,
+        "the reply and its repair"
+    );
+}
+
+#[test]
+fn an_obligation_numbered_zero_that_the_repair_repeats_is_recorded_and_the_build_completes() {
+    // The first reply's obligation for claim 0 is refused, and so is the repair's, so the item is recorded once. The reply's
+    // other obligations are kept, one for each claim, and each is judged part of its claim.
+    let fixture = Fixture::new(&[]);
+    let mut bad = obligations_reply();
+    bad["obligations"][0]["claim"] = json!(0);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script("obligations", ok("call-obligations", 6_000, bad.clone()));
+    model.script("obligations", ok("call-repair", 6_000, bad));
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "obligations"),
+        ["obligations[0]: claim 0 is not in the list".to_owned()]
+    );
+    assert_eq!(report.obligations.written, 2);
+}
+
+#[test]
+fn an_edge_numbered_zero_keeps_the_good_edge_and_a_repeated_refusal_is_recorded_once() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({"edges": [{"from": 0, "to": 2}, {"from": 1, "to": 2}]});
+    let model = model_with_stages(&[bad.clone(), bad], &[obligations_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "edges"),
+        ["edges[0]: claim 0 is not in the list".to_owned()]
+    );
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("the store loads the network");
+    let records: Vec<Record> = network.records().cloned().collect();
+    assert_eq!(kinds(&records).get("depends_on"), Some(&1), "the good edge");
+}
+
+#[test]
+fn a_judgement_numbered_zero_twice_leaves_its_claim_uncovered_and_the_build_completes() {
+    // The first judgement of each claim names obligation 0 twice. Its repair does the same, so each claim has no judgement:
+    // it is derived once more (to nothing here, so it has no obligation), and it is listed as uncovered.
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "judgements": [
+            {"obligation": 0, "verdict": "part_of_claim"},
+            {"obligation": 0, "verdict": "part_of_claim"}
+        ],
+        "claim_covered": true,
+        "missing": "",
+    });
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    for number in 1..=4 {
+        model.script(
+            "fidelity",
+            ok(&format!("call-fidelity-{number}"), 3_000, bad.clone()),
+        );
+    }
+    model.script(
+        "obligations",
+        ok("call-rederive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-2", 1_000, json!({"obligations": []})),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        report.obligations.uncovered,
+        vec!["clm-0001".to_owned(), "clm-0002".to_owned()]
+    );
+    let refused = rejected_in(&report, "fidelity");
+    assert_eq!(refused.len(), 2, "one refusal per claim: {refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|item| item.starts_with("judgements: obligation 0 is not in the list")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_judgement_with_a_wrong_field_type_still_refuses_the_whole_reply() {
+    // `missing` is not text: that is a shape fault of the reply, not one judgement, so the reply is refused as a whole and
+    // the repair is asked for the complete reply, which is accepted.
+    let fixture = Fixture::new(&[]);
+    let malformed = json!({
+        "judgements": [{"obligation": 1, "verdict": "part_of_claim"}, {"obligation": 2, "verdict": "part_of_claim"}],
+        "claim_covered": true,
+        "missing": 5,
+    });
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    model.script("fidelity", ok("call-f1", 3_000, malformed));
+    model.script(
+        "fidelity",
+        ok(
+            "call-f2",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok("call-f3", 3_000, fidelity_reply(&["part_of_claim"], true)),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(rejected_in(&report, "fidelity"), Vec::<String>::new());
+    assert_eq!(report.obligations.uncovered, Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// O87: an answer cut off at the output limit.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What a cut-off answer costs in the tests: charged in full, as the gateway charges a truncated reply.
+const CUT_CHARGE: u64 = 4_000;
+
+/// A cut-off answer from the model port, for a stage's call.
+fn truncated(call: &str) -> Result<ModelReply, ModelCallError> {
+    Err(ModelCallError::Truncated {
+        call: RecordId::new(call).expect("call id"),
+        charged: Cost::from_micro_dollars(CUT_CHARGE),
+    })
+}
+
+/// The index lines of a run of the given kind.
+fn index_entries(fixture: &Fixture, run: &RecordId, kind: &str) -> Vec<Value> {
+    fs::read_to_string(index_path(fixture, run))
+        .expect("index")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a line"))
+        .filter(|entry| entry["kind"] == kind)
+        .collect()
+}
+
+/// The sizes of the checks groups a build asked, in call order.
+fn asked_sizes(reading: &Reading<'_>) -> Vec<usize> {
+    reading.asked.borrow().iter().map(Vec::len).collect()
+}
+
+/// An uninterrupted build of the 35-obligation fixture, with no answer cut off.
+fn clean_build() -> (Fixture, BuildReport) {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let report = run_on(
+        &fixture,
+        &Reading::new(&model),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    (fixture, report)
+}
+
+/// An uninterrupted build of the 35-obligation fixture whose first checks call is cut off once.
+fn clean_cut_build() -> (Fixture, BuildReport) {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.cut_at = vec![1];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    (fixture, report)
+}
+
+#[test]
+fn a_five_obligation_group_cut_off_once_is_asked_as_groups_of_three_and_two() {
+    // The first checks call carries five obligations, and its answer reaches the output limit. The group is split into two
+    // halves, the larger first, and each is asked as a group of its own, so all five are checked. The cut answer is indexed
+    // as a truncated line and charged in full.
+    let (fixture, report) = clean_cut_build();
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        report.checks.accepted, 20,
+        "every obligation of the group is checked"
+    );
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(
+        report.calls.failed, 1,
+        "the cut answer is a failed transfer"
+    );
+    let truncated_lines = index_entries(&fixture, &report.run, "truncated");
+    assert_eq!(truncated_lines.len(), 1, "{truncated_lines:?}");
+    assert_eq!(truncated_lines[0]["charged"], "0.004000");
+    // Each answered checks call costs 1,000 micro-dollars: the cut build answers seven, the clean build six, and the cut
+    // answer adds its 4,000 charge.
+    let (_clean_fixture, clean) = clean_build();
+    assert_eq!(clean.model_cost.to_string(), "0.033000");
+    assert_eq!(report.model_cost.to_string(), "0.038000");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn the_sizes_of_a_cut_group_and_its_halves_are_five_then_three_and_two() {
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.cut_at = vec![1];
+    run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(asked_sizes(&reading), [5, 3, 2, 1, 4, 4, 5, 1]);
+}
+
+#[test]
+fn an_obligation_whose_answer_is_cut_off_alone_is_a_gap_and_the_build_completes() {
+    // The second checks call is the one obligation left in the class's constructor group. Its answer reaches the output
+    // limit, so it is refused as an item, its record holds a null reply, and the stage goes on: the obligation stays unchecked.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.cut_at = vec![2];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.accepted, 19);
+    let refused = refusals_in(&report, "checks");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].ends_with(": the answer reached the output limit"),
+        "{refused:?}"
+    );
+    let rejected = report
+        .rejected
+        .iter()
+        .find(|item| item.reason == "the answer reached the output limit")
+        .expect("the refusal");
+    let obligation = rejected
+        .item
+        .strip_prefix("obligation ")
+        .expect("an obligation");
+    assert!(
+        report
+            .obligations
+            .unchecked
+            .iter()
+            .any(|id| id == obligation),
+        "{:?}",
+        report.obligations.unchecked
+    );
+    let digest = Digest::from_hex(rejected.record.as_deref().expect("a record")).expect("digest");
+    let record: Value =
+        serde_json::from_slice(&fixture.store.get_rejected(&digest).expect("the record"))
+            .expect("JSON");
+    assert!(record["reply"].is_null(), "{record}");
+    assert_eq!(record["item"], rejected.item.as_str());
+}
+
+#[test]
+fn a_cut_off_answer_is_not_asked_again_when_a_later_stop_resumes_the_stage() {
+    // The build stops before the fifth checks call. The resume replays the cut answer and its halves from the index, and
+    // asks only the groups that have no reply: the cut group is not sent again.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.cut_at = vec![1];
+    first.stop_at = Some(5);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    assert_eq!(stopped.stopped.clone().expect("stopped").stage, "checks");
+    assert_eq!(asked_sizes(&first), [5, 3, 2, 1, 4]);
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(asked_sizes(&rest), [4, 4, 5, 1]);
+    assert_eq!(
+        resumed.calls.replayed, 3,
+        "the three answered halves are replayed, and the cut answer is not counted"
+    );
+
+    let (_clean_fixture, clean) = clean_cut_build();
+    assert_eq!(
+        resumed.model_cost, clean.model_cost,
+        "each call is charged once"
+    );
+    assert_eq!(resumed.checks.accepted, clean.checks.accepted);
+}
+
+#[test]
+fn a_cut_off_answer_whose_transfer_was_never_written_is_settled_once_at_its_recorded_charge() {
+    // The build stops after the cut answer's halves begin. The cut answer's transfer is removed from the journal, as a kill
+    // between its index line and its transfer would leave it. The resume makes no call for the cut answer and writes its
+    // transfer once, at the charge its index line recorded.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.cut_at = vec![1];
+    first.stop_at = Some(2);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    let run = stopped.run.clone();
+    let cut_call = index_entries(&fixture, &run, "truncated")[0]["call"]
+        .as_str()
+        .expect("a call")
+        .to_owned();
+    let journal = run_journal(&fixture, &run);
+    let transfers_of = |path: &Path| {
+        fs::read_to_string(path)
+            .expect("journal")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("an entry"))
+            .filter(|entry| entry["kind"] == "transfer" && entry["call"] == cut_call.as_str())
+            .count()
+    };
+    assert_eq!(transfers_of(&journal), 1);
+    let kept: Vec<String> = fs::read_to_string(&journal)
+        .expect("journal")
+        .lines()
+        .filter(|line| {
+            let entry: Value = serde_json::from_str(line).expect("an entry");
+            !(entry["kind"] == "transfer" && entry["call"] == cut_call.as_str())
+        })
+        .map(str::to_owned)
+        .collect();
+    fs::write(&journal, kept.join("\n") + "\n").expect("rewrite the journal");
+    assert_eq!(transfers_of(&journal), 0);
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(transfers_of(&journal), 1, "settled once");
+    assert_eq!(
+        asked_sizes(&rest),
+        [3, 2, 1, 4, 4, 5, 1],
+        "the cut group is not asked"
+    );
+    let (_clean_fixture, clean) = clean_cut_build();
+    assert_eq!(
+        resumed.model_cost, clean.model_cost,
+        "charged at the recorded cost"
+    );
+}
+
+#[test]
+fn a_cut_off_repair_keeps_the_accepted_items_of_its_first_reply_and_records_their_refusals() {
+    // The first reply of the first group refuses its first check, numbered 0. Its repair is cut off, so it yields nothing:
+    // the other four checks of the first reply are kept, and the refusal is recorded with its first reason.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.refuse_at = vec![1];
+    reading.cut_at = vec![2];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(asked_sizes(&reading), [5, 5, 1, 4, 4, 5, 1]);
+    assert_eq!(
+        refusals_in(&report, "checks"),
+        [
+            "check 0: obligation 0 is not in the list".to_owned(),
+            "check 1: no check for obligation 1".to_owned(),
+        ]
+    );
+    assert_eq!(report.checks.accepted, 19);
+}
+
+#[test]
+fn a_claims_answer_cut_off_once_is_asked_again_with_one_more_sentence_and_the_rejected_list_says_so()
+ {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", truncated("call-stated"));
+    model.script(
+        "claims-stated",
+        ok("call-stated-again", 10_000, stated_reply()),
+    );
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "claims-stated"),
+        ["reply: the answer reached the output limit, so claims may be missing".to_owned()]
+    );
+    let stated: Vec<ModelRequest> = model
+        .requests()
+        .into_iter()
+        .filter(|request| request.stage.as_str() == "claims-stated")
+        .collect();
+    assert_eq!(stated.len(), 2, "the cut answer and the one retry");
+    assert!(!instruction_text(&stated[0]).contains("at most 30 claims"));
+    assert!(instruction_text(&stated[1]).contains("at most 30 claims"));
+    assert_eq!(report.calls.failed, 1);
+}
+
+#[test]
+fn a_claims_answer_cut_off_twice_stops_the_stage_and_a_resume_asks_again() {
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script("claims-stated", truncated("call-stated"));
+    first.script("claims-stated", truncated("call-stated-again"));
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+    assert_eq!(
+        stopped.stopped.clone().expect("stopped").stage,
+        "claims-stated"
+    );
+    assert_eq!(stopped.network, None);
+    assert_eq!(index_entries(&fixture, &stopped.run, "truncated").len(), 2);
+    assert_eq!(
+        index_entries(&fixture, &stopped.run, "void").len(),
+        2,
+        "both requests are voided"
+    );
+
+    let second = FakeModel::new();
+    second.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    happy_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    let asked_again = second
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == "claims-stated")
+        .count();
+    assert_eq!(
+        asked_again, 1,
+        "the first request is asked again, and its answer is accepted"
+    );
+}
+
+#[test]
+fn a_cut_off_edges_or_fidelity_answer_stops_its_stage_writes_no_cut_line_and_a_resume_asks_again() {
+    for stage in ["edges", "fidelity"] {
+        let fixture = Fixture::new(&[]);
+        let first = FakeModel::new();
+        first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+        first.script(
+            "claims-inferred",
+            ok("call-inferred", 8_000, inferred_reply()),
+        );
+        first.script(
+            "obligations",
+            ok("call-obligations", 6_000, obligations_reply()),
+        );
+        if stage == "edges" {
+            first.script("edges", truncated("call-edges"));
+        } else {
+            first.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+            first.script("fidelity", truncated("call-fidelity"));
+        }
+        let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+        assert_eq!(stopped.stopped.clone().expect("stopped").stage, stage);
+        assert_eq!(index_entries(&fixture, &stopped.run, "truncated").len(), 0);
+        assert_eq!(stopped.calls.failed, 1);
+
+        let second = happy_model();
+        let resumed =
+            run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+        assert_eq!(resumed.stopped, None, "{stage}");
+        assert!(
+            second
+                .requests()
+                .iter()
+                .any(|request| request.stage.as_str() == stage),
+            "{stage} is asked again"
+        );
+    }
+}
+
+#[test]
+fn an_obligations_answer_cut_off_for_two_claims_is_asked_again_one_claim_at_a_time() {
+    // The stage's first request carries both claims and is cut off. Its halves are asked as groups of one claim each, which
+    // are numbered from 1 on their own, and the claims' obligations are the same as the uncut answer's.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script("obligations", truncated("call-obligations"));
+    model.script(
+        "obligations",
+        ok(
+            "call-first-claim",
+            6_000,
+            json!({"obligations": [
+                {"claim": 1, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "enqueue raises QueueFull"},
+                {"claim": 1, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "the size is unchanged"},
+            ]}),
+        ),
+    );
+    model.script(
+        "obligations",
+        ok(
+            "call-second-claim",
+            6_000,
+            json!({"obligations": [
+                {"claim": 1, "subject": "waiting_queue.WaitingQueue", "condition": "an item is enqueued", "guarantee": "the size is at most the capacity"},
+            ]}),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-f1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok("call-f2", 3_000, fidelity_reply(&["part_of_claim"], true)),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    let sizes: Vec<usize> = model
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == "obligations")
+        .map(|request| records_of(request).len())
+        .collect();
+    assert_eq!(
+        sizes,
+        [2, 1, 1],
+        "the cut request has two claims, its halves one each"
+    );
+    assert_eq!(report.obligations.written, 2);
+    assert_eq!(rejected_in(&report, "obligations"), Vec::<String>::new());
+}
+
+#[test]
+fn a_claim_whose_obligations_are_cut_off_alone_has_none_and_is_listed_as_uncovered() {
+    // The first claim is the one left of a cut group, so it is refused and has no obligation. The second claim's halves are
+    // not cut. The first claim is derived once more, to nothing, and listed as uncovered.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script("obligations", truncated("call-obligations"));
+    model.script("obligations", truncated("call-first-claim"));
+    model.script(
+        "obligations",
+        ok("call-second-claim", 6_000, json!({"obligations": [
+            {"claim": 1, "subject": "waiting_queue.WaitingQueue", "condition": "an item is enqueued", "guarantee": "the size is at most the capacity"},
+        ]})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "fidelity",
+        ok("call-f", 3_000, fidelity_reply(&["part_of_claim"], true)),
+    );
+    script_checks(&model, &[]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "obligations"),
+        ["claim clm-0001: the answer reached the output limit".to_owned()]
+    );
+    assert_eq!(report.obligations.uncovered, ["clm-0001".to_owned()]);
+    assert_eq!(report.obligations.written, 1);
+}
+
+#[test]
+fn a_repair_of_a_reply_refused_as_a_whole_that_is_cut_off_asks_the_group_again_without_recording_the_reply()
+ {
+    // The first reply is refused as a whole, so its repair is the group's second request. Cut off, it leaves the group cut:
+    // the group is split, and the whole-reply refusal is not recorded.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.whole_at = vec![1];
+    reading.cut_at = vec![2];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(asked_sizes(&reading), [5, 5, 3, 2, 1, 4, 4, 5, 1]);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 20);
+}
+
+#[test]
+fn a_one_item_group_refused_as_a_whole_whose_repair_is_cut_off_is_refused_once_with_a_null_reply() {
+    // The second checks group has one obligation. Its first reply is refused as a whole, so nothing is accepted and no
+    // `reply` refusal is recorded. Its repair is cut off, so the group is refused as its one item, with a null reply.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.whole_at = vec![2];
+    reading.cut_at = vec![3];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(asked_sizes(&reading), [5, 1, 1, 4, 4, 5, 1]);
+    let checks = refusals_in(&report, "checks");
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(
+        checks[0].ends_with(": the answer reached the output limit"),
+        "{checks:?}"
+    );
+    assert_eq!(report.checks.accepted, 19);
+    let rejected = report
+        .rejected
+        .iter()
+        .find(|item| item.reason == "the answer reached the output limit")
+        .expect("the refusal");
+    assert!(rejected.item.starts_with("obligation "), "{rejected:?}");
+    let digest = Digest::from_hex(rejected.record.as_deref().expect("a record")).expect("digest");
+    let record: Value =
+        serde_json::from_slice(&fixture.store.get_rejected(&digest).expect("the record"))
+            .expect("JSON");
+    assert!(record["reply"].is_null(), "{record}");
+    assert_eq!(record["item"], rejected.item.as_str());
+}
+
+#[test]
+fn a_claims_reply_refused_as_a_whole_whose_repair_is_cut_off_has_no_reply_refusal_and_one_missing_claims_entry()
+ {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-malformed",
+            10_000,
+            json!({"claims": "malformed"}),
+        ),
+    );
+    model.script("claims-stated", truncated("call-stated-repair"));
+    model.script(
+        "claims-stated",
+        ok("call-stated-again", 10_000, stated_reply()),
+    );
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "claims-stated"),
+        ["reply: the answer reached the output limit, so claims may be missing".to_owned()]
+    );
+}
+
+#[test]
+fn a_claims_inferred_answer_cut_off_once_names_its_file_in_the_missing_claims_entry() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script("claims-inferred", truncated("call-inferred-cut"));
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "claims-inferred"),
+        ["reply: the answer for waiting_queue/__init__.py reached the output limit, so claims may be missing from it".to_owned()]
+    );
+}
+
+#[test]
+fn a_resume_of_a_five_item_group_refused_as_a_whole_and_cut_off_asks_only_the_missing_groups() {
+    // The first group's reply is refused as a whole and its repair is cut off, so the group is split into 3 and 2. The build
+    // stops at the third group, and the resume asks only the groups that have no reply.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut first = Reading::new(&model);
+    first.whole_at = vec![1];
+    first.cut_at = vec![2];
+    first.stop_at = Some(6);
+    let stopped = run_on(
+        &fixture,
+        &first,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("a budget stop is a report");
+    assert_eq!(stopped.stopped.clone().expect("stopped").stage, "checks");
+    assert_eq!(asked_sizes(&first), [5, 5, 3, 2, 1, 4]);
+
+    let rest = Reading::new(&model);
+    let resumed = run_on(
+        &fixture,
+        &rest,
+        &Runner::default(),
+        &CounterNonce::default(),
+        Some(&stopped.run),
+    )
+    .expect("resumed build");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(asked_sizes(&rest), [4, 4, 5, 1]);
+    assert_eq!(refusals_in(&resumed, "checks"), Vec::<String>::new());
+    assert_eq!(resumed.checks.accepted, 20);
+}
+
+#[test]
+fn an_uninterrupted_cut_off_build_and_a_killed_and_resumed_one_give_the_same_network_and_rejected_records()
+ {
+    // The build is killed in its tenth check run, as in the test of the same network without a cut-off answer. A kill in a
+    // check run makes no model call, so the resumed run's call identifiers are the uninterrupted run's. (A budget stop at a
+    // model call changes the network, as O28 records, so it is not used here.)
+    let rejected_of = |report: &BuildReport| {
+        report
+            .rejected
+            .iter()
+            .map(|item| {
+                (
+                    item.stage.clone(),
+                    item.item.clone(),
+                    item.reason.clone(),
+                    item.record.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let cut_off = |report: &BuildReport| {
+        rejected_of(report)
+            .into_iter()
+            .filter(|(_, _, reason, _)| reason == "the answer reached the output limit")
+            .count()
+    };
+    // Each run has its own model, since a fake model's scripted replies are used up by the run that asks for them.
+    fn cut_at_two(model: &FakeModel) -> Reading<'_> {
+        let mut reading = Reading::new(model);
+        reading.cut_at = vec![2];
+        reading
+    }
+    let clean_model = thirty_five_model();
+    let killed_model = thirty_five_model();
+    let uninterrupted = Fixture::new(&[]);
+    let clean_checks = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let clean = run_on(
+        &uninterrupted,
+        &cut_at_two(&clean_model),
+        &clean_checks,
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(cut_off(&clean), 1, "one cut-off refusal");
+
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let killer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: Some(10),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(&fixture, &cut_at_two(&killed_model), &killer, &nonces, None)
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run = only_run(&fixture);
+    let resumer = Killer {
+        inner: &Runner::default(),
+        runs: Cell::new(0),
+        kill_at: None,
+    };
+    let resumed = run_on(
+        &fixture,
+        &cut_at_two(&killed_model),
+        &resumer,
+        &nonces,
+        Some(&run),
+    )
+    .expect("resumed");
+    assert_eq!(resumed.stopped, None);
+    assert_eq!(resumed.network, clean.network);
+    assert_eq!(rejected_of(&resumed), rejected_of(&clean));
 }

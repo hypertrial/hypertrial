@@ -97,6 +97,15 @@ impl Prompt {
         self.request_with(&[Part::Instruction(text)], call)
     }
 
+    /// The prompt sent once more after its answer reached the output limit (O87): the same prompt, with one sentence added to
+    /// its instruction. The claims stages use it. Its request has a key of its own, so the first request's answer is not
+    /// replayed for it.
+    pub fn after_cut(&self) -> Prompt {
+        let mut prompt = self.clone();
+        prompt.instruction.push_str(AFTER_CUT);
+        prompt
+    }
+
     fn request_with(
         &self,
         extra: &[Part],
@@ -115,6 +124,9 @@ impl Prompt {
         })
     }
 }
+
+/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87).
+const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 30 claims, the most important first.\n";
 
 /// Text as one line of a repair request: newlines escaped.
 fn one_line(text: &str) -> String {
@@ -222,7 +234,56 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REASON_CHARS, one_line, reason_line};
+    use super::{
+        MAX_REASON_CHARS, checks, claims_inferred, claims_stated, edges, fidelity, missing_claim,
+        obligations, one_line, reason_line, sources_disagree,
+    };
+    use serde_json::Value;
+
+    /// The bounds that would make the gateway refuse a whole reply. The engine refuses an out-of-bound item itself (O86).
+    const BOUNDS: [&str; 6] = [
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+    ];
+
+    /// Every bound a schema holds, at any depth. A schema's property names are not keywords, and none of ours is a bound.
+    fn bounds_in(schema: &Value, found: &mut Vec<String>) {
+        match schema {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if BOUNDS.contains(&key.as_str()) {
+                        found.push(key.clone());
+                    }
+                    bounds_in(value, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| bounds_in(item, found)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_stage_schema_holds_a_bound_that_would_refuse_a_whole_reply() {
+        let schemas = [
+            ("checks", checks::schema()),
+            ("obligations", obligations::schema()),
+            ("edges", edges::schema()),
+            ("fidelity", fidelity::schema()),
+            ("claims-stated", claims_stated::schema()),
+            ("claims-inferred", claims_inferred::schema()),
+            ("missing-claim", missing_claim::schema()),
+            ("sources-disagree", sources_disagree::schema()),
+        ];
+        for (stage, schema) in schemas {
+            let mut found = Vec::new();
+            bounds_in(&schema, &mut found);
+            assert!(found.is_empty(), "the {stage} schema holds {found:?}");
+        }
+    }
 
     #[test]
     fn a_reason_is_one_line_and_cut_and_a_label_is_kept_whole() {
