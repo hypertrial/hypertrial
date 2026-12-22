@@ -6,7 +6,7 @@ Approved by the owner on 2026-12-18. Replanned and approved by the owner on 2026
 
 The design is the Notion page "v2 — A Living, Checked Specification" (V2-001 to V2-028). The Phase 1 scope is [`docs/v2-prototype.md`](v2-prototype.md). Nothing in v2 is released. The repository holds the v1 Python engine, Duke, and the Rust engine under `engine/crates/`.
 
-Phase 1's first comparison run reported nothing on five of six seeded defects in changed code. A one-shot read by the same model found all six in the v1.1.0 evaluation, at about $0.01 a run ([release notes](release-1.1.0.md)). The Phase 1 rerun is in progress. Its result will be recorded in `docs/v2-prototype.md`, not here.
+Phase 1's first comparison run reported nothing on five of six seeded defects in changed code. A one-shot read by the same model found all six in the v1.1.0 evaluation, at about $0.01 a run ([release notes](release-1.1.0.md)). The Phase 1 rerun of 2026-12-22 detected one of the six. Its results are in [`docs/v2-prototype.md`](v2-prototype.md#rerun-results-against-cd885e6-2026-12-22), not here.
 
 ## Decisions
 
@@ -103,9 +103,11 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 ## Phase 0 and Phase 1 (history)
 
 - **Phase 0, setup.** The plan was committed, and the ten-crate workspace is under `engine/crates/`. The Phase 0 items are listed in the 2026-12-18 version of this plan, in git history; their status is not restated here.
-- **Phase 1, prototype on waiting-queue.** The scope and pass bars are in [`docs/v2-prototype.md`](v2-prototype.md). The first comparison run is recorded there, with its results and deviations. The close-out below finishes the rerun.
+- **Phase 1, prototype on waiting-queue.** The scope and pass bars are in [`docs/v2-prototype.md`](v2-prototype.md). The first comparison run and the rerun are recorded there, with their results and deviations.
 
 ## Phase 1 close-out (current)
+
+Steps 1 to 4 were done on 2026-12-22, and are kept as they were approved. One base build is an error, and ten of the 33 runs have no result, as the results record.
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
@@ -331,4 +333,4 @@ Also standing, and not new in 2026-12-22:
 - **End to end, Phase 4:** the replay report, reproduced from the frozen pull-request list and engine tag.
 - **Notion:** each edited page is refetched and checked by a second agent against this plan and the repository.
 
-**First step after approval:** resume the Phase 1 rerun.
+**First step after approval:** resume the Phase 1 rerun. Done on 2026-12-22, by discarding the interrupted build and building it again, as the rerun's deviations record.
