@@ -79,9 +79,10 @@ pub struct EngineReport {
     /// The network digest of the revision, when one was written.
     pub network: Option<Digest>,
     /// The environment the checks behind the report ran under: the runner's, for a check or a revise that ran checks, and the
-    /// one its head recorded, for a revise that ran none (O88). `null` for a build, whose run manifest holds its environment
-    /// (O35, not yet read into the report). A stored report from before this field has no `environment` key at all, which
-    /// `environment_of` reads as none.
+    /// one its head recorded, for a revise that ran none (O88). A build's is the one its run recorded, not the runner's, so a
+    /// resume under another runner reports the environment that made the results (O35). It is `null` only for a build whose
+    /// run recorded none. A stored report from before this field has no `environment` key at all, which `environment_of`
+    /// reads as none.
     pub environment: Option<Environment>,
     /// What the model calls cost, in dollars.
     pub spent_usd: Cost,
@@ -122,7 +123,7 @@ impl EngineReport {
             run: Some(report.run.clone()),
             revision: report.revision.clone(),
             network: report.network,
-            environment: None,
+            environment: report.environment.clone(),
             spent_usd: report.model_cost,
             findings: Vec::new(),
             suspected: report.suspected.clone(),

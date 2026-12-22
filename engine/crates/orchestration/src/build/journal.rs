@@ -132,6 +132,8 @@ pub struct Index {
     /// The harness digest and the image the run's checks ran under, as its `run` entry names them.
     environment: Option<(String, String)>,
     replies: BTreeMap<String, (RecordId, Digest)>,
+    /// The requests whose answer reached the output limit, with the call and the charge of that answer (O87).
+    cut: BTreeMap<String, (RecordId, Cost)>,
     stages: BTreeMap<String, Digest>,
     begun: BTreeMap<String, (RecordId, String)>,
     checks: BTreeMap<String, Digest>,
@@ -156,6 +158,7 @@ impl Index {
             search: None,
             environment: None,
             replies: BTreeMap::new(),
+            cut: BTreeMap::new(),
             stages: BTreeMap::new(),
             begun: BTreeMap::new(),
             checks: BTreeMap::new(),
@@ -220,6 +223,14 @@ impl Index {
                     Digest::from_hex(field(entry, "log")?).map_err(|_| corrupt("a log digest"))?;
                 self.replies.insert(key, (call, log));
             }
+            "truncated" => {
+                let key = field(entry, "key")?.to_owned();
+                let call = RecordId::new(field(entry, "call")?)
+                    .map_err(|_| corrupt("a call identifier"))?;
+                let charged =
+                    Cost::parse(field(entry, "charged")?).map_err(|_| corrupt("a charge"))?;
+                self.cut.insert(key, (call, charged));
+            }
             "stage" => {
                 let stage = field(entry, "stage")?.to_owned();
                 let log =
@@ -227,9 +238,11 @@ impl Index {
                 self.stages.insert(stage, log);
             }
             "void" => {
-                // A reply that a stopped stage refused as a whole is not replayed: the stage is asked again.
+                // A reply that a stopped stage refused as a whole is not replayed, and a cut-off answer is not either: the
+                // stage is asked again.
                 let key = field(entry, "key")?;
                 self.replies.remove(key);
+                self.cut.remove(key);
             }
             "check_begun" => {
                 let check = field(entry, "check")?.to_owned();
@@ -307,9 +320,15 @@ impl Index {
         self.stages.get(stage).copied()
     }
 
-    /// Voids the reply recorded for the request `key`, if there is one, so that the request is asked again on resume.
+    /// The call and the charge of the answer to the request `key` that reached the output limit, if there is one (O87).
+    pub fn cut(&self, key: &str) -> Option<(RecordId, Cost)> {
+        self.cut.get(key).cloned()
+    }
+
+    /// Voids the reply or the cut-off answer recorded for the request `key`, if there is one, so that the request is asked
+    /// again on resume.
     pub fn void(&mut self, run: &RunDir<'_>, key: &str) -> Step<()> {
-        if !self.replies.contains_key(key) {
+        if !self.replies.contains_key(key) && !self.cut.contains_key(key) {
             return Ok(());
         }
         self.append(run, &json!({"kind": "void", "key": key}))

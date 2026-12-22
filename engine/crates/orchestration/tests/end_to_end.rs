@@ -1012,3 +1012,55 @@ fn a_base_whose_head_is_a_build_is_refused_under_another_harness_with_the_builds
         "nothing is written, ids.json included"
     );
 }
+
+#[test]
+fn a_base_whose_head_is_a_build_is_revised_under_the_same_environment() {
+    let fixture = Fixture::new(&[]);
+    let work = fixture.scratch.join("work");
+    fs::create_dir_all(&work).expect("work directory");
+    let nonces = CounterNonce::default();
+    let built = build(&BuildInput {
+        repo: &fixture.repo,
+        revision: &fixture.revision,
+        package: PACKAGE,
+        scratch: &fixture.scratch,
+        store: &fixture.store,
+        state: &fixture.state,
+        target: TARGET,
+        resume: None,
+        models: &happy_model(),
+        checks: &Runner::default(),
+        nonces: &nonces,
+        search: Search::Off,
+    })
+    .expect("build");
+    assert!(built.stopped.is_none(), "the build completes");
+    let base = base_snapshot(&fixture, &work.join("base"));
+    let changed = change(&fixture, &work, "comment", |dir| {
+        append(&dir.join("waiting_queue/__init__.py"), "\n# a comment\n");
+    });
+    let languages = languages();
+    let runner = Runner::default();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let report = revise(
+        &fixture.store,
+        &fixture.revision(),
+        &base,
+        ChangeSource::Directory(&changed),
+        &work.join("out-comment"),
+        &ports,
+    )
+    .expect("a revise under the environment the build recorded");
+    assert_eq!(
+        report.environment,
+        Some(Environment {
+            harness_sha256: Digest::of_bytes(b"harness"),
+            image_id: "image-test".to_owned(),
+        })
+    );
+    assert_no_faults(&fixture.store, "the revise under the same environment");
+}

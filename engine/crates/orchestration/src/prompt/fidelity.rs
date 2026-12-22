@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "fidelity";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "fidelity/1";
+pub const PROMPT_VERSION: &str = "fidelity/2";
 
 /// The verdicts an obligation may take, in the reply's wire form.
 pub const VERDICTS: [&str; 3] = ["part_of_claim", "stronger", "unrelated"];
@@ -26,7 +26,7 @@ pub fn schema() -> Value {
                     "additionalProperties": false,
                     "required": ["obligation", "verdict"],
                     "properties": {
-                        "obligation": {"type": "integer", "minimum": 1},
+                        "obligation": {"type": "integer"},
                         "verdict": {"type": "string", "enum": VERDICTS}
                     }
                 }

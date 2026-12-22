@@ -68,16 +68,18 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
         let prompt =
             sources_disagree::prompt(&inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
         let label = format!("pair {} {}", claims.0, claims.1);
-        let judged = run.gather(
-            sources_disagree::STAGE,
-            &prompt,
-            &mut out,
-            &|value, _info| {
-                let fields = shape(value)?;
-                let judgement = judge(inventory, &fields, &claims, &paths);
-                Ok(vec![(label.clone(), judgement)])
-            },
-        )?;
+        let judged = run
+            .gather(
+                sources_disagree::STAGE,
+                &prompt,
+                &mut out,
+                &|value, _info| {
+                    let fields = shape(value)?;
+                    let judgement = judge(inventory, &fields, &claims, &paths);
+                    Ok(vec![(label.clone(), judgement)])
+                },
+            )?
+            .items(sources_disagree::STAGE)?;
         for judgement in judged {
             if judgement.disagree {
                 out.count("sources.disagree", 1);
