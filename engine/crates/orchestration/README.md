@@ -38,6 +38,9 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   since a bare name is a builtin to the harness; a builtin exception's name is accepted (O77). A plain property subject (O79) is reached by an observation
   that reads it, and a settled call of it is refused by name, since the harness reads a property and never calls it.
   The rules that need a run are left to the harness.
+  The stage schemas hold no bound (no `minItems`, `maxItems`, `minimum` or `maximum`), since the gateway refuses a whole
+  reply for one bound (O86). The stage's validator refuses the one item that breaks it: an empty or over-long trace, a number
+  outside the list, or a fidelity judgement that is wrong in its content.
 - **Ports** (`src/ports.rs`). The traits the loops depend on, and the plain data they exchange. The crate owns them.
   Adapters and model implement them in their own crates, so orchestration never depends on those crates and never
   mints a verdict.

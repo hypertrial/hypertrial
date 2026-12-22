@@ -222,7 +222,56 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_REASON_CHARS, one_line, reason_line};
+    use super::{
+        MAX_REASON_CHARS, checks, claims_inferred, claims_stated, edges, fidelity, missing_claim,
+        obligations, one_line, reason_line, sources_disagree,
+    };
+    use serde_json::Value;
+
+    /// The bounds that would make the gateway refuse a whole reply. The engine refuses an out-of-bound item itself (O86).
+    const BOUNDS: [&str; 6] = [
+        "minItems",
+        "maxItems",
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+    ];
+
+    /// Every bound a schema holds, at any depth. A schema's property names are not keywords, and none of ours is a bound.
+    fn bounds_in(schema: &Value, found: &mut Vec<String>) {
+        match schema {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if BOUNDS.contains(&key.as_str()) {
+                        found.push(key.clone());
+                    }
+                    bounds_in(value, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| bounds_in(item, found)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn no_stage_schema_holds_a_bound_that_would_refuse_a_whole_reply() {
+        let schemas = [
+            ("checks", checks::schema()),
+            ("obligations", obligations::schema()),
+            ("edges", edges::schema()),
+            ("fidelity", fidelity::schema()),
+            ("claims-stated", claims_stated::schema()),
+            ("claims-inferred", claims_inferred::schema()),
+            ("missing-claim", missing_claim::schema()),
+            ("sources-disagree", sources_disagree::schema()),
+        ];
+        for (stage, schema) in schemas {
+            let mut found = Vec::new();
+            bounds_in(&schema, &mut found);
+            assert!(found.is_empty(), "the {stage} schema holds {found:?}");
+        }
+    }
 
     #[test]
     fn a_reason_is_one_line_and_cut_and_a_label_is_kept_whole() {

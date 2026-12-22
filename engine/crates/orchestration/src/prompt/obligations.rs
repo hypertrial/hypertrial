@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "obligations";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "obligations/1";
+pub const PROMPT_VERSION: &str = "obligations/2";
 
 /// The schema of the reply: obligations, each naming the number of its claim.
 pub fn schema() -> Value {
@@ -25,7 +25,7 @@ pub fn schema() -> Value {
                     "additionalProperties": false,
                     "required": ["claim", "subject", "condition", "guarantee"],
                     "properties": {
-                        "claim": {"type": "integer", "minimum": 1},
+                        "claim": {"type": "integer"},
                         "subject": {"type": "string"},
                         "condition": {"type": "string"},
                         "guarantee": {"type": "string"}

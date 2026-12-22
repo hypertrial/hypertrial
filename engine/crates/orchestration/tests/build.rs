@@ -3058,9 +3058,10 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/9: checks/7 came from PR #281, when the
-    // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), and checks/9 when
-    // it stated the control's disagreement rule and the property read (O78, O79). The digest is re-pinned whenever they change.
+    // digest, so the version and the digest must change together. The version is checks/10: checks/7 came from PR #281, when the
+    // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
+    // it stated the control's disagreement rule and the property read (O78, O79), and checks/10 when the schema lost its
+    // step bounds (O86). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3151,8 +3152,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/9",
-            "649e8811a2a7894ef2cb46d241c0dec8f0ba16393cc726432568a1192392f646",
+            "checks/10",
+            "70d0504a20650de3266b1afbe22c4eb77d57010f6cf0214e9829a022afc60d8e",
         ),
     ),
     (
@@ -3172,22 +3173,22 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "edges",
         (
-            "edges/1",
-            "da6bfd3b41aea7e3086a2bea66e30cc24095e6f4a1b30f1a9eb45b1077ad4810",
+            "edges/2",
+            "3dabdfe75c92003b9a21499b4df2d9063e36f939a3a4c99b848218b76f20757b",
         ),
     ),
     (
         "fidelity",
         (
-            "fidelity/1",
-            "f8c614a3c35afded9d6507d676d2e54b6662dabba4b06b48faa172a2dad54076",
+            "fidelity/2",
+            "3e9b3d4284cf9e5774263b94aa140a6beae5e2b35ddc76b608790cfac360fd17",
         ),
     ),
     (
         "obligations",
         (
-            "obligations/1",
-            "5deb688b19602939dad9e1085f437a5adb8fb218adaf3f86c3b08769f897162f",
+            "obligations/2",
+            "8efb60a46382d1f7ae10d8346521fd2352fe9a4f0d0020a09e0cda34fe1980a3",
         ),
     ),
     (
@@ -6996,6 +6997,11 @@ struct Reading<'m> {
     /// The checks requests (counted from 1, repairs included) whose checks call the plain property `WaitingQueue.size` rather
     /// than reading it, which the checks stage refuses (O79). A request not listed reads it.
     call_property_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose first body is an empty trace (O86). A request not listed
+    /// has a body of its own.
+    empty_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose first body is 201 steps long (O86).
+    long_at: Vec<usize>,
     /// The obligations of each subject the obligations stage writes, in the order it writes them.
     counts: Vec<(&'static str, usize)>,
     checks_requests: Cell<usize>,
@@ -7013,6 +7019,8 @@ impl<'m> Reading<'m> {
             refuse_at: Vec::new(),
             malform_at: None,
             call_property_at: Vec::new(),
+            empty_at: Vec::new(),
+            long_at: Vec::new(),
             counts: SUBJECTS.to_vec(),
             checks_requests: Cell::new(0),
             stages: RefCell::new(Vec::new()),
@@ -7054,7 +7062,9 @@ impl ModelCalls for Reading<'_> {
                 } else {
                     let refuse = self.refuse_at.contains(&number);
                     let property = self.call_property_at.contains(&number);
-                    checks_answer(request, refuse, property)
+                    let empty = self.empty_at.contains(&number);
+                    let long = self.long_at.contains(&number);
+                    checks_answer(request, refuse, property, empty, long)
                 }
             }
         };
@@ -7131,9 +7141,16 @@ fn fidelity_answer(request: &ModelRequest) -> Value {
 }
 
 /// The checks of a request: one check for each obligation, numbered from 1. A refused reply numbers its first obligation 0.
-/// With `property`, a check of `WaitingQueue.size` calls the property instead of reading it.
-fn checks_answer(request: &ModelRequest, refuse: bool, property: bool) -> Value {
-    let checks: Vec<Value> = obligations_of(request)
+/// With `property`, a check of `WaitingQueue.size` calls the property instead of reading it. With `empty` or `long`, the first
+/// check's body is an empty trace or one of 201 steps (O86).
+fn checks_answer(
+    request: &ModelRequest,
+    refuse: bool,
+    property: bool,
+    empty: bool,
+    long: bool,
+) -> Value {
+    let mut checks: Vec<Value> = obligations_of(request)
         .iter()
         .enumerate()
         .map(|(index, (id, subject))| {
@@ -7145,6 +7162,15 @@ fn checks_answer(request: &ModelRequest, refuse: bool, property: bool) -> Value 
             subject_check(subject, id, number, property)
         })
         .collect();
+    if let Some(first) = checks.first_mut() {
+        if empty {
+            first["body"] = json!({"steps": []});
+        }
+        if long {
+            let step_of_init = step(INIT, json!([1]), returns(Value::Null), json!([]));
+            first["body"] = trace(vec![step_of_init; 201]);
+        }
+    }
     json!({"checks": checks})
 }
 
@@ -8071,4 +8097,277 @@ fn the_unsearchable_obligations_of_a_completed_checks_stage_survive_a_resume() {
             "{queue_full}"
         );
     }
+}
+
+/// A model for the O86 tests: the stages are scripted as given, so a test can answer an edges or obligations reply and its
+/// repair. Fidelity and checks are the happy path's.
+fn model_with_stages(edges: &[Value], obligations: &[Value]) -> FakeModel {
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    for reply in edges {
+        model.script("edges", ok("call-edges", 2_000, reply.clone()));
+    }
+    for reply in obligations {
+        model.script("obligations", ok("call-obligations", 6_000, reply.clone()));
+    }
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    script_checks(&model, &happy_checks());
+    model
+}
+
+#[test]
+fn an_empty_trace_refuses_its_check_item_and_the_repair_is_accepted() {
+    // O86: the schema no longer bounds `steps`, so an empty body reaches the validator. It refuses that one check, and the
+    // repair of the group, which asks the same obligations again, is accepted.
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.empty_at = vec![1];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 20, "every obligation is checked");
+    let sizes: Vec<usize> = reading.asked.borrow().iter().map(Vec::len).collect();
+    assert_eq!(
+        sizes,
+        [5, 5, 1, 4, 4, 5, 1],
+        "the first group is asked twice"
+    );
+}
+
+#[test]
+fn an_empty_or_long_trace_that_the_repair_repeats_is_recorded_and_the_rest_of_the_group_is_kept() {
+    // The first check of the first group is refused as an item, once for an empty trace and once for one of 201 steps, and the
+    // repair repeats the refusal. Its refusal is recorded once under its check number, and the other four checks of the group
+    // are kept: the build completes with 19 and 19 accepted checks.
+    for (empty, reason) in [(true, "at least one step"), (false, "201 steps")] {
+        let fixture = Fixture::new(&[]);
+        let model = thirty_five_model();
+        let mut reading = Reading::new(&model);
+        if empty {
+            reading.empty_at = vec![1, 2];
+        } else {
+            reading.long_at = vec![1, 2];
+        }
+        let report = run_on(
+            &fixture,
+            &reading,
+            &Runner::default(),
+            &CounterNonce::default(),
+            None,
+        )
+        .expect("build");
+        assert_eq!(report.stopped, None);
+        let refused = refusals_in(&report, "checks");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].starts_with("check 1: "), "{refused:?}");
+        assert!(refused[0].contains(reason), "{refused:?}");
+        assert_eq!(report.checks.accepted, 19, "{refused:?}");
+    }
+}
+
+#[test]
+fn an_obligation_numbered_zero_is_refused_as_an_item_and_the_repair_is_accepted() {
+    // O86: `claim` is not bounded in the schema, so a claim numbered 0 is refused as one obligation, and the repair (the
+    // complete list) is accepted. Nothing is recorded.
+    let fixture = Fixture::new(&[]);
+    let mut bad = obligations_reply();
+    bad["obligations"][0]["claim"] = json!(0);
+    let model = model_with_stages(&[edges_reply(&[(1, 2)])], &[bad, obligations_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(rejected_in(&report, "obligations"), Vec::<String>::new());
+    assert_eq!(report.obligations.written, 2);
+    assert_eq!(
+        model
+            .requests()
+            .iter()
+            .filter(|request| request.stage.as_str() == "obligations")
+            .count(),
+        2,
+        "the reply and its repair"
+    );
+}
+
+#[test]
+fn an_obligation_numbered_zero_that_the_repair_repeats_is_recorded_and_the_build_completes() {
+    // The first reply's obligation for claim 0 is refused, and so is the repair's, so the item is recorded once. The reply's
+    // other obligations are kept, one for each claim, and each is judged part of its claim.
+    let fixture = Fixture::new(&[]);
+    let mut bad = obligations_reply();
+    bad["obligations"][0]["claim"] = json!(0);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script("obligations", ok("call-obligations", 6_000, bad.clone()));
+    model.script("obligations", ok("call-repair", 6_000, bad));
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-1",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok(
+            "call-fidelity-2",
+            3_000,
+            fidelity_reply(&["part_of_claim"], true),
+        ),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "obligations"),
+        ["obligations[0]: claim 0 is not in the list".to_owned()]
+    );
+    assert_eq!(report.obligations.written, 2);
+}
+
+#[test]
+fn an_edge_numbered_zero_keeps_the_good_edge_and_a_repeated_refusal_is_recorded_once() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({"edges": [{"from": 0, "to": 2}, {"from": 1, "to": 2}]});
+    let model = model_with_stages(&[bad.clone(), bad], &[obligations_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        rejected_in(&report, "edges"),
+        ["edges[0]: claim 0 is not in the list".to_owned()]
+    );
+    let (network, _) = fixture
+        .store
+        .load_network(&fixture.revision())
+        .expect("the store loads the network");
+    let records: Vec<Record> = network.records().cloned().collect();
+    assert_eq!(kinds(&records).get("depends_on"), Some(&1), "the good edge");
+}
+
+#[test]
+fn a_judgement_numbered_zero_twice_leaves_its_claim_uncovered_and_the_build_completes() {
+    // The first judgement of each claim names obligation 0 twice. Its repair does the same, so each claim has no judgement:
+    // it is derived once more (to nothing here, so it has no obligation), and it is listed as uncovered.
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "judgements": [
+            {"obligation": 0, "verdict": "part_of_claim"},
+            {"obligation": 0, "verdict": "part_of_claim"}
+        ],
+        "claim_covered": true,
+        "missing": "",
+    });
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    for number in 1..=4 {
+        model.script(
+            "fidelity",
+            ok(&format!("call-fidelity-{number}"), 3_000, bad.clone()),
+        );
+    }
+    model.script(
+        "obligations",
+        ok("call-rederive-1", 1_000, json!({"obligations": []})),
+    );
+    model.script(
+        "obligations",
+        ok("call-rederive-2", 1_000, json!({"obligations": []})),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(
+        report.obligations.uncovered,
+        vec!["clm-0001".to_owned(), "clm-0002".to_owned()]
+    );
+    let refused = rejected_in(&report, "fidelity");
+    assert_eq!(refused.len(), 2, "one refusal per claim: {refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|item| item.starts_with("judgements: obligation 0 is not in the list")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_judgement_with_a_wrong_field_type_still_refuses_the_whole_reply() {
+    // `missing` is not text: that is a shape fault of the reply, not one judgement, so the reply is refused as a whole and
+    // the repair is asked for the complete reply, which is accepted.
+    let fixture = Fixture::new(&[]);
+    let malformed = json!({
+        "judgements": [{"obligation": 1, "verdict": "part_of_claim"}, {"obligation": 2, "verdict": "part_of_claim"}],
+        "claim_covered": true,
+        "missing": 5,
+    });
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 8_000, inferred_reply()),
+    );
+    model.script("edges", ok("call-edges", 2_000, edges_reply(&[(1, 2)])));
+    model.script(
+        "obligations",
+        ok("call-obligations", 6_000, obligations_reply()),
+    );
+    model.script("fidelity", ok("call-f1", 3_000, malformed));
+    model.script(
+        "fidelity",
+        ok(
+            "call-f2",
+            3_000,
+            fidelity_reply(&["part_of_claim", "stronger"], true),
+        ),
+    );
+    model.script(
+        "fidelity",
+        ok("call-f3", 3_000, fidelity_reply(&["part_of_claim"], true)),
+    );
+    script_checks(&model, &happy_checks());
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(rejected_in(&report, "fidelity"), Vec::<String>::new());
+    assert_eq!(report.obligations.uncovered, Vec::<String>::new());
 }

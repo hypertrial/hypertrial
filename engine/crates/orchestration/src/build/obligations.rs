@@ -299,7 +299,10 @@ fn judge_claim(
     Ok(judgements.pop())
 }
 
-/// The shape of a fidelity reply: one verdict per numbered obligation, and whether the claim is covered.
+/// The shape of a fidelity reply: one verdict per numbered obligation, and whether the claim is covered. The three fields are
+/// read whole, so a field of the wrong type refuses the reply. A judgement that is wrong in its content (a number outside the
+/// list, judged twice, left out, an unknown verdict, or no `missing` text for an uncovered claim) refuses the one item
+/// `judgements` (O86).
 fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<Judgement> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(
@@ -312,8 +315,24 @@ fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<
         .and_then(Value::as_bool)
         .ok_or("`claim_covered` is not true or false")?;
     let missing = string(object, "missing")?.to_owned();
+    let judgements = array(object, "judgements")?;
+    let judgement = verdicts_of(count, judgements).and_then(|verdicts| {
+        if !covered && missing.trim().is_empty() {
+            return Err("the claim is not covered, but missing is empty".to_owned());
+        }
+        Ok(Judgement {
+            covered,
+            verdicts,
+            missing: missing.clone(),
+        })
+    });
+    Ok(vec![("judgements".to_owned(), judgement)])
+}
+
+/// The verdict of each obligation, from the judgements of a reply. Each obligation is judged exactly once.
+fn verdicts_of(count: usize, judgements: &[Value]) -> Result<Vec<&'static str>, String> {
     let mut verdicts: Vec<Option<&'static str>> = vec![None; count];
-    for item in array(object, "judgements")? {
+    for item in judgements {
         let judgement = item.as_object().ok_or("a judgement is not an object")?;
         exact_keys(judgement, &["obligation", "verdict"], "a judgement")?;
         let number = usize::try_from(integer(judgement, "obligation")?)
@@ -333,24 +352,13 @@ fn validate_judgement(count: usize, value: &Value, _info: &CallInfo) -> Checked<
         }
         verdicts[slot] = Some(verdict);
     }
-    let verdicts = verdicts
+    verdicts
         .into_iter()
         .enumerate()
         .map(|(index, verdict)| {
             verdict.ok_or_else(|| format!("obligation {} has no judgement", index + 1))
         })
-        .collect::<Result<Vec<&'static str>, String>>()?;
-    if !covered && missing.trim().is_empty() {
-        return Err("the claim is not covered, but missing is empty".to_owned());
-    }
-    Ok(vec![(
-        "judgements".to_owned(),
-        Ok(Judgement {
-            covered,
-            verdicts,
-            missing,
-        }),
-    )])
+        .collect()
 }
 
 /// The one re-derivation of an uncovered claim: its obligations again, with the reason they were not enough.

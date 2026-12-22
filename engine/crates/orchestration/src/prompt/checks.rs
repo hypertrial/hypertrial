@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/9";
+pub const PROMPT_VERSION: &str = "checks/10";
 
 /// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
 /// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
@@ -40,7 +40,8 @@ fn expectation() -> Value {
     })
 }
 
-/// A trace: one to 200 steps (the harness runs at most 200), each a call with its expected outcome and the observations expected after it.
+/// A trace: a list of steps, each a call with its expected outcome and the observations expected after it. The schema holds no
+/// bound on the steps: an empty trace, or one of more than 200 steps, is refused item by item by the engine (O86).
 fn trace() -> Value {
     json!({
         "type": "object",
@@ -49,8 +50,6 @@ fn trace() -> Value {
         "properties": {
             "steps": {
                 "type": "array",
-                "minItems": 1,
-                "maxItems": 200,
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -99,7 +98,7 @@ pub fn schema() -> Value {
                     "additionalProperties": false,
                     "required": ["obligation", "body", "failing_control", "witness"],
                     "properties": {
-                        "obligation": {"type": "integer", "minimum": 1},
+                        "obligation": {"type": "integer"},
                         "body": trace(),
                         "failing_control": trace(),
                         "witness": trace()
