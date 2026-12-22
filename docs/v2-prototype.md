@@ -2,6 +2,8 @@
 
 Draft, 2026-12-18; updated 2026-12-21 (see the Phase 1 cap, model and live call section). The owner accepted its scope and four decisions on 2026-12-18. An independent review on 2026-12-18 led to the changes marked below. This is the scope for step 1 of the Notion page "v2 — A Living, Checked Specification" (approved 2026-12-18): prototype the engine in Rust on waiting-queue. That page holds the design and the requirements V2-001 to V2-028. This brief says which of them the prototype must meet, on what inputs, and how it is judged. [design.md](design.md) and [v1.1-design.md](v1.1-design.md) remain the specification for the released Python engine.
 
+**Note, 2026-12-22 (not part of the frozen text below).** The schema freeze is now after the Iceberg-Go replay, not at the end of Phase 2 as the Scope and Records sections say. The tool-using agent (G3) now first runs at Gate 2A, not in Phase 5, as the Inputs section and the Phase 1 scope say. Phase numbers in this brief are the 2026-12-18 numbers. The replanned order is in [the plan](v2-plan.md).
+
 Items marked **Decided** were settled by the owner on 2026-12-18.
 
 ## The question
@@ -116,7 +118,7 @@ The hypothesis under test, not a settled design:
 
 **Change to two bars, 2026-12-22 (owner decision).** Phase 1 records Gaps and Recheck cost as not measured (see the results below). From Phase 2A on, the two bars are these instead, as set in [the plan](v2-plan.md#phase-2a-detect-defects-in-changed-code):
 
-- **Gaps** is replaced. The empty-requirement case cannot be measured, because the search cannot test any claim about the default capacity (see the corrections of 2026-12-22 below). The replacement is a new seeded weak requirement on a method the search can test. It is measured at Gate 2A: the weak requirement is proposed as a missing claim in at least 2 of 3 runs.
+- **Gaps** is replaced. The empty-requirement case cannot be measured, because the search cannot test any claim about the default capacity (see the corrections of 2026-12-22 below). The replacement is a new seeded weak requirement on a method the search can test. It is measured at Gate 2A: the weak requirement is proposed as a missing claim in at least 2 of 3 runs. It is recorded pass or fail, and it triggers no fix round before the replay.
 - **Recheck cost** becomes cost per confirmed defect. The model spend across the sealed changes, divided by the defects confirmed in them, is no higher than the one-shot read's, with detection at least the one-shot read's. It is first measured at Gate 2A. Each gate records it, and it triggers no fix round before the replay.
 
 The other bars are unchanged, and the Phase 1 results above stay as recorded.

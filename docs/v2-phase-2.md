@@ -34,7 +34,7 @@ Trust in the checks (a second model family and mutants) is deferred.
 
 - **Target and revision 1.** As Phase 1: `hypertrial/waiting-queue` at `246b8b2f94f7004707a42582b1560eba41178ea7`.
 - **Engine base.** The `2.0.0-alpha.1` tag, recorded here before any run.
-- **Seeded sets** are written by an agent with no access to the engine, then frozen by digest in `hypertrial-targets-eval`. 2A uses sets A and B (see 2A). 2B uses the triage set (20 failures, five per class) and the weakening set.
+- **Sealed sets** are written by a blind author with no access to the engine, during 2A and 2B, and frozen by digest in `hypertrial-targets-eval` before the gate that uses them. 2A uses sets A and B (see 2A). 2B uses the triage set (20 failures, five per class) and the weakening set.
 - **Past-fix mutants** are deferred with mutant scoring.
 - **Models and prices.** The owner's limit for each phase is in the plan. Models, prices and the limit are recorded here before any live call.
 - **Roles.** The owner fills roles A to E, with the delegations in [the plan](v2-plan.md#delegated-work). No model-written code executes.
@@ -74,8 +74,8 @@ Paths are under `engine/crates/`.
 
 **Fix alongside:**
 
-- `make check` green on `main`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The first 2A verification confirms the rest.
-- The schema minimums that still stop a build. Their options are O80 in `docs/v2-orchestration.md`, which the owner chooses.
+- `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). On 2026-12-22 the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run, because cargo is not installed on the machine used. The first 2A verification runs the whole target.
+- The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
 - Refusing `revise` across harness versions.
 - Moving the check-to-obligation rule into `decision`.
 
@@ -88,13 +88,13 @@ Paths are under `engine/crates/`.
 
 ### Gate 2A
 
-Three runs per case, blind adjudication.
+Three runs per case, blind adjudication. Before the replay, only Detection and False findings trigger a fix round, on fresh cases. Gaps and Recheck cost are recorded pass or fail here and trigger none. The tool-using agent has no bar.
 
 | Measure | Bar |
 | --- | --- |
 | Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
 | False findings | None in at least 8 of 9 healthy runs |
-| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)) |
+| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)). Recorded pass or fail; no fix round before the replay |
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's, counted only where Detection is at least the one-shot read's. Recorded at every gate; no fix round before the replay |
 | Tool-using agent | Reported beside the others. No bar |
 
@@ -172,7 +172,7 @@ Bars are fixed before any live run.
 | Approval | No sequence of operations yields an `approved` claim without a matching decision | Property test |
 | Weakening | Every seeded weakening and dependency change rejected without the owner's decision, with affected claims listed; no seeded preserving edit rejected | Seeded edits, offline |
 | Blocking | Blocks only under the rule | Property test |
-| Triage accuracy | At least 16 of 20 seeded failures, five per class, classed correctly; no `code` failure classed `harness`; no `model` failure reaches C | `triage` records, blind adjudicator |
+| Triage accuracy | At least 16 of 20 sealed triage failures, five per class, classed correctly; no `code` failure classed `harness`; no `model` failure reaches C | `triage` records, blind adjudicator |
 | Switch-off and budget | Scripted feedback sequences give the exact expected state | Offline test |
 | Measures | The four V2-024 measures recorded for every run | `measure` records |
 | Cap | Spend stays under the cap; the router refuses the first call that would exceed it | Transfer log |
@@ -187,8 +187,8 @@ Bars are fixed before any live run.
 ### Gate 2B
 
 - Property tests: no approval without a matching decision, and nothing blocks outside the rule.
-- Every seeded weakening is refused.
-- At least 16 of 20 seeded failures are triaged correctly, and no code failure is called a harness failure.
+- Every sealed weakening is refused.
+- At least 16 of 20 sealed triage failures are triaged correctly, and no code failure is called a harness failure. The blind author writes this set during 2A and 2B, before this gate.
 - The Set A rerun shows no detection loss.
 - The owner completes one real session of at most 30 minutes on waiting-queue, and its time is recorded.
 

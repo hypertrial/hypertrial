@@ -17,7 +17,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Priority and order | Earliest real evidence. The Iceberg-Go replay comes before the proofs and the web app | Replay as the last phase, after the lifecycle, Go, proofs and the app |
 | Phases | 1 close-out, 2A detection, 2B slim lifecycle, 3 Go, 4 replay, 5 schema freeze and web app, 6 Lean and trust graph, then 2.0.0. See the phase map | Phase numbers |
 | Detection | Phase 1 closes with the rerun's result. New checks for changed code come first in Phase 2A, and nothing else starts until they pass | |
-| Gates | Every phase ends with a baseline comparison. After a miss: one fix round on fresh cases, then the owner decides | |
+| Gates | Every phase ends with a baseline comparison. Before the replay, a miss on Detection or False findings gets one fix round on fresh cases, then the owner decides. Gaps and Recheck cost are recorded pass or fail and trigger no fix round before the replay | |
 | Lifecycle before the replay | Approval, blocking on broken approved claims, rulings on findings, triage and confirmation, fast and deep tiers | |
 | Not needed for 2.0.0 | Second-model challenge (V2-006), mutant scoring (V2-008), model-upgrade replay (V2-021), gap cohort (V2-028). They move past 2.0.0 | Challenger (V2-006), gap cohort (V2-028) |
 | Owner time | Under 2 hours a week, through a small local review page | Human surface (the six-screen app moves to Phase 5) |
@@ -74,7 +74,7 @@ Tags follow the new numbers: `2.0.0-alpha.1` at Phase 1 close-out, `alpha.2` at 
 
 ## Phases, limits and latest dates
 
-Dollar splits are estimates. Unspent money rolls forward. Dates are latest acceptable, not forecasts. The $300 excludes spend before 2026-12-22, including the roughly $13 already spent against Phase 1's $60 cap.
+Dollar splits are estimates. Unspent money rolls forward. Dates are latest acceptable, not forecasts. The $300 excludes spend before 2026-12-22, including the roughly $13 already spent against Phase 1's $60 cap. The $20 close-out limit covers all rerun spend since 2026-12-22, including the interrupted first attempt.
 
 | Phase | Delivers | Limit | Latest | Tag |
 | --- | --- | --- | --- | --- |
@@ -94,9 +94,9 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 ## Gate rule
 
 - Each gate compares the phase's build with the baselines, and checks each bar in the phase brief against a named commit. Bars are fixed before any run.
-- A miss on a bar that counts (Detection, False findings and Gaps at Gate 2A) gets one fix round on fresh cases. Set B, and any other sealed case, is opened only for a fix round.
+- Before the replay, a miss on Detection or False findings gets one fix round on fresh cases. Set B, and any other sealed case, is opened only for a fix round.
 - After the fix round, the owner decides: continue, narrow, or stop.
-- Recheck cost is recorded at every gate. It triggers no fix round before the replay.
+- Gaps and Recheck cost are recorded pass or fail at Gate 2A. Neither triggers a fix round before the replay.
 - The tool-using agent is reported beside the others, with no bar.
 - A verifier who wrote none of the code records each bar.
 
@@ -144,8 +144,8 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 **Fix alongside:**
 
-- `make check` must be green on `main`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). The first 2A verification confirms the rest.
-- The schema minimums that still stop a build. The `minItems` options in O80 of `docs/v2-orchestration.md` are for the owner to choose.
+- `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). On 2026-12-22 the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run, because cargo is not installed on the machine used. The first 2A verification runs the whole target.
+- The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
 - Refusing `revise` across harness versions.
 - Moving the check-to-obligation rule into `decision`.
 
@@ -162,7 +162,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 | --- | --- |
 | Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
 | False findings | None in at least 8 of 9 healthy runs |
-| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar that Phase 1 could not measure |
+| Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar that Phase 1 could not measure. Recorded pass or fail; no fix round before the replay |
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's, counted only where Detection is at least the one-shot read's. Recorded at every gate; no fix round before the replay |
 | Tool-using agent | Reported beside the others. No bar |
 
@@ -179,8 +179,8 @@ Follow the records and rules of [`docs/v2-phase-2.md`](v2-phase-2.md), limited t
 **Gate 2B**
 
 - Property tests: no approval without a matching decision, and nothing blocks outside the rule.
-- Every seeded weakening is refused.
-- At least 16 of 20 seeded failures are triaged correctly, and no code failure is called a harness failure.
+- Every sealed weakening is refused. The blind author writes this set during 2A and 2B, as for the triage set.
+- At least 16 of 20 sealed triage failures (five per class) are triaged correctly, and no code failure is called a harness failure. The blind author writes this set as a sealed set during 2A and 2B, before this gate.
 - The Set A rerun shows no detection loss.
 - The owner completes one real session of at most 30 minutes on waiting-queue, and its time is recorded.
 
@@ -226,6 +226,8 @@ Follow the records and rules of [`docs/v2-phase-2.md`](v2-phase-2.md), limited t
 4. Two blind agents judge every report without knowing its source. The owner settles the splits, also blind.
 
 **Report:** bugs caught only by Hypertrial, only by a baseline, and by both; false findings; cost per confirmed bug; identity and orphans; action rate; review time; 95% intervals; results with and without delegated approvals; how often drafted rulings changed the owner's answer. It states that one person filled every role and that the judges were agents.
+
+In the replay, Detection, False findings and cost per confirmed bug all count toward the go rule.
 
 **Go rule**, all at the same budget:
 
