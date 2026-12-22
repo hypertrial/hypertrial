@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "sources-disagree";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "sources-disagree/1";
+pub const PROMPT_VERSION: &str = "sources-disagree/2";
 
 /// The schema of the reply: whether the two passages disagree, the question a reader must settle, and one passage from each
 /// file.
@@ -21,8 +21,8 @@ pub fn schema() -> Value {
         "required": ["path", "start", "end", "quote"],
         "properties": {
             "path": {"type": "string"},
-            "start": {"type": "integer", "minimum": 1},
-            "end": {"type": "integer", "minimum": 1},
+            "start": {"type": "integer"},
+            "end": {"type": "integer"},
             "quote": {"type": "string"}
         }
     });

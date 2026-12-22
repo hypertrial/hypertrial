@@ -9,7 +9,7 @@ use serde_json::Value;
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "claims-inferred";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "claims-inferred/1";
+pub const PROMPT_VERSION: &str = "claims-inferred/2";
 
 /// The schema of the reply, the same as the stated claims.
 pub fn schema() -> Value {
@@ -46,7 +46,7 @@ fn instruction(index: &SymbolIndex, package: &str, file: &RelPath) -> String {
          - citations: one or more passages of the code that show the guarantee. Each has path (the file, as named below), \
          start and end (the first and last line of the passage, counting the first line of the file as 1) and quote (the \
          words of the passage, copied exactly from those lines). A quote has at least 12 characters outside spaces, and a \
-         passage covers at most 40 lines.\n\
+         passage covers at most 40 lines. Omit a claim you cannot cite.\n\
          - assumptions: conditions the claim depends on, each with condition and invalidated_when (when it stops holding). \
          Use an empty list when there are none.\n\
          \n\

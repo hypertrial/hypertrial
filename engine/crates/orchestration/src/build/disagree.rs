@@ -13,7 +13,7 @@ use crate::validate::citations::{self, Cite};
 use crate::validate::{exact_keys, string, text};
 use hypertrial_contracts::{Network, Record, RecordId, RelPath};
 use hypertrial_decision::{Candidate, source_candidates};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// A judged candidate: the two claims, the file each claim cites, and the model's reading of the two passages.
 pub(crate) struct Judgement {
@@ -63,13 +63,15 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
         }
         let prompt =
             sources_disagree::prompt(&inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
+        let label = format!("pair {} {}", claims.0, claims.1);
         let judged = run.gather(
             sources_disagree::STAGE,
             &prompt,
             &mut out,
             &|value, _info| {
-                let judgement = validate_judgement(inventory, value, &claims, &paths)?;
-                Ok(vec![("reply".to_owned(), Ok(judgement))])
+                let shape = shape(value)?;
+                let judgement = judge(inventory, &shape, &claims, &paths);
+                Ok(vec![(label.clone(), judgement)])
             },
         )?;
         for judgement in judged {
@@ -84,13 +86,16 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
     Ok(out)
 }
 
-/// The shape of a reply: whether the passages disagree, the question they raise, and one passage from each file.
-fn validate_judgement(
-    inventory: &Inventory,
-    value: &Value,
-    claims: &(RecordId, RecordId),
-    paths: &(RelPath, RelPath),
-) -> Result<Judgement, String> {
+/// The shape of a reply: whether the passages disagree, the question they raise, and the two passages. A fault here is a
+/// fault of the whole reply, and it stops the stage after the repair.
+struct Shape<'a> {
+    disagree: bool,
+    statement: String,
+    first: &'a Value,
+    second: &'a Value,
+}
+
+fn shape(value: &Value) -> Result<Shape<'_>, String> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(
         object,
@@ -107,26 +112,42 @@ fn validate_judgement(
     } else {
         String::new()
     };
-    passage(inventory, object, "first", &paths.0)?;
-    passage(inventory, object, "second", &paths.1)?;
+    Ok(Shape {
+        disagree,
+        statement,
+        first: object
+            .get("first")
+            .ok_or("the reply has no first passage")?,
+        second: object
+            .get("second")
+            .ok_or("the reply has no second passage")?,
+    })
+}
+
+/// The judgement of one pair. A passage that fails its citation check, or lies in the wrong file, refuses only this pair.
+fn judge(
+    inventory: &Inventory,
+    shape: &Shape<'_>,
+    claims: &(RecordId, RecordId),
+    paths: &(RelPath, RelPath),
+) -> Result<Judgement, String> {
+    passage(inventory, shape.first, "first", &paths.0)?;
+    passage(inventory, shape.second, "second", &paths.1)?;
     Ok(Judgement {
         claims: claims.clone(),
         paths: paths.clone(),
-        disagree,
-        statement,
+        disagree: shape.disagree,
+        statement: shape.statement.clone(),
     })
 }
 
 /// One passage of a reply, checked as a citation is, and required to lie in the file its claim cites.
 fn passage(
     inventory: &Inventory,
-    object: &Map<String, Value>,
+    value: &Value,
     key: &str,
     expected: &RelPath,
 ) -> Result<Cite, String> {
-    let value = object
-        .get(key)
-        .ok_or_else(|| format!("the reply has no {key} passage"))?;
     let cite = citations::check(&inventory.snapshot, &inventory.roles, value)?;
     if &cite.path != expected {
         return Err(format!(

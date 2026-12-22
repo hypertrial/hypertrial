@@ -763,7 +763,7 @@ fn a_quote_that_is_not_in_the_cited_lines_is_refused_and_the_repair_is_accepted(
     let bad = json!({"claims": [{
         "subject": "waiting_queue.WaitingQueue.enqueue",
         "condition": "the queue is full",
-        "guarantee": "enqueue rejects the new item",
+        "guarantee": "enqueue rejects the new item and leaves the size unchanged",
         "citations": [{"path": "README.md", "start": 3, "end": 3, "quote": "Waiting queues never shrink."}],
         "assumptions": [],
     }]});
@@ -811,12 +811,12 @@ fn citation_lines_outside_the_file_are_refused() {
     model.script("claims-stated", ok("call-b", 1_000, reply));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    assert_eq!(
-        refused.len(),
-        1,
-        "the repair's refusal is the one listed: {refused:?}"
+    // The first reply and the repair refuse the same claim, and each refusal is recorded with its own reason.
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(|item| item.contains("40")),
+        "{refused:?}"
     );
-    assert!(refused[0].contains("40"), "{refused:?}");
     assert_eq!(report.claims.stated, 0);
 }
 
@@ -846,9 +846,11 @@ fn an_unresolved_subject_and_an_ambiguous_subject_are_refused() {
     );
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    // The first claim's refusal is repaired into the second reply, which is refused as ambiguous. Only that survives.
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert!(refused[0].contains("ambiguous"), "{refused:?}");
+    // The repair names another subject, which is refused as ambiguous. The first reply's claim is recorded with its reason,
+    // and the repair's refusal is recorded too.
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused[0].contains("does not resolve"), "{refused:?}");
+    assert!(refused[1].contains("ambiguous"), "{refused:?}");
     assert_eq!(report.claims.stated, 0);
 }
 
@@ -888,11 +890,8 @@ fn model_supplied_basis_id_sentence_and_status_are_refused() {
     model.script("claims-stated", ok("call-b", 1_000, reply));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = rejected_in(&report, "claims-stated");
-    assert_eq!(
-        refused.len(),
-        1,
-        "the repair's refusal is the one listed: {refused:?}"
-    );
+    // The first reply and the repair refuse the same claim, and each refusal is recorded with its own reason.
+    assert_eq!(refused.len(), 2, "{refused:?}");
     for field in ["basis", "id", "sentence", "status"] {
         assert!(
             refused
@@ -1548,7 +1547,7 @@ fn each_call_is_charged_once_including_refused_and_failed_attempts() {
             json!({"claims": [{
                 "subject": "waiting_queue.WaitingQueue.enqueue",
                 "condition": "the queue is full",
-                "guarantee": "enqueue rejects the new item",
+                "guarantee": "enqueue rejects the new item and leaves the size unchanged",
                 "citations": [{"path": "README.md", "start": 3, "end": 3, "quote": "never"}],
                 "assumptions": [],
             }]}),
@@ -1672,6 +1671,217 @@ fn stated_refused_twice(fixture: &Fixture, subject: &str, citation: Value) -> Bu
 
 fn readme_citation(start: u32, end: u32, quote: &str) -> Value {
     json!({"path": "README.md", "start": start, "end": end, "quote": quote})
+}
+
+/// The replies of the stages after the stated claims, for a build whose claims need no checks: no inferred claim, no edge and
+/// no obligation.
+fn no_checks_rest(model: &FakeModel) {
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+}
+
+/// A reply of two claims: the stated claim of `stated_reply`, and a claim that cites nothing.
+fn cited_and_uncited_reply() -> Value {
+    json!({"claims": [
+        stated_reply()["claims"][0].clone(),
+        {
+            "subject": "waiting_queue.WaitingQueue.enqueue",
+            "condition": "the queue is empty",
+            "guarantee": "enqueue appends the new item",
+            "citations": [],
+            "assumptions": [],
+        },
+    ]})
+}
+
+#[test]
+fn an_uncited_claim_beside_a_cited_one_is_repaired_and_the_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, cited_and_uncited_reply()),
+    );
+    model.script(
+        "claims-stated",
+        ok(
+            "call-repair",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is empty",
+                    "guarantee": "enqueue appends the new item",
+                    "citations": [readme_citation(1, 1, "# waiting-queue")],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert!(rejected_in(&report, "claims-stated").is_empty());
+    assert_eq!(report.claims.stated, 2);
+    let requests = model.requests();
+    let stated: Vec<_> = requests
+        .iter()
+        .filter(|request| request.stage.as_str() == "claims-stated")
+        .collect();
+    assert_eq!(stated.len(), 2, "one repair");
+    assert!(is_repair(stated[1]));
+    assert_verifies(fixture);
+}
+
+#[test]
+fn an_uncited_claim_still_uncited_after_the_repair_is_rejected_and_the_cited_claim_is_kept() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, cited_and_uncited_reply()),
+    );
+    model.script(
+        "claims-stated",
+        ok("call-repair", 10_000, cited_and_uncited_reply()),
+    );
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    // The uncited claim is written twice: once with its first-reply reason and once with the repair's refusal.
+    let refused = rejected_in(&report, "claims-stated");
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(|item| item.starts_with(
+            "claim waiting_queue.WaitingQueue.enqueue (the queue is empty; enqueue appends the new item): the claim has no citation"
+        )),
+        "{refused:?}"
+    );
+    assert_eq!(report.claims.stated, 1, "the cited claim is kept");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_repair_that_omits_the_uncited_claim_keeps_the_cited_one_and_rejects_the_other() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, cited_and_uncited_reply()),
+    );
+    model.script("claims-stated", ok("call-repair", 10_000, stated_reply()));
+    happy_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    let refused = rejected_in(&report, "claims-stated");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].ends_with("the claim has no citation"),
+        "{refused:?}"
+    );
+    assert_eq!(report.claims.stated, 1);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_reworded_repair_replaces_the_first_reply_so_a_claim_is_not_kept_twice() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    // The first reply has the stated claim, which is cited, and an uncited claim. The repair re-words the stated claim.
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, cited_and_uncited_reply()),
+    );
+    model.script(
+        "claims-stated",
+        ok(
+            "call-repair",
+            10_000,
+            json!({"claims": [{
+                "subject": "waiting_queue.WaitingQueue.enqueue",
+                "condition": "the queue is full",
+                "guarantee": "enqueue rejects the new item and keeps the size",
+                "citations": [{
+                    "path": "README.md",
+                    "start": 3,
+                    "end": 3,
+                    "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+                }],
+                "assumptions": [],
+            }]}),
+        ),
+    );
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(report.claims.stated, 1, "the repair's claim only");
+    let refused = rejected_in(&report, "claims-stated");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        refused[0].ends_with("the claim has no citation"),
+        "{refused:?}"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn an_empty_claims_reply_is_accepted_without_a_repair() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok("call-stated", 10_000, json!({"claims": []})),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    // With no stated claim there is no revision to judge, so the build ends after the claims stages with that error. A
+    // refused reply would be a stop, or a repair; neither happens.
+    let result = run(&fixture, &model, &Runner::default());
+    assert!(matches!(result, Err(BuildError::Decision(_))), "{result:?}");
+    let requests = model.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.stage.as_str() == "claims-stated")
+            .count(),
+        1,
+        "no repair"
+    );
 }
 
 #[test]
@@ -2456,8 +2666,30 @@ fn each_prompt_is_pinned_to_its_version() {
     let fixture = Fixture::new(&[]);
     let model = happy_model();
     run(&fixture, &model, &Runner::default()).expect("build");
+    // The happy path reaches no missing claim and no Sources Disagree pair, so two more builds send those stages.
+    let search = search_model();
+    search_build(
+        &Fixture::new(&[]),
+        &search,
+        &Stubs::new(Some(StubKind::Empty)),
+        None,
+    )
+    .expect("build");
+    let sources = sources_model();
+    run_searching(
+        &sources_fixture(),
+        &sources,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    let mut requests = model.requests();
+    requests.extend(search.requests());
+    requests.extend(sources.requests());
     let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for request in model.requests() {
+    for request in requests {
         let stage = request.stage.as_str().to_owned();
         if seen.contains_key(&stage) {
             continue;
@@ -2495,7 +2727,7 @@ fn each_prompt_is_pinned_to_its_version() {
 }
 
 /// The version and digest of each stage's first prompt, as the build sends it for the fixture.
-const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
+const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
@@ -2506,15 +2738,15 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
     (
         "claims-inferred",
         (
-            "claims-inferred/1",
-            "9f250fc3bea28de0bd9715e569556751112d793d5a8c71f74638d26c30e685be",
+            "claims-inferred/2",
+            "da7d564004c0dcd8dd00cc66a7f62fd8c4b5500ed21b0044f4ad1d7f6fd9c6cb",
         ),
     ),
     (
         "claims-stated",
         (
-            "claims-stated/1",
-            "b435153462808ee6b0de4f12ab596a3cd3a9a840c542417fafacfbb56a7d06fd",
+            "claims-stated/2",
+            "1cd561f67f8ba63568229ebd023853b06aab323db2524a2a22384a7f0548c8a8",
         ),
     ),
     (
@@ -2536,6 +2768,20 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 6] = [
         (
             "obligations/1",
             "5deb688b19602939dad9e1085f437a5adb8fb218adaf3f86c3b08769f897162f",
+        ),
+    ),
+    (
+        "missing-claim",
+        (
+            "missing-claim/2",
+            "16a495678e08f08e96f29371cbb16ef41762bc8de75ec66487a50c928f3a8c6e",
+        ),
+    ),
+    (
+        "sources-disagree",
+        (
+            "sources-disagree/2",
+            "19474b1e6feda1506ac55d4baf0293e58deae6766757431ce0275399bf6b7d7a",
         ),
     ),
 ];
@@ -3361,8 +3607,9 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
     .expect("build");
 
     let refused = rejected_in(&report, "missing-claim");
-    // The repair fixes the refusal, so it is not recorded.
-    assert_eq!(refused.len(), 0, "{refused:?}");
+    // The repair names the survivor's subject, which makes it another claim: the first reply's claim is not its repair, so
+    // it is recorded with its first-reply reason.
+    assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(report.gaps.len(), 1);
     assert_eq!(
         report.gaps[0].proposed.len(),
@@ -3370,11 +3617,8 @@ fn a_missing_claim_about_another_subject_is_refused_and_the_repair_is_accepted()
         "the repaired claim is proposed"
     );
     assert_eq!(report.claims.proposed, 1);
-    // The first reply's refusal is repaired, so it is not counted.
-    assert_eq!(
-        report.claims.refused, 0,
-        "a refusal the repair fixes is not counted"
-    );
+    // The repair names another subject, so the first reply's refusal is recorded and counted.
+    assert_eq!(report.claims.refused, 1, "{:?}", report.rejected);
     assert_eq!(report.calls.attempted, 9, "the repair is a second call");
 }
 
@@ -3658,7 +3902,7 @@ fn a_refused_item_is_recorded_under_rejected_and_a_changed_record_is_a_fault() {
         .iter()
         .filter(|item| item.stage == "missing-claim")
         .collect();
-    assert_eq!(refused.len(), 1, "{:?}", report.rejected);
+    assert_eq!(refused.len(), 2, "{:?}", report.rejected);
     let hex = refused[0]
         .record
         .clone()
@@ -4309,6 +4553,197 @@ fn a_reply_whose_transfer_was_not_written_is_charged_once_at_its_recorded_cost_o
         "the replayed reply is charged its recorded cost, not its worst case"
     );
     assert_verifies(fixture);
+}
+
+const CHANGELOG: &str = "# Changelog\n\nThe queue keeps the new item when it is full.\n";
+const CHANGELOG_LINE: &str = "The queue keeps the new item when it is full.";
+
+/// A build whose two stated claims cite two different files, README.md and CHANGELOG.md, so one Sources Disagree pair is
+/// asked. Its replies are scripted up to Sources Disagree, which the caller scripts.
+fn two_files() -> (Fixture, FakeModel) {
+    let fixture = Fixture::new(&[("CHANGELOG.md", CHANGELOG)]);
+    let model = FakeModel::new();
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated",
+            10_000,
+            json!({"claims": [
+                stated_reply()["claims"][0].clone(),
+                {
+                    "subject": "waiting_queue.WaitingQueue.enqueue",
+                    "condition": "the queue is full",
+                    "guarantee": "enqueue keeps the new item",
+                    "citations": [{
+                        "path": "CHANGELOG.md",
+                        "start": 3,
+                        "end": 3,
+                        "quote": CHANGELOG_LINE,
+                    }],
+                    "assumptions": [],
+                },
+            ]}),
+        ),
+    );
+    model.script(
+        "claims-inferred",
+        ok("call-inferred", 1_000, json!({"claims": []})),
+    );
+    model.script("edges", ok("call-edges", 1_000, edges_reply(&[])));
+    for call in [
+        "call-derive-1",
+        "call-derive-2",
+        "call-rederive-1",
+        "call-rederive-2",
+    ] {
+        model.script("obligations", ok(call, 1_000, json!({"obligations": []})));
+    }
+    (fixture, model)
+}
+
+/// A Sources Disagree reply that judges the pair to disagree, with the given passages.
+fn disagreement(first: Value, second: Value) -> Value {
+    json!({
+        "disagree": true,
+        "statement": "should a full queue keep or reject the new item",
+        "first": first,
+        "second": second,
+    })
+}
+
+fn changelog_passage(quote: &str) -> Value {
+    json!({"path": "CHANGELOG.md", "start": 3, "end": 3, "quote": quote})
+}
+
+fn readme_passage() -> Value {
+    json!({
+        "path": "README.md",
+        "start": 3,
+        "end": 3,
+        "quote": "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+    })
+}
+
+#[test]
+fn a_sources_disagree_passage_whose_quote_is_not_in_its_file_is_refused_twice_and_the_build_completes()
+ {
+    let (fixture, model) = two_files();
+    let bad = disagreement(
+        changelog_passage("The queue drops the new item when it is full."),
+        readme_passage(),
+    );
+    model.script(
+        "sources-disagree",
+        ok("call-disagree-1", 2_000, bad.clone()),
+    );
+    model.script("sources-disagree", ok("call-disagree-2", 2_000, bad));
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    let refused = refusals_in(&report, "sources-disagree");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].starts_with("pair clm-"), "{refused:?}");
+    assert!(
+        refused[0].contains("does not occur in CHANGELOG.md lines 3-3"),
+        "{refused:?}"
+    );
+    assert!(
+        report.suspected.iter().all(|item| item.sources.len() != 2),
+        "the refused pair produces no suspected item: {:?}",
+        report.suspected
+    );
+    let requests = model.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.stage.as_str() == "sources-disagree")
+            .count(),
+        2,
+        "one repair"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_sources_disagree_passage_that_the_repair_fixes_is_judged() {
+    let (fixture, model) = two_files();
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree-1",
+            2_000,
+            disagreement(
+                changelog_passage("The queue drops the new item when it is full."),
+                readme_passage(),
+            ),
+        ),
+    );
+    model.script(
+        "sources-disagree",
+        ok(
+            "call-disagree-2",
+            2_000,
+            disagreement(changelog_passage(CHANGELOG_LINE), readme_passage()),
+        ),
+    );
+    let report = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert!(refusals_in(&report, "sources-disagree").is_empty());
+    assert_eq!(
+        report
+            .suspected
+            .iter()
+            .filter(|item| item.sources.len() == 2)
+            .count(),
+        1,
+        "{:?}",
+        report.suspected
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_sources_disagree_shape_fault_refused_twice_stops_the_stage() {
+    let (fixture, model) = two_files();
+    let malformed = json!({
+        "disagree": "yes",
+        "statement": "should a full queue keep or reject the new item",
+        "first": changelog_passage(CHANGELOG_LINE),
+        "second": readme_passage(),
+    });
+    model.script(
+        "sources-disagree",
+        ok("call-disagree-1", 2_000, malformed.clone()),
+    );
+    model.script("sources-disagree", ok("call-disagree-2", 2_000, malformed));
+    let stopped = run_searching(
+        &fixture,
+        &model,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+        Search::Off,
+    )
+    .expect("a stop is a report");
+    let stop = stopped.stopped.clone().expect("stopped");
+    assert_eq!(stop.stage, "sources-disagree");
+    assert!(stop.reason.contains("still malformed"), "{}", stop.reason);
+    assert_eq!(stopped.network, None);
 }
 
 #[test]

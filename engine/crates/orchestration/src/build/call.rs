@@ -229,6 +229,31 @@ impl Run<'_> {
         out: &mut StageOut,
         validate: &Validate<'_, T>,
     ) -> Step<Vec<T>> {
+        self.gather_with(stage, prompt, out, validate, false)
+    }
+
+    /// Runs a prompt as [`Run::gather`] does, except that a repair replaces the first reply. The items kept are the repair's
+    /// accepted items, so an item the repair re-words is not kept twice. A first-reply refusal is written to `rejected/` unless
+    /// the repair accepts its label, and the repair's own refusals are written as well. The claims stages use it, since their
+    /// repair asks for the complete corrected answer.
+    pub(crate) fn gather_replacing<T: Keyed>(
+        &mut self,
+        stage: &'static str,
+        prompt: &Prompt,
+        out: &mut StageOut,
+        validate: &Validate<'_, T>,
+    ) -> Step<Vec<T>> {
+        self.gather_with(stage, prompt, out, validate, true)
+    }
+
+    fn gather_with<T: Keyed>(
+        &mut self,
+        stage: &'static str,
+        prompt: &Prompt,
+        out: &mut StageOut,
+        validate: &Validate<'_, T>,
+        replace: bool,
+    ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
@@ -260,6 +285,10 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
+            if replace && attempt == 1 {
+                items.clear();
+                keys.clear();
+            }
             let mut refused: Vec<(String, String)> = Vec::new();
             let mut accepted_now: BTreeSet<String> = BTreeSet::new();
             for (item, result) in checked {
@@ -301,9 +330,11 @@ impl Run<'_> {
                 let refused_now: BTreeSet<String> =
                     refused.iter().map(|(item, _)| item.clone()).collect();
                 for (item, reason, value) in std::mem::take(&mut deferred) {
+                    // A replacing repair writes a first-reply refusal the repair does not accept, even when it refuses the
+                    // same label again: the first reply's reason and the repair's reason are both recorded.
                     if item == "reply"
                         || accepted_now.contains(&item)
-                        || refused_now.contains(&item)
+                        || (!replace && refused_now.contains(&item))
                     {
                         continue;
                     }

@@ -167,6 +167,7 @@ fn two_stated_claims_citing_different_documents_are_a_candidate_and_inferred_one
     let mut values = fixture_values();
     let mut doc = value_of(&values, "source-spec-capacity");
     doc["id"] = json!("source-spec-capacity-b");
+    doc["path"] = json!("docs/spec-b.md");
     values.push(doc);
     let mut claim = value_of(&values, FULL);
     claim["id"] = json!("claim-full-rejects-b");
@@ -194,6 +195,59 @@ fn two_stated_claims_citing_different_documents_are_a_candidate_and_inferred_one
         claim["basis"] = json!("inferred")
     });
     assert!(source_candidates(&network_of(&inferred)).is_empty());
+}
+
+#[test]
+fn two_stated_claims_prefer_the_pair_of_two_files_over_a_pair_of_one_file() {
+    let mut values = fixture_values();
+    // The first claim cites two ranges of the spec, and the second claim cites one of them and a decision record. The first
+    // pair of sources is two ranges of one file, so the candidate is the next pair, which is two different files.
+    let mut spec = value_of(&values, "source-spec-capacity");
+    spec["id"] = json!("source-spec-capacity-b");
+    spec["lines"] = json!({"start": 7, "end": 9});
+    values.push(spec);
+    let mut decision = value_of(&values, "source-spec-capacity");
+    decision["id"] = json!("source-decision");
+    decision["path"] = json!("docs/decision.md");
+    values.push(decision);
+    values.push(json!({
+        "type": "cites",
+        "id": "edge-full-cites-spec-b",
+        "revision": REV,
+        "provenance": "engine",
+        "from": FULL,
+        "to": "source-spec-capacity-b"
+    }));
+    let mut claim = value_of(&values, FULL);
+    claim["id"] = json!("claim-full-rejects-b");
+    values.push(claim);
+    values.push(json!({
+        "type": "cites",
+        "id": "edge-full-b-cites-spec-b",
+        "revision": REV,
+        "provenance": "engine",
+        "from": "claim-full-rejects-b",
+        "to": "source-spec-capacity-b"
+    }));
+    values.push(json!({
+        "type": "cites",
+        "id": "edge-full-b-cites-decision",
+        "revision": REV,
+        "provenance": "engine",
+        "from": "claim-full-rejects-b",
+        "to": "source-decision"
+    }));
+    assert_eq!(
+        source_candidates(&network_of(&values)),
+        vec![Candidate::SourcesDisagree {
+            subject: symbol(ENQUEUE),
+            claims: (id(FULL), id("claim-full-rejects-b")),
+            sources: (id("source-spec-capacity"), id("source-decision")),
+        }]
+    );
+    // When the second claim cites only the spec, every pair of sources is one file, so there is no candidate.
+    values.retain(|value| value["id"] != "edge-full-b-cites-decision");
+    assert!(source_candidates(&network_of(&values)).is_empty());
 }
 
 #[test]

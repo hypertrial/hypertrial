@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "claims-stated";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "claims-stated/1";
+pub const PROMPT_VERSION: &str = "claims-stated/2";
 
 /// The schema of the reply: a list of claims, each with a subject, a condition, a guarantee, citations and assumptions.
 pub fn schema() -> Value {
@@ -34,15 +34,14 @@ pub(crate) fn claims_schema() -> Value {
                         "guarantee": {"type": "string"},
                         "citations": {
                             "type": "array",
-                            "minItems": 1,
                             "items": {
                                 "type": "object",
                                 "additionalProperties": false,
                                 "required": ["path", "start", "end", "quote"],
                                 "properties": {
                                     "path": {"type": "string"},
-                                    "start": {"type": "integer", "minimum": 1},
-                                    "end": {"type": "integer", "minimum": 1},
+                                    "start": {"type": "integer"},
+                                    "end": {"type": "integer"},
                                     "quote": {"type": "string"}
                                 }
                             }
@@ -100,7 +99,7 @@ fn instruction(index: &SymbolIndex, package: &str) -> String {
          - citations: one or more passages that support the claim. Each has path (the file, as named below), start and end \
          (the first and last line of the passage, counting the first line of each file as 1) and quote (the words of the \
          passage, copied exactly from those lines). A quote has at least 12 characters outside spaces, and a passage covers \
-         at most 40 lines.\n\
+         at most 40 lines. Omit a claim you cannot cite.\n\
          - assumptions: conditions the claim depends on, each with condition and invalidated_when (when it stops holding). \
          Use an empty list when there are none.\n\
          \n\

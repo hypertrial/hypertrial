@@ -56,7 +56,7 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         &inventory.package,
         &files,
     )?;
-    let items = run.gather(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
+    let items = run.gather_replacing(claims_stated::STAGE, &prompt, &mut out, &|value, info| {
         validate_reply(inventory, Basis::Stated, value, info)
     })?;
     write(
@@ -82,11 +82,12 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             &inventory.package,
             &file,
         )?;
-        items.extend(
-            run.gather(claims_inferred::STAGE, &prompt, &mut out, &|value, info| {
-                validate_reply(inventory, Basis::Inferred, value, info)
-            })?,
-        );
+        items.extend(run.gather_replacing(
+            claims_inferred::STAGE,
+            &prompt,
+            &mut out,
+            &|value, info| validate_reply(inventory, Basis::Inferred, value, info),
+        )?);
     }
     write(
         run,
@@ -115,11 +116,29 @@ pub(crate) fn validate_reply(
         .enumerate()
         .map(|(index, item)| {
             (
-                format!("claims[{index}]"),
+                claim_label(item, index),
                 check_item(inventory, basis, item, info),
             )
         })
         .collect())
+}
+
+/// The label of one claim of a reply: its subject and statement, which the repair names it by, or its position when the
+/// claim has no subject or statement text. A claim refused in a first reply and accepted in its repair has the same label.
+fn claim_label(value: &Value, index: usize) -> String {
+    let fields = value.as_object().and_then(|object| {
+        Some((
+            object.get("subject")?.as_str()?,
+            object.get("condition")?.as_str()?,
+            object.get("guarantee")?.as_str()?,
+        ))
+    });
+    match fields {
+        Some((subject, condition, guarantee)) => {
+            format!("claim {subject} ({condition}; {guarantee})")
+        }
+        None => format!("claims[{index}]"),
+    }
 }
 
 /// One claim: its fields, its subject, its citations checked against the snapshot and the basis, and its assumptions.

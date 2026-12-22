@@ -11,7 +11,7 @@ use serde_json::Value;
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "missing-claim";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "missing-claim/1";
+pub const PROMPT_VERSION: &str = "missing-claim/2";
 
 /// The schema of the reply: the schema of the stated claims, so the same validation applies.
 pub fn schema() -> Value {
@@ -54,7 +54,7 @@ fn instruction(index: &SymbolIndex, package: &str, implementation: &str) -> Stri
          - citations: one or more passages of the documents or tests that state it. Each has path (the file, as named \
          below), start and end (the first and last line of the passage, counting the first line of each file as 1) and \
          quote (the words of the passage, copied exactly from those lines). A quote has at least 12 characters outside \
-         spaces, and a passage covers at most 40 lines.\n\
+         spaces, and a passage covers at most 40 lines. Omit a claim you cannot cite.\n\
          - assumptions: conditions the requirement depends on, each with condition and invalidated_when. Use an empty list \
          when there are none.\n\
          \n\
