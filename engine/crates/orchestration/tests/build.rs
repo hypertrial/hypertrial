@@ -4406,6 +4406,7 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
     assert_eq!(
         keys,
         [
+            "environment",
             "error",
             "findings",
             "format",

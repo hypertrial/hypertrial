@@ -55,7 +55,7 @@ pub use report::{
 };
 
 use crate::ports::{CheckRunner, NonceSource};
-use crate::report::EngineReport;
+use crate::report::{EngineReport, Environment};
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use hypertrial_contracts::{
     Check, CheckResult, Claim, Cost, Digest, Network, Obligation, Record, RecordId, Revision,
@@ -124,6 +124,7 @@ pub fn check(
     let checks = checks_of(&records);
     let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
     records.extend(round.records);
+    let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
     let outcomes = corroborate_built(&judged, &judged, &resolving)?;
@@ -148,6 +149,7 @@ pub fn check(
             let report = CheckReport {
                 revision: revision.clone(),
                 network: *network,
+                environment,
                 check_runs: round.check_runs,
                 check_errors: round.errors,
                 corroborated: applied.moved,
@@ -216,6 +218,7 @@ pub fn revise(
             base: base_revision.clone(),
             revision: base_revision.clone(),
             network: base_digest,
+            environment: ledger.environment(base_revision)?,
             identity: Identity {
                 previous: previous.clone(),
                 carried: previous,
@@ -287,6 +290,7 @@ pub fn revise(
         }
         return Ok(ReviseReport {
             base: base_revision.clone(),
+            environment: ledger.environment(&revision)?,
             revision,
             network: existing,
             identity: Identity {
@@ -308,6 +312,18 @@ pub fn revise(
         });
     }
 
+    // Behavior Changed compares the base's results with the new ones, so the base must have been checked under this runner.
+    // Refused before any check runs, so nothing is written.
+    let runner = Environment::from(ports.runner.environment());
+    let recorded = ledger.environment(base_revision)?;
+    if recorded.as_ref() != Some(&runner) {
+        return Err(ReviseError::Environment {
+            base: base_revision.clone(),
+            recorded: recorded.map(Box::new),
+            runner: Box::new(runner),
+            successor: ledger.successors(&base_digest)?.into_iter().next(),
+        });
+    }
     let checks = checks_of(&restamped);
     let round = checks::run_all(ledger, &changed.changed, &revision, &checks, ports)?;
     let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
@@ -328,6 +344,7 @@ pub fn revise(
                 base: base_revision.clone(),
                 revision: revision.clone(),
                 network: *network,
+                environment: Some(runner),
                 identity: Identity {
                     previous,
                     carried: assembled.carried,

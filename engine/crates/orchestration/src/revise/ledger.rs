@@ -2,6 +2,7 @@
 
 use crate::Error;
 use crate::ports::IdSource;
+use crate::report::{Environment, environment_of};
 use crate::store::{NetworkManifest, Store};
 use hypertrial_contracts::{Digest, Network, Record, Revision};
 
@@ -33,6 +34,11 @@ pub trait Ledger: IdSource {
 
     /// The digests of the stored networks whose `previous` names `network`, sorted. Empty when none does.
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error>;
+
+    /// The environment that the head of `revision` records: the one in its stored report, for a check's or a revise's head,
+    /// and the run manifest's, for a build's head. `None` when it records none: a report from before the field was added,
+    /// or a build whose run has not completed. Fails with [`Error::NoReport`] when the revision has no head.
+    fn environment(&self, revision: &Revision) -> Result<Option<Environment>, Error>;
 
     /// Moves the head of `revision` to `network` and records `report`, the digest of its engine report. This is the commit
     /// point.
@@ -84,5 +90,34 @@ impl Ledger for Store {
 
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error> {
         Store::successors(self, network)
+    }
+
+    fn environment(&self, revision: &Revision) -> Result<Option<Environment>, Error> {
+        let network = Store::head(self, revision)?.ok_or_else(|| Error::NoReport {
+            revision: revision.clone(),
+            reason: "the revision has no head".to_owned(),
+        })?;
+        match Store::head_report(self, revision)? {
+            Some(report) => {
+                let bytes = Store::read_report_for(self, &report, &network, revision)?;
+                environment_of(&bytes).map_err(|reason| Error::Corrupt {
+                    path: self.head_path(revision),
+                    reason: format!("the environment of its report: {reason}"),
+                })
+            }
+            None if Store::network_manifest(self, &network)?.previous.is_some() => {
+                Err(Error::Corrupt {
+                    path: self.head_path(revision),
+                    reason: "its head names no report, but a check or a revise made its network"
+                        .to_owned(),
+                })
+            }
+            None => Ok(
+                Store::run_manifest_of(self, &network)?.map(|run| Environment {
+                    harness_sha256: run.harness_sha256,
+                    image_id: run.image_id,
+                }),
+            ),
+        }
     }
 }

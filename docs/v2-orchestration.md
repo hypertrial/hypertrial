@@ -687,7 +687,9 @@ revisions (`crates/decision/src/carry.rs:221`), so the loop never calls it with
    `proposed`; never corroborated). The holds are decision's: a failed check, an unresolved subject, an obligation without
    an accepted chain, and no obligation. The report lists the lapsed claims as `downgraded`, and the orphans in
    `identity.orphans`, with their reasons. Decision has no hold for a missing cited source: its claims are judged on their
-   checks like any other, and `missing_sources` lists them (open decision O24).
+   checks like any other, and `missing_sources` lists them (open decision O24). Each `behavior_changed` finding gives, for
+   each changed check, the obligation it stands for: decision names it, as the claim's obligation with the lowest identifier
+   that the check discharges (O89), and the loop copies the sentences.
 7. Model calls happen only for orphans (`orphan-match/1`, then `judge_proposals`). Orphan matching is not built, so the
    loop makes none. Claims for added symbols are behind `--grow`, which is off by default.
 
@@ -710,6 +712,15 @@ store reports no faults (`hypertrial verify` runs the same check). The tests are
 makes zero model calls and runs zero checks. Every claim of revision 1 carries over, so the report says 100%. Its returned
 report is not stored. After a no-op, `stored_report` returns the report of the operation that moved the head (the check, in
 the end-to-end test), which is not the no-op's own report (O35).
+
+**Environment (O88).** Behavior Changed compares a result at the base with one at the new revision, so a revise is refused
+when the base's checks ran under another harness or image, or when that environment is not recorded. The environment is
+the runner's, and each check and revise report carries it (`environment`). `revise` reads the environment that the base's
+head records, from its stored report or, for a build's head, from the run manifest. It refuses with
+`ReviseError::Environment` after the no-op and already-applied returns and before any check runs, so nothing is written.
+The message names both environments and says to run `check` on the base first. When the base has a successor, `check`
+cannot move its head, so the message says to build the base in a new state directory. A check is not refused. A no-op or an
+already applied change is not refused either, and it returns the environment its head records.
 
 **Recheck cost (decision 7).** The total of `total_cost` over the transfer entries of that `revise` run, failed attempts
 included. Container runs and wall time are reported, not gated. Expected to be zero for most changes.

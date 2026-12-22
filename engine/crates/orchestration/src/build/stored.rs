@@ -59,6 +59,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         run: Some(manifest.run.clone()),
         revision: manifest.revision.clone(),
         network: Some(manifest.network),
+        environment: None,
         spent_usd: manifest.spent,
         findings: Vec::new(),
         suspected,

@@ -76,7 +76,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | Exit | Meaning | stdout | stderr |
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object; a build's has `notices`, one `{path, reason}` for each repair its appends made (empty when none). | Fault lines for `revise` and `check`; notice lines for `verify`, and for `build` a notice line for each notice of its run's index or journal, such as a torn last line it removed (`notice build <path>: <reason>`). |
-| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run whose index has no complete line over an empty journal (`Unstarted`: no call was made, and a new build starts over the revision), a resume of a run that records no environment (`LegacyRun`), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing, apart from the notice lines of a repair a build made before it failed. | One `error: <message>` line, then those notice lines. |
+| 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run whose index has no complete line over an empty journal (`Unstarted`: no call was made, and a new build starts over the revision), a resume of a run that records no environment (`LegacyRun`), a `revise` whose base was checked under another harness or image than this runner's, or whose base records no environment (`ReviseError::Environment`, nothing written; the message says to run `check` on the base first, or to build it in a new state directory when the base has a successor), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing, apart from the notice lines of a repair a build made before it failed. | One `error: <message>` line, then those notice lines. |
 | 2 | Usage error: a bad or missing argument, a refused target name, a `--state` of `build`, `revise` or `check` that cannot be made absolute (the working directory cannot be read), a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another revision or package, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
 | 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. Last, the build's notice lines, if any. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below; a build's notice lines follow the error line. |
@@ -110,8 +110,10 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
 `version`.
 
 - `build`: `report`, the engine report of `hypertrial-engine-report/1`, in canonical JSON. Its fields are `format`,
-  `run`, `revision`, `network` (`null` when stopped), `spent_usd`, `findings`, `suspected`, `identity`, `search`,
-  `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`.
+  `run`, `revision`, `network` (`null` when stopped), `environment`, `spent_usd`, `findings`, `suspected`, `identity`,
+  `search`, `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`.
+  - `environment` is `null` on a build for now: the build's run manifest holds its harness and image, which the report
+    does not read yet (O35).
   - `identity` is `null` on a build: a build has no previous network to compare with.
   - `search` always has `status`, `formula`, `outcomes`, `survivors`, `cap` and `object`. `status` is `null` for a build stopped before the search, and otherwise `{"status":"off"}`
     under `--no-search`, `{"status":"skipped","planned","cap"}` when the plan is over the cap, or `{"status":"ran","runs"}`.
@@ -129,9 +131,13 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   whose changed snapshot is the base's and whose report names the base revision. It is also true for a revision that
   already had a head from this base. `check_runs` is then 0. `downgraded` lists the claims the status rule
   lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
+  `environment` is the runner's when the run checked, and the environment its head recorded for a no-op or an already
+  applied change (`null` when that head records none, as a report from before the field does). It is `{harness_sha256,
+  image_id}` otherwise (O88).
 - `check`: `report`, the engine report of the revision (`hypertrial-engine-report/1`), and beside it `check_runs`,
   `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. The report holds the revision, `network`,
-  `spent_usd` (always `0.000000`) and `gaps`. Its `run`, `findings`, `suspected`, `identity`, `search`, `missing_claims`,
+  `environment` (the runner's, `{harness_sha256, image_id}`, which the network is checked under), `spent_usd` (always
+  `0.000000`) and `gaps`. Its `run`, `findings`, `suspected`, `identity`, `search`, `missing_claims`,
   `sources_disagree` and `error` are `null` or empty, because a check produces none of them. Its `gaps` are the network's
   evidence gaps, each tagged by `kind`, such as `unreached_symbol` (a symbol of the code that no counting result reaches)
   or `obligation_without_check`. A build's `gaps` are different: they are the search survivors.
