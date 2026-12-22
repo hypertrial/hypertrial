@@ -105,10 +105,14 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 This document is an edited version of the text the owner approved on 2026-12-22, not a copy. Wording, file references and explanations differ, and rules still in force from the 2026-12-18 plan are carried over. The additions below go further: they set a rule, a condition or a piece of work that neither text has. The owner can change any of them.
 
 - **Gate rule.** Each sealed set other than set B is opened once, at the gate that uses it, after its digest is frozen.
-- **Limits.** Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
+- **Limits.** Spend within an approved phase limit needs no further approval. This is how the agent reads the approved "phase by phase". Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
 - **Phase 2A.** The "Rules" block. Under "Fix alongside", how the remaining schema minimums are handled, and recovery from an answer that reaches the output limit. Re-running a tool-using agent run that fails because of the runner VM.
+- **Delegated approvals.** The approved decisions table says agents may approve "low-risk claims". This document uses the narrower wording of the approved text's second point: claims quoted directly from documentation.
+- **Gate 2A.** In a fix round, the Gaps bar uses set B's weak requirement.
 - **Gate 2B.** The seeded weakenings and triage failures are sealed, and a blind author writes them. The approved text says only "seeded".
 - **Phase 4.** The count of commits in the replay window is run again before the freeze. The two judges' models and prompts are named before any run.
+- **Phase 5.** The browser tests run on recorded responses, and the app reads and writes through the engine only.
+- **Status notes.** The close-out section and the last line of this document say what has been done since the approval.
 - **Phase 2 brief.** The rules marked **Assumed** in [`docs/v2-phase-2.md`](v2-phase-2.md).
 
 ## Phase 0 and Phase 1 (history)
