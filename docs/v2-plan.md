@@ -21,8 +21,8 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Lifecycle before the replay | Approval, blocking on broken approved claims, rulings on findings, triage and confirmation, fast and deep tiers | |
 | Not needed for 2.0.0 | Second-model challenge (V2-006), mutant scoring (V2-008), model-upgrade replay (V2-021), gap cohort (V2-028). They move past 2.0.0 | Challenger (V2-006), gap cohort (V2-028) |
 | Owner time | Under 2 hours a week, through a small local review page | Human surface (the six-screen app moves to Phase 5) |
-| Agent delegation | Agents may review model and harness changes, pre-sort claims, approve low-risk claims and draft rulings. The owner signs off each batch. See [Delegated work](#delegated-work) | Roles A to E: the owner fills all five |
-| Money | $300 of model spend from 2026-12-22 to the end of the replay, approved phase by phase. Spend within an approved phase limit needs no further approval | Budget per phase, set by the owner |
+| Agent delegation | Agents may review model and harness changes, pre-sort claims, make delegated approvals of claims quoted directly from documentation, and draft rulings. Delegated approvals are listed for the owner to undo. Drafted rulings are not decisions. See [Delegated work](#delegated-work) | Roles A to E: the owner fills all five |
+| Money | $300 of model spend from 2026-12-22 to the end of the replay, approved phase by phase. Spend within an approved phase limit needs no further approval. Using the $20 reserve needs the owner's yes at that time | Budget per phase, set by the owner |
 | Baselines | The one-shot read and the tool-using agent run from the first gate, Gate 2A. The owner installs and signs in to the `claude` CLI before then | Tool-using agent moved to the 2026-12-18 Phase 5 on 2026-12-21 |
 | Replay | Iceberg-Go `types.go`, `literals.go`, `transforms.go`, `partitions.go` and `schema.go`. 20 to 30 merged pull requests. Two blind agents judge; the owner settles splits | Two blind reviewers plus a third |
 | What "go" means | At the same budget, Hypertrial catches bugs that both baselines miss, with no more false findings | |
@@ -68,7 +68,7 @@ The 2026-12-22 order renumbers the phases. Other documents and code comments use
 | Phase 4, web app | Phase 5 | The schema freeze comes first. The review page starts in 2B |
 | Phase 5, Go and gap cohort | Phase 3 | Gap cohort dropped (V2-028) |
 | Phase 6, Iceberg-Go replay | Phase 4 | Same purpose, narrower scope |
-| 2.0.0 decision | 2.0.0 | After the Phase 6 gate and the owner's release approval |
+| 2.0.0 decision | 2.0.0 | After the Phase 5 and Phase 6 gates, and the owner's release approval |
 
 Tags follow the new numbers: `2.0.0-alpha.1` at Phase 1 close-out, `alpha.2` at 2B, `alpha.3` at Phase 3, `alpha.4` at Phase 4, `alpha.5` at Phase 5, `alpha.6` at Phase 6. Phase 2A has no tag. The repository has no `2.0.0` tag yet.
 
@@ -87,14 +87,14 @@ Dollar splits are estimates. Unspent money rolls forward. Dates are latest accep
 | 5 | Schema freeze and full web app | Set after "go" | | alpha.5 |
 | 6 | Lean proofs and trust graph, then 2.0.0 | Set after "go" | | alpha.6, 2.0.0 |
 
-The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The Phase 1 cap of $60 in `docs/v2-prototype.md` still bounds the target's cumulative engine spend, and it applies to the rerun.
+The $300 is the sum of the limits for the close-out, 2A, 2B, 3 and 4 ($20, $60, $25, $50 and $125), plus the $20 reserve. The $60 cumulative cap is Phase 1's own cap (`docs/v2-prototype.md`). It bounds the rerun together with the $20 close-out limit. Each later phase uses its own limit from the phase table, set as the engine's cap in that phase's brief.
 
 If work runs late, cut in this order: attention-budget tuning, deep-tier scheduling, pull requests from 30 down to 20. Never cut the baselines, the blind cases or the feasibility trial.
 
 ## Gate rule
 
 - Each gate compares the phase's build with the baselines, and checks each bar in the phase brief against a named commit. Bars are fixed before any run.
-- Before the replay, a miss on Detection or False findings gets one fix round on fresh cases. Set B, and any other sealed case, is opened only for a fix round.
+- Before the replay, a miss on Detection or False findings gets one fix round on fresh cases. Set B is opened only for a fix round. Each other sealed set is opened once, at the gate that uses it, after its digest is frozen.
 - After the fix round, the owner decides: continue, narrow, or stop.
 - Gaps and Recheck cost are recorded pass or fail at Gate 2A. Neither triggers a fix round before the replay.
 - The tool-using agent is reported beside the others, with no bar.
@@ -109,9 +109,9 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
-3. Resume the interrupted base build with `--engine-resume`, then run the remaining runs. Record the stop as a deviation.
+3. Resume the rerun's first base build, which was stopped at the owner's request on 2026-12-22 at 08:21 UTC, with `--engine-resume`. Then run the remaining runs. Record the stop as a deviation.
 4. Blind adjudication, `htev eval score`, and the results beside the first run's in `docs/v2-prototype.md`. Flag v13b-02 as not held out.
-5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed after the rerun's result is recorded.
+5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR, once the rerun's result is recorded.
 6. Update the Notion design and evaluation pages, checked by a second agent. Tag `2.0.0-alpha.1` after the owner's gate decision. Then start the Phase 2 session.
 
 ## Phase 2A: detect defects in changed code
@@ -146,6 +146,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 - `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). On 2026-12-22 the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
+- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `engine/crates/orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is an engine weakness. It is not a rerun result.
 - Refusing `revise` across harness versions.
 - Moving the check-to-obligation rule into `decision`.
 
@@ -163,7 +164,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 | Detection | At least 6 of 8 defects in 2 of 3 runs, and no fewer than the one-shot read |
 | False findings | None in at least 8 of 9 healthy runs |
 | Gaps | The new seeded weak requirement, on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar that Phase 1 could not measure. Recorded pass or fail; no fix round before the replay |
-| Recheck cost | Cost per confirmed defect no higher than the one-shot read's, counted only where Detection is at least the one-shot read's. Recorded at every gate; no fix round before the replay |
+| Recheck cost | Cost per confirmed defect no higher than the one-shot read's; recorded, no fix round |
 | Tool-using agent | Reported beside the others. No bar |
 
 ## Phase 2B: slim lifecycle and review page
@@ -217,6 +218,7 @@ Follow the records and rules of [`docs/v2-phase-2.md`](v2-phase-2.md), limited t
 - **Inputs.** Every condition gets the same code, docs and a pinned copy of the Iceberg table specification, since many fixes concern behaviour the repository does not document. Pull request titles, descriptions, later history and new tests are removed.
 - **Catch rule.** A bug is caught when a confirmed finding names its cause at a replayed revision where the bug is still present.
 - Engine commit, models, prices, budget per condition, repeats, use-measure thresholds, and the numbers for "no more false findings".
+- The two judges' models and prompts are named in `docs/v2-phase-4.md` before any run.
 
 **Run**
 
@@ -242,24 +244,24 @@ With 20 to 30 changes the intervals will be wide. The report says what the sampl
 Each gets its own brief and limit then. After the freeze they can overlap, since they touch different directories.
 
 - **Phase 5.** Freeze the record schema with a version field, golden files and a migration test. Include the proof variant and trusted-base records, so Phase 6 needs no migration. Grow the review page into the six screens, with Vitest and Playwright.
-- **Phase 6.** Put one checker interface over traces and Lean. Port v1's proof checks (`proof_lean.py`, `proof_checker.py`), add one Lean model shared by proofs and trace checks, then refinement edges and trusted-base nodes. Start with the spike in [`docs/v2-notes-lean.md`](v2-notes-lean.md). Adding Lean must change no claim identity, approval or schema.
+- **Phase 6.** Carried over from the 2026-12-18 plan, with the proof rules: a deterministic hygiene gate before every proof (V2-009), with trusted-base axioms allowed (the Lean notes, section 2, limit these to owner-accepted trusted-base modules); refute before prove, with witnesses (V2-010); and cost-based proof selection for high-risk claims. Also put one checker interface over traces and Lean. Port v1's proof checks (`proof_lean.py`, `proof_checker.py`), add one Lean model shared by proofs and trace checks, then refinement edges and trusted-base nodes. Start with the spike in [`docs/v2-notes-lean.md`](v2-notes-lean.md). Adding Lean must change no claim identity, approval or schema.
 - **2.0.0** when the Phase 5 and Phase 6 gates pass and the owner approves the release. The gate criteria for Phases 5 and 6 are set in their briefs.
 
 **After a "no-go":** the orchestrating agent writes up why, with a recommendation to narrow or stop. Phases 5 and 6 do not start.
 
 ## Delegated work
 
-Decided 2026-12-22. Agents may do these parts of the owner's human roles, and the owner signs off each batch at its end:
+Decided 2026-12-22. Agents may do these parts of the owner's human roles:
 
 - review model and harness changes;
 - pre-sort claims;
-- approve low-risk claims. Here "low-risk" means claims quoted directly from documentation;
+- make delegated approvals, under the rules below;
 - draft rulings on findings.
 
 The owner keeps every other approval and every other ruling.
 
-- **Recording.** A delegated approval is recorded with delegated provenance, not as the owner's, so it can be found and undone. The owner has a list of them to undo.
-- **Drafts.** One finding in five hides its draft ruling until the owner answers. The report shows how often the drafts changed the owner's answer.
+- **Delegated approvals.** Accepted for `approve` only. A delegated approval is refused unless the claim is stated, every source it cites is documentation, the claim quotes that documentation directly, and its subject is not in `settings.high_risk`. An inferred claim is never approved by delegation, so V2-002 and V2-003 are met with this one exception. Each accepted delegated approval is recorded with delegated provenance, not as the owner's, and is listed for the owner to undo.
+- **Drafted rulings.** Drafts are not decisions. One finding in five hides its draft until the owner answers. Only the owner's ruling is recorded, as a `ruling` decision. The report shows how often the drafts changed the owner's answer.
 - **Reporting.** Every result is reported with and without the delegated approvals, as the replay report requires.
 
 ## Not in this plan
@@ -289,6 +291,14 @@ Anything that touches v1, CI configuration, `AGENTS.md`, `PROJECT_AGENT.md`, `te
 ## Limits that stay
 
 v1, `duke/`, CI files, `AGENTS.md` and `PROJECT_AGENT.md` need the owner. Target code runs only in the VM. Engine implementers never see evaluator material. Agents never handle keys or passwords.
+
+## Owner's steps
+
+- approve each phase brief and its limit;
+- install and sign in to the `claude` CLI before Gate 2A;
+- keep the laptop open during live runs;
+- do the review sessions;
+- make the gate decisions.
 
 ## Main risks
 

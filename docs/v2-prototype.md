@@ -119,7 +119,8 @@ The hypothesis under test, not a settled design:
 **Change to two bars, 2026-12-22 (owner decision).** Phase 1 records Gaps and Recheck cost as not measured (see the results below). From Phase 2A on, the two bars are these instead, as set in [the plan](v2-plan.md#phase-2a-detect-defects-in-changed-code):
 
 - **Gaps** is replaced. The empty-requirement case cannot be measured, because the search cannot test any claim about the default capacity (see the corrections of 2026-12-22 below). The replacement is a new seeded weak requirement on a method the search can test. It is measured at Gate 2A: the weak requirement is proposed as a missing claim in at least 2 of 3 runs. It is recorded pass or fail, and it triggers no fix round before the replay.
-- **Recheck cost** becomes cost per confirmed defect. The model spend across the sealed changes, divided by the defects confirmed in them, is no higher than the one-shot read's, with detection at least the one-shot read's. It is first measured at Gate 2A. Each gate records it, and it triggers no fix round before the replay.
+- **Recheck cost** becomes: cost per confirmed defect no higher than the one-shot read's; recorded, no fix round. It is first measured at Gate 2A, and each gate records it.
+- **Phase 1 cap.** The $60 cumulative cap is Phase 1's own cap. It bounds the rerun together with the $20 close-out limit in [the plan](v2-plan.md). Each later phase uses its own limit from the plan's phase table, set as the engine's cap in that phase's brief.
 
 The other bars are unchanged, and the Phase 1 results above stay as recorded.
 
