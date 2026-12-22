@@ -122,7 +122,7 @@ The hypothesis under test, not a settled design:
 - **Recheck cost** becomes: cost per confirmed defect no higher than the one-shot read's; recorded, no fix round. It is first measured at Gate 2A, and each gate records it.
 - **Phase 1 cap.** The $60 cumulative cap is Phase 1's own cap. It bounds the rerun together with the $20 close-out limit in [the plan](v2-plan.md). Each later phase uses its own limit from the plan's phase table, set as the engine's cap in that phase's brief.
 
-The other bars are unchanged, and the Phase 1 results above stay as recorded.
+The other bars are unchanged, and the Phase 1 results below stay as recorded.
 
 Two limits on these bars, found in review:
 
