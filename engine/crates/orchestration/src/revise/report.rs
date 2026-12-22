@@ -1,6 +1,7 @@
 //! The reports of the loops. Every list is sorted, and the types serialise to a fixed field order, so two runs over the
 //! same inputs give the same bytes.
 
+use crate::report::Environment;
 use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
 
@@ -16,6 +17,10 @@ pub struct ReviseReport {
     pub revision: Revision,
     /// The digest of the network at `revision`: the new network, or the base network when unchanged.
     pub network: Digest,
+    /// The environment the checks behind the report ran under: the runner's when this run ran checks, and the environment
+    /// its head recorded when it ran none (a no-op copies its base's, and an already applied change its own). `None` when
+    /// the head records none (O88).
+    pub environment: Option<Environment>,
     /// How each claim of the base fared.
     pub identity: Identity,
     /// The counted findings, from the decision crate.
@@ -210,6 +215,8 @@ pub struct CheckReport {
     pub revision: Revision,
     /// The digest of the network at `revision` after the run.
     pub network: Digest,
+    /// The environment of the runner the checks ran under. The stored report records it, not the network (O88).
+    pub environment: Environment,
     /// How many times the check runner was asked to run a check.
     pub check_runs: usize,
     /// The checks that did not run, with the reason given.

@@ -4,9 +4,9 @@ mod support;
 
 use hypertrial_contracts::RelPath;
 use hypertrial_decision::{
-    Ambiguity, CarryClass, CheckRun, DecisionError, Finding, MatchFailure, MatchJudgement,
-    OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_findings, carry_over,
-    judge_proposals,
+    Ambiguity, CarryClass, ChangedCheck, CheckRun, DecisionError, Finding, MatchFailure,
+    MatchJudgement, OrphanReason, ProposedMatch, RevisionFacts, Verdict, carry_findings,
+    carry_over, judge_proposals,
 };
 use hypertrial_evidence::RecordChanges;
 use serde_json::json;
@@ -16,6 +16,7 @@ use support::*;
 const FULL: &str = "claim-full-rejects";
 const BOUNDED: &str = "claim-size-bounded";
 const CHECK: &str = "check-full-enqueue";
+const OBLIGATION: &str = "obligation-size-unchanged";
 
 /// A claim written at the new revision that proposes to succeed an orphan. Its subject is the fixture's bounded claim
 /// subject, so it resolves whenever the test's resolving set says so.
@@ -83,7 +84,11 @@ fn a_no_op_change_carries_every_claim_and_raises_no_finding() {
     assert_eq!(report.carried_count(), report.claims().len());
     assert_eq!(report.claims().len(), 2);
     assert!(report.orphans().is_empty());
-    assert!(carry_findings(&report).is_empty());
+    assert!(
+        carry_findings(&network_of(&previous), &report)
+            .expect("findings")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -99,10 +104,13 @@ fn a_check_that_passed_and_fails_now_is_behavior_changed_and_raised() {
     .expect("carried");
     assert_eq!(class_of(&report, FULL), CarryClass::BehaviorChanged);
     assert_eq!(
-        carry_findings(&report),
+        carry_findings(&network_of(&previous), &report).expect("findings"),
         vec![Finding::BehaviorChanged {
             claim: id(FULL),
-            checks: vec![id(CHECK)]
+            checks: vec![ChangedCheck {
+                check: id(CHECK),
+                obligation: id(OBLIGATION),
+            }],
         }]
     );
     let full = report.claim(&id(FULL)).expect("listed");
@@ -129,10 +137,13 @@ fn a_changed_check_stays_raised_when_another_check_of_the_claim_does_not_run() {
     );
     assert_eq!(full.behavior_changed, vec![id(CHECK)]);
     assert_eq!(
-        carry_findings(&report),
+        carry_findings(&network_of(&previous), &report).expect("findings"),
         vec![Finding::BehaviorChanged {
             claim: id(FULL),
-            checks: vec![id(CHECK)]
+            checks: vec![ChangedCheck {
+                check: id(CHECK),
+                obligation: id(OBLIGATION),
+            }],
         }]
     );
     assert_eq!(report.orphans().len(), 1);
@@ -154,7 +165,11 @@ fn an_error_now_orphans_the_claim_and_reports_the_error() {
         class_of(&report, FULL),
         CarryClass::Orphaned(vec![OrphanReason::Errored(id(CHECK))])
     );
-    assert!(carry_findings(&report).is_empty());
+    assert!(
+        carry_findings(&network_of(&previous), &report)
+            .expect("findings")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -178,7 +193,11 @@ fn a_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
             report.claim(&id(FULL)).expect("listed").checks[0].now,
             CheckRun::Inconclusive
         );
-        assert!(carry_findings(&report).is_empty());
+        assert!(
+            carry_findings(&network_of(&previous), &report)
+                .expect("findings")
+                .is_empty()
+        );
     }
 }
 
@@ -525,4 +544,178 @@ fn two_proposals_sharing_an_edge_id_are_both_refused() {
             "{reasons:?}"
         );
     }
+}
+
+/// Adds obligation `name` on `subject`, derived by `claim` and discharged by `check`. The fixture's obligation and its two
+/// edges are the templates, so only the identifiers, the subject and the endpoints differ.
+fn with_obligation(
+    values: &mut Vec<serde_json::Value>,
+    name: &str,
+    subject: &str,
+    claim: &str,
+    check: &str,
+) {
+    let mut obligation = value_of(values, OBLIGATION);
+    obligation["id"] = json!(name);
+    obligation["statement"]["subject"] = json!(subject);
+    let sentence = obligation["sentence"]
+        .as_str()
+        .expect("sentence")
+        .replace(ENQUEUE, subject);
+    obligation["sentence"] = json!(sentence);
+    values.push(obligation);
+    let mut derives = value_of(values, "edge-full-derives-size");
+    // Sorts after edge-full-derives-size, so record order alone would list the fixture's obligation first.
+    derives["id"] = json!(format!("edge-{name}-derives-from-{claim}"));
+    derives["from"] = json!(claim);
+    derives["to"] = json!(name);
+    values.push(derives);
+    let mut discharges = value_of(values, "edge-check-discharges-size");
+    discharges["id"] = json!(format!("edge-{check}-discharges-{name}"));
+    discharges["from"] = json!(check);
+    discharges["to"] = json!(name);
+    values.push(discharges);
+}
+
+/// Adds a passing result of `check` at the previous revision, as the fixture's result is for its check. Without one, the
+/// check's verdict before the change is not a pass, so a change to it is not behaviour changed.
+fn with_passing_result(values: &mut Vec<serde_json::Value>, check: &str) {
+    let mut result = value_of(values, "result-full-enqueue-r1");
+    result["id"] = json!(format!("result-{check}"));
+    values.push(result);
+    let mut evidences = value_of(values, "edge-result-evidences-check");
+    evidences["id"] = json!(format!("edge-result-{check}-evidences-{check}"));
+    evidences["from"] = json!(format!("result-{check}"));
+    evidences["to"] = json!(check);
+    values.push(evidences);
+}
+
+#[test]
+fn a_changed_check_stands_for_the_lowest_identifier_obligation_of_its_claim_that_it_discharges() {
+    // The check discharges obligation-size-unchanged and obligation-size-kept. The second sorts first.
+    let mut previous = fixture_values();
+    with_obligation(&mut previous, "obligation-size-kept", ENQUEUE, FULL, CHECK);
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    assert_eq!(
+        carry_findings(&network_of(&previous), &report).expect("findings"),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![ChangedCheck {
+                check: id(CHECK),
+                obligation: id("obligation-size-kept"),
+            }],
+        }]
+    );
+}
+
+#[test]
+fn a_check_that_discharges_another_claims_lower_identifier_obligation_stands_for_its_own_claims() {
+    // The bounded claim derives obligation-a-bounded, which sorts before the full claim's obligation, and the check
+    // discharges it too. The full claim's finding names its own obligation. The bounded claim is raised as well.
+    let mut previous = fixture_values();
+    with_obligation(
+        &mut previous,
+        "obligation-a-bounded",
+        WAITING_QUEUE,
+        BOUNDED,
+        CHECK,
+    );
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    assert_eq!(
+        carry_findings(&network_of(&previous), &report).expect("findings"),
+        vec![
+            Finding::BehaviorChanged {
+                claim: id(FULL),
+                checks: vec![ChangedCheck {
+                    check: id(CHECK),
+                    obligation: id(OBLIGATION),
+                }],
+            },
+            Finding::BehaviorChanged {
+                claim: id(BOUNDED),
+                checks: vec![ChangedCheck {
+                    check: id(CHECK),
+                    obligation: id("obligation-a-bounded"),
+                }],
+            },
+        ]
+    );
+}
+
+#[test]
+fn each_changed_check_is_named_with_its_own_obligation_in_identifier_order() {
+    // check-full-enqueue-b discharges obligation-size-kept, which sorts first, and obligation-size-unchanged. The first
+    // check discharges obligation-size-unchanged only.
+    let mut previous = fixture_values();
+    with_second_check(&mut previous);
+    with_passing_result(&mut previous, "check-full-enqueue-b");
+    with_obligation(
+        &mut previous,
+        "obligation-size-kept",
+        ENQUEUE,
+        FULL,
+        "check-full-enqueue-b",
+    );
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing()), ("check-full-enqueue-b", failing())],
+    )
+    .expect("carried");
+    assert_eq!(
+        carry_findings(&network_of(&previous), &report).expect("findings"),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![
+                ChangedCheck {
+                    check: id(CHECK),
+                    obligation: id(OBLIGATION),
+                },
+                ChangedCheck {
+                    check: id("check-full-enqueue-b"),
+                    obligation: id("obligation-size-kept"),
+                },
+            ],
+        }]
+    );
+}
+
+#[test]
+fn a_changed_check_with_no_obligation_of_its_claim_in_the_network_is_refused() {
+    // carry_over lists a changed check only when it discharges an obligation of the claim. Without the claim's derives
+    // edge, this network has none of the claim's obligations, so the findings cannot name one.
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    let mut without_derives = fixture_values();
+    remove(&mut without_derives, "edge-full-derives-size");
+    assert_eq!(
+        carry_findings(&network_of(&without_derives), &report),
+        Err(DecisionError::ChangedCheckWithoutObligation {
+            claim: id(FULL),
+            check: id(CHECK),
+        })
+    );
 }

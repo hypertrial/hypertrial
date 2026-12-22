@@ -258,6 +258,7 @@ mod tests {
             base: Revision::new(&"a".repeat(40)).expect("revision"),
             revision: Revision::new(&"b".repeat(40)).expect("revision"),
             network: hypertrial_contracts::Digest::of_bytes(b"network"),
+            environment: None,
             identity: crate::revise::Identity {
                 previous: vec![id("clm-0001"), id("clm-0002"), id("clm-0003")],
                 carried: vec![id("clm-0001"), id("clm-0002")],
@@ -308,6 +309,7 @@ mod tests {
             run: None,
             revision: Revision::new(&"c".repeat(40)).expect("revision"),
             network: None,
+            environment: None,
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
             suspected: Vec::new(),

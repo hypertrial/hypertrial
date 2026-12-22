@@ -5,14 +5,67 @@
 
 use crate::Error;
 use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
+use crate::ports::RunEnvironment;
 use crate::revise::{CheckReport, FindingEntry, Identity, ReviseReport};
 use crate::store::Store;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
 use serde::Serialize;
 use serde_json::Value;
+use std::fmt;
 
 /// The format name of the engine report.
 pub const FORMAT: &str = "hypertrial-engine-report/1";
+
+/// The environment a check ran under: the pinned harness and the image the checks ran in. A check's and a revise's report
+/// carry the environment of the runner they were given. `revise` refuses a base that was checked under another (O88).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Environment {
+    /// The digest of the pinned harness.
+    pub harness_sha256: Digest,
+    /// The identifier of the image the checks ran in.
+    pub image_id: String,
+}
+
+impl From<RunEnvironment> for Environment {
+    fn from(environment: RunEnvironment) -> Self {
+        Self {
+            harness_sha256: environment.harness_sha256,
+            image_id: environment.image_id,
+        }
+    }
+}
+
+impl fmt::Display for Environment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "harness {} and image {}",
+            self.harness_sha256, self.image_id
+        )
+    }
+}
+
+/// The environment that a stored engine report records, or `None` when it records none: a report from before the field
+/// was added has no `environment` key. Fails with the reason when the field does not hold an environment.
+pub(crate) fn environment_of(bytes: &[u8]) -> Result<Option<Environment>, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    let environment = match value.get("environment") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(environment) => environment,
+    };
+    let harness = environment
+        .get("harness_sha256")
+        .and_then(Value::as_str)
+        .ok_or("the environment names no harness digest")?;
+    let image = environment
+        .get("image_id")
+        .and_then(Value::as_str)
+        .ok_or("the environment names no image")?;
+    Ok(Some(Environment {
+        harness_sha256: Digest::from_hex(harness).map_err(|error| error.to_string())?,
+        image_id: image.to_owned(),
+    }))
+}
 
 /// One build or revise, as the engine reports it. Fields that a command does not produce are `null` or empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -25,6 +78,12 @@ pub struct EngineReport {
     pub revision: Revision,
     /// The network digest of the revision, when one was written.
     pub network: Option<Digest>,
+    /// The environment the checks behind the report ran under: the runner's, for a check or a revise that ran checks, and the
+    /// one its head recorded, for a revise that ran none (O88). A build's is the one its run recorded, not the runner's, so a
+    /// resume under another runner reports the environment that made the results (O35). It is `null` only for a build whose
+    /// run recorded none. A stored report from before this field has no `environment` key at all, which `environment_of`
+    /// reads as none.
+    pub environment: Option<Environment>,
     /// What the model calls cost, in dollars.
     pub spent_usd: Cost,
     /// The findings of a revise. A build raises none.
@@ -64,6 +123,7 @@ impl EngineReport {
             run: Some(report.run.clone()),
             revision: report.revision.clone(),
             network: report.network,
+            environment: report.environment.clone(),
             spent_usd: report.model_cost,
             findings: Vec::new(),
             suspected: report.suspected.clone(),
@@ -84,6 +144,7 @@ impl EngineReport {
             run: None,
             revision: report.revision.clone(),
             network: Some(report.network),
+            environment: report.environment.clone(),
             spent_usd: report.model_cost,
             findings: report.findings.clone(),
             suspected: Vec::new(),
@@ -104,6 +165,7 @@ impl EngineReport {
             run: None,
             revision: report.revision.clone(),
             network: Some(report.network),
+            environment: Some(report.environment.clone()),
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
             suspected: Vec::new(),

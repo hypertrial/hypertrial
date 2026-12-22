@@ -20,7 +20,7 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
     NonceSource, Part, RunEnvironment, Stub, StubKind, StubOutcome,
 };
-use hypertrial_orchestration::report::{EngineReport, stored_report};
+use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -4407,6 +4407,7 @@ fn the_engine_report_of_a_build_has_the_same_bytes_when_its_completed_run_is_res
     assert_eq!(
         keys,
         [
+            "environment",
             "error",
             "findings",
             "format",
@@ -5963,19 +5964,29 @@ fn the_stored_report_of_a_completed_build_is_the_engine_report_the_build_returne
         None,
     )
     .expect("build");
-    let returned = EngineReport::from_build(&report)
-        .expect("report")
-        .canonical_json()
-        .expect("canonical");
+    let returned = EngineReport::from_build(&report).expect("report");
+    let recorded = Environment {
+        harness_sha256: Digest::of_bytes(b"harness"),
+        image_id: "image-test".to_owned(),
+    };
+    assert_eq!(
+        returned.environment,
+        Some(recorded.clone()),
+        "the run's environment"
+    );
+    let returned = returned.canonical_json().expect("canonical");
     let stored = stored_report(&searching.store, &searching.revision()).expect("stored");
     assert_eq!(stored, returned, "the search is on");
 
     let plain = Fixture::new(&[]);
     let report = run(&plain, &happy_model(), &Runner::default()).expect("build");
-    let returned = EngineReport::from_build(&report)
-        .expect("report")
-        .canonical_json()
-        .expect("canonical");
+    let returned = EngineReport::from_build(&report).expect("report");
+    assert_eq!(
+        returned.environment,
+        Some(recorded),
+        "the run's environment"
+    );
+    let returned = returned.canonical_json().expect("canonical");
     assert_eq!(
         stored_report(&plain.store, &plain.revision()).expect("stored"),
         returned,
@@ -6270,6 +6281,23 @@ fn a_run_stranded_after_its_head_moved_finishes_under_another_environment_when_i
     .expect("a replay that runs no check finishes under another environment");
     assert_eq!(resumed.stopped, None);
     assert_eq!(resumed.network, first.network);
+    // The replay ran under the runner's image, but the results are the run's: the report names the recorded environment.
+    assert_eq!(
+        first
+            .environment
+            .as_ref()
+            .map(|environment| environment.image_id.as_str()),
+        Some("image-test")
+    );
+    assert_eq!(resumed.environment, first.environment);
+    assert_eq!(
+        stored_report(&fixture.store, &fixture.revision()).expect("stored"),
+        EngineReport::from_build(&resumed)
+            .expect("report")
+            .canonical_json()
+            .expect("canonical"),
+        "the stored report of the resumed build is its printed report"
+    );
     assert_verifies(fixture);
 }
 
