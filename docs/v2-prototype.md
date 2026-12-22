@@ -224,6 +224,17 @@ For reference only, not a v2 bar: on the contradictory and vacuous specification
 
 **What the failures point to.** The model gateway does not retry a malformed reply, and a claims reply with an uncited claim is refused whole, which is the open `minItems` finding recorded under O80 in `docs/v2-orchestration.md` and matches the two "shorter than the schema allows" stops. The third stop, an unmatched quote, is a different failure. One repair round is all a stage gets, and its failure stops the build. Revise gives its adjudicator no claim sentences. On these 11 cases, rerunning revision 1's checks produced findings on one defect case only. The Sources Disagree stage ran but reported nothing on the contradictory case. Whether to fix these and rerun, or to record the prototype as finished on this result, is the owner's decision.
 
+### Fix and rerun (decided 2026-12-22)
+
+The owner chose to fix the engine and rerun rather than record Phase 1 as finished on the result above. Three read-only investigations of the stored runs found:
+
+- **Claim sentences.** Revise has each carried claim in hand when it writes its report but writes only the claim and check IDs. Fixed by O81 in `docs/v2-orchestration.md`.
+- **Malformed replies.** The two "shorter than the schema allows" stops were refused by the model gateway's schema check (`minItems` on `citations`) before the stage's own repair round could run, so one uncited claim discarded every claim in the reply. The unmatched quote at `sources-disagree` was treated as a fault of the whole reply, so a failed repair stopped the build. Fixed by O82 and O83.
+- **Sources Disagree.** The result row above is wrong about the input: the three builds were base builds of the healthy revision, whose sources agree (every reply was "do not disagree"). The contradiction exists only in v13b-02's changed revision, which only `revise` saw, and revise makes no model call and has no Sources Disagree stage. So the stage was never shown the case. The owner chose to measure it by a fresh build of v13b-02's changed revision, three times, with no change to revise. A latent pairing fault found on the way is fixed by O84.
+- **The five silent defect cases** (v13b-01, 04, 05, 06, 10) are a coverage limit, not a fault in revise: every check of revision 1 was rerun against the changed code and passed, and none exercises the changed behaviour (for example `__len__` and the cross-operation obligations, which have no check and are listed as gaps). The owner chose to record this as a limit of rerunning existing checks and to take writing new checks for changed code into Phase 2. The rerun does not change revise for it.
+
+The rerun uses the frozen inputs above, with the engine at the commit that carries O81 to O84 and the evaluator extended to build v13b-02's changed revision. It is a fresh run, adjudicated blind with the claim sentences, and its results are recorded below this section beside the first run's, which stay as they are.
+
 ## Corrections to the Notion page
 
 Found while writing this brief and applied to the page on 2026-12-18: the V2-004, V2-007 and V2-009 criteria, the origins of the SCL and IVL loops, where V11-014 applies, what v1 staleness follows, the Paper Review heading on trivial code, and the wording of step 1. Two items remain open:
