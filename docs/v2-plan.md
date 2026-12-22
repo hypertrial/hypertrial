@@ -46,7 +46,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Backends | Tests and traces until the replay. Lean comes after it (Phase 6) |
 | Ruling | An answer at C approves the claim as a person's ruling. It cannot block until an executable check passes |
 | Roles A to E | The owner fills them. Agents propose the model and harness, and the owner accepts. The delegations are listed under [Delegated work](#delegated-work) |
-| Adjudication | One blind adjudicator, as in Phase 1, for the gates before the replay. The replay uses two blind agents (see the 2026-12-22 table) |
+| Adjudication | One blind adjudicator, as in Phase 1, for the gates before the replay (the 2026-12-18 text said this for the prototype only; see [the additions](#added-by-the-orchestrating-agent)). The replay uses two blind agents (see the 2026-12-22 table) |
 | Replay history | One Iceberg-Go subsystem's merged pull requests over a fixed window, frozen before any run |
 | Stale Notion pages | Brought in line before engine work |
 | Versions | Each phase ends in a tag `2.0.0-alpha.N`, numbered by the phase map |
@@ -122,7 +122,9 @@ This document is an edited version of the text the owner approved on 2026-12-22,
 - **Phase 0, setup.** The plan was committed, and the ten-crate workspace is under `engine/crates/`. The Phase 0 items are listed in the 2026-12-18 version of this plan, in git history; their status is not restated here.
 - **Phase 1, prototype on waiting-queue.** The scope and pass bars are in [`docs/v2-prototype.md`](v2-prototype.md). The first comparison run and the rerun are recorded there, with their results and deviations.
 
-## Phase 1 close-out (current)
+## Phase 1 close-out (done)
+
+The owner closed Phase 1 on 2026-12-22, and the tag `2.0.0-alpha.1` was pushed at `6c9d290` the same day. The steps below are kept as they were approved.
 
 Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evaluator refused the resume in step 3, so the orchestrating agent discarded the interrupted build and built it again, without asking first ([deviations](v2-prototype.md#rerun-results-against-cd885e6-2026-12-22)). One base build is an error, and ten of the 33 runs have no result, as the results record.
 
@@ -161,7 +163,7 @@ Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evalu
 - `decision/src/{carry,finding}.rs`: `judge_proposals` and the finding kinds.
 - `cli/src/{args,commands}.rs`: model and budget flags on `revise`, and `--no-new-checks`.
 
-**Fix alongside:**
+**Fix alongside** (the last four are specified by O86 to O89 in `docs/v2-orchestration.md`):
 
 - `make check`. The Python lint failures in `adapters/harness/python/harness.py` were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on this replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.

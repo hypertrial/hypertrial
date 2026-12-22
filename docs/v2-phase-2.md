@@ -19,7 +19,7 @@ Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end o
 5. **Past fixes.** Use the fixes waiting-queue has, and report the count.
 6. **`actor`** is the GitHub login.
 7. **Seeded sets** live in `hypertrial-targets-eval`.
-8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. The phase limits approved on 2026-12-22 replace the first part. The OpenAI call is deferred with the challenge (see [Deferred](#deferred)).
+8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. The phase limits of the 2026-12-22 plan, each approved by the owner before it is spent, replace the first part. The OpenAI call is deferred with the challenge (see [Deferred](#deferred)).
 9. **Proposed and rejected claims.** Acceptance makes a proposed claim `observed`. A rejected claim needs no status.
 
 ## The question
@@ -79,7 +79,7 @@ Paths are under `engine/crates/`.
 
 - `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
 - The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice. Specified by O86 in `docs/v2-orchestration.md`.
-- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun. Specified by O87.
+- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The checks stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun. Specified by O87.
 - Refusing `revise` across harness versions. Specified by O88.
 - Moving the check-to-obligation rule into `decision`. Specified by O89.
 
