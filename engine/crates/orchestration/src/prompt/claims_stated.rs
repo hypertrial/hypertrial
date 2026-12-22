@@ -1,6 +1,6 @@
 //! Stage S1a: stated claims, what the documents and tests of the target say the package must do.
 
-use super::{Prompt, PromptError, included, symbol_list};
+use super::{Prompt, PromptError, Repair, included, symbol_list};
 use hypertrial_contracts::RelPath;
 use hypertrial_repository::{Snapshot, SymbolIndex};
 use serde_json::{Value, json};
@@ -82,6 +82,7 @@ pub fn prompt(
         instruction: instruction(index, package),
         parts,
         schema: schema(),
+        repair: Repair::RefusedClaims,
     })
 }
 

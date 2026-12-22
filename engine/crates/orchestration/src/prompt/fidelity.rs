@@ -1,6 +1,6 @@
 //! Stage S3f: fidelity. For one claim, judge each of its obligations and say whether together they cover the claim.
 
-use super::{Prompt, PromptError, record_part};
+use super::{Prompt, PromptError, Repair, record_part};
 use hypertrial_contracts::Record;
 use serde_json::{Value, json};
 
@@ -49,6 +49,7 @@ pub fn prompt(claim: &Record, obligations: &[Record]) -> Result<Prompt, PromptEr
         instruction: INSTRUCTION.to_owned(),
         parts,
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

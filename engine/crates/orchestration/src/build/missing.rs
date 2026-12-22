@@ -1,4 +1,4 @@
-//! Stage S8: missing claims. One `missing-claim/1` call is made for each survivor of the search (S7), whose reply passes the
+//! Stage S8: missing claims. One `missing-claim/2` call is made for each survivor of the search (S7), whose reply passes the
 //! same validation as a stated claim (S1). An accepted claim is written with status `proposed`, the only use of that
 //! status, and it is about the survivor's own subject. A survivor is listed as a gap with the claims proposed for it.
 //!
@@ -34,23 +34,22 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
             &survivor.implementation,
             &files,
         )?;
-        let items =
-            run.gather_replacing(missing_claim::STAGE, &prompt, &mut out, &|value, info| {
-                let checked = claims::validate_reply(inventory, Basis::Stated, value, info)?;
-                Ok(checked
-                    .into_iter()
-                    .map(|(label, item)| match item {
-                        Ok(candidate) if candidate.subject != subject => (
-                            label,
-                            Err(format!(
-                                "the subject is {}, not the survivor's subject {subject}",
-                                candidate.subject
-                            )),
-                        ),
-                        other => (label, other),
-                    })
-                    .collect())
-            })?;
+        let items = run.gather(missing_claim::STAGE, &prompt, &mut out, &|value, info| {
+            let checked = claims::validate_reply(inventory, Basis::Stated, value, info)?;
+            Ok(checked
+                .into_iter()
+                .map(|(label, item)| match item {
+                    Ok(candidate) if candidate.subject != subject => (
+                        label,
+                        Err(format!(
+                            "the subject is {}, not the survivor's subject {subject}",
+                            candidate.subject
+                        )),
+                    ),
+                    other => (label, other),
+                })
+                .collect())
+        })?;
         let proposed = claims::write(
             run,
             inventory,

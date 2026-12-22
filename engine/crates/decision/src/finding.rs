@@ -94,8 +94,8 @@ pub fn survivor_findings(
     Ok(findings)
 }
 
-/// The Sources Disagree candidates of `current`: pairs of stated claims on one subject that cite different documents or
-/// tests. Sorted.
+/// The Sources Disagree candidates of `current`: pairs of stated claims on one subject that cite documents or tests in
+/// different files. Sorted.
 pub fn source_candidates(current: &Network) -> Vec<Candidate> {
     let mut roles: BTreeMap<&RecordId, SourceRole> = BTreeMap::new();
     let mut paths: BTreeMap<&RecordId, &RelPath> = BTreeMap::new();

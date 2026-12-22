@@ -2,7 +2,7 @@
 //! documents or tests. The model says whether their passages cannot both hold, and it names one passage from each file.
 //! Each passage is checked against its file as a citation is (S1), so the question names real text from both sources.
 
-use super::{Prompt, PromptError, included, record_part};
+use super::{Prompt, PromptError, Repair, included, record_part};
 use hypertrial_contracts::{Record, RelPath};
 use hypertrial_repository::Snapshot;
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ pub fn prompt(
             included(snapshot, files.1)?,
         ],
         schema: schema(),
+        repair: Repair::Complete,
     })
 }
 

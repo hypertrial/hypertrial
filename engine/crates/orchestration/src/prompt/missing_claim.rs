@@ -2,7 +2,7 @@
 //! model is asked for a requirement that the documents and tests state, which the claim lacks and the stub would break.
 //! Its reply is validated as the stated claims are (S1), and an accepted claim is written with status `proposed`.
 
-use super::{Prompt, PromptError, included, record_part, symbol_list};
+use super::{Prompt, PromptError, Repair, included, record_part, symbol_list};
 use crate::prompt::claims_stated::claims_schema;
 use hypertrial_contracts::{Record, RelPath};
 use hypertrial_repository::{Snapshot, SymbolIndex};
@@ -37,6 +37,7 @@ pub fn prompt(
         instruction: instruction(index, package, implementation),
         parts,
         schema: schema(),
+        repair: Repair::RefusedClaims,
     })
 }
 

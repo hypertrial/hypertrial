@@ -200,14 +200,16 @@ fn two_stated_claims_citing_different_documents_are_a_candidate_and_inferred_one
 #[test]
 fn two_stated_claims_prefer_the_pair_of_two_files_over_a_pair_of_one_file() {
     let mut values = fixture_values();
-    // The first claim cites two ranges of the spec, and the second claim cites one of them and a decision record. The first
-    // pair of sources is two ranges of one file, so the candidate is the next pair, which is two different files.
+    // The first claim cites two ranges of the spec, and the second claim cites one of them and a decision record. The record
+    // sorts after the spec, so the first pair in the order of the sources is two ranges of one file, and the candidate is the
+    // next pair, which is two different files. A record that sorted before the spec would make the first pair two files, and
+    // the test would not tell the rule apart from a rule that takes the first pair.
     let mut spec = value_of(&values, "source-spec-capacity");
     spec["id"] = json!("source-spec-capacity-b");
     spec["lines"] = json!({"start": 7, "end": 9});
     values.push(spec);
     let mut decision = value_of(&values, "source-spec-capacity");
-    decision["id"] = json!("source-decision");
+    decision["id"] = json!("source-zz-decision");
     decision["path"] = json!("docs/decision.md");
     values.push(decision);
     values.push(json!({
@@ -235,14 +237,14 @@ fn two_stated_claims_prefer_the_pair_of_two_files_over_a_pair_of_one_file() {
         "revision": REV,
         "provenance": "engine",
         "from": "claim-full-rejects-b",
-        "to": "source-decision"
+        "to": "source-zz-decision"
     }));
     assert_eq!(
         source_candidates(&network_of(&values)),
         vec![Candidate::SourcesDisagree {
             subject: symbol(ENQUEUE),
             claims: (id(FULL), id("claim-full-rejects-b")),
-            sources: (id("source-spec-capacity"), id("source-decision")),
+            sources: (id("source-spec-capacity"), id("source-zz-decision")),
         }]
     );
     // When the second claim cites only the spec, every pair of sources is one file, so there is no candidate.

@@ -229,31 +229,6 @@ impl Run<'_> {
         out: &mut StageOut,
         validate: &Validate<'_, T>,
     ) -> Step<Vec<T>> {
-        self.gather_with(stage, prompt, out, validate, false)
-    }
-
-    /// Runs a prompt as [`Run::gather`] does, except that a repair replaces the first reply. The items kept are the repair's
-    /// accepted items, so an item the repair re-words is not kept twice. A refused item is one record: when the repair refuses
-    /// its label again, the record is the repair's refusal, and when the repair omits the label, the record is the first-reply
-    /// refusal. The claims stages use it, since their repair asks for the complete corrected answer.
-    pub(crate) fn gather_replacing<T: Keyed>(
-        &mut self,
-        stage: &'static str,
-        prompt: &Prompt,
-        out: &mut StageOut,
-        validate: &Validate<'_, T>,
-    ) -> Step<Vec<T>> {
-        self.gather_with(stage, prompt, out, validate, true)
-    }
-
-    fn gather_with<T: Keyed>(
-        &mut self,
-        stage: &'static str,
-        prompt: &Prompt,
-        out: &mut StageOut,
-        validate: &Validate<'_, T>,
-        replace: bool,
-    ) -> Step<Vec<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
@@ -285,10 +260,6 @@ impl Run<'_> {
                 }
                 Err(shape) => vec![("reply".to_owned(), Err(shape))],
             };
-            if replace && attempt == 1 {
-                items.clear();
-                keys.clear();
-            }
             let mut refused: Vec<(String, String)> = Vec::new();
             let mut accepted_now: BTreeSet<String> = BTreeSet::new();
             for (item, result) in checked {

@@ -1,7 +1,7 @@
 //! Stage S1b: inferred claims, what the code of one file guarantees for the symbols of the package.
 
 use super::claims_stated::claims_schema;
-use super::{Prompt, PromptError, included, symbol_list};
+use super::{Prompt, PromptError, Repair, included, symbol_list};
 use hypertrial_contracts::RelPath;
 use hypertrial_repository::{Snapshot, SymbolIndex};
 use serde_json::Value;
@@ -29,6 +29,7 @@ pub fn prompt(
         instruction: instruction(index, package, file),
         parts: vec![included(snapshot, file)?],
         schema: schema(),
+        repair: Repair::RefusedClaims,
     })
 }
 
