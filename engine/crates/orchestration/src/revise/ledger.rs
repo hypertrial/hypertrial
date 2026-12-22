@@ -101,7 +101,7 @@ impl Ledger for Store {
             Some(report) => {
                 let bytes = Store::read_report_for(self, &report, &network, revision)?;
                 environment_of(&bytes).map_err(|reason| Error::Corrupt {
-                    path: self.head_path(revision),
+                    path: self.report_path(&report),
                     reason: format!("the environment of its report: {reason}"),
                 })
             }

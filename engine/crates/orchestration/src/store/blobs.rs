@@ -59,6 +59,11 @@ impl Store {
         self.get_blob(REPORTS, digest, MAX_REPORT_BYTES)
     }
 
+    /// The file of the engine report `digest`, whether or not it is stored. A report that does not hold up is named by it.
+    pub(crate) fn report_path(&self, digest: &Digest) -> std::path::PathBuf {
+        self.sharded_path(REPORTS, digest, EXTENSION)
+    }
+
     /// Reads the stored engine report `digest` and checks that it is the report of `network` at `revision`: its bytes hash
     /// to `digest`, and they are canonical JSON of the report format that name that network and revision and no run (a
     /// check or a revise has none). Fails with [`Error::Missing`] when it is not stored, and with [`Error::Corrupt`] at its

@@ -25,8 +25,8 @@ use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelReply,
     RunEnvironment, Stub, StubKind, StubOutcome,
 };
-use hypertrial_orchestration::report::{EngineReport, stored_report};
-use hypertrial_orchestration::revise::{FindingEntry, Ports, check, revise};
+use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
+use hypertrial_orchestration::revise::{FindingEntry, Ports, ReviseError, check, revise};
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Repository, Snapshot};
 use serde_json::{Value, json};
@@ -912,5 +912,103 @@ fn end_to_end_the_sequence_matches_its_golden_reports_and_is_byte_identical_from
     assert_eq!(
         first, second,
         "a second run from scratch gives the same bytes"
+    );
+}
+
+/// A check runner under another harness: it checks as [`Runner`] does, and reports another harness digest.
+struct AnotherHarness(Runner);
+
+impl CheckRunner for AnotherHarness {
+    fn environment(&self) -> RunEnvironment {
+        RunEnvironment {
+            harness_sha256: Digest::of_bytes(b"another harness"),
+            image_id: "image-test".to_owned(),
+        }
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.0.run_check(snapshot, check, inputs)
+    }
+}
+
+#[test]
+fn a_base_whose_head_is_a_build_is_refused_under_another_harness_with_the_builds_environment() {
+    let fixture = Fixture::new(&[]);
+    let work = fixture.scratch.join("work");
+    fs::create_dir_all(&work).expect("work directory");
+    let nonces = CounterNonce::default();
+    // The build's head has no stored report: its environment is read from its run manifest.
+    let report = build(&BuildInput {
+        repo: &fixture.repo,
+        revision: &fixture.revision,
+        package: PACKAGE,
+        scratch: &fixture.scratch,
+        store: &fixture.store,
+        state: &fixture.state,
+        target: TARGET,
+        resume: None,
+        models: &happy_model(),
+        checks: &Runner::default(),
+        nonces: &nonces,
+        search: Search::Off,
+    })
+    .expect("build");
+    assert!(report.stopped.is_none(), "the build completes");
+    let base = base_snapshot(&fixture, &work.join("base"));
+    let changed = change(&fixture, &work, "comment", |dir| {
+        append(&dir.join("waiting_queue/__init__.py"), "\n# a comment\n");
+    });
+    let before = tree_bytes(&fixture.state);
+    let another = AnotherHarness(Runner::default());
+    let languages = languages();
+    let ports = Ports {
+        runner: &another,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let error = revise(
+        &fixture.store,
+        &fixture.revision(),
+        &base,
+        ChangeSource::Directory(&changed),
+        &work.join("out-comment"),
+        &ports,
+    )
+    .expect_err("refused under another harness");
+    let ReviseError::Environment {
+        base: named,
+        recorded,
+        runner,
+        successor,
+    } = &error
+    else {
+        panic!("an environment refusal, got {error}");
+    };
+    assert_eq!(named, &fixture.revision());
+    assert_eq!(
+        recorded.as_deref(),
+        Some(&Environment {
+            harness_sha256: Digest::of_bytes(b"harness"),
+            image_id: "image-test".to_owned(),
+        }),
+        "the environment of the build's run"
+    );
+    assert_eq!(
+        **runner,
+        Environment {
+            harness_sha256: Digest::of_bytes(b"another harness"),
+            image_id: "image-test".to_owned(),
+        }
+    );
+    assert_eq!(successor, &None);
+    assert_eq!(
+        tree_bytes(&fixture.state),
+        before,
+        "nothing is written, ids.json included"
     );
 }

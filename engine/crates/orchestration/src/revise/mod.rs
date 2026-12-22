@@ -175,8 +175,9 @@ pub fn check(
 /// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
 ///   status rule judges them. Orphans are kept in the network and listed.
 ///
-/// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, or an
-/// internal invariant fails. A cited file that is gone does not fail the revision.
+/// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, the
+/// base's checks ran under another environment or theirs is not recorded (`ReviseError::Environment`), or an internal
+/// invariant fails. A cited file that is gone does not fail the revision.
 pub fn revise(
     ledger: &dyn Ledger,
     base_revision: &Revision,

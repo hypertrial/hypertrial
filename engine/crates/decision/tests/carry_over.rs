@@ -565,7 +565,8 @@ fn with_obligation(
     obligation["sentence"] = json!(sentence);
     values.push(obligation);
     let mut derives = value_of(values, "edge-full-derives-size");
-    derives["id"] = json!(format!("edge-{claim}-derives-{name}"));
+    // Sorts after edge-full-derives-size, so record order alone would list the fixture's obligation first.
+    derives["id"] = json!(format!("edge-{name}-derives-from-{claim}"));
     derives["from"] = json!(claim);
     derives["to"] = json!(name);
     values.push(derives);

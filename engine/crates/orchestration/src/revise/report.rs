@@ -215,7 +215,7 @@ pub struct CheckReport {
     pub revision: Revision,
     /// The digest of the network at `revision` after the run.
     pub network: Digest,
-    /// The environment of the runner the checks ran under, which the network records (O88).
+    /// The environment of the runner the checks ran under. The stored report records it, not the network (O88).
     pub environment: Environment,
     /// How many times the check runner was asked to run a check.
     pub check_runs: usize,

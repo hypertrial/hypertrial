@@ -59,7 +59,7 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
   refuses a head that a stored network names as its previous.
   Each check and revise report carries the environment of its runner (`report::Environment`: the harness digest and the
-  image, O88). `revise` refuses, with `ReviseError::Environment`, a base whose head records another environment or none,
+  image, O88). A no-op or an already applied revise carries the environment its head records, not its runner's. `revise` refuses, with `ReviseError::Environment`, a base whose head records another environment or none,
   after the no-op and already-applied returns and before any check runs, so nothing is written. `Ledger::environment`
   reads the environment a head records: from its stored report, or from a build's run manifest.
 - **Fakes** (`src/fake.rs`, feature `fake`). One fake per port, for tests here and in other crates.
