@@ -105,8 +105,8 @@ fn instruction(index: &SymbolIndex, package: &str) -> String {
          Use an empty list when there are none.\n\
          \n\
          State only what a document or a test says. Do not state behaviour that only the code shows. Do not repeat a claim. \
-         When files say different things about the same behaviour, state each version as its own claim citing only its own \
-         file; do not reconcile, merge or drop either, since differing versions are not repeats.\n\
+         When files say different things about the same behaviour, state each version as its own claim, naming the same symbol, \
+         citing only its own file; do not reconcile, merge or drop any of them, since differing versions are not repeats.\n\
          \n\
          Symbols of the package:\n\
          {}\n\

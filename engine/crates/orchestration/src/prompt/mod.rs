@@ -44,7 +44,7 @@ const MAX_REASON_CHARS: usize = 400;
 pub struct Prompt {
     /// The stage that makes the call.
     pub stage: &'static str,
-    /// The version of the prompt, such as `claims-stated/2`.
+    /// The version of the prompt, such as `<stage>/<number>`.
     pub prompt_version: &'static str,
     /// The instruction text the engine writes.
     pub instruction: String,

@@ -3138,7 +3138,7 @@ fn the_claims_stated_instruction_states_each_version_of_conflicting_files() {
         .into_iter()
         .find(|request| request.stage.as_str() == "claims-stated")
         .expect("a claims-stated request");
-    let sentence = "When files say different things about the same behaviour, state each version as its own claim citing only its own file; do not reconcile, merge or drop either, since differing versions are not repeats.";
+    let sentence = "When files say different things about the same behaviour, state each version as its own claim, naming the same symbol, citing only its own file; do not reconcile, merge or drop any of them, since differing versions are not repeats.";
     assert!(
         instruction_text(&stated).contains(sentence),
         "the instruction lacks the conflicting-versions sentence: {}",
@@ -3166,7 +3166,7 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
         "claims-stated",
         (
             "claims-stated/3",
-            "a828ac12fe576b62149fa2745baa198e256c3a851e3af0979895d85e860d9de2",
+            "11d0042cb1e3c16ce0245bba3ca867073d5b42f857fcbaabd2c29213b9fd92cd",
         ),
     ),
     (
