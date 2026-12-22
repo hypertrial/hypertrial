@@ -194,7 +194,29 @@ The README is unchanged. Its list still applies: items 3, 4 (the Sonnet and Haik
 - **Gaps: precondition fails.** The empty-requirement case's requirement is about the default capacity. Every subject a claim about it could name is one the engine does not stub: the constructor is `cannot_be_searched`, the capacity property is `not_applicable` (O79), and the class is not stubbable (O78). So no degenerate implementation can survive its claims, and, as the limit above says, the Gaps bar must be replaced. The replacement is the owner's decision and is not chosen here.
 - **Recheck cost: no baseline tonight.** The bar compares revise spend with the one-shot read's. The one-shot read needs the `claude` CLI, which the owner has not installed, so it does not run tonight. Revise spend is recorded and the comparison waits for the one-shot read.
 
-Results are recorded below against `d2f7dd0` when the runs finish.
+### Results against `d2f7dd0` (2026-12-22)
+
+Both runs ran on 2026-12-21 and 2026-12-22 with the frozen inputs above. Run 1 was scored with `htev eval score` after a blind adjudication: an independent agent filled in the template from the template and the sealed key alone.
+
+| Measure | Result | Evidence |
+| --- | --- | --- |
+| Records | Pass | The crate tests at `d2f7dd0`: 1489 pass |
+| Controls | Pass | The same tests, including the one that submits a check with a passing control |
+| Identity | **Pass** | No-op change (v13b-00): 21, 23 and 22 claims, all carried over in each run. Healthy and sound changes (v13b-03, v13b-09), pooled: 132 of 132 carried over. No orphan in any of the 33 runs |
+| Detection | **Fail** | 0 of 6 seeded defects detected in at least 2 of 3 runs. Five defect cases (01, 04, 05, 06, 10) reported nothing in any run. v13b-07 reported behaviour changes in all 3 runs (3, 3 and 2 claims whose checks passed before and fail now), but the adjudicator could not match any to the seeded defect, because the revise report carries no claim sentence, only claim and check IDs. The evaluator's README names this as the weakest point of the adjudication |
+| False findings | **Pass** | No finding on v13b-00, 03 or 09 in 9 of 9 runs |
+| Recheck cost | Not decided | Revise spent $0 on every one of the 33 changes (it makes no model call). The one-shot baseline did not run. The base builds cost $4.88 in all: $1.57, $1.79 and $1.52 per build, each including its stopped first attempt. Not gated |
+| Gaps | Not measured | The precondition fails (above). The replacement bar is the owner's |
+| Sources Disagree | **Fail** | 0 of 3 builds on the v13b-02 export reported a Sources Disagree finding or suspect. The stage ran in each, and each build completed. There was nothing to adjudicate |
+
+Not a v2 bar, recorded for reference: on the three specification cases (v13b-02, 08, 09), no run's output shows the requirement was questioned or flagged (0 of 3 each). The revise rows show only the run status.
+
+**Deviations.**
+
+- **Stopped base builds were resumed.** All three base builds stopped on a malformed model reply, with exit 3. Two replies were shorter than the schema allows (an empty list at `claims-stated` and at `claims-inferred`). The third quoted text that is not in `README.md` lines 29-30, even after repair (at `sources-disagree`). Each was resumed once with `--engine-resume`, the evaluator's documented path, and completed. The resumes cost $3.16, on top of $1.72 for the stopped attempts. The 30 revise runs that had errored on the stopped bases were rerun with `--redo`.
+- **Spend.** Run 1: $4.88. Run 2: $3.55 ($1.26, $1.18 and $1.11). Phase 1 total, including the earlier smokes: about $12.94 of the $60 cap.
+
+**What the failures point to.** The engine stops a build on a schema-bound malformed reply instead of retrying it. Revise gives its adjudicator no claim sentences. On these 11 cases, rerunning revision 1's checks catches one seeded defect at most. The Sources Disagree stage ran but reported nothing on the contradictory case. Whether to fix these and rerun, or to record the prototype as finished on this result, is the owner's decision.
 
 ## Corrections to the Notion page
 
