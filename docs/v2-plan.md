@@ -100,6 +100,17 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 - The tool-using agent is reported beside the others, with no bar.
 - A verifier who wrote none of the code records each bar.
 
+## Added by the orchestrating agent
+
+This document is an edited version of the text the owner approved on 2026-12-22, not a copy. Wording, file references and explanations differ, and rules still in force from the 2026-12-18 plan are carried over. The additions below go further: they set a rule, a condition or a piece of work that neither text has. The owner can change any of them.
+
+- **Gate rule.** Each sealed set other than set B is opened once, at the gate that uses it, after its digest is frozen.
+- **Limits.** Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
+- **Phase 2A.** The "Rules" block. Under "Fix alongside", how the remaining schema minimums are handled, and recovery from an answer that reaches the output limit. Re-running a tool-using agent run that fails because of the runner VM.
+- **Gate 2B.** The seeded weakenings and triage failures are sealed, and a blind author writes them. The approved text says only "seeded".
+- **Phase 4.** The count of commits in the replay window is run again before the freeze. The two judges' models and prompts are named before any run.
+- **Phase 2 brief.** The rules marked **Assumed** in [`docs/v2-phase-2.md`](v2-phase-2.md).
+
 ## Phase 0 and Phase 1 (history)
 
 - **Phase 0, setup.** The plan was committed, and the ten-crate workspace is under `engine/crates/`. The Phase 0 items are listed in the 2026-12-18 version of this plan, in git history; their status is not restated here.
@@ -107,13 +118,13 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 ## Phase 1 close-out (current)
 
-Steps 1 to 4 were done on 2026-12-22, and are kept as they were approved. One base build is an error, and ten of the 33 runs have no result, as the results record.
+Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evaluator refused the resume in step 3, so the orchestrating agent discarded the interrupted build and built it again, without asking first ([deviations](v2-prototype.md#rerun-results-against-cd885e6-2026-12-22)). One base build is an error, and ten of the 33 runs have no result, as the results record.
 
 1. Start the `hypertrial-runner` VM and update the local `main` checkout.
 2. Recreate the evaluator worktree at `b479d8e`, and update its path in `phase1-rerun/run.sh`. Check the binary's and the plan's SHA-256 against the pre-registration.
-3. Restart the rerun after its stop at 08:21 UTC on 2026-12-22, then run the remaining runs. Record the stop, and how the first base build was restarted, as deviations beside the results in `docs/v2-prototype.md`.
+3. Resume the interrupted base build with `--engine-resume`, then run the remaining runs. Record the stop as a deviation.
 4. Blind adjudication, `htev eval score`, and the results beside the first run's in `docs/v2-prototype.md`. Flag v13b-02 as not held out.
-5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR, once the rerun's result is recorded.
+5. Documentation PR: this plan, `docs/v2-phase-2.md`, and the bar changes in `docs/v2-prototype.md`. `docs/v2-handoff.md` is refreshed in this same PR.
 6. Update the Notion design and evaluation pages, checked by a second agent. Tag `2.0.0-alpha.1` after the owner's gate decision. Then start the Phase 2 session.
 
 ## Phase 2A: detect defects in changed code
