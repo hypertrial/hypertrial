@@ -31,7 +31,7 @@ Phase 1's first comparison run reported nothing on five of six seeded defects in
 | Phase 2 brief | All nine recommendations accepted, with one dated revision allowed after the first live run | |
 | Schema freeze | After the replay (Phase 5), not at the end of Phase 2 | Freeze at the end of the 2026-12-18 Phase 2 |
 | Merging and standing steps | Without asking, the orchestrating agent merges accepted pull requests in `engine/`, `ui/`, `docs/` and `hypertrial-targets-eval`, pushes phase tags after the owner's gate decision, builds pinned container images and updates Notion pages. See [Merging](#merging) | Merging |
-| Sessions and deadline | One new session per phase, Opus 5.5 at medium effort, as the owner asked on 2026-12-19. An Iceberg-Go result by the end of December 2027 | |
+| Sessions and deadline | One new session per phase, Opus 5.6 at high effort (the owner's instruction later on 2026-12-22; it was Opus 5.5 at medium effort, as asked on 2026-12-19). This is about the Claude Code sessions only: the model the engine calls stays `claude-opus-5-5` unless the owner changes it. An Iceberg-Go result by the end of December 2027 | |
 
 ### Still in force from 2026-12-18
 
@@ -104,6 +104,7 @@ If work runs late, cut in this order: attention-budget tuning, deep-tier schedul
 
 This document is an edited version of the text the owner approved on 2026-12-22, not a copy. Wording, file references and explanations differ, and rules still in force from the 2026-12-18 plan are carried over. The additions below go further: they set a rule, a condition or a piece of work that neither text has. The list was made by comparing this document with both texts on 2026-12-22. An addition it misses has the same standing: the owner has not approved it, and can change it.
 
+- **Adjudication.** One blind adjudicator for every gate before the replay. The 2026-12-18 text said so for the prototype only, so the "Still in force" row above extends it.
 - **Gate rule.** Each sealed set other than set B is opened once, at the gate that uses it, after its digest is frozen.
 - **Limits.** The $300 excludes spend before 2026-12-22, and the $20 close-out limit includes the base build that was stopped that day. Spend within an approved phase limit needs no further approval. This is how the agent reads the approved "phase by phase". Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
 - **Phase 2A.** The "Rules" block. Under "Fix alongside", how the remaining schema minimums are handled, and recovery from an answer that reaches the output limit. Re-running a tool-using agent run that fails because of the runner VM.

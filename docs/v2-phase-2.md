@@ -1,6 +1,6 @@
 # Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
-Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 starts after the Phase 1 gate decision.
+Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. The owner has not yet approved this brief as a whole or Phase 2A's limit, so no model call is made until they do.
 
 Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).
 
@@ -35,7 +35,7 @@ Trust in the checks (a second model family and mutants) is deferred.
 ## Inputs and frozen things
 
 - **Target and revision 1.** As Phase 1: `hypertrial/waiting-queue` at `246b8b2f94f7004707a42582b1560eba41178ea7`.
-- **Engine base.** The `2.0.0-alpha.1` tag, recorded here before any run.
+- **Engine base.** The tag `2.0.0-alpha.1`, commit `6c9d290c499f7956809b058be51fe40a37e5b403`, pushed on 2026-12-22 after the owner closed Phase 1. The commit each gate measures is recorded here before its runs.
 - **Sealed sets** are written by a blind author with no access to the engine, during 2A and 2B, and frozen by digest in `hypertrial-targets-eval` before the gate that uses them. 2A uses sets A and B (see 2A). 2B uses the triage set (20 failures, five per class) and the weakening set.
 - **Adjudication.** One blind adjudicator, as in Phase 1 (**Assumed**).
 - **Past-fix mutants** are deferred with mutant scoring.
@@ -78,10 +78,10 @@ Paths are under `engine/crates/`.
 **Fix alongside:**
 
 - `make check`. The Python lint failures in the trace harness were fixed in #289 (`d2f7dd0`). The author of this change reported on 2026-12-22 that the Python part of `make check` passed on the replan's branch, under the locked environment (`uv sync --locked`, then `uv run --locked --no-sync` for `ruff format --check`, `ruff check`, `pyright` and `pytest`). The Rust part and the Duke parts were not run for this docs-only change. The first 2A verification runs the whole target.
-- The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice.
-- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun.
-- Refusing `revise` across harness versions.
-- Moving the check-to-obligation rule into `decision`.
+- The remaining schema minimums that still stop a build: checks, edges, fidelity and obligations. They get the treatment O82 and O83 gave claims and passages in `docs/v2-orchestration.md`: no schema minimum, and the stage refuses and repairs each item, not the whole reply. This is the orchestrator's decision, not an owner choice. Specified by O86 in `docs/v2-orchestration.md`.
+- An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun. Specified by O87.
+- Refusing `revise` across harness versions. Specified by O88.
+- Moving the check-to-obligation rule into `decision`. Specified by O89.
 
 ### Evaluation
 
