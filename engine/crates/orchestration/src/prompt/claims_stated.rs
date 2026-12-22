@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "claims-stated";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "claims-stated/2";
+pub const PROMPT_VERSION: &str = "claims-stated/3";
 
 /// The schema of the reply: a list of claims, each with a subject, a condition, a guarantee, citations and assumptions.
 pub fn schema() -> Value {
@@ -104,7 +104,9 @@ fn instruction(index: &SymbolIndex, package: &str) -> String {
          - assumptions: conditions the claim depends on, each with condition and invalidated_when (when it stops holding). \
          Use an empty list when there are none.\n\
          \n\
-         State only what a document or a test says. Do not state behaviour that only the code shows. Do not repeat a claim.\n\
+         State only what a document or a test says. Do not state behaviour that only the code shows. Do not repeat a claim. \
+         When files say different things about the same behaviour, state each version as its own claim, naming the same symbol, \
+         citing only its own file; do not reconcile, merge or drop any of them, since differing versions are not repeats.\n\
          \n\
          Symbols of the package:\n\
          {}\n\
