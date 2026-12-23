@@ -151,7 +151,7 @@ Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evalu
 
 **Rules.**
 
-- No new record types. The schema is not frozen, and 2A uses the records as they are.
+- No new record types. The schema is not frozen, and 2A uses the records as they are, except that the content of `check` gains the wider traces the owner approved on 2026-12-23 ([the Phase 2 brief](v2-phase-2.md#design)).
 - A model writes checks as data only. The existing validators accept or refuse them, and no model code runs.
 - A new check's counting rule is the one in step 4. The record keeps the facts; the decision code judges them.
 - Revise makes no model call today. The new step runs only with the new model and budget flags. `--no-new-checks` keeps today's behaviour.
