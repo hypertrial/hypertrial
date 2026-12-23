@@ -87,9 +87,13 @@ pub(crate) const EXAMPLE_COMPARE: &str =
 
 /// The instruction, with the package and the examples filled in. Every example is a value the contracts parser reads.
 fn instruction(package: &str) -> String {
-    // The package is filled last, so that the examples' names are filled as well.
-    INSTRUCTION
-        .replace("{call}", EXAMPLE_CALL)
+    fill(&format!("{INTRO}{TRACE_FORMS}"), package)
+}
+
+/// Fills the examples and the package in an instruction text. The package is filled last, so that the examples' names are
+/// filled as well.
+pub(crate) fn fill(text: &str, package: &str) -> String {
+    text.replace("{call}", EXAMPLE_CALL)
         .replace("{assign}", EXAMPLE_ASSIGN)
         .replace("{repeat}", EXAMPLE_REPEAT)
         .replace("{kept}", EXAMPLE_KEPT)
@@ -98,7 +102,8 @@ fn instruction(package: &str) -> String {
         .replace("{package}", package)
 }
 
-const INSTRUCTION: &str = "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order given. Each obligation is a record; its sentence says what the code must meet. The file follows them.
+/// The start of the instruction for the build's checks: what the obligations ask, and how each check is written.
+const INTRO: &str = "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order given. Each obligation is a record; its sentence says what the code must meet. The file follows them.
 
 For each obligation, write one check, or list it under `inexpressible` with a reason. Each obligation is in exactly one list. A check has three traces, each the JSON text of a trace, written as a string:
 - body: a trace that tests the obligation.
@@ -107,7 +112,11 @@ For each obligation, write one check, or list it under `inexpressible` with a re
 
 Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, in one short sentence. The obligation then stays unchecked.
 
-A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
+";
+
+/// The part of the instruction that tells a check's traces apart from prose: the trace forms, the examples, the rules and the
+/// reply. The build and the check-change instruction share it, so each prompt states the forms the same way.
+pub(crate) const TRACE_FORMS: &str = "A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
 - a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception. A constructor step may carry its own observations.
 - an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it, or the run is refused. It expects returns null or a raise.
 - a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
@@ -301,5 +310,18 @@ mod tests {
             assert!(!text.contains(placeholder), "{placeholder} is not filled");
         }
         assert!(text.contains("pkg"));
+    }
+
+    /// The build's instruction, byte for byte as checks/15 renders it (O94). Its digest and length were taken before the
+    /// instruction was split into its intro and its shared trace forms, so a change to either part moves this pin.
+    #[test]
+    fn the_build_prompt_keeps_its_bytes() {
+        let text = instruction("pkg");
+        let digest = hypertrial_contracts::Digest::of_bytes(text.as_bytes());
+        assert_eq!(
+            digest.to_string(),
+            "b0e1bfd1864862e7327c22f25f68559d3ee001d74d630754be62034751c65948"
+        );
+        assert_eq!(text.len(), 5913);
     }
 }

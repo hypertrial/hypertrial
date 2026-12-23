@@ -6,9 +6,12 @@
 //! sentence: the engine sets those. Items the model refers to are numbered in the prompt, and the reply refers to them
 //! by number.
 
+pub mod check_review;
 pub mod checks;
+pub mod checks_change;
 pub mod claims_inferred;
 pub mod claims_stated;
+pub mod diff;
 pub mod edges;
 pub mod fidelity;
 pub mod missing_claim;
@@ -242,8 +245,9 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_REASON_CHARS, checks, claims_inferred, claims_stated, edges, fidelity, missing_claim,
-        obligations, one_line, reason_line, sources_disagree, symbol_list,
+        MAX_REASON_CHARS, check_review, checks, checks_change, claims_inferred, claims_stated,
+        edges, fidelity, missing_claim, obligations, one_line, reason_line, sources_disagree,
+        symbol_list,
     };
     use serde_json::Value;
 
@@ -277,6 +281,8 @@ mod tests {
     fn no_stage_schema_holds_a_bound_that_would_refuse_a_whole_reply() {
         let schemas = [
             ("checks", checks::schema()),
+            ("checks-change", checks_change::schema()),
+            ("check-review", check_review::schema()),
             ("obligations", obligations::schema()),
             ("edges", edges::schema()),
             ("fidelity", fidelity::schema()),

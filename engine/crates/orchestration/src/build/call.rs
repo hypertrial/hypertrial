@@ -84,6 +84,8 @@ fn recovers(stage: &str) -> bool {
             | prompt::obligations::STAGE
             | prompt::claims_stated::STAGE
             | prompt::claims_inferred::STAGE
+            | prompt::checks_change::STAGE
+            | prompt::check_review::STAGE
     )
 }
 
@@ -658,12 +660,17 @@ fn part_key(part: &Part) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{Checked, Gathered, Halt, Keyed, request_key};
+    use super::{Checked, Gathered, Halt, Keyed, recovers, request_key};
     use crate::build::journal::{CallInfo, Index};
     use crate::build::state::StageOut;
     use crate::build::{Run, Search};
     use crate::fake::{CounterNonce, FakeModel, FakeStubs};
-    use crate::ports::{CheckRunner, IdKind, ModelCallError, ModelCalls, ModelReply, NonceSource};
+    use crate::ports::{
+        CheckRunner, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, NonceSource,
+        Part,
+    };
+    use crate::prompt::check_review::{self, Review};
+    use crate::prompt::checks_change;
     use crate::prompt::{Prompt, Repair};
     use crate::store::Store;
     use hypertrial_contracts::{Cost, RecordId, Revision, Text};
@@ -701,8 +708,13 @@ mod tests {
 
     /// A reply that the validator refuses as a whole.
     fn malformed_reply() -> Result<ModelReply, ModelCallError> {
+        reply(json!({"bad": true}))
+    }
+
+    /// A reply with the given value.
+    fn reply(value: Value) -> Result<ModelReply, ModelCallError> {
         Ok(ModelReply {
-            value: json!({"bad": true}),
+            value,
             call: RecordId::new("call-echoed").expect("a call"),
             model: Text::new("a-model").expect("a model"),
             cost: Cost::from_micro_dollars(1_000),
@@ -800,5 +812,113 @@ mod tests {
         };
         assert_eq!(again, reason);
         assert_eq!(model.requests().len(), calls, "the replay makes no call");
+    }
+
+    /// One review of a check, as the review reply holds it.
+    fn review(check: i64, tests: bool, only: bool, reason: &str) -> Value {
+        json!({"check": check, "tests_obligation": tests, "only_required": only, "reason": reason})
+    }
+
+    /// A prompt of the review stage, whose instruction the tests do not read.
+    fn review_prompt() -> Prompt {
+        Prompt {
+            stage: check_review::STAGE,
+            prompt_version: check_review::PROMPT_VERSION,
+            instruction: "Review the traces.".to_owned(),
+            parts: Vec::new(),
+            schema: check_review::schema(),
+            repair: Repair::Complete,
+        }
+    }
+
+    /// The instruction parts of a request, joined: a repair names each refused item in one of them.
+    fn instructions(request: &ModelRequest) -> String {
+        request
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Instruction(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A review that skips a trace is refused by its label, and the repair names it and is accepted (O96).
+    #[test]
+    fn a_review_that_skips_a_check_is_repaired() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, "")]})),
+        );
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, ""), review(2, true, true, "")]})),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the repaired review is accepted");
+        };
+        let keys: Vec<String> = items.iter().map(Keyed::key).collect();
+        assert_eq!(keys, ["check 1", "check 2"]);
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "the review and its repair");
+        assert!(instructions(&requests[1]).contains("- check 2: no review for check 2"));
+    }
+
+    /// The stages that review and change the checks recover from a cut-off answer, as the build's checks do (O87).
+    #[test]
+    fn the_change_and_review_stages_recover_from_a_cut_off_answer() {
+        assert!(recovers(checks_change::STAGE));
+        assert!(recovers(check_review::STAGE));
+    }
+
+    /// A false answer with no reason is refused, and the repair asks for one (O96).
+    #[test]
+    fn a_false_answer_needs_a_reason() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, false, true, ""), review(2, true, true, "")]})),
+        );
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [
+                review(1, false, true, "the trace never sets up the queue"),
+                review(2, true, true, ""),
+            ]})),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the repaired review is accepted");
+        };
+        let first: &Review = items
+            .iter()
+            .find(|review| review.check == 1)
+            .expect("check 1 is accepted on the repair");
+        assert_eq!(first.reason, "the trace never sets up the queue");
+        let requests = model.requests();
+        assert!(
+            instructions(&requests[1])
+                .contains("- check 1: check 1 has a false answer, so it needs a reason")
+        );
     }
 }
