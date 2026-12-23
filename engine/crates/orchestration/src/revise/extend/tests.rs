@@ -3,7 +3,7 @@
 //! package `waiting_queue`, which differ in one comparison.
 
 use super::group;
-use super::runs::{At, fault_of};
+use super::runs::{At, Ran, fault_of};
 use super::{Ended, Extension, Sides, Why};
 use crate::build::Run;
 use crate::build::call::tests::open;
@@ -16,8 +16,8 @@ use crate::ports::{
 use crate::store::Store;
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
-    Method, Obligation, Provenance, Purpose, RecordId, RelPath, Revision, RunOutcome, Statement,
-    Symbol, Text,
+    Method, Obligation, Provenance, Purpose, Record, RecordId, RelPath, Revision, RunOutcome,
+    Statement, Symbol, Text,
 };
 use hypertrial_repository::{FileChange, Snapshot};
 use serde_json::{Value, json};
@@ -33,6 +33,8 @@ const CHANGED_TEXT: &str = "if len(self._items) >= self.capacity:";
 const REGRESSED_TEXT: &str = "if len(self._items) > self.capacity:";
 const FILE: &str = "waiting_queue/__init__.py";
 const RUN: &str = "run-0001";
+const CLASS: &str = "waiting_queue.WaitingQueue";
+const DOC: &str = "waiting_queue/README.md";
 
 /// What a scripted run gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,10 @@ enum Verdict {
     NoResult,
     /// The runner is unavailable.
     Unavailable,
+    /// The run ends in an error: its result says so, and its log is not stored.
+    ErrorOutcome,
+    /// The result is of another method than the check's: the engine does not take it as the check's result.
+    WrongMethod,
 }
 
 /// A check runner that gives the scripted verdicts, in order, for each purpose. A run with no verdict left gives no result.
@@ -123,10 +129,17 @@ fn outcome(
         Verdict::FailBody => (RunOutcome::Failed, RunOutcome::Failed, true, body_log()),
         Verdict::ControlPasses => (RunOutcome::Passed, RunOutcome::Passed, true, plain_log()),
         Verdict::WitnessMissing => (RunOutcome::Passed, RunOutcome::Failed, false, plain_log()),
+        Verdict::ErrorOutcome => (RunOutcome::Error, RunOutcome::Failed, true, plain_log()),
+        Verdict::WrongMethod => (RunOutcome::Passed, RunOutcome::Failed, true, plain_log()),
         Verdict::NoResult => return Err(CheckRunError::new("the runner gave no result")),
         Verdict::Unavailable => return Err(CheckRunError::unavailable("the runner is gone")),
     };
     let log = log.into_bytes();
+    let method = if matches!(verdict, Verdict::WrongMethod) {
+        Method::Test
+    } else {
+        Method::Trace
+    };
     Ok(CheckOutcome {
         result: CheckResult {
             common: Common {
@@ -138,7 +151,7 @@ fn outcome(
             control_outcome: control,
             witness_reached: witness,
             artifact: Artifact::Source,
-            method: Method::Trace,
+            method,
             coverage: Coverage::new(CoverageDegree::Sampled, inputs.subjects.clone(), Vec::new())
                 .expect("coverage"),
             correspondence: Correspondence::Tested,
@@ -355,7 +368,7 @@ impl Case {
     fn run_over(&self, asked: &[&Obligation]) -> Result<Extension, Ended> {
         let (mut run, inventory) = self.parts();
         let sides = self.sides(&inventory);
-        super::run(&mut run, &sides, asked, super::Extension::default())
+        super::run(&mut run, &sides, asked, super::Extension::default(), None)
     }
 
     fn parts(&self) -> (Run<'_>, Inventory<'_>) {
@@ -905,4 +918,468 @@ fn result_of(verdict: Verdict) -> CheckResult {
     outcome(&check_with("chk-0001", &revision), &inputs, verdict)
         .expect("an outcome")
         .result
+}
+
+/// A checks reply whose bodies do not call the obligation's subject: the validator refuses each of them.
+fn checks_reply_not_calling_the_subject(numbers: &[u64]) -> Value {
+    let body = trace(vec![step(INIT, json!([1]), json!({"returns": null}))]);
+    let checks: Vec<Value> = numbers
+        .iter()
+        .map(|number| {
+            json!({"obligation": number, "body": body, "failing_control": control_text(), "witness": witness_text()})
+        })
+        .collect();
+    json!({"checks": checks, "inexpressible": []})
+}
+
+#[test]
+fn a_check_left_out_of_the_review_is_not_reviewed() {
+    let case = Case::new(&[
+        (ENQUEUE, "enqueue raises when the queue is full"),
+        (ENQUEUE, "enqueue keeps the item it refuses out"),
+    ]);
+    case.models
+        .script("checks-change", reply(checks_reply(&[1, 2])));
+    // A review that leaves a check out is repaired once, and the repair leaves it out again.
+    case.models.script("check-review", reply(approve(&[1])));
+    case.models.script("check-review", reply(approve(&[1])));
+    script(&case, &[Verdict::Pass, Verdict::Pass], &[Verdict::Pass]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.checks.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped[0].why, Why::NotReviewed);
+    assert_eq!(extension.report.dropped[0].reason, group::NOT_REVIEWED);
+}
+
+#[test]
+fn a_check_refused_in_both_readings_keeps_the_models_reason() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    let refusal = json!({"check": 1, "tests_obligation": false, "only_required": true, "reason": "it tests nothing"});
+    case.models.script(
+        "check-review",
+        reply(json!({"reviews": [refusal, refusal]})),
+    );
+    case.models
+        .script("check-review", reply(json!({"reviews": [refusal]})));
+    script(&case, &[Verdict::Pass], &[]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(case.runner.count(Purpose::Changed), 0);
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped[0].why, Why::Review);
+    assert_eq!(extension.report.dropped[0].reason, "it tests nothing");
+}
+
+#[test]
+fn an_approval_in_the_reply_is_kept_when_its_repair_is_malformed() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    // The first reply reads the check twice, so the repair is asked; the repair is malformed, and the first reply's reading stands.
+    case.models.script("check-review", reply(approve(&[1, 1])));
+    case.models.script("check-review", malformed());
+    script(&case, &[Verdict::Pass], &[Verdict::Pass]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.checks.len(), 1, "{:?}", extension.report);
+    assert!(
+        extension.report.dropped.is_empty(),
+        "{:?}",
+        extension.report
+    );
+    assert!(
+        extension
+            .report
+            .malformed
+            .contains(&"check-review/1".to_owned()),
+        "{:?}",
+        extension.report.malformed
+    );
+}
+
+#[test]
+fn a_second_request_that_cannot_express_an_obligation_lists_it_as_inexpressible() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models.script(
+        "checks-change",
+        reply(json!({"checks": [], "inexpressible": [{"obligation": 1, "reason": "no form reads it"}]})),
+    );
+    script(&case, &[Verdict::FailBody], &[]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(case.runner.count(Purpose::Base), 1);
+    assert!(
+        extension.report.dropped.is_empty(),
+        "{:?}",
+        extension.report
+    );
+    assert_eq!(
+        extension.report.inexpressible.len(),
+        1,
+        "{:?}",
+        extension.report
+    );
+    assert_eq!(extension.report.inexpressible[0].1, "no form reads it");
+}
+
+#[test]
+fn a_second_request_refused_keeps_its_reason_beside_the_first_fault() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    // The second request's check is refused, and so is its repair.
+    case.models.script(
+        "checks-change",
+        reply(checks_reply_not_calling_the_subject(&[1])),
+    );
+    case.models.script(
+        "checks-change",
+        reply(checks_reply_not_calling_the_subject(&[1])),
+    );
+    script(&case, &[Verdict::FailBody], &[]);
+    let extension = case.run().expect("the step runs");
+    assert!(
+        extension.report.inexpressible.is_empty(),
+        "{:?}",
+        extension.report
+    );
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped[0].why, Why::Refused);
+    assert!(
+        extension.report.dropped[0]
+            .reason
+            .contains("does not call the subject"),
+        "{:?}",
+        extension.report.dropped[0]
+    );
+    assert!(
+        extension.report.dropped[0]
+            .reason
+            .contains("the first check's fault"),
+        "{:?}",
+        extension.report.dropped[0]
+    );
+}
+
+#[test]
+fn a_refused_check_of_the_first_request_keeps_its_own_reason() {
+    let case = kept_case();
+    case.models.script(
+        "checks-change",
+        reply(checks_reply_not_calling_the_subject(&[1])),
+    );
+    case.models.script(
+        "checks-change",
+        reply(checks_reply_not_calling_the_subject(&[1])),
+    );
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped[0].why, Why::Refused);
+    assert!(
+        extension.report.dropped[0]
+            .reason
+            .contains("does not call the subject"),
+        "{:?}",
+        extension.report.dropped[0]
+    );
+}
+
+#[test]
+fn a_run_that_ends_in_an_error_is_no_result_and_its_reason_is_kept() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    // The second request gives no check, and its repair gives none either: the first run's reason is the one kept.
+    case.models.script(
+        "checks-change",
+        reply(json!({"checks": [], "inexpressible": []})),
+    );
+    case.models.script(
+        "checks-change",
+        reply(json!({"checks": [], "inexpressible": []})),
+    );
+    script(&case, &[Verdict::ErrorOutcome], &[]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert!(
+        extension.report.dropped[0]
+            .reason
+            .contains("the check ended in an error"),
+        "{:?}",
+        extension.report.dropped[0]
+    );
+}
+
+#[test]
+fn a_second_request_that_gives_no_check_drops_with_the_first_fault() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models.script(
+        "checks-change",
+        reply(json!({"checks": [], "inexpressible": []})),
+    );
+    case.models.script(
+        "checks-change",
+        reply(json!({"checks": [], "inexpressible": []})),
+    );
+    script(&case, &[Verdict::FailBody], &[]);
+    let extension = case.run().expect("the step runs");
+    // The second request gives no check for the obligation, and its repair gives none: that refusal keeps its own reason
+    // beside the first check's fault.
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(extension.report.dropped[0].why, Why::Refused);
+    assert!(
+        extension.report.dropped[0]
+            .reason
+            .contains("the first check's fault"),
+        "{:?}",
+        extension.report.dropped[0]
+    );
+}
+
+#[test]
+fn each_kept_check_carries_the_claim_of_its_own_obligation() {
+    let case = Case::new(&[
+        (ENQUEUE, "enqueue raises when the queue is full"),
+        (ENQUEUE, "enqueue keeps the item it refuses out"),
+    ]);
+    case.models
+        .script("checks-change", reply(checks_reply(&[1, 2])));
+    case.models.script("check-review", reply(approve(&[1, 2])));
+    script(
+        &case,
+        &[Verdict::Pass, Verdict::Pass],
+        &[Verdict::Pass, Verdict::Pass],
+    );
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.checks.len(), 2, "{:?}", extension.report);
+    for kept in &extension.report.checks {
+        assert_eq!(kept.claim, case.claims[&kept.obligation], "{kept:?}");
+    }
+    assert_ne!(
+        extension.report.checks[0].claim, extension.report.checks[1].claim,
+        "the two obligations have two claims"
+    );
+}
+
+#[test]
+fn a_stop_counts_the_obligations_of_every_group_it_leaves_unfinished() {
+    let case = Case::new(&[
+        (ENQUEUE, "enqueue raises when the queue is full"),
+        (INIT, "a queue is built with its capacity"),
+    ]);
+    case.models.script(
+        "checks-change",
+        Err(ModelCallError::BudgetStop {
+            spent: hypertrial_contracts::Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let extension = case.run().expect("the step runs");
+    let stopped = extension.report.stopped.expect("the step stopped");
+    assert_eq!(stopped.unfinished, 2, "{stopped:?}");
+}
+
+#[test]
+fn a_result_of_another_method_is_no_result_and_its_reason_is_named() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    // The check is asked once more at the base, and that run is of the other method too.
+    script(
+        &case,
+        &[Verdict::WrongMethod, Verdict::WrongMethod],
+        &[Verdict::Pass],
+    );
+    let extension = case.run().expect("the step runs");
+    assert!(extension.report.checks.is_empty(), "{:?}", extension.report);
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(
+        extension.report.dropped[0].reason, "the result's method is not the check's method",
+        "{:?}",
+        extension.report.dropped[0]
+    );
+}
+
+#[test]
+fn a_restored_base_fault_keeps_its_reason() {
+    let case = kept_case();
+    let subject = Symbol::new(ENQUEUE).expect("a symbol");
+    let check = check_with("chk-0001", &case.base_revision);
+    let (mut run, _inventory) = case.parts();
+    let at = At {
+        snapshot: &case.base,
+        revision: &case.base_revision,
+        purpose: Purpose::Base,
+    };
+    script(&case, &[Verdict::FailBody], &[]);
+    let first = super::runs::run_once(&mut run, &at, &check, &subject, 1).expect("the run");
+    let Ran::Result {
+        fault: Some(first_fault),
+        ..
+    } = &first
+    else {
+        panic!("the first run keeps its fault");
+    };
+    let reason = first_fault.reason.clone();
+    let again = super::runs::run_once(&mut run, &at, &check, &subject, 1).expect("restored");
+    let Ran::Result {
+        fault: Some(again_fault),
+        ..
+    } = &again
+    else {
+        panic!("the restored run keeps its fault");
+    };
+    assert_eq!(again_fault.reason, reason);
+    assert_eq!(
+        case.runner.count(Purpose::Base),
+        1,
+        "the second call reads the index"
+    );
+}
+
+#[test]
+fn the_step_line_of_a_replay_must_match_the_line_its_run_recorded() {
+    let case = kept_case();
+    let (mut run, _inventory) = case.parts();
+    super::record(&mut run, &Extension::default()).expect("the first record");
+    let other = Extension {
+        groups: 1,
+        ..Extension::default()
+    };
+    assert!(super::record(&mut run, &other).is_err());
+}
+
+#[test]
+fn the_step_line_names_the_records_it_wrote() {
+    let case = kept_case();
+    let (mut run, _inventory) = case.parts();
+    let mut extension = Extension::default();
+    extension
+        .base
+        .push(Record::Obligation(case.obligations[0].clone()));
+    super::record(&mut run, &extension).expect("the record");
+    let step_line = run
+        .dir
+        .index_lines()
+        .expect("the index")
+        .into_iter()
+        .map(|line| serde_json::from_str::<Value>(&line).expect("a json line"))
+        .find(|entry| entry["stage"] == super::STEP)
+        .expect("the step line");
+    assert_eq!(
+        step_line["records"].as_array().map(Vec::len),
+        Some(1),
+        "{step_line}"
+    );
+}
+
+#[test]
+fn the_step_key_names_the_package_and_the_base_network() {
+    let case = kept_case();
+    let network = Digest::of_bytes(b"network");
+    let other_network = Digest::of_bytes(b"another network");
+    let snapshot = Digest::of_bytes(b"snapshot");
+    let key = |network: &Digest, package: &str| {
+        super::key(
+            &case.base_revision,
+            network,
+            &case.changed_revision,
+            &snapshot,
+            package,
+            40,
+        )
+        .expect("a key")
+    };
+    let first = key(&network, PACKAGE);
+    assert_ne!(first, key(&network, "another_package"));
+    assert_ne!(first, key(&other_network, PACKAGE));
+}
+
+#[test]
+fn a_class_the_stub_search_cannot_stub_is_asked() {
+    let case = Case::new(&[(CLASS, "a queue holds its items")]);
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models.script("check-review", reply(approve(&[1])));
+    script(&case, &[Verdict::Pass], &[Verdict::Pass]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(
+        case.models.requests().len(),
+        2,
+        "the request and the review"
+    );
+    assert_eq!(extension.report.checks.len(), 1, "{:?}", extension.report);
+}
+
+#[test]
+fn a_changed_document_is_not_sent_as_a_diff() {
+    let case = kept_case();
+    let root = case._dir.path().join("document");
+    let base_source = root.join("base-source");
+    copy_tree(&fixture("target"), &base_source);
+    std::fs::write(base_source.join(DOC), "the old words\n").expect("the base document");
+    let changed_source = root.join("changed-source");
+    copy_tree(&fixture("target"), &changed_source);
+    let text = std::fs::read_to_string(changed_source.join(FILE)).expect("the file");
+    std::fs::write(
+        changed_source.join(FILE),
+        text.replace(CHANGED_TEXT, REGRESSED_TEXT),
+    )
+    .expect("the change");
+    std::fs::write(changed_source.join(DOC), "the new words\n").expect("the changed document");
+    let base = Snapshot::copy_directory(&base_source, &root.join("base")).expect("the base");
+    let changed =
+        Snapshot::copy_directory(&changed_source, &root.join("changed")).expect("the changed");
+    let files = [
+        FileChange::Modified(RelPath::new(FILE).expect("a path")),
+        FileChange::Modified(RelPath::new(DOC).expect("a path")),
+    ];
+    let (_run, inventory) = case.parts();
+    let sides = Sides {
+        base: &base,
+        inventory: &inventory,
+        changed: &changed,
+        revision: &case.changed_revision,
+        files: &files,
+        claims: &case.claims,
+    };
+    let (parts, no_diff) = group::diffs(&sides).expect("the diffs");
+    assert_eq!(parts.len(), 1, "only the code file has a diff");
+    assert!(no_diff.is_empty(), "{no_diff:?}");
+}
+
+#[test]
+fn a_control_fault_sends_the_control_trace_in_the_second_request() {
+    let case = kept_case();
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    script(
+        &case,
+        &[Verdict::ControlPasses, Verdict::ControlPasses],
+        &[],
+    );
+    case.run().expect("the step runs");
+    let requests = case.models.requests();
+    let second = requests
+        .iter()
+        .filter(|request| request.stage.as_str() == "checks-change")
+        .nth(1)
+        .expect("a second request");
+    let text: String = second
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            crate::ports::Part::Instruction(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains("the failing control passed"), "{text}");
+    // The control trace runs a second enqueue of "b", which the body does not: only the control trace has it.
+    assert!(text.contains("\"b\""), "{text}");
 }

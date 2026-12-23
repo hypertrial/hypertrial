@@ -361,7 +361,7 @@ pub fn revise(
                         extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
                     let changed_inventory =
                         inventory_of(&revision, &changed.changed, extend.package)?;
-                    let sources = extend::stored_sources(&open)?;
+                    let sources = extend::logged(&open)?.is_some_and(|logged| logged.sources);
                     extend::finish(&mut open, key, &changed_inventory, &existing, sources)?;
                 }
             }
@@ -453,6 +453,7 @@ pub fn revise(
     let mut step = match (extend, step_key.as_deref()) {
         (Some(extend), Some(key)) => {
             let mut run = extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+            let logged = extend::logged(&run)?;
             let base_inventory = inventory_of(base_revision, base, extend.package)?;
             let planned = extend::plan(
                 extend,
@@ -463,12 +464,14 @@ pub fn revise(
                 &base_network,
                 &changed,
                 ports.languages,
+                logged.as_ref(),
             )?;
             Some(Stepped {
                 run_id: run.dir.id().clone(),
                 run,
                 key,
                 planned,
+                logged,
             })
         }
         _ => None,
@@ -510,8 +513,14 @@ pub fn revise(
             claims: &claims,
         };
         let run_id = stepped.run_id.clone();
-        extension = extend::run(&mut stepped.run, &sides, &asked, extend::begin(planned))
-            .map_err(|ended| extend::failed(ended, &run_id))?;
+        extension = extend::run(
+            &mut stepped.run,
+            &sides,
+            &asked,
+            extend::begin(planned),
+            stepped.logged.as_ref(),
+        )
+        .map_err(|ended| extend::failed(ended, &run_id))?;
     }
     // The new checks join the base only for the judgement: their base records are not in the stored network until the
     // commit, and their results at the base are stored by the step's `step` line.
@@ -525,19 +534,30 @@ pub fn revise(
             .collect();
         // The sources of the new records can be missing too (O97).
         let missing = missing_sources(&joined, &changed.changed);
-        let restamped = restamp_base(&joined, &revision, &changed.changed, &missing_id_set(&missing))?;
+        let restamped = restamp_base(
+            &joined,
+            &revision,
+            &changed.changed,
+            &missing_id_set(&missing),
+        )?;
         (Some(network_of(&joined)?), restamped, missing)
     };
     // Sources Disagree (O97) judges the pairs at the changed revision, so it runs after the join and before the step's line.
     if let Some(stepped) = step.as_mut() {
-        let changed_inventory = inventory_of(&revision, &changed.changed, extend_package(extend)?)?;
-        let sources = extend::sources(
-            &mut stepped.run,
-            &changed_inventory,
-            &judged_base,
-            &changed.files,
-            &missing_id_set(&missing),
-        )?;
+        // A stopped step skips Sources Disagree (O97).
+        let sources = if extension.report.stopped.is_none() {
+            let changed_inventory =
+                inventory_of(&revision, &changed.changed, extend_package(extend)?)?;
+            extend::sources(
+                &mut stepped.run,
+                &changed_inventory,
+                &judged_base,
+                &changed.files,
+                &missing_id_set(&missing),
+            )?
+        } else {
+            None
+        };
         if let Some(sources) = sources {
             if let Some(stopped) = sources.stopped {
                 extension.report.stopped = Some(stopped);
@@ -667,6 +687,8 @@ struct Stepped<'a> {
     key: &'a str,
     /// What steps 1 and 2 gave: the selection, and the fill.
     planned: extend::Planned,
+    /// The `step` line the run already has, when a resume reads one.
+    logged: Option<extend::Logged>,
 }
 
 /// The run's identifier of a stored report that was made with the new checks, or `None` for a report without them.

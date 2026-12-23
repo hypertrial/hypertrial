@@ -233,13 +233,23 @@ pub(super) fn run(
     sides: &Sides<'_>,
     asked: &[&Obligation],
     begin: Extension,
+    logged: Option<&Logged>,
 ) -> Result<Extension, Ended> {
     let mut extension = begin;
     let (groups, unsent) = group::groups(sides, asked);
     extension.report.dropped.extend(unsent);
     let (diffs, no_diff) = group::diffs(sides)?;
     extension.report.no_diff = no_diff;
-    for (index, group) in groups.iter().enumerate() {
+    // A run whose `step` line is written replays the groups that line counts, and the stop it records. It asks nothing more: a stop
+    // is not resumed (O96).
+    let limit = match logged {
+        Some(logged) => {
+            extension.report.stopped = logged.stopped.clone();
+            logged.groups
+        }
+        None => groups.len(),
+    };
+    for (index, group) in groups.iter().enumerate().take(limit) {
         let mut out = group::GroupOut::default();
         match group::finish(run, sides, &diffs, index + 1, group, &mut out) {
             Ok(()) => {
@@ -247,6 +257,8 @@ pub(super) fn run(
                 extension.groups += 1;
             }
             Err(Ended::Stop { stage, reason }) => {
+                // The runs that were made before the stop still count (O96).
+                extension.check_runs += out.check_runs;
                 let unfinished = groups[index..]
                     .iter()
                     .map(|group| group.obligations.len())
@@ -275,6 +287,69 @@ impl Extension {
         self.report.malformed.extend(out.malformed);
         self.check_runs += out.check_runs;
     }
+}
+
+/// The `step` line of a run, read back: what the step did when the run was last written (O96).
+#[derive(Debug, Clone)]
+pub(super) struct Logged {
+    /// Whether the fill ran.
+    pub(super) filled: bool,
+    /// The groups that finished.
+    pub(super) groups: usize,
+    /// Whether Sources Disagree ran.
+    pub(super) sources: bool,
+    /// The stop, when a budget stop or a failed call ended the step.
+    pub(super) stopped: Option<Stopped>,
+}
+
+/// The `step` line of `run`, when it has one. A line is written after the groups, so a run that has one has made its calls.
+pub(super) fn logged(run: &Run<'_>) -> Result<Option<Logged>, ReviseError> {
+    let Some(digest) = run.index.stage(STEP) else {
+        return Ok(None);
+    };
+    let bytes = run.store.get_log(&digest).map_err(ReviseError::Store)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
+    let missing = |name: &str| ReviseError::Internal(format!("the step log has no {name}"));
+    let count = |name: &str| -> Result<usize, ReviseError> {
+        value
+            .get(name)
+            .and_then(Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| missing(name))
+    };
+    let stopped = match value.get("stopped") {
+        Some(Value::Object(stop)) => Some(Stopped {
+            stage: stop
+                .get("stage")
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing("stopped stage"))?
+                .to_owned(),
+            reason: stop
+                .get("reason")
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing("stopped reason"))?
+                .to_owned(),
+            unfinished: stop
+                .get("unfinished")
+                .and_then(Value::as_u64)
+                .and_then(|count| usize::try_from(count).ok())
+                .ok_or_else(|| missing("stopped count"))?,
+        }),
+        _ => None,
+    };
+    Ok(Some(Logged {
+        filled: value
+            .get("filled")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| missing("fill flag"))?,
+        groups: count("groups")?,
+        sources: value
+            .get("sources")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| missing("sources flag"))?,
+        stopped,
+    }))
 }
 
 /// The key of a step (O96): the base revision and network, the changed revision and snapshot, the package and the cap. A
@@ -371,6 +446,10 @@ pub(super) struct Planned {
 /// Steps 1 and 2 (O95): selects from the base, fills the symbols with no claim, and selects again with the fill's claims.
 /// `base_inventory` is the base's inventory, which the fill's stages read. A fill that is skipped leaves `not_filled` at the
 /// count of its symbols.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the base's inputs of the fill and the change are passed as they are"
+)]
 pub(super) fn plan(
     extend: &Extend<'_>,
     run: &mut Run<'_>,
@@ -380,6 +459,7 @@ pub(super) fn plan(
     base_network: &Network,
     change: &Change,
     languages: &[&dyn Language],
+    logged: Option<&Logged>,
 ) -> Result<Planned, ReviseError> {
     let input = super::select::Input {
         package: extend.package,
@@ -400,6 +480,19 @@ pub(super) fn plan(
             fill: Vec::new(),
             filled: false,
             stopped: None,
+        });
+    }
+    // A run whose `step` line says that the fill did not run stopped in it: a resume keeps that stop and asks nothing more (O96).
+    if let Some(logged) = logged
+        && !logged.filled
+    {
+        return Ok(Planned {
+            selection,
+            network: None,
+            not_filled: total,
+            fill: Vec::new(),
+            filled: false,
+            stopped: logged.stopped.clone(),
         });
     }
     let wanted: BTreeSet<Symbol> = symbols.into_iter().collect();
@@ -573,20 +666,6 @@ pub(super) fn sources(
             Err(failed(Ended::from(halt), &run_id))
         }
     }
-}
-
-/// Whether the `step` line of `run` says that Sources Disagree ran. The line is written before the commit, so a run that a
-/// resume completes has it.
-pub(super) fn stored_sources(run: &Run<'_>) -> Result<bool, ReviseError> {
-    let Some(digest) = run.index.stage(STEP) else {
-        return Err(ReviseError::Internal(
-            "the step's run has no step line".to_owned(),
-        ));
-    };
-    let bytes = run.store.get_log(&digest).map_err(ReviseError::Store)?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
-    Ok(value.get("sources").and_then(Value::as_bool).unwrap_or(false))
 }
 
 /// Completes the run of the step once the revise made `network` (O96): stores its manifest, then appends its `complete` entry.

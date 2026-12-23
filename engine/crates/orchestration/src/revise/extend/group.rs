@@ -27,6 +27,8 @@ pub(super) const NOT_REVIEWED: &str = "the review gave no accepted answer for th
 const CUT: &str = "the answer reached the output limit";
 /// The stage's suffix for a check with no accepted review, which tells it from a refused one.
 const MISSING: &str = "not-reviewed";
+/// The stage's suffix for the obligations of a part of a request whose reply is malformed after its repair (O96, S1).
+const MALFORMED: &str = "malformed";
 /// The stage's suffix for a check that `settle` refuses. Only `settle`'s refusals carry it, so a reading that is refused as a
 /// label (a duplicate, say) never drops a check that was approved.
 const REFUSED: &str = "refused";
@@ -225,17 +227,31 @@ pub(super) fn finish(
             Some(second) => {
                 let (checks2, discharges2) = checks_of(&second);
                 discharges.extend(discharges2);
+                let unanswered2 = unanswered(&again, &second);
                 for obligation in &again {
                     let id = &obligation.common.id;
                     let failure = &failing[id];
                     let Some(check) = checks2.get(id) else {
-                        dropped(
-                            out,
-                            id,
-                            Some(failure.check.common.id.clone()),
-                            Why::Base,
-                            failure.reason.clone(),
-                        );
+                        // Why the second request gave no check: its own reason, beside the first check's fault (O96, S2).
+                        let first_fault = Some(failure.check.common.id.clone());
+                        match unanswered2.get(id) {
+                            Some(Unanswered::Inexpressible(reason)) => {
+                                out.inexpressible.push((id.clone(), reason.clone()));
+                            }
+                            Some(Unanswered::Refused(reason)) => dropped(
+                                out,
+                                id,
+                                first_fault,
+                                Why::Refused,
+                                format!("{reason}; the first check's fault: {}", failure.reason),
+                            ),
+                            Some(Unanswered::Malformed(reason)) => {
+                                dropped(out, id, first_fault, Why::Malformed, reason.clone());
+                            }
+                            Some(Unanswered::NoAnswer) | None => {
+                                dropped(out, id, first_fault, Why::Base, failure.reason.clone())
+                            }
+                        }
                         continue;
                     };
                     let subject = obligation.statement().subject.clone();
@@ -545,7 +561,12 @@ fn staged(
                         .counts
                         .contains_key(&format!("{stage}.repair_malformed"))
                 });
-            if repaired {
+            // A part of the request that was malformed names the stage too (S1).
+            let halved = state
+                .rejected
+                .iter()
+                .any(|rejected| rejected.stage == format!("{}/{MALFORMED}", checks_change::STAGE));
+            if repaired || halved {
                 out.malformed.push(name.to_owned());
             }
             Ok(Some(state))
@@ -584,9 +605,21 @@ fn checks_of(state: &State) -> (BTreeMap<RecordId, Check>, BTreeMap<RecordId, Re
     (checks, discharges)
 }
 
-/// Lists the obligations of the first request that gave no check: an inexpressible one with its reason, and any other as
-/// dropped with the reason its refusal gives, or that the reply gave no answer for it.
-fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) {
+/// Why an obligation of a request has no check in its answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unanswered {
+    /// The model said the obligation cannot be expressed as a check, with its reason.
+    Inexpressible(String),
+    /// The model's answer was refused, with the reason of the refusal.
+    Refused(String),
+    /// The part of the request that holds the obligation is malformed after its repair.
+    Malformed(String),
+    /// No answer named the obligation.
+    NoAnswer,
+}
+
+/// The obligations of `obligations` that `state` gives no check, each with why. A rejection names its obligation by its label.
+fn unanswered(obligations: &[&Obligation], state: &State) -> BTreeMap<RecordId, Unanswered> {
     let answered: BTreeSet<RecordId> = state
         .held
         .iter()
@@ -595,7 +628,8 @@ fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) {
             _ => None,
         })
         .collect();
-    let mut listed: BTreeSet<RecordId> = BTreeSet::new();
+    let malformed = format!("{}/{MALFORMED}", checks_change::STAGE);
+    let mut found: BTreeMap<RecordId, Unanswered> = BTreeMap::new();
     for rejected in &state.rejected {
         let Some(id) = rejected.item.strip_prefix("obligation ") else {
             continue;
@@ -603,25 +637,43 @@ fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) {
         let Ok(id) = RecordId::new(id) else {
             continue;
         };
-        if answered.contains(&id) || !group.obligations.iter().any(|o| o.common.id == id) {
+        if answered.contains(&id) || !obligations.iter().any(|o| o.common.id == id) {
             continue;
         }
-        match rejected.reason.strip_prefix(INEXPRESSIBLE) {
-            Some(reason) => out.inexpressible.push((id.clone(), reason.to_owned())),
-            None => dropped(out, &id, None, Why::Refused, rejected.reason.clone()),
-        }
-        listed.insert(id);
+        let why = if rejected.stage == malformed {
+            Unanswered::Malformed(rejected.reason.clone())
+        } else {
+            match rejected.reason.strip_prefix(INEXPRESSIBLE) {
+                Some(reason) => Unanswered::Inexpressible(reason.to_owned()),
+                None => Unanswered::Refused(rejected.reason.clone()),
+            }
+        };
+        found.entry(id).or_insert(why);
     }
-    for obligation in &group.obligations {
+    for obligation in obligations {
         let id = &obligation.common.id;
-        if !answered.contains(id) && !listed.contains(id) {
-            dropped(
+        if !answered.contains(id) {
+            found.entry(id.clone()).or_insert(Unanswered::NoAnswer);
+        }
+    }
+    found
+}
+
+/// Lists the obligations of the first request that gave no check: an inexpressible one with its reason, and any other as
+/// dropped with the reason its refusal gives, or that the reply gave no answer for it.
+fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) {
+    for (id, why) in unanswered(&group.obligations, state) {
+        match why {
+            Unanswered::Inexpressible(reason) => out.inexpressible.push((id, reason)),
+            Unanswered::Refused(reason) => dropped(out, &id, None, Why::Refused, reason),
+            Unanswered::Malformed(reason) => dropped(out, &id, None, Why::Malformed, reason),
+            Unanswered::NoAnswer => dropped(
                 out,
-                id,
+                &id,
                 None,
                 Why::Refused,
                 "the reply gave no answer for it".to_owned(),
-            );
+            ),
         }
     }
 }
@@ -671,7 +723,23 @@ fn checks_stage(
             for (name, count) in local.counts {
                 out.count(&name, count);
             }
-            Ok(answer)
+            // A malformed part of the request drops its own obligations, and the other parts of a cut-off group go on (O96, S1).
+            Ok(match answer {
+                Gathered::Malformed(reason) => {
+                    for obligation in group {
+                        out.rejected.push(Rejected {
+                            stage: format!("{}/{MALFORMED}", checks_change::STAGE),
+                            item: format!("obligation {}", obligation.common.id),
+                            reason: format!(
+                                "the reply for its part of the request is malformed after its repair: {reason}"
+                            ),
+                            record: None,
+                        });
+                    }
+                    Gathered::Items(Vec::new())
+                }
+                items => items,
+            })
         },
     )?;
     settle(run, checks_change::STAGE, answers, &mut out)?;

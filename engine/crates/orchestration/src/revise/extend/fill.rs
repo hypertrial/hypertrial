@@ -5,7 +5,7 @@
 use super::{Ended, Stopped};
 use crate::build::claims;
 use crate::build::inventory::Inventory;
-use crate::build::state::{State, StageOut};
+use crate::build::state::{StageOut, State};
 use crate::build::{Halt, Run, obligations};
 use crate::prompt;
 use hypertrial_contracts::{Record, RecordId, Symbol};
@@ -47,9 +47,12 @@ pub(super) fn run(
         }
     }
     let base: BTreeSet<RecordId> = state.records.keys().cloned().collect();
-    let claims = stage(run, &mut state, prompt::claims_inferred::STAGE, |run, state| {
-        claims::inferred(run, inventory, state, Some(symbols))
-    });
+    let claims = stage(
+        run,
+        &mut state,
+        prompt::claims_inferred::STAGE,
+        |run, state| claims::inferred(run, inventory, state, Some(symbols)),
+    );
     let mut next = claims;
     if let Ok(Next::Go) = next {
         next = stage(run, &mut state, prompt::obligations::STAGE, |run, state| {

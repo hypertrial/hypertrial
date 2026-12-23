@@ -5,7 +5,6 @@
 //! folded to their outermost function or method, and the code outside definitions. Each step takes a network, so a second
 //! selection after a fill reads the same [`Analysis`] and only the network differs. The step calls them in `revise`.
 
-
 use super::error::ReviseError;
 use crate::validate::contract::is_public_name;
 use hypertrial_contracts::{
