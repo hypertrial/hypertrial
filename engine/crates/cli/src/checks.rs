@@ -22,6 +22,18 @@ use std::rc::Rc;
 
 use crate::ports::OsNonce;
 
+/// The inputs the harness runs one check with. The purpose is the one the port was given (O92).
+fn run_inputs_of<'a>(package: &'a str, inputs: &'a CheckInputs) -> RunInputs<'a> {
+    RunInputs {
+        purpose: inputs.purpose,
+        result_id: &inputs.result_id,
+        revision: &inputs.revision,
+        package,
+        nonce: &inputs.nonce,
+        subjects: &inputs.subjects,
+    }
+}
+
 /// The reason the runner became unavailable during a command, when it did. Shared between [`Watched`] and the command.
 pub type UnavailableFlag = Rc<RefCell<Option<String>>>;
 
@@ -127,14 +139,7 @@ impl CheckRunner for DockerChecks {
         inputs: &CheckInputs,
     ) -> Result<CheckOutcome, CheckRunError> {
         let work = self.work_for(inputs.result_id.as_str())?;
-        let run_inputs = RunInputs {
-            purpose: inputs.purpose,
-            result_id: &inputs.result_id,
-            revision: &inputs.revision,
-            package: &self.package,
-            nonce: &inputs.nonce,
-            subjects: &inputs.subjects,
-        };
+        let run_inputs = run_inputs_of(&self.package, inputs);
         let outcome = run_check(
             &self.runner,
             &PythonHarness,
@@ -251,8 +256,8 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::{AdapterError, check_run_error, stub_outcome, unavailable_reason};
     use hypertrial_adapters::{Role, Stub, StubKind, StubRun, StubVerdict};
-    use hypertrial_contracts::{Digest, RunOutcome, Symbol};
-    use hypertrial_orchestration::ports::{StubKind as PortKind, StubOutcome};
+    use hypertrial_contracts::{Digest, Purpose, RecordId, Revision, RunOutcome, Symbol};
+    use hypertrial_orchestration::ports::{CheckInputs, StubKind as PortKind, StubOutcome};
     use hypertrial_runner::{RequestError, RunError, Unavailable};
 
     fn a_stub() -> Stub {
@@ -405,6 +410,23 @@ mod tests {
                 false,
             ),
         ]
+    }
+
+    #[test]
+    fn each_run_is_given_the_purpose_of_its_inputs() {
+        for purpose in [Purpose::Base, Purpose::Changed] {
+            let inputs = CheckInputs {
+                result_id: RecordId::new("result-1").expect("an identifier"),
+                revision: Revision::new(&"a".repeat(40)).expect("a revision"),
+                nonce: "n".repeat(32),
+                subjects: Vec::new(),
+                purpose,
+            };
+            assert_eq!(
+                super::run_inputs_of("waiting_queue", &inputs).purpose,
+                purpose
+            );
+        }
     }
 
     /// Only an unavailable runner is flagged, and the port error carries the flag.

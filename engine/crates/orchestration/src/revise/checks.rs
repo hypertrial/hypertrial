@@ -76,7 +76,7 @@ pub(super) fn run_all(
                 continue;
             }
         };
-        validate(&outcome, check, &inputs, purpose)?;
+        validate(&outcome, check, &inputs)?;
         // An errored run's log is not stored: no result names it, so a committed revise would leave it unreferenced.
         // Its reason says only that the run ended in an error.
         if outcome.result.outcome == RunOutcome::Error {
@@ -116,10 +116,9 @@ fn validate(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,
-    purpose: Purpose,
 ) -> Result<(), ReviseError> {
     outcome
-        .validate_against_for(inputs, purpose)
+        .validate_against_for(inputs, inputs.purpose)
         .map_err(|mismatch| ReviseError::Outcome {
             check: check.common.id.clone(),
             reason: mismatch.reason,

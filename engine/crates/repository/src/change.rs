@@ -6,7 +6,7 @@
 
 use crate::error::RepositoryError;
 use crate::git::Repository;
-use crate::index::{Resolution, SymbolIndex};
+use crate::index::{Resolution, SymbolIndex, owners_by_line};
 use crate::language::{BindingRole, FileFault, Language, SymbolKind};
 use crate::snapshot::{FileEntry, Snapshot, copy_directory_avoiding};
 use hypertrial_contracts::{RelPath, Symbol};
@@ -132,17 +132,34 @@ pub fn apply_change(
     })
 }
 
-/// The code files that both snapshots hold, with different bytes, whose code outside every definition differs.
+/// Code that changed outside every definition of a file, or outside the members of one class (O95). A class's code
+/// outside its members is what the class's header, its constants, its bases and its decorators are made of.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OutsideChange {
+    /// The file.
+    pub path: RelPath,
+    /// The class whose code outside its members changed. `None` for the code outside every definition of the file, and
+    /// for a file that cannot be compared as tokens.
+    pub class: Option<Symbol>,
+}
+
+/// The significant tokens of a file's code outside its members, keyed by the class they belong to. The key `None` is the
+/// code outside every definition, and it is always present.
+type OutsideCode = BTreeMap<Option<Symbol>, Vec<(u32, String)>>;
+
+/// The code files that both snapshots hold, with different bytes, whose code outside every definition or outside a class's
+/// members differs.
 ///
-/// "Code outside every definition" is what the language's significant tokens leave once the lines of each definition
-/// are taken out, so a comment, a blank line or a change of layout does not count, and module-level code and imports do.
-/// A file that a fault stops from being read on either side is listed, since its code cannot then be compared. Only a file
-/// that both sides hold is judged: an added or removed file is the symbols' business. The result is in path order.
+/// "Code outside" is what the language's significant tokens leave once the lines of each nested definition are taken out,
+/// so a comment, a blank line or a change of layout does not count, and module-level code, imports, class constants, bases
+/// and decorators do. A class counts only when both sides hold it. A file that a fault stops from being read on either side
+/// is listed with no class, since its code cannot then be compared. Only a file that both sides hold is judged: an added or
+/// removed file is the symbols' business. The result is in path and class order.
 pub fn code_changed_outside_definitions(
     base: &Snapshot,
     changed: &Snapshot,
     languages: &[&dyn Language],
-) -> Result<Vec<RelPath>, RepositoryError> {
+) -> Result<Vec<OutsideChange>, RepositoryError> {
     let mut found = Vec::new();
     for (path, entry) in base.files() {
         let modified = matches!(changed.file(path), Some(other) if other != entry);
@@ -153,25 +170,40 @@ pub fn code_changed_outside_definitions(
             .iter()
             .filter(|language| language.recognizes(path))
         {
-            let before = outside_tokens(base, path, *language)?;
-            let after = outside_tokens(changed, path, *language)?;
-            if before.is_none() || after.is_none() || before != after {
-                found.push(path.clone());
-                break;
+            match (
+                outside_code(base, path, *language)?,
+                outside_code(changed, path, *language)?,
+            ) {
+                (Some(before), Some(after)) => {
+                    for (class, tokens) in &before {
+                        if after.get(class).is_some_and(|other| other != tokens) {
+                            found.push(OutsideChange {
+                                path: path.clone(),
+                                class: class.clone(),
+                            });
+                        }
+                    }
+                }
+                _ => found.push(OutsideChange {
+                    path: path.clone(),
+                    class: None,
+                }),
             }
         }
     }
     found.sort();
+    found.dedup();
     Ok(found)
 }
 
-/// The depth and text of each significant token of `path` that lies on no line of a definition, in file order. `None` when
-/// the file cannot be read as tokens: its text is not UTF-8, or the language reports a fault in it.
-fn outside_tokens(
+/// The depth and text of each significant token of `path` outside its nested definitions, by the class that owns it. `None`
+/// when the file cannot be read as tokens: its text is not UTF-8, or the language reports a fault in it. A token inside a
+/// function or method is left out, since that function's own symbol carries it.
+fn outside_code(
     snapshot: &Snapshot,
     path: &RelPath,
     language: &dyn Language,
-) -> Result<Option<Vec<(u32, String)>>, RepositoryError> {
+) -> Result<Option<OutsideCode>, RepositoryError> {
     let Ok(text) = String::from_utf8(snapshot.read_bytes(path)?) else {
         return Ok(None);
     };
@@ -179,24 +211,27 @@ fn outside_tokens(
     if !scan.faults.is_empty() {
         return Ok(None);
     }
-    // A module's range is its whole file, so it is not a definition for this purpose.
-    let spans: Vec<(u32, u32)> = scan
-        .definitions
-        .iter()
-        .filter(|definition| definition.kind != SymbolKind::Module)
-        .map(|definition| (definition.lines.start(), definition.lines.end()))
-        .collect();
-    let outside = language
-        .significant_tokens(&text)
-        .into_iter()
-        .filter(|token| {
-            !spans
-                .iter()
-                .any(|&(start, end)| (start..=end).contains(&token.line))
-        })
-        .map(|token| (token.depth, token.text))
-        .collect();
-    Ok(Some(outside))
+    let line_count = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+    // One owner per line, so each token is looked up in constant time.
+    let owners = owners_by_line(&scan.definitions, line_count);
+    let mut code: OutsideCode = BTreeMap::new();
+    code.insert(None, Vec::new());
+    for token in language.significant_tokens(&text) {
+        let owner = owners
+            .get(token.line as usize)
+            .copied()
+            .flatten()
+            .map(|index| &scan.definitions[index]);
+        let key = match owner {
+            None => None,
+            Some(definition) if definition.kind == SymbolKind::Class => {
+                Some(definition.symbol.clone())
+            }
+            Some(_) => continue,
+        };
+        code.entry(key).or_default().push((token.depth, token.text));
+    }
+    Ok(Some(code))
 }
 
 /// The files that differ. A removed file and an added file with the same bytes and mode are one rename.
