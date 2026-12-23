@@ -25,7 +25,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// The most output tokens one stage call may produce.
+/// The most output tokens one stage call may produce. The model's thinking, which is not returned, counts toward this limit
+/// (O99).
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 /// How a repair request asks for corrections.
@@ -104,8 +105,8 @@ impl Prompt {
         self.request_with(&[Part::Instruction(text)], call)
     }
 
-    /// The prompt sent once more after its answer reached the output limit (O87): the same prompt, with one sentence added to
-    /// its instruction. The claims stages use it. Its request has a key of its own, so the first request's answer is not
+    /// The prompt sent once more after its answer reached the output limit (O87, O99): the same prompt, with one sentence added to
+    /// its instruction. The claims stages use it, for a request over one file. Its request has a key of its own, so the first request's answer is not
     /// replayed for it.
     pub fn after_cut(&self) -> Prompt {
         let mut prompt = self.clone();
@@ -132,8 +133,8 @@ impl Prompt {
     }
 }
 
-/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87).
-const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 30 claims, the most important first.\n";
+/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87, O99).
+const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 15 claims, the most important first.\n";
 
 /// Text as one line of a repair request: newlines escaped.
 fn one_line(text: &str) -> String {

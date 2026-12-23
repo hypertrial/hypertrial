@@ -828,7 +828,7 @@ fn review_stage(
                 }
             }
         }
-        Gathered::Cut(_) => {
+        Gathered::Cut => {
             for obligation in obligations {
                 out.rejected.push(Rejected {
                     stage: format!("{name}/{MISSING}"),
