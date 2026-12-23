@@ -1582,6 +1582,55 @@ fn a_failure_that_does_not_count_holds_the_claim_through_revise_and_a_later_chec
 }
 
 #[test]
+fn a_failure_that_does_not_count_keeps_the_claim_held_across_repeated_checks_of_a_revised_revision() {
+    // O93 with the base walk: a second and a third check of a revised revision still see the base through the links of its
+    // networks, so the failure keeps holding the claim after each.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with_second_check(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = enqueue_failure_that_does_not_count();
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    for round in 1..=3 {
+        let changed = Snapshot::copy_directory(&change, &ws.scratch(&format!("changed-{round}")))
+            .expect("snapshot");
+        let checked = check_with(&ws, &revised.revision, &changed, &runner).expect("check");
+        assert!(!checked.corroborated.contains(&id(CLAIM_ENQUEUE)), "check {round}");
+        assert_eq!(
+            status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
+            ClaimStatus::Observed,
+            "check {round}"
+        );
+    }
+}
+
+#[test]
+fn a_failure_that_does_not_count_is_judged_as_today_on_a_network_with_no_base() {
+    // A build writes a network with no `previous`, and keeps only counting results. Its checks then run again: with no base
+    // the failure does not hold, so the counting pass of the other check corroborates the claim, as before O93.
+    let ws = Workspace::new();
+    let base = base_snapshot(&ws);
+    let revision = directory_revision(&base);
+    let mut records = base_records(&revision, &base);
+    records.push(check_record(CHECK_ENQUEUE_AGAIN, &revision));
+    records.push(Record::Discharges(Discharges {
+        common: engine("discharges-enqueue-again", &revision),
+        from: CheckRef::new(id(CHECK_ENQUEUE_AGAIN)),
+        to: ObligationRef::new(id("obl-enqueue-size")),
+    }));
+    commit(&ws.store, &revision, &base, &records);
+    let runner = enqueue_failure_that_does_not_count();
+    for round in 1..=2 {
+        let report = check_with(&ws, &revision, &base, &runner).expect("check");
+        assert!(report.corroborated.contains(&id(CLAIM_ENQUEUE)), "check {round}");
+        assert_eq!(
+            status_of(&load(&ws, &revision), CLAIM_ENQUEUE),
+            ClaimStatus::Corroborated,
+            "check {round}"
+        );
+    }
+}
+
+#[test]
 fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);

@@ -72,6 +72,34 @@ use hypertrial_repository::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// Whether the revision has a base (O93): the network `manifest` names as previous, or one it names in turn, is at another
+/// revision. A check writes its own revision as `previous`, so the walk follows each link that names the same revision
+/// until it reaches a link to another revision (a base) or a network with no `previous` (no base). A manifest that cannot be
+/// read is an error, never no base, and a cycle of links is refused.
+fn has_base(
+    ledger: &dyn Ledger,
+    revision: &Revision,
+    manifest: &NetworkManifest,
+) -> Result<bool, ReviseError> {
+    let mut seen = BTreeSet::new();
+    let mut link = manifest.previous.clone();
+    while let Some(previous) = link {
+        if previous.revision != *revision {
+            return Ok(true);
+        }
+        if !seen.insert(previous.network.clone()) {
+            return Err(ReviseError::Base {
+                reason: format!(
+                    "the previous links of revision {revision} form a cycle at {}",
+                    previous.network
+                ),
+            });
+        }
+        link = ledger.network_manifest(&previous.network)?.previous;
+    }
+    Ok(false)
+}
+
 /// The ports a loop uses besides the store.
 pub struct Ports<'a> {
     /// Runs checks.
@@ -127,12 +155,7 @@ pub fn check(
     let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
-    // A revision has a base when its network was revised from another revision (O93). A check writes its own revision as
-    // `previous`, so a check of a network that a check wrote has no base here.
-    let has_base = manifest
-        .previous
-        .as_ref()
-        .is_some_and(|previous| previous.revision != *revision);
+    let has_base = has_base(ledger, revision, &manifest)?;
     let outcomes = corroborate_built(&judged, &judged, &resolving, has_base)?;
     let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
