@@ -31,10 +31,12 @@ pub(crate) enum Tier {
     /// The claim's subject is changed, or is a class with one of its members changed, added or removed, or a check of the
     /// claim reached a removed symbol.
     One,
-    /// A check of the claim reached a changed symbol, or the claim's subject is in a file whose code changed outside every
-    /// definition, or on a member of a class whose code changed outside its members, or in the file of a changed symbol of
-    /// the package that has no claim and that no check reached.
+    /// A check of the claim reached a changed symbol.
     Two,
+    /// The claim only shares a place with the change: its subject is in a file whose code changed outside every definition,
+    /// or it is a member of a class whose code changed outside its members, or it is in the file of a changed symbol of the
+    /// package that has no claim and that no check reached.
+    Three,
 }
 
 /// A claim the change selects, with its tier.
@@ -96,6 +98,8 @@ pub(crate) struct Analysis<'a> {
     outside_files: BTreeSet<RelPath>,
     /// The classes whose code outside their members changed.
     outside_classes: BTreeSet<Symbol>,
+    /// The file each changed symbol is listed in, which is what a name bound twice or deleted still has (O95, step 1).
+    paths: BTreeMap<Symbol, RelPath>,
     /// The module of each file of the changed snapshot, so a definition's module comes from its file (O95, step 2).
     modules: BTreeMap<RelPath, Symbol>,
 }
@@ -140,6 +144,7 @@ impl<'a> Analysis<'a> {
             .map(|definition| definition.symbol.clone())
             .collect();
         let mut changes: BTreeMap<Symbol, BTreeSet<SymbolChangeKind>> = BTreeMap::new();
+        let mut paths = BTreeMap::new();
         for listed in &input.change.symbols {
             if imports.contains(&listed.symbol) {
                 continue;
@@ -151,6 +156,7 @@ impl<'a> Analysis<'a> {
             } else {
                 SymbolChangeKind::BodyChanged
             };
+            paths.insert(outer.clone(), listed.path.clone());
             changes.entry(outer).or_default().insert(kind);
         }
         let mut outside_files = BTreeSet::new();
@@ -180,6 +186,7 @@ impl<'a> Analysis<'a> {
             index,
             outside_files,
             outside_classes,
+            paths,
             modules,
         })
     }
@@ -227,17 +234,38 @@ impl<'a> Analysis<'a> {
         reached
     }
 
+    /// Whether a claim is live: it is not proposed, and its subject resolves in the changed snapshot. A claim that is not live is
+    /// left out of a selection (O95, step 1), so its checks do not count as reaching anything.
+    fn live(&self, claim: &Claim) -> bool {
+        claim.status() != ClaimStatus::Proposed && self.resolved(claim.subject()).is_some()
+    }
+
+    /// The subjects of the claims that count as claims of their symbol: a claim with an obligation whose subject resolves,
+    /// except the `filled` symbols, whose claims step 2 added (O95, step 1).
+    fn claimed(&self, records: &Records<'_>, filled: &[Symbol]) -> BTreeSet<Symbol> {
+        records
+            .claims
+            .iter()
+            .filter(|(id, claim)| {
+                records.has_obligation(id) && self.resolved(claim.subject()).is_some()
+            })
+            .map(|(_, claim)| claim.subject().clone())
+            .filter(|subject| !filled.contains(subject))
+            .collect()
+    }
+
     /// The files of the changed symbols that fall back to the claims of their file (O95, step 1): a changed symbol of the
-    /// package, with a body change only, that has no claim on itself or on its class, and that no check of a claim reached.
-    /// Whether step 2 fills it does not matter, so `filled` are the symbols that step 2 filled: the claims it added do not count
-    /// as claims here.
+    /// package whose change is a body change or unknown, that has no claim on itself or on its class, and that no check of a
+    /// live claim reached. The file is the one the change lists the symbol in, so a name bound twice or deleted still falls
+    /// back. Whether step 2 fills the symbol does not matter, and the claims step 2 adds (`filled`) do not count as claims.
     fn fallback_files(&self, records: &Records<'_>, filled: &[Symbol]) -> BTreeSet<RelPath> {
         let reached: BTreeSet<Symbol> = records
             .claims
-            .keys()
-            .flat_map(|claim| self.reached(records, claim))
+            .iter()
+            .filter(|(_, claim)| self.live(claim))
+            .flat_map(|(id, _)| self.reached(records, id))
             .collect();
-        let claimed = records.claimed(filled);
+        let claimed = self.claimed(records, filled);
         let mut files = BTreeSet::new();
         for (symbol, kinds) in &self.changes {
             if !is_changed_or_unknown(kinds)
@@ -250,10 +278,8 @@ impl<'a> Analysis<'a> {
             {
                 continue;
             }
-            if let Some(definition) = self.resolved(symbol)
-                && fillable(definition.kind)
-            {
-                files.insert(definition.path);
+            if let Some(path) = self.paths.get(symbol) {
+                files.insert(path.clone());
             }
         }
         files
@@ -291,16 +317,18 @@ impl<'a> Analysis<'a> {
         let changed_reached = reached
             .iter()
             .any(|symbol| self.changes.contains_key(symbol));
+        if changed_reached {
+            return Some(Tier::Two);
+        }
         let member_of_outside_class = self
             .outside_classes
             .iter()
             .any(|class| class != subject && subject.is_within(class));
-        if changed_reached
-            || member_of_outside_class
+        if member_of_outside_class
             || self.outside_files.contains(&definition.path)
             || fallback.contains(&definition.path)
         {
-            return Some(Tier::Two);
+            return Some(Tier::Three);
         }
         None
     }
@@ -362,7 +390,7 @@ impl<'a> Analysis<'a> {
             }
         }
         let skipped = tier_one.len() >= cap;
-        let claimed = records.claimed(&[]);
+        let claimed = self.claimed(&records, &[]);
         let mut symbols = Vec::new();
         for (symbol, kinds) in &self.changes {
             // A changed symbol is one whose only listing is a body change. Added, removed and unknown ones get no claim.
@@ -447,16 +475,6 @@ impl<'a> Records<'a> {
         self.obligations
             .get(claim)
             .is_some_and(|obligations| !obligations.is_empty())
-    }
-
-    /// The subjects of the claims with an obligation, except those of the `filled` symbols: the claims step 2 added.
-    fn claimed(&self, filled: &[Symbol]) -> BTreeSet<&Symbol> {
-        self.claims
-            .iter()
-            .filter(|(id, _)| self.has_obligation(id))
-            .map(|(_, claim)| claim.subject())
-            .filter(|subject| !filled.contains(subject))
-            .collect()
     }
 }
 
@@ -1020,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             tiers(&scenario.selection(40)),
-            named(&[("enqueue", Tier::Two)])
+            named(&[("enqueue", Tier::Three)])
         );
     }
 
@@ -1325,8 +1343,8 @@ mod tests {
         );
         assert_eq!(
             tiers(&scenario.selection(40)),
-            named(&[("class", Tier::One), ("enqueue", Tier::Two)]),
-            "the class symbol is itself changed, so its claim is tier one; its member's claim is tier two"
+            named(&[("class", Tier::One), ("enqueue", Tier::Three)]),
+            "the class symbol is itself changed, so its claim is tier one; its member's claim is tier three"
         );
     }
 
@@ -1340,7 +1358,7 @@ mod tests {
         );
         assert_eq!(
             tiers(&scenario.selection(40)),
-            named(&[("size", Tier::Two)])
+            named(&[("size", Tier::Three)])
         );
     }
 
@@ -1545,7 +1563,7 @@ mod tests {
         });
         assert_eq!(
             tiers(&scenario.selection(40)),
-            named(&[("size", Tier::Two)])
+            named(&[("size", Tier::Three)])
         );
     }
 
@@ -1571,6 +1589,157 @@ mod tests {
             &[spec("other", "waiting_queue.m.Other.go", &[])],
         );
         assert_eq!(tiers(&scenario.selection(40)), named(&[]));
+    }
+
+    #[test]
+    fn a_changed_symbol_bound_twice_or_deleted_still_falls_back_to_its_files_claims_in_tier_three()
+    {
+        // The classifier's listing names the file, so a name that the file binds twice or deletes still falls back. Step 2
+        // fills none of them, since no claim could name one. The listing is added by hand: these layouts are not listed.
+        let other = "\n\nclass Other:\n    def go(self):\n        return 1\n";
+        let layouts: [(&str, &str); 7] = [
+            (
+                "import sys\nif sys.platform == 'win32':\n    def run():\n        return 1\nelse:\n    def run():\n        return 2\n",
+                "waiting_queue.m.run",
+            ),
+            (
+                "try:\n    from fast import run\nexcept ImportError:\n    def run():\n        return 1\n",
+                "waiting_queue.m.run",
+            ),
+            (
+                "def run():\n    return 1\n\n\ntry:\n    from _fast import run\nexcept ImportError:\n    pass\n",
+                "waiting_queue.m.run",
+            ),
+            (
+                "class Q:\n    def put(self):\n        return 1\n\n\ntry:\n    from ._c import Q\nexcept ImportError:\n    pass\n",
+                "waiting_queue.m.Q.put",
+            ),
+            (
+                "def run():\n    return 1\n\n\nrun = deco(run)\n",
+                "waiting_queue.m.run",
+            ),
+            (
+                "class Q:\n    def put(self):\n        return 1\n    put = staticmethod(put)\n",
+                "waiting_queue.m.Q.put",
+            ),
+            (
+                "def _h():\n    return 1\n\n\nx = _h()\ndel _h\n",
+                "waiting_queue.m._h",
+            ),
+        ];
+        for (text, name) in layouts {
+            let module = format!("{text}{other}");
+            let base = [
+                ("waiting_queue/__init__.py", ""),
+                ("waiting_queue/m.py", module.as_str()),
+            ];
+            // A claim on the changed name itself, which no longer resolves, is left out and does not switch the fallback off.
+            let mut scenario = Scenario::new(
+                &base,
+                &base,
+                &[
+                    spec("other", "waiting_queue.m.Other.go", &[]),
+                    spec("own", name, &[]),
+                ],
+            );
+            scenario.change.symbols.push(SymbolChange {
+                symbol: Symbol::new(name).expect("a symbol"),
+                kind: SymbolChangeKind::BodyChanged,
+                path: RelPath::new("waiting_queue/m.py").expect("a path"),
+                fault: None,
+            });
+            assert_eq!(
+                tiers(&scenario.selection(40)),
+                named(&[("other", Tier::Three)]),
+                "{name} in {text:?}"
+            );
+            assert!(scenario.filled(40).symbols.is_empty(), "{name} in {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_claim_left_out_because_its_subject_is_renamed_does_not_switch_off_the_fallback_of_its_helper()
+     {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def a():\n    return _h()\n\n\ndef _h():\n    return 1\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        // `a` is renamed to `b`, and `_h` changes too. The check of `a` reached `_h`, but the claim on `a` is left out.
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def b():\n    return _h()\n\n\ndef _h():\n    return 2\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[
+                spec("a", "waiting_queue.m.a", &["waiting_queue.m._h"]),
+                spec("other", "waiting_queue.m.Other.go", &[]),
+            ],
+        );
+        assert_eq!(
+            tiers(&scenario.selection(40)),
+            named(&[("other", Tier::Three)])
+        );
+    }
+
+    #[test]
+    fn tier_two_comes_before_tier_three_under_the_cap_and_a_claim_in_both_is_tier_two() {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def pick():\n    return 1\n\n\ndef near():\n    return 1\n\n\ndef extra():\n    return 1\n\n\nclass Other:\n    def go(self):\n        return 1\n\n\nclass Third:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def pick():\n    return 2\n\n\ndef near():\n    return 2\n\n\ndef extra():\n    return 2\n\n\nclass Other:\n    def go(self):\n        return 1\n\n\nclass Third:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[
+                // Reaches `pick`: tier two.
+                spec(
+                    "reaching",
+                    "waiting_queue.m.Other.go",
+                    &["waiting_queue.m.pick"],
+                ),
+                // Reaches `near`, and shares the file of `extra`, which no check reached: tier two, not tier three.
+                spec(
+                    "both",
+                    "waiting_queue.m.Third.go",
+                    &["waiting_queue.m.near"],
+                ),
+                // Shares only the file of `extra`: tier three.
+                spec("plain", "waiting_queue.m.Other.go", &[]),
+            ],
+        );
+        let all = scenario.selection(40);
+        assert_eq!(
+            tiers(&all),
+            named(&[
+                ("both", Tier::Two),
+                ("reaching", Tier::Two),
+                ("plain", Tier::Three)
+            ])
+        );
+        let two = scenario.selection(2);
+        assert_eq!(asked(&two), ["both", "reaching"]);
+        assert_eq!(two.not_asked, 1, "the tier three claim waits for the cap");
+        let one = scenario.selection(1);
+        assert_eq!(asked(&one), ["both"]);
+        assert_eq!(one.not_asked, 2);
     }
 
     #[test]
@@ -1602,12 +1771,15 @@ mod tests {
             &[spec("sub", "waiting_queue._impl.Sub", &[])],
         );
         // The name is judged as written, so the exception's `__init__` is named and filled, though the validator refuses it.
-        // That is the wrong yes the text accepts (O95, step 2). The class's file claims are selected in tier two.
+        // That is the wrong yes the text accepts (O95, step 2). The class's file claims are selected in tier three.
         assert_eq!(
             scenario.filled(40).symbols,
             symbols(&["waiting_queue._impl.Oops.__init__"])
         );
-        assert_eq!(tiers(&scenario.selection(40)), named(&[("sub", Tier::Two)]));
+        assert_eq!(
+            tiers(&scenario.selection(40)),
+            named(&[("sub", Tier::Three)])
+        );
     }
 
     #[test]
@@ -1794,8 +1966,8 @@ mod tests {
         );
         let analysis = scenario.analysis();
         let first = analysis.select(&scenario.network, 40, &[]);
-        assert_eq!(tiers(&first), named(&[("enqueue", Tier::Two)]));
-        // `pick` is public below its private module, so step 2 fills it. The claim on `put` stays in tier two after the fill.
+        assert_eq!(tiers(&first), named(&[("enqueue", Tier::Three)]));
+        // `pick` is public below its private module, so step 2 fills it. The claim on `put` stays in tier three after the fill.
         let fill = analysis.fill(&scenario.network, &first, 40);
         assert_eq!(fill.symbols, symbols(&["waiting_queue._impl.pick"]));
         let grown = network(&[
@@ -1804,7 +1976,7 @@ mod tests {
         ]);
         assert_eq!(
             tiers(&analysis.select(&grown, 40, &fill.symbols)),
-            named(&[("pick", Tier::One), ("enqueue", Tier::Two)])
+            named(&[("pick", Tier::One), ("enqueue", Tier::Three)])
         );
     }
 
@@ -1832,7 +2004,7 @@ mod tests {
         );
         let analysis = scenario.analysis();
         let first = analysis.select(&scenario.network, 40, &[]);
-        assert_eq!(tiers(&first), named(&[("zeta", Tier::Two)]));
+        assert_eq!(tiers(&first), named(&[("zeta", Tier::Three)]));
         let fill = analysis.fill(&scenario.network, &first, 40);
         assert_eq!(
             fill.symbols,
@@ -1849,7 +2021,7 @@ mod tests {
             named(&[
                 ("alpha", Tier::One),
                 ("beta", Tier::One),
-                ("zeta", Tier::Two)
+                ("zeta", Tier::Three)
             ])
         );
     }

@@ -412,7 +412,6 @@ mod tests {
         ]
     }
 
-    /// Only an unavailable runner is flagged, and the port error carries the flag.
     #[test]
     fn each_run_is_given_the_purpose_of_its_inputs() {
         for purpose in [Purpose::Base, Purpose::Changed] {
@@ -430,6 +429,7 @@ mod tests {
         }
     }
 
+    /// Only an unavailable runner is flagged, and the port error carries the flag.
     #[test]
     fn only_an_unavailable_runner_is_flagged() {
         // `RunError` has eight variants at this version, and each appears once in the table.
