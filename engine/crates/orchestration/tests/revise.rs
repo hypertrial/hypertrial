@@ -5,8 +5,8 @@ use hypertrial_contracts::{
     Artifact, Assumption, AssumptionRef, AssumptionStatement, Basis, Check, CheckRef, CheckResult,
     Cites, Claim, ClaimRef, ClaimStatus, Common, Correspondence, Cost, Coverage, CoverageDegree,
     DependsOn, Derives, Digest, Discharges, LineRange, Method, Network, Obligation, ObligationRef,
-    Provenance, Record, RecordId, RelPath, RestsOn, Revision, RunOutcome, Source, SourceRef,
-    SourceRole, Statement, Symbol, Text,
+    Provenance, Purpose, Record, RecordId, RelPath, RestsOn, Revision, RunOutcome, Source,
+    SourceRef, SourceRole, Statement, Symbol, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::fake::CounterNonce;
@@ -20,7 +20,7 @@ use hypertrial_orchestration::revise::{
 };
 use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1110,32 +1110,20 @@ fn a_body_that_fails_before_any_subject_step_orphans_its_claim_as_a_control_outs
 }
 
 #[test]
-fn a_verdict_that_reached_none_of_its_subjects_is_refused_and_nothing_is_committed() {
+fn a_changed_verdict_that_reached_none_of_its_subjects_does_not_stop_the_revise() {
+    // O92: at a revision with a base a verdict need not enter a subject, so the revise commits its network.
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);
-    let head = ws.store.head(&base_revision).expect("head");
 
     let change = change_tree(&ws.scratch("change"), "comment");
-    let runner = Scripted::new(|_, check, inputs| {
-        let mut outcome = ran(check, inputs, RunOutcome::Passed);
-        outcome.result.coverage =
-            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
-        Ok(outcome)
-    });
-    let error = run_revise(&ws, &base_revision, &base, &change, &runner)
-        .expect_err("a verdict about no subject is refused");
-    assert!(
-        matches!(&error, ReviseError::Outcome { reason, .. } if reason.contains("none of the check's subjects")),
-        "got {error}"
-    );
-    assert_eq!(ws.store.head(&base_revision).expect("head"), head);
-    let changed = directory_revision(
-        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
-    );
+    let report = run_revise(&ws, &base_revision, &base, &change, &enters_no_subject())
+        .expect("a verdict about no subject does not stop a changed run");
+    assert_eq!(report.check_runs, 2);
+    assert!(report.check_errors.is_empty());
     assert_eq!(
-        ws.store.head(&changed).expect("head"),
-        None,
-        "nothing was committed"
+        ws.store.head(&report.revision).expect("head"),
+        Some(report.network),
+        "the changed revision is committed"
     );
 }
 
@@ -1635,6 +1623,145 @@ fn a_failure_that_does_not_count_is_judged_as_today_on_a_network_with_no_base() 
             "check {round}"
         );
     }
+}
+
+/// Forwards every run to `inner`, and keeps the purpose each run was given, in the order the runs were asked (O92).
+struct Recording<'a> {
+    inner: &'a dyn CheckRunner,
+    purposes: RefCell<Vec<Purpose>>,
+}
+
+impl<'a> Recording<'a> {
+    fn new(inner: &'a dyn CheckRunner) -> Self {
+        Self {
+            inner,
+            purposes: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn purposes(&self) -> Vec<Purpose> {
+        self.purposes.borrow().clone()
+    }
+}
+
+impl CheckRunner for Recording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.purposes.borrow_mut().push(inputs.purpose);
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Every run reaches a symbol that no subject is, so it enters none of its subjects (O92).
+fn enters_no_subject() -> Scripted {
+    Scripted::new(|_, check, inputs| {
+        let mut outcome = ran(check, inputs, RunOutcome::Passed);
+        outcome.result.coverage = Coverage::new(
+            CoverageDegree::Sampled,
+            vec![Symbol::new("waiting_queue.other.Unrelated.run").expect("symbol")],
+            Vec::new(),
+        )
+        .expect("coverage");
+        Ok(outcome)
+    })
+}
+
+#[test]
+fn a_check_of_a_revision_with_no_base_runs_its_checks_at_base() {
+    // O92: a check of a revision with no base judges a build's network, so its runs are base runs.
+    let ws = Workspace::new();
+    let base = base_snapshot(&ws);
+    let revision = directory_revision(&base);
+    commit(&ws.store, &revision, &base, &base_records(&revision, &base));
+    let scripted = all_pass();
+    let recorder = Recording::new(&scripted);
+    check_with(&ws, &revision, &base, &recorder).expect("check");
+    assert_eq!(recorder.purposes(), vec![Purpose::Base; 2]);
+}
+
+#[test]
+fn a_revise_runs_its_checks_at_changed() {
+    // O92: a revise at the new revision runs its checks as changed runs.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let scripted = all_pass();
+    let recorder = Recording::new(&scripted);
+    run_revise(&ws, &base_revision, &base, &change, &recorder).expect("revise");
+    assert_eq!(recorder.purposes(), vec![Purpose::Changed; 2]);
+}
+
+#[test]
+fn a_check_of_a_revised_revision_runs_its_checks_at_changed() {
+    // O92: a check of a revision that has a base runs its checks as changed runs.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let revised = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    let scripted = all_pass();
+    let recorder = Recording::new(&scripted);
+    check_with(&ws, &revised.revision, &changed, &recorder).expect("check");
+    assert_eq!(recorder.purposes(), vec![Purpose::Changed; 2]);
+}
+
+#[test]
+fn a_run_that_enters_no_subject_is_refused_at_base_and_not_at_changed() {
+    // O92: at a revision with no base a verdict must enter a subject, so a check of it refuses the run. At a revision with a
+    // base the same run is accepted, by the revise that makes the revision and by a later check of it.
+    let ws = Workspace::new();
+    let base = base_snapshot(&ws);
+    let revision = directory_revision(&base);
+    commit(&ws.store, &revision, &base, &base_records(&revision, &base));
+    let refused = check_with(&ws, &revision, &base, &enters_no_subject());
+    assert!(
+        matches!(refused, Err(ReviseError::Outcome { .. })),
+        "{refused:?}"
+    );
+
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let revised = run_revise(&ws, &base_revision, &base, &change, &enters_no_subject())
+        .expect("a changed run need not enter a subject");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    check_with(&ws, &revised.revision, &changed, &enters_no_subject())
+        .expect("a later check of the changed revision accepts it too");
+}
+
+#[test]
+fn a_missing_attribute_at_the_changed_revision_leaves_the_claim_uncorroborated_through_a_revise_and_a_check()
+ {
+    // O92: a changed body that fails on a missing attribute is a failed result whose control passed, so it does not count.
+    // A second enqueue check passes and counts. Both a revise and a later check leave the claim uncorroborated, and both
+    // run their checks as changed runs.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with_second_check(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let scripted = enqueue_failure_that_does_not_count();
+    let recorder = Recording::new(&scripted);
+    let revised = run_revise(&ws, &base_revision, &base, &change, &recorder).expect("revise");
+    assert_eq!(
+        status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
+        ClaimStatus::Observed
+    );
+
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    let checked = check_with(&ws, &revised.revision, &changed, &recorder).expect("check");
+    assert!(!checked.corroborated.contains(&id(CLAIM_ENQUEUE)));
+    assert_eq!(
+        status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
+        ClaimStatus::Observed
+    );
+    assert_eq!(recorder.purposes(), vec![Purpose::Changed; 6]);
 }
 
 /// A ledger that reads every network manifest as the store does, except `network`, whose manifest it cannot read.
