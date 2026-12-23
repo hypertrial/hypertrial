@@ -173,10 +173,14 @@ fn an_error_now_orphans_the_claim_and_reports_the_error() {
 }
 
 #[test]
-fn a_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
+fn a_passing_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
     let previous = fixture_values();
     let current = next_revision(&previous);
-    for (outcome, control, witness) in [("failed", "failed", false), ("failed", "passed", true)] {
+    for (outcome, control, witness) in [
+        ("passed", "passed", true),
+        ("passed", "error", true),
+        ("passed", "failed", false),
+    ] {
         let report = carry(
             &previous,
             &current,
@@ -199,6 +203,97 @@ fn a_run_that_does_not_count_is_inconclusive_and_neither_raises_nor_orphans() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn a_failed_run_raises_behavior_changed_whether_or_not_it_counts() {
+    // O93: a passing base and a failed changed run is a change. The control and the witness are not asked.
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    for (case, (outcome, control, witness)) in [
+        ("the control passed", ("failed", "passed", true)),
+        ("the control errored", ("failed", "error", true)),
+        ("the witness was not reached", ("failed", "failed", false)),
+    ] {
+        let report = carry(
+            &previous,
+            &current,
+            &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+            &[(CHECK, run(outcome, control, witness))],
+        )
+        .expect("carried");
+        assert_eq!(
+            class_of(&report, FULL),
+            CarryClass::BehaviorChanged,
+            "{case}"
+        );
+        let full = report.claim(&id(FULL)).expect("listed");
+        assert_eq!(full.checks[0].now, CheckRun::Failed, "{case}");
+        assert_eq!(full.behavior_changed, vec![id(CHECK)], "{case}");
+        assert_eq!(
+            carry_findings(&network_of(&previous), &report).expect("findings"),
+            vec![Finding::BehaviorChanged {
+                claim: id(FULL),
+                checks: vec![ChangedCheck {
+                    check: id(CHECK),
+                    obligation: id(OBLIGATION),
+                }],
+            }],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_base_that_does_not_count_gives_no_behavior_changed_for_a_failed_run() {
+    // The base's only result does not count, so the check did not pass before, whatever the changed run says.
+    for (case, control, witness) in [
+        ("the base's control passed", "passed", true),
+        ("the base's witness was not reached", "failed", false),
+    ] {
+        let mut previous = fixture_values();
+        edit(&mut previous, "result-full-enqueue-r1", |result| {
+            result["control_outcome"] = json!(control);
+            result["witness_reached"] = json!(witness);
+        });
+        let current = next_revision(&previous);
+        let report = carry(
+            &previous,
+            &current,
+            &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+            &[(CHECK, failing())],
+        )
+        .expect("carried");
+        let full = report.claim(&id(FULL)).expect("listed");
+        assert_eq!(full.checks[0].before, Verdict::Inconclusive, "{case}");
+        assert_eq!(full.class, CarryClass::Carried, "{case}");
+        assert!(full.behavior_changed.is_empty(), "{case}");
+        assert!(
+            carry_findings(&network_of(&previous), &report)
+                .expect("findings")
+                .is_empty(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_passed_changed_run_with_a_passed_control_gives_no_finding() {
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, run("passed", "passed", true))],
+    )
+    .expect("carried");
+    assert_eq!(class_of(&report, FULL), CarryClass::Carried);
+    assert!(
+        carry_findings(&network_of(&previous), &report)
+            .expect("findings")
+            .is_empty()
+    );
 }
 
 /// The carry-over of `previous` to `current`, where the subjects in `ambiguous` are the ones the index cannot settle at the new

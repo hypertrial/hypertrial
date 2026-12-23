@@ -726,7 +726,9 @@ fn a_failing_run_of_a_check_missing_from_the_new_network_holds_the_claim() {
 }
 
 #[test]
-fn a_failure_that_does_not_count_does_not_hold_the_claim() {
+fn a_failure_that_does_not_count_holds_the_claim_even_when_another_check_passes() {
+    // O93, settled for the status rule: a failed run holds the claim whether or not it counts. A counting pass of
+    // another check on the same obligation does not outweigh it.
     let previous = network_of(&previous_with_second_check());
     let mut values = two_checks_one_failing();
     edit(&mut values, RESULT, |result| {
@@ -740,10 +742,67 @@ fn a_failure_that_does_not_count_does_not_hold_the_claim() {
             (CHECK_B, passing()),
         ],
     );
-    assert!(matches!(
+    assert_eq!(
         outcome_of(&previous, &current, &facts, FULL),
-        Corroboration::Moved(_)
-    ));
+        Corroboration::Stays(vec![Hold::CheckFailed { check: id(CHECK) }])
+    );
+}
+
+#[test]
+fn a_failed_run_that_does_not_count_holds_the_claim_and_is_behavior_changed() {
+    // Two checks discharge the same obligation: CHECK fails (its run does not count) and CHECK_B passes and counts. The
+    // claim is held, never corroborated, and carry-over raises the change: no claim is both.
+    let previous = network_of(&previous_with_second_check());
+    for (case, (control, witness)) in [
+        ("the control errored", ("error", true)),
+        ("the witness was not reached", ("failed", false)),
+        ("the control passed", ("passed", true)),
+    ] {
+        let mut values = two_checks_one_failing();
+        mirror(&mut values, RESULT, ("failed", control, witness));
+        let current = network_of(&values);
+        let facts = facts(
+            &all(),
+            &[
+                (CHECK, run_at("failed", control, witness, NEW_REV)),
+                (CHECK_B, passing()),
+            ],
+        );
+        assert_eq!(
+            outcome_of(&previous, &current, &facts, FULL),
+            Corroboration::Stays(vec![Hold::CheckFailed { check: id(CHECK) }]),
+            "{case}"
+        );
+        assert_eq!(
+            carry_class(&previous, &current, &facts, FULL),
+            CarryClass::BehaviorChanged,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_passed_run_that_does_not_count_corroborates_nothing_as_before() {
+    let previous = network_of(&previous_with_second_check());
+    for (control, witness) in [("error", true), ("failed", false), ("passed", true)] {
+        let mut values = two_checks_one_failing();
+        mirror(&mut values, RESULT, ("passed", control, witness));
+        let current = network_of(&values);
+        let facts = facts(
+            &all(),
+            &[
+                (CHECK, run_at("passed", control, witness, NEW_REV)),
+                (CHECK_B, passing()),
+            ],
+        );
+        assert!(
+            matches!(
+                outcome_of(&previous, &current, &facts, FULL),
+                Corroboration::Moved(_)
+            ),
+            "control {control}, witness {witness}"
+        );
+    }
 }
 
 #[test]

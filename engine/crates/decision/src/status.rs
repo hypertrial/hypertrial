@@ -6,7 +6,7 @@
 //! [`corroborate_all`] judges a change from a previous revision, and takes its orphans from carry-over.
 
 use crate::carry::{
-    Ambiguity, CheckRun, OrphanReason, RevisionFacts, check_run_results, judge_identity, run_of,
+    Ambiguity, CheckRun, OrphanReason, RevisionFacts, changed_run_of, check_run_results, judge_identity,
 };
 use crate::error::DecisionError;
 use crate::index::Chains;
@@ -163,7 +163,8 @@ pub fn corroborate_all(
         let outcome = if reasons.is_empty() {
             let mut failed = failed_checks(claim_evidence);
             for check in previous_chains.checks_of_claim(&claim_evidence.claim) {
-                if run_of(facts.runs(), check) == CheckRun::Failed {
+                // A failed run holds the claim whether or not it counts (O93); a passed run that does not count holds nothing.
+                if changed_run_of(facts.runs(), check) == CheckRun::Failed {
                     failed.insert(check.clone());
                 }
             }

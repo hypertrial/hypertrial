@@ -41,6 +41,9 @@ verdict** comes from the supplied run: `NotRun` when there is none, `Errored` wh
 when it does not count (V2-010), otherwise `Passed` or `Failed`.
 
 A run counts only when its control failed and its witness reached the case, as `CheckResult::counts_as_evidence` says.
+Counting decides the search and judged proposals. Behavior Changed and the status hold do not ask it (O93): a run that
+failed is `Failed` whether or not it counts, and a run that passed and does not count is `Inconclusive`, which corroborates
+nothing.
 
 ## Status rule (V2-003)
 
@@ -56,8 +59,8 @@ A claim is **corroborated** at the judged revision only when all of these hold. 
 1. Every obligation it derives has an accepted chain there: a check discharges the obligation, a result evidences the check,
    the result counts as evidence, its outcome is `passed`, and it is current (freshness `Current`). Holds: `Obligation`, or
    `NoObligations`. A check with no result is an attempt with `NoResult`.
-2. No check that discharges one of its obligations has failed there, by a counting run in the facts or a counting, current,
-   failed result. Hold: `CheckFailed`. A passing chain through another check does not outweigh it. **Decided by the build,
+2. No check that discharges one of its obligations has failed there, by a run in the facts (failed whether or not it counts,
+   O93) or a counting, current, failed result. Hold: `CheckFailed`. A passing chain through another check does not outweigh it. **Decided by the build,
    for the owner.** The brief's V2-003 row (`docs/v2-prototype.md`, line 37) says a claim is corroborated only by a passing
    executable check, and the Claim identity section (line 97) says a carried-over claim whose check passed before and fails
    now is Behavior Changed. It does not say what a claim with one failing and one passing check is.
@@ -113,13 +116,15 @@ Other rules:
 
 - **Carried**: the subject resolves, every check ran with a counting or non-counting result, and a claim with the same
   identifier is in the new network.
-- **BehaviorChanged**: carried, and a check that passed before fails now.
+- **BehaviorChanged**: carried, and a check that passed before fails now. A run fails now when its outcome is `failed`,
+  counting or not (O93).
 - **Orphaned**: the subject does not resolve, or a check has no run, or a check's run ended in an error. The reasons are
   listed, the error is kept with the orphan, and a check that changed is still listed on the orphan
   (`behavior_changed`), also when another check of the claim does not run. Such a claim is `Orphaned`, not `BehaviorChanged`.
 - **Removed**: absent from the new network with no orphan reason. Listed, not dropped.
 
-A run that does not count is `Inconclusive`. It cannot raise a change and it does not orphan the claim.
+A run that passed and does not count is `Inconclusive`: it raises no change. A failed run raises a change whether or not it
+counts (O93). No run that does not count orphans the claim.
 
 The orphan reasons are computed by one function (`judge_identity`), which `carry_over` and `corroborate_all` both call with
 the same previous network and facts. For every claim present in the new network, the two functions give the same orphanhood
