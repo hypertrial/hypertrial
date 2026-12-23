@@ -908,10 +908,9 @@ pub(crate) mod tests {
             &mut StageOut::default(),
             &|value, _| check_review::read_reviews(value, 2),
         );
-        let Ok(Gathered::Cut(keys)) = answer else {
+        let Ok(Gathered::Cut) = answer else {
             panic!("the cut-off group gives a cut");
         };
-        assert_eq!(keys.len(), 1, "one request is cut off");
         assert_eq!(
             model.requests().len(),
             1,
