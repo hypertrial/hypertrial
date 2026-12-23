@@ -107,6 +107,7 @@ This document is an edited version of the text the owner approved on 2026-12-22,
 - **Adjudication.** One blind adjudicator for every gate before the replay. The 2026-12-18 text said so for the prototype only, so the "Still in force" row above extends it.
 - **Gate rule.** Each sealed set other than set B is opened once, at the gate that uses it, after its digest is frozen.
 - **Limits.** The $300 excludes spend before 2026-12-22, and the $20 close-out limit includes the base build that was stopped that day. Spend within an approved phase limit needs no further approval. This is how the agent reads the approved "phase by phase". Using the $20 reserve needs the owner's yes at that time. How the engine's and the evaluator's `--max-dollars` are set against a phase limit.
+- **Phase 2A, proposed on 2026-12-22 and approved by the owner on 2026-12-23.** Wider traces, brought forward in part from Phase 3, and the changes to the new step that the diagnosis calls for. They are in [`docs/v2-phase-2.md`](v2-phase-2.md#design).
 - **Phase 2A.** The "Rules" block. Under "Fix alongside", how the remaining schema minimums are handled, and recovery from an answer that reaches the output limit. Re-running a tool-using agent run that fails because of the runner VM.
 - **Delegated approvals.** The approved decisions table says agents may approve "low-risk claims". This document uses the narrower wording of the approved text's second point: claims quoted directly from documentation. It also limits delegated decisions to `approve`.
 - **Gate 2A.** In a fix round, the Gaps bar uses set B's weak requirement.
@@ -150,7 +151,7 @@ Steps 1 to 4 were done on 2026-12-22. Step 3 was not done as approved: the evalu
 
 **Rules.**
 
-- No new record types. The schema is not frozen, and 2A uses the records as they are.
+- No new record types. The schema is not frozen, and 2A uses the records as they are, except that the content of `check` gains the wider traces the owner approved on 2026-12-23 ([the Phase 2 brief](v2-phase-2.md#design)).
 - A model writes checks as data only. The existing validators accept or refuse them, and no model code runs.
 - A new check's counting rule is the one in step 4. The record keeps the facts; the decision code judges them.
 - Revise makes no model call today. The new step runs only with the new model and budget flags. `--no-new-checks` keeps today's behaviour.

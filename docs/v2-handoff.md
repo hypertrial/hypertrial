@@ -23,7 +23,7 @@ Read first, in this order: [`AGENTS.md`](../AGENTS.md), [`PROJECT_AGENT.md`](../
 
 - **Separate roles.** The agent that wrote a change never reviews or verifies it. Reviewers and verifiers never fix code. Verify only after a clean review, on the exact tip with `main` merged in.
 - **One writer per file.** Each writer has its own worktree, scratch directory and `CARGO_TARGET_DIR`.
-- **Spend.** The plan's limits are $60 for Phase 2A and $25 for Phase 2B. Each needs the owner's yes before the first call it pays for, and Phase 2A's has not been given yet. The reserve needs the owner's yes. The evaluator starts a build only if a run's whole budget is left under its `--max-dollars`, and it charges a discarded build its full budget. Allow for that when setting the value.
+- **Spend.** The plan's limits are $60 for Phase 2A and $25 for Phase 2B. Each needs the owner's yes before the first call it pays for, and Phase 2A's was given on 2026-12-23. If Gate 2A looks likely to cost more than what is left of the $60, ask the owner before running it. The reserve needs the owner's yes. The evaluator starts a build only if a run's whole budget is left under its `--max-dollars`, and it charges a discarded build its full budget. Allow for that when setting the value.
 - **Runner.** Docker runs only in the Colima VM `hypertrial-runner` (context `colima-hypertrial-runner`), one agent at a time. Do not stop or reconfigure it, and do not remove containers, volumes or images an agent did not create. Building pinned images in it is allowed since 2026-12-22. Target code never runs on the host.
 - **Read-only inputs.** `../waiting-queue` is never modified. Engine implementers do not read `../hypertrial-targets-eval`, which holds sealed cases.
 - **Credentials.** Live builds use `--credentials ant`, the owner's Console sign-in. Agents never read keys, tokens or credential files.
@@ -73,7 +73,7 @@ Carried over from the first session's handoff of 2026-12-20, and not looked at a
 
 ## Waiting for the owner
 
-- Approval of [the Phase 2 brief](v2-phase-2.md) and of Phase 2A's limit. No model call before that.
+- The gate decision after Gate 2A, and a yes before that gate runs if it looks likely to cost more than what is left of the $60. ([The Phase 2 brief](v2-phase-2.md) and up to $60 for Phase 2A were approved on 2026-12-23.)
 - Two readings of the bars. Phase 1 counts a `suspected[]` item for Sources Disagree, and the owner may read that bar more strictly. A search verdict that was not evaluated fails the Gaps bar.
 - Installing and signing in to the `claude` CLI, before Gate 2A. The pre-G3 probe and both model baselines need it.
 - The items marked "For the owner" that are still open in [the orchestration design](v2-orchestration.md).
