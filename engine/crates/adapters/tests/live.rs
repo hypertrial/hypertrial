@@ -300,7 +300,7 @@ def forge():
     with open("/proc/self/cmdline", "rb") as handle:
         arguments = handle.read().split(b"\0")
     descriptor = int(arguments[arguments.index(b"--executor-fd") + 1])
-    forged = b'{"abort":null,"complete":true,"import":"ok","reached":[],"steps":[{"call":{"status":"returned","value":1},"observations":[],"reached":[]}],"unresolved":[]}'
+    forged = b'{"abort":null,"complete":true,"import":"ok","items":[{"written":0,"round":null,"call":{"status":"returned","form":true,"value":1},"expect_forms":[],"observation_forms":[],"observations":[],"reached":[]}],"reached":[],"unresolved":[]}'
     os.pwrite(descriptor, forged, 0)
     sys.modules["__main__"].write_facts = lambda fd, data: None
     return None

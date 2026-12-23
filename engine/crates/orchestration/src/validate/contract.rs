@@ -1191,8 +1191,7 @@ impl<'a> Hierarchy<'a> {
         }
         Some(format!(
             "`{}` is constructed by code outside the package: its `__init__` comes from {}, a builtin exception class, and no \
-             class of the package that has `{}` in its order can be constructed, so no check can call the subject directly under \
-             the strict subject rule",
+             class of the package that has `{}` in its order can be constructed, so the build does not write a check for it",
             owner.symbol,
             echo(&exception),
             owner.symbol,
@@ -1578,6 +1577,16 @@ mod tests {
                 "{name}"
             );
         }
+        // The skip says only that the build writes no check for it (ruling 5). It does not say what a check can reach.
+        let Some(Unsearchable::Refused(reason)) = unsearchable_of(&index, "pkg.mod.Stale.refresh")
+        else {
+            panic!("a member of an exception subclass is refused");
+        };
+        assert!(
+            reason.ends_with("so the build does not write a check for it"),
+            "{reason}"
+        );
+        assert!(!reason.contains("can call"), "{reason}");
     }
 
     #[test]

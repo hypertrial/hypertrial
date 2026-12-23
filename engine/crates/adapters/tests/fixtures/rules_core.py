@@ -47,6 +47,10 @@ class Dynamic:
             raise AttributeError(name) from None
 
 
+class Child(Dynamic):
+    pass
+
+
 class Proxy:
     def __init__(self):
         self._d = {"cap": 1}

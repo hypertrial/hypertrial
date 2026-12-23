@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/12";
+pub const PROMPT_VERSION: &str = "checks/15";
 
 /// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
 /// model says cannot be expressed. The engine refuses an obligation that is in both lists.
@@ -102,17 +102,17 @@ const INSTRUCTION: &str = "The records below are obligations about symbols of th
 
 For each obligation, write one check, or list it under `inexpressible` with a reason. Each obligation is in exactly one list. A check has three traces, each the JSON text of a trace, written as a string:
 - body: a trace that tests the obligation.
-- failing_control: a different trace that the code must fail, with an expectation the code does not meet. That expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the code it calls, or, for a plain property (one decorated only with `@property` or one of its setter, getter or deleter), a step whose observation reads it. A disagreement at any other step does not count, and the run then gives no verdict.
+- failing_control: a different trace that the code must fail, with an expectation the code does not meet. That expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the code it calls, or, for a plain property (one decorated only with `@property` or one of its setter, getter or deleter), a step whose observation reads it or whose assignment sets it. A disagreement at any other step does not count, and the run then gives no verdict.
 - witness: a trace that shows the case the obligation is about can occur.
 
 Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, in one short sentence. The obligation then stays unchecked.
 
 A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
 - a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception. A constructor step may carry its own observations.
-- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it. It expects returns null or a raise.
+- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it, or the run is refused. It expects returns null or a raise.
 - a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
 
-`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An instance or other object has no form to compare, so `returns` on it gives no verdict: keep it with `completes` and a `save`, then pass it on or read one field. A constructor that raises leaves no instance, and constructing a class again replaces its instance. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result). Each step has `expect` and `observations`, and no other field except `save` on a call. A save name is a lowercase letter, then lowercase letters, digits or `_`.
+`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An instance or other object has no form to compare, so `returns` on it gives no verdict: keep it with `completes` and a `save`, then pass it on or read one field. A constructor that raises leaves no instance, and constructing a class again replaces its instance. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result). A call and an assignment each have `expect` and `observations`; a call may also have `save`. A repeat has only `repeat`. A save name is a lowercase letter, then lowercase letters, digits or `_`.
 
 A value is null, true, false, an integer within ±(2^53 − 1), a string, a list, or a map whose keys are text and do not start with `$`. It can also be `{\"$bytes\": \"...\"}`, each character one byte from U+0000 to U+00FF; `{\"$saved\": \"name\"}` or `{\"$saved\": \"name.field\"}`, the kept value; or `{\"$round\": {\"plus\": p, \"times\": t}}`, which is t × round + p, only inside a repeat.
 
@@ -122,13 +122,13 @@ Examples:
 - Compare with a value kept earlier, after a step that saves `start`: {compare}
 
 Rules:
-- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a plain property, a trace reads it in an observation; a call of a plain property is refused.
+- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a property, a trace reads it in an observation or sets it by an assignment; it is never called. A call of a plain property that is the subject is refused, and a call of any other property gives no verdict.
 - Write each operation and observation relative to the package: `Counter.add` names `{package}.Counter.add`. Every operation is defined in the package. Use public names: no part starts with an underscore, and no dunder such as `__len__` is called, except `Class.__init__` as a constructor.
-- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never named alone.
-- An observation names `Class.attribute` and reads a property or an instance attribute, never a method. A property is read, never called.
+- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never called by its name alone. An exception cannot be constructed by a step: keep the exception from the step that raises it. Nor can a class whose `__init__` or `__new__` comes from outside the package, other than `object`, such as a subclass of `list` or `dict`, an enum, a named tuple or a protocol.
+- An observation with `name` reads a property or an instance attribute, never a method.
 - Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
-- A call that writes a file can name only a relative file in the working directory. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
-- A trace runs at most 10,000 steps. A `__len__` set outside the class body (`Late.__len__ = f`) does not count, so a length of that class is refused.
+- A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
+- A trace runs at most 10,000 steps.
 
 Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
 ";
@@ -164,6 +164,121 @@ mod tests {
         for example in examples {
             parse_check(&revision, &Provenance::Engine, &example, &example, &example)
                 .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+        }
+    }
+
+    /// Each form the instruction states, as the contracts parser reads it: whether a trace that uses it is read (O90). A step is
+    /// wrapped in a trace of its own; a case that is a whole trace is given as it is.
+    #[test]
+    fn each_form_the_instruction_states_is_read_as_it_says() {
+        let call = r#"{"call": {"operation": "Counter.add", "args": [0]}, "expect": {"returns": null}, "observations": []}"#;
+        let repeat_with_expect = format!(
+            r#"{{"repeat": {{"times": 1, "steps": [{call}]}}, "expect": {{"returns": null}}}}"#
+        );
+        let repeat_with_observations =
+            format!(r#"{{"repeat": {{"times": 1, "steps": [{call}]}}, "observations": []}}"#);
+        let repeat_plain = format!(r#"{{"repeat": {{"times": 1, "steps": [{call}]}}}}"#);
+        // (a step, or a whole trace when it starts with `{"steps"`, whether the parser reads it).
+        let cases = [
+            // A repeat has only `repeat`: a field on it is refused.
+            (repeat_with_expect.as_str(), false),
+            (repeat_with_observations.as_str(), false),
+            (repeat_plain.as_str(), true),
+            // A call may have `save`; an assignment may not.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [], "save": "x"}"#,
+                true,
+            ),
+            (
+                r#"{"assign": {"name": "Counter.step", "value": 1}, "expect": {"returns": null}, "observations": [], "save": "x"}"#,
+                false,
+            ),
+            // A save name: a lowercase letter, then lowercase letters, digits or `_`.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [], "save": "Bad"}"#,
+                false,
+            ),
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [], "save": "1x"}"#,
+                false,
+            ),
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [], "save": "a_1"}"#,
+                true,
+            ),
+            // `completes` needs a `save`.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"completes": true}, "observations": []}"#,
+                false,
+            ),
+            // A field that is not allowed on a step is refused.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [], "extra": 1}"#,
+                false,
+            ),
+            // A map key does not start with `$`; a `$bytes` character is one byte, U+0000 to U+00FF.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [{"$x": 1}]}, "expect": {"returns": null}, "observations": []}"#,
+                false,
+            ),
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [{"$bytes": "\u0100"}]}, "expect": {"returns": null}, "observations": []}"#,
+                false,
+            ),
+            // An assignment expects returns null or a raise.
+            (
+                r#"{"assign": {"name": "Counter.step", "value": 1}, "expect": {"completes": true}, "observations": []}"#,
+                false,
+            ),
+            (
+                r#"{"assign": {"name": "Counter.step", "value": 1}, "expect": {"raises": "ValueError"}, "observations": []}"#,
+                true,
+            ),
+            // An integer within plus or minus 2^53 - 1.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [9007199254740992]}, "expect": {"returns": null}, "observations": []}"#,
+                false,
+            ),
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [9007199254740991]}, "expect": {"returns": null}, "observations": []}"#,
+                true,
+            ),
+            // `$round` is only inside a repeat.
+            (
+                r#"{"call": {"operation": "Counter.add", "args": [{"$round": {"plus": 0, "times": 1}}]}, "expect": {"returns": null}, "observations": []}"#,
+                false,
+            ),
+        ];
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        for (step, read) in cases {
+            let text = format!(r#"{{"steps": [{step}]}}"#);
+            let outcome = parse_check(&revision, &Provenance::Engine, &text, &text, &text);
+            assert_eq!(outcome.is_ok(), read, "{text}: {outcome:?}");
+        }
+        // A saved reference reads one public field of a kept result: a field that starts with `_` is refused.
+        let keep = r#"{"call": {"operation": "Counter.add", "args": [0]}, "expect": {"completes": true}, "observations": [], "save": "q"}"#;
+        for (field, read) in [("x", true), ("_x", false)] {
+            let text = format!(
+                r#"{{"steps": [{keep}, {{"call": {{"operation": "Counter.add", "args": [1]}}, "expect": {{"returns": null}}, "observations": [{{"saved": "q.{field}", "value": 1}}]}}]}}"#
+            );
+            let outcome = parse_check(&revision, &Provenance::Engine, &text, &text, &text);
+            assert_eq!(outcome.is_ok(), read, "{text}: {outcome:?}");
+        }
+        // A trace has 1 to 200 written steps.
+        let empty = r#"{"steps": []}"#;
+        assert!(parse_check(&revision, &Provenance::Engine, empty, empty, empty).is_err());
+    }
+
+    /// The rules the runner and the harness enforce: a file is written only in the working directory, and arguments are
+    /// positional (O90, the runner's read-only root; the call's `args` list).
+    #[test]
+    fn the_instruction_states_the_file_and_argument_rules() {
+        let text = instruction("pkg");
+        for sentence in [
+            "A file can be written only in the working directory, by a relative name such as `data.db`.",
+            "Arguments are positional, never by keyword.",
+        ] {
+            assert!(text.contains(sentence), "the instruction lacks: {sentence}");
         }
     }
 

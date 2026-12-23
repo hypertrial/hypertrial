@@ -1,10 +1,11 @@
 {
-  "format": "hypertrial-adapter-log/1",
+  "format": "hypertrial-adapter-log/2",
   "harness": {
     "name": "python",
     "sha256": "<harness>"
   },
   "package": "stubpkg",
+  "purpose": "base",
   "result": "result-live",
   "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
   "runs": [
@@ -13,6 +14,9 @@
       "outcome": "passed",
       "reason": null,
       "report": {
+        "entered": {
+          "stubpkg.core.double": 0
+        },
         "harness_sha256": "<harness>",
         "interpreter": "3.14.5",
         "isolation": "non-dumpable",
@@ -25,14 +29,19 @@
         "steps": [
           {
             "call": {
+              "form": true,
               "status": "returned",
               "value": 6
             },
             "index": 0,
+            "last_mismatch": null,
+            "mismatch_reached": [],
             "observations": [],
             "reached": [
               "stubpkg.core.double"
             ],
+            "round": null,
+            "rounds": 1,
             "status": "matched"
           }
         ],
@@ -43,7 +52,7 @@
           "stdout_bytes": 0,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
-        "version": 1
+        "version": 2
       },
       "role": "body",
       "runner": {
@@ -54,13 +63,16 @@
         "stdout_sha256": "<stdout>",
         "stdout_truncated": false
       },
-      "trace_sha256": "779d9226f94847ec70fb39207394efeebec8b9ec71bf7d0aace324ed316ac386"
+      "trace_sha256": "cc1a689bfedc838c1e54a314e3becbe55ec6d04382379c238a4276cecc497e30"
     },
     {
       "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
       "outcome": "failed",
       "reason": null,
       "report": {
+        "entered": {
+          "stubpkg.core.double": 0
+        },
         "harness_sha256": "<harness>",
         "interpreter": "3.14.5",
         "isolation": "non-dumpable",
@@ -73,14 +85,21 @@
         "steps": [
           {
             "call": {
+              "form": true,
               "status": "returned",
               "value": 6
             },
             "index": 0,
+            "last_mismatch": 0,
+            "mismatch_reached": [
+              "stubpkg.core.double"
+            ],
             "observations": [],
             "reached": [
               "stubpkg.core.double"
             ],
+            "round": null,
+            "rounds": 1,
             "status": "mismatched"
           }
         ],
@@ -91,7 +110,7 @@
           "stdout_bytes": 0,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
-        "version": 1
+        "version": 2
       },
       "role": "control",
       "runner": {
@@ -102,13 +121,16 @@
         "stdout_sha256": "<stdout>",
         "stdout_truncated": false
       },
-      "trace_sha256": "a08e7f251fd00d3dd4aac44b58cc0d5c74f71bb416b9e808b6b044f852460e54"
+      "trace_sha256": "90808f66534ac354959435043f502db49e8945d102c29d4430f9c11834612cef"
     },
     {
       "image_id": "sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3",
       "outcome": "passed",
       "reason": null,
       "report": {
+        "entered": {
+          "stubpkg.core.double": 0
+        },
         "harness_sha256": "<harness>",
         "interpreter": "3.14.5",
         "isolation": "non-dumpable",
@@ -121,14 +143,19 @@
         "steps": [
           {
             "call": {
+              "form": true,
               "status": "returned",
               "value": 6
             },
             "index": 0,
+            "last_mismatch": null,
+            "mismatch_reached": [],
             "observations": [],
             "reached": [
               "stubpkg.core.double"
             ],
+            "round": null,
+            "rounds": 1,
             "status": "matched"
           }
         ],
@@ -139,7 +166,7 @@
           "stdout_bytes": 0,
           "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         },
-        "version": 1
+        "version": 2
       },
       "role": "witness",
       "runner": {
@@ -150,7 +177,7 @@
         "stdout_sha256": "<stdout>",
         "stdout_truncated": false
       },
-      "trace_sha256": "779d9226f94847ec70fb39207394efeebec8b9ec71bf7d0aace324ed316ac386"
+      "trace_sha256": "cc1a689bfedc838c1e54a314e3becbe55ec6d04382379c238a4276cecc497e30"
     }
   ],
   "snapshot": {

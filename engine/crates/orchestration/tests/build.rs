@@ -1242,6 +1242,11 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
 
 /// The fixture's happy model with the checks replies replaced, one per call.
 fn model_with_checks(checks: &[Value]) -> FakeModel {
+    model_with_fidelity(&["part_of_claim", "stronger"], checks)
+}
+
+/// A model whose first fidelity judgement has the given verdicts, so the enqueue group has as many obligations as they keep.
+fn model_with_fidelity(verdicts: &[&str], checks: &[Value]) -> FakeModel {
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
     model.script(
@@ -1255,11 +1260,7 @@ fn model_with_checks(checks: &[Value]) -> FakeModel {
     );
     model.script(
         "fidelity",
-        ok(
-            "call-fidelity-1",
-            3_000,
-            fidelity_reply(&["part_of_claim", "stronger"], true),
-        ),
+        ok("call-fidelity-1", 3_000, fidelity_reply(verdicts, true)),
     );
     model.script(
         "fidelity",
@@ -3055,10 +3056,10 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/10: checks/7 came from PR #281, when the
+    // digest, so the version and the digest must change together. The version is checks/15: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
-    // it stated the control's disagreement rule and the property read (O78, O79), and checks/10 when the schema lost its
-    // step bounds (O86). The digest is re-pinned whenever they change.
+    // it stated the control's disagreement rule and the property read (O78, O79), checks/10 when the schema lost its
+    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3149,8 +3150,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/12",
-            "384c78aa93892ad196907dda92cd127de62812eb105bd3b5cfff4c04cc0c8f3c",
+            "checks/15",
+            "6b80133365963ecf909b865d5bc82cc1d63374569ad13a1a29c70e23dc1b34ee",
         ),
     ),
     (
@@ -9361,6 +9362,51 @@ fn a_long_reason_is_cut_in_the_report() {
     assert_eq!(listed.len(), 1, "{listed:?}");
     assert!(listed[0].ends_with("..."), "{listed:?}");
     assert!(!listed[0].contains(&"a".repeat(300)), "{listed:?}");
+}
+
+#[test]
+fn a_check_beats_a_reason_for_the_same_obligation_given_in_another_reply() {
+    // The first reply lists obligation 2 as inexpressible and checks obligation 1. It also names obligation 9, which is refused,
+    // so the group is repaired. The repair checks obligation 2: the check is kept and the reason is refused (O94).
+    let fixture = Fixture::new(&[]);
+    let first = json!({
+        "inexpressible": [
+            {"obligation": 2, "reason": "the clock is needed"},
+            {"obligation": 9, "reason": "no trace can show it"},
+        ],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+    });
+    let repair = json!({
+        "inexpressible": [],
+        "checks": [
+            check_item(1, enqueue_body(), enqueue_control(), enqueue_witness()),
+            check_item(2, enqueue_body(), enqueue_control(), enqueue_witness()),
+        ],
+    });
+    let model = model_with_fidelity(&["part_of_claim", "part_of_claim"], &[first, repair]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 2);
+    let second: Vec<String> = refusals_in(&report, "checks")
+        .into_iter()
+        .filter(|refusal| {
+            refusal.ends_with(": a second answer for this obligation, which is refused")
+        })
+        .collect();
+    assert_eq!(second.len(), 1, "{second:?}");
+}
+
+#[test]
+fn identical_checks_for_one_obligation_are_merged_into_one() {
+    let fixture = Fixture::new(&[]);
+    let item = check_item(1, enqueue_body(), enqueue_control(), enqueue_witness());
+    let reply = json!({"inexpressible": [], "checks": [item.clone(), item]});
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 1);
 }
 
 #[test]

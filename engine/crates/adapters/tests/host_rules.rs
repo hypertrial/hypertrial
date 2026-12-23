@@ -21,7 +21,7 @@ use support::{IMAGE, NONCE, Scratch, report, result};
 
 const CORE: &str = include_str!("fixtures/rules_core.py");
 
-const INIT: &str = "from .core import Brittle, Caller, Conn, Dynamic, Getter, Guarded, Holder, Ledger, Made, MyList, Proxy, Recursive, Sized, Slotted, Spinner, WithMeta\n";
+const INIT: &str = "from .core import Brittle, Caller, Child, Conn, Dynamic, Getter, Guarded, Holder, Ledger, Made, MyList, Proxy, Recursive, Sized, Slotted, Spinner, WithMeta\n";
 
 /// Writes the fixture package under `snapshot/src`.
 fn write_rules(snapshot: &Path) {
@@ -252,6 +252,14 @@ judged! {
     a_recursive_property_gives_no_result: vec![ saving("Recursive.__init__", json!([]), returns(Value::Null), json!([]), "r"), ledger(1), call("Ledger.feed", json!([saved("r.deep")]), returns(Value::Null), json!([])), ] => "error", "error";
 
     // Values: a kept object, a fresh literal, and the forms of containers, bytes and text.
+    a_missing_function_is_an_error_at_both_purposes: vec![call("rulespkg.core.no_such_function", json!([]), returns(Value::Null), json!([]))] => "error", "error";
+    a_missing_method_is_an_error_at_both_purposes: vec![ledger(1), call("Ledger.no_such_method", json!([]), returns(Value::Null), json!([]))] => "error", "error";
+    an_inherited_getattr_serves_a_missing_attribute_unattempted_at_both_purposes: vec![call("Child.__init__", json!([]), returns(Value::Null), json!([observe("Child.nothing", json!(1))]))] => "error", "error";
+    an_observation_whose_expected_value_is_lost_fails_the_run: vec![saving("Ledger.__init__", json!([-1]), returns(Value::Null), json!([]), "l"), call("Holder.__init__", json!([]), returns(Value::Null), json!([observe("Holder.v", saved("l"))]))] => "failed", "failed";
+    an_observation_whose_expected_value_names_a_missing_field_is_a_mismatch_at_changed: vec![saving("Holder.__init__", json!([]), returns(Value::Null), json!([]), "h"), call("Ledger.__init__", json!([1]), returns(Value::Null), json!([observe("Ledger.size", saved("h.nothing"))]))] => "error", "failed";
+    an_observation_whose_expected_value_is_unresolved_is_unattempted_at_both_purposes: vec![saving("Dynamic.__init__", json!([]), returns(Value::Null), json!([]), "d"), call("Ledger.__init__", json!([1]), returns(Value::Null), json!([observe("Ledger.size", saved("d.nothing"))]))] => "error", "error";
+    a_name_observation_on_a_lost_class_is_skipped_and_fails_the_run: vec![call("Ledger.__init__", json!([-1]), returns(Value::Null), json!([])), call("rulespkg.core.accept", json!([]), returns(Value::Null), json!([observe("Ledger.size", json!(1))]))] => "failed", "failed";
+    a_length_observation_on_a_lost_class_is_skipped_and_fails_the_run: vec![call("Ledger.__init__", json!([-1]), returns(Value::Null), json!([])), call("rulespkg.core.accept", json!([]), returns(Value::Null), json!([{"length": "Ledger", "value": 1}]))] => "failed", "failed";
     a_callable_instance_is_kept_and_passed_back_and_never_called: vec![ saving("rulespkg.core.make_callable", json!([]), json!({"completes": true}), json!([]), "c"), call("rulespkg.core.accept", json!([saved("c")]), returns(Value::Null), json!([])), ] => "passed", "passed";
     a_save_argument_is_resolved_before_its_name_is_cleared: vec![ saving("Holder.__init__", json!([]), returns(Value::Null), json!([]), "q"), saving("rulespkg.core.accept", json!([saved("q")]), returns(Value::Null), json!([observe_saved("q", Value::Null)]), "q"), ] => "passed", "passed";
     a_literal_list_is_fresh_in_every_round: vec![ repeat(2, vec![call("rulespkg.core.mutate_list", json!([[1]]), returns(json!(2)), json!([]))]), ] => "passed", "passed";
@@ -294,6 +302,61 @@ judged! {
         call("rulespkg.core.accept", json!([]), returns(Value::Null), json!([observe_saved("e.args", json!(["start is negative"]))])),
     ] => "passed", "passed";
 
+}
+
+/// The status of an observation whose expected value is lost or names a missing field. A missing field is a mismatch at
+/// `changed`, and `unattempted` at `base`, as the base's error shows. A value that cannot be resolved is
+/// `unattempted` at both, which makes the run an error: its row is in the table.
+#[test]
+fn a_lost_and_missing_expected_value_give_their_observations_their_status() {
+    let lost = vec![
+        saving(
+            "Ledger.__init__",
+            json!([-1]),
+            returns(Value::Null),
+            json!([]),
+            "l",
+        ),
+        call(
+            "Holder.__init__",
+            json!([]),
+            returns(Value::Null),
+            json!([observe("Holder.v", saved("l"))]),
+        ),
+    ];
+    let missing = vec![
+        saving(
+            "Holder.__init__",
+            json!([]),
+            returns(Value::Null),
+            json!([]),
+            "h",
+        ),
+        call(
+            "Ledger.__init__",
+            json!([1]),
+            returns(Value::Null),
+            json!([observe("Ledger.size", saved("h.nothing"))]),
+        ),
+    ];
+    let cases = [
+        (lost, 1, Some("skipped"), "skipped"),
+        (missing, 1, Some("unattempted"), "mismatched"),
+    ];
+    for (steps, step, base, changed) in cases {
+        if let Some(status) = base {
+            let report = judged_at(steps.clone(), "base");
+            assert_eq!(
+                report["steps"][step]["observations"][0]["status"], status,
+                "base: {report}"
+            );
+        }
+        let report = judged_at(steps, "changed");
+        assert_eq!(
+            report["steps"][step]["observations"][0]["status"], changed,
+            "changed: {report}"
+        );
+    }
 }
 
 #[test]
