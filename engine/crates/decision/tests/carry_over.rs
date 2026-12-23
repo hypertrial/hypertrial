@@ -277,6 +277,105 @@ fn a_base_that_does_not_count_gives_no_behavior_changed_for_a_failed_run() {
     }
 }
 
+/// Adds a second result of the full claim's check at the previous revision, with the given shape.
+fn with_second_result(
+    values: &mut Vec<serde_json::Value>,
+    outcome: &str,
+    control: &str,
+    witness: bool,
+) {
+    let mut result = value_of(values, "result-full-enqueue-r1");
+    result["id"] = json!("result-full-enqueue-r2");
+    result["outcome"] = json!(outcome);
+    result["control_outcome"] = json!(control);
+    result["witness_reached"] = json!(witness);
+    values.push(result);
+    let mut edge = value_of(values, "edge-result-evidences-check");
+    edge["id"] = json!("edge-result-r2-evidences-check");
+    edge["from"] = json!("result-full-enqueue-r2");
+    values.push(edge);
+}
+
+#[test]
+fn two_counting_results_at_the_base_that_disagree_give_no_behavior_changed() {
+    // Counting results at the base that disagree give Inconclusive, so a failing changed run is not a change.
+    let mut previous = fixture_values();
+    with_second_result(&mut previous, "failed", "failed", true);
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    let full = report.claim(&id(FULL)).expect("listed");
+    assert_eq!(full.checks[0].before, Verdict::Inconclusive);
+    assert_eq!(full.class, CarryClass::Carried);
+    assert!(
+        carry_findings(&network_of(&previous), &report)
+            .expect("findings")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_counting_pass_and_a_non_counting_failure_at_the_base_is_behavior_changed_when_the_change_fails()
+ {
+    // Only counting results decide the base's verdict, so the base passed, and a failing changed run is a change (O93).
+    let mut previous = fixture_values();
+    with_second_result(&mut previous, "failed", "passed", true);
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[ENQUEUE, DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, failing())],
+    )
+    .expect("carried");
+    assert_eq!(class_of(&report, FULL), CarryClass::BehaviorChanged);
+    assert_eq!(
+        carry_findings(&network_of(&previous), &report).expect("findings"),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![ChangedCheck {
+                check: id(CHECK),
+                obligation: id(OBLIGATION),
+            }],
+        }]
+    );
+}
+
+#[test]
+fn an_orphan_whose_changed_check_fails_without_counting_keeps_its_finding() {
+    // The subject does not resolve, so the claim is an orphan, and its changed check is still listed and raised (O93).
+    let previous = fixture_values();
+    let current = next_revision(&previous);
+    let report = carry(
+        &previous,
+        &current,
+        &[DEQUEUE, WAITING_QUEUE],
+        &[(CHECK, run("failed", "passed", true))],
+    )
+    .expect("carried");
+    let full = report.claim(&id(FULL)).expect("listed");
+    assert_eq!(
+        full.class,
+        CarryClass::Orphaned(vec![OrphanReason::SubjectUnresolved])
+    );
+    assert_eq!(full.behavior_changed, vec![id(CHECK)]);
+    assert_eq!(
+        carry_findings(&network_of(&previous), &report).expect("findings"),
+        vec![Finding::BehaviorChanged {
+            claim: id(FULL),
+            checks: vec![ChangedCheck {
+                check: id(CHECK),
+                obligation: id(OBLIGATION),
+            }],
+        }]
+    );
+}
+
 #[test]
 fn a_passed_changed_run_with_a_passed_control_gives_no_finding() {
     let previous = fixture_values();

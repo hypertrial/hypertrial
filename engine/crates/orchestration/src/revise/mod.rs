@@ -72,34 +72,6 @@ use hypertrial_repository::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Whether the revision has a base (O93): the network `manifest` names as previous, or one it names in turn, is at another
-/// revision. A check writes its own revision as `previous`, so the walk follows each link that names the same revision
-/// until it reaches a link to another revision (a base) or a network with no `previous` (no base). A manifest that cannot be
-/// read is an error, never no base, and a cycle of links is refused.
-fn has_base(
-    ledger: &dyn Ledger,
-    revision: &Revision,
-    manifest: &NetworkManifest,
-) -> Result<bool, ReviseError> {
-    let mut seen = BTreeSet::new();
-    let mut link = manifest.previous.clone();
-    while let Some(previous) = link {
-        if previous.revision != *revision {
-            return Ok(true);
-        }
-        if !seen.insert(previous.network) {
-            return Err(ReviseError::Base {
-                reason: format!(
-                    "the previous links of revision {revision} form a cycle at {}",
-                    previous.network
-                ),
-            });
-        }
-        link = ledger.network_manifest(&previous.network)?.previous;
-    }
-    Ok(false)
-}
-
 /// The ports a loop uses besides the store.
 pub struct Ports<'a> {
     /// Runs checks.
@@ -149,13 +121,14 @@ pub fn check(
             records.push(restamp::restamp(record, revision, snapshot, &missing_ids)?);
         }
     }
+    // Read before any check runs, so an unreadable ancestor stops the check before anything is run or written (O93).
+    let has_base = base_of(ledger, &manifest)?.is_some();
     let checks = checks_of(&records);
     let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
     records.extend(round.records);
     let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
-    let has_base = has_base(ledger, revision, &manifest)?;
     let outcomes = corroborate_built(&judged, &judged, &resolving, has_base)?;
     let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
@@ -200,7 +173,8 @@ pub fn check(
 ///   The report then names the base revision and network, carries every claim, and sets `already_applied`.
 /// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
 ///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
-///   stored network, the loop refuses with [`ReviseError::Internal`] (the stored network was changed after it was made).
+///   stored network, the loop refuses with [`ReviseError::Internal`]: the store was changed after it was made, or an engine
+///   with other judging rules made it, and then the change must be revised into a new store.
 /// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
 ///   status rule judges them. Orphans are kept in the network and listed.
 ///
@@ -315,7 +289,7 @@ pub fn revise(
         let assembled = assemble(&change_view, restamped, per_run, &[])?;
         if network_of(&assembled.records)? != stored {
             return Err(ReviseError::Internal(format!(
-                "the stored network of revision {revision} is not the one this change makes; it was changed after it was made"
+                "the stored network of revision {revision} is not the one this change makes: the store was changed after it was made, or an engine with other judging rules made it; in the second case, revise into a new store"
             )));
         }
         return Ok(ReviseReport {

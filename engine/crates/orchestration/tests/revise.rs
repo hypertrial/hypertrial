@@ -1637,6 +1637,153 @@ fn a_failure_that_does_not_count_is_judged_as_today_on_a_network_with_no_base() 
     }
 }
 
+/// A ledger that reads every network manifest as the store does, except `network`, whose manifest it cannot read.
+struct Unreadable<'a> {
+    inner: &'a Store,
+    network: Digest,
+}
+
+impl IdSource for Unreadable<'_> {
+    fn allocate(&self, kind: IdKind) -> Result<RecordId, StoreError> {
+        self.inner.allocate(kind)
+    }
+}
+
+impl Ledger for Unreadable<'_> {
+    fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
+        self.inner.head(revision)
+    }
+
+    fn load_network(&self, revision: &Revision) -> Result<(Network, NetworkManifest), StoreError> {
+        self.inner.load_network(revision)
+    }
+
+    fn put_record(&self, record: &Record) -> Result<Digest, StoreError> {
+        self.inner.put_record(record)
+    }
+
+    fn put_log(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
+        self.inner.put_log(bytes)
+    }
+
+    fn put_report(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
+        self.inner.put_report(bytes)
+    }
+
+    fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, StoreError> {
+        if network == &self.network {
+            return Err(injected());
+        }
+        self.inner.network_manifest(network)
+    }
+
+    fn write_network(&self, manifest: &NetworkManifest) -> Result<Digest, StoreError> {
+        self.inner.write_network(manifest)
+    }
+
+    fn set_head_reported(
+        &self,
+        revision: &Revision,
+        network: &Digest,
+        report: &Digest,
+    ) -> Result<(), StoreError> {
+        self.inner.set_head_reported(revision, network, report)
+    }
+
+    fn successors(&self, network: &Digest) -> Result<Vec<Digest>, StoreError> {
+        self.inner.successors(network)
+    }
+
+    fn environment(
+        &self,
+        revision: &Revision,
+    ) -> Result<Option<hypertrial_orchestration::report::Environment>, StoreError> {
+        self.inner.environment(revision)
+    }
+}
+
+#[test]
+fn a_check_whose_base_link_cannot_be_read_fails_before_any_check_runs_and_moves_no_head() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with_second_check(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = enqueue_failure_that_does_not_count();
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    // A first check makes a network whose previous is the revised network, so the base is reached through it.
+    check_with(&ws, &revised.revision, &changed, &runner).expect("first check");
+    let head_before = ws.store.head(&revised.revision).expect("head");
+    let runs = runner.runs();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ledger = Unreadable {
+        inner: &ws.store,
+        network: revised.network,
+    };
+    let error = check(
+        &ledger,
+        &revised.revision,
+        &changed,
+        &Ports {
+            runner: &runner,
+            nonces: &nonces,
+            languages: &languages,
+        },
+    )
+    .expect_err("the base link cannot be read");
+    assert!(matches!(error, ReviseError::Store(_)), "{error:?}");
+    assert_eq!(runner.runs(), runs, "no check runs");
+    assert_eq!(ws.store.head(&revised.revision).expect("head"), head_before);
+}
+
+#[test]
+fn a_repeated_revise_with_a_failure_that_does_not_count_is_already_applied_with_the_same_findings()
+{
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with_second_check(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = enqueue_failure_that_does_not_count();
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let first = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-first"),
+        &ports,
+    )
+    .expect("first");
+    assert!(!first.already_applied);
+    assert!(
+        first.findings.iter().any(|finding| matches!(
+            finding,
+            FindingEntry::BehaviorChanged { claim, .. } if claim == &id(CLAIM_ENQUEUE)
+        )),
+        "{:?}",
+        first.findings
+    );
+    let runs = runner.runs();
+    let second = revise(
+        &ws.store,
+        &base_revision,
+        &base,
+        ChangeSource::Directory(&change),
+        &ws.scratch("out-second"),
+        &ports,
+    )
+    .expect("second");
+    assert!(second.already_applied);
+    assert_eq!(second.check_runs, 0);
+    assert_eq!(second.findings, first.findings);
+    assert_eq!(runner.runs(), runs, "no check runs the second time");
+}
+
 #[test]
 fn error_outcome_is_not_stored_and_its_reason_is_listed() {
     let ws = Workspace::new();

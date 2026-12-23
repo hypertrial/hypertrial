@@ -21,8 +21,9 @@ Nothing the caller supplies is an outcome. The crate derives every verdict from 
   - `carry_over(previous, current, symbols, facts)`: `symbols` goes from the revision of `previous` to that of `current`.
   - `corroborate_all(previous, recorded, current, symbols, facts)`: `symbols` goes from the revision of `recorded` to that of
     `current`, since freshness is judged from it. Its identity reads no symbol change values.
-  - `corroborate_built(recorded, current, resolving)`: takes no symbol changes. Nothing changed in a fresh build, so every
-    symbol the two networks name is `Same`, derived here.
+  - `corroborate_built(recorded, current, resolving, has_base)`: takes no symbol changes. Nothing changed in a fresh build, so
+    every symbol the two networks name is `Same`, derived here. `has_base` says whether the revision has a base (O93). A build
+    passes `false`; `check` passes `true` when its network has a base at another revision.
 - **Runs.** New runs as `CheckResult` records at the new revision, keyed by check identifier. A run that is at another
   revision, or names a record that is not a check of the previous network (`UnknownCheck`), is refused.
 - **Resolution.** The symbols that resolve at the new revision (`RevisionFacts::resolving`). This is a fact about the code,
@@ -41,9 +42,10 @@ verdict** comes from the supplied run: `NotRun` when there is none, `Errored` wh
 when it does not count (V2-010), otherwise `Passed` or `Failed`.
 
 A run counts only when its control failed and its witness reached the case, as `CheckResult::counts_as_evidence` says.
-Counting decides the search and judged proposals. Behavior Changed and the status hold do not ask it (O93): a run that
-failed is `Failed` whether or not it counts, and a run that passed and does not count is `Inconclusive`, which corroborates
-nothing.
+Counting decides the search and judged proposals. Behavior Changed does not ask it (O93): a run that failed is `Failed`
+whether or not it counts, and a run that passed and does not count is `Inconclusive`. The status hold asks it only at a
+revision with no base (a build). At a revision with a base, a failed result holds whether or not it counts (O93). A passed
+run that does not count corroborates nothing.
 
 ## Status rule (V2-003)
 
@@ -51,7 +53,7 @@ Two entry points apply one rule. Each takes the revisions it is about, and refus
 
 | Function | Networks | Facts | Refused when |
 | --- | --- | --- | --- |
-| `corroborate_built(recorded, current, resolving)` | a fresh build: `recorded` and `current` are at one revision | none, no carry-over | `recorded` is at another revision (`NotOneRevision`) |
+| `corroborate_built(recorded, current, resolving, has_base)` | a fresh build (`has_base` false) or a `check` of a revision (`has_base` true when it has a base): `recorded` and `current` are at one revision | none, no carry-over | `recorded` is at another revision (`NotOneRevision`) |
 | `corroborate_all(previous, recorded, current, symbols, facts)` | a change: `previous` is at `facts.from`, `current` at `facts.to`, and `recorded` holds the claims and results judged (normally `current`) | `RevisionFacts` | `previous` is at `current`'s revision (`SameRevision`), or the facts name other revisions (`RevisionPair`) |
 
 A claim is **corroborated** at the judged revision only when all of these hold. Otherwise it is held, and every hold is listed:
@@ -60,7 +62,8 @@ A claim is **corroborated** at the judged revision only when all of these hold. 
    the result counts as evidence, its outcome is `passed`, and it is current (freshness `Current`). Holds: `Obligation`, or
    `NoObligations`. A check with no result is an attempt with `NoResult`.
 2. No check that discharges one of its obligations has failed there, by a run in the facts (failed whether or not it counts,
-   O93) or a counting, current, failed result. Hold: `CheckFailed`. A passing chain through another check does not outweigh it. **Decided by the build,
+   O93) or a current failed result. A result must count, except at a revision with a base, where a failed result holds
+   whether or not it counts (O93); a build has no base. Hold: `CheckFailed`. A passing chain through another check does not outweigh it. **Decided by the build,
    for the owner.** The brief's V2-003 row (`docs/v2-prototype.md`, line 37) says a claim is corroborated only by a passing
    executable check, and the Claim identity section (line 97) says a carried-over claim whose check passed before and fails
    now is Behavior Changed. It does not say what a claim with one failing and one passing check is.
@@ -243,6 +246,7 @@ it is not counted.
   stays corroborated only with a passing, current chain and no failed check. Otherwise it lapses to `observed`, including when
   no result exists at all. On the change path an orphan reason takes precedence over a lapse: a corroborated claim that
   `carry_over` orphans, for any orphan reason, is returned as `Orphaned`, not `Lapsed`. (ii) On the change path, a check with no run gives an orphan with reason `NotRun`, not a lapse.
-  (iii) A failing result that does not count (its control passed, or its witness was not reached) creates no `CheckFailed` hold, so a claim
-  can still corroborate on another check's counting chain. When it is the claim's only result, the obligation stays
+  (iii) At a revision with no base (a build), a failing result that does not count (its control passed, or its witness was not
+  reached) creates no `CheckFailed` hold, so a claim can still corroborate on another check's counting chain. At a revision with a
+  base it does create one (O93). When it is the claim's only result, the obligation stays
   unsatisfied and is listed as an obligation hold.

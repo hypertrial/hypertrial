@@ -110,8 +110,8 @@ pub struct ClaimCarry {
     pub checks: Vec<CheckVerdict>,
     /// How the claim fared.
     pub class: CarryClass,
-    /// The checks that passed before and fail now, sorted. Non-empty only for `BehaviorChanged` and for orphans whose
-    /// changed check still counts; empty for `Removed`.
+    /// The checks that passed before and fail now, sorted, whether or not the failing run counts (O93). Non-empty only for
+    /// `BehaviorChanged` and for orphans whose changed check still fails; empty for `Removed`.
     pub behavior_changed: Vec<RecordId>,
 }
 

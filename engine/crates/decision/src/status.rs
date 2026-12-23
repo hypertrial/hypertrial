@@ -73,8 +73,9 @@ pub enum Hold {
         /// Why it is not supported.
         block: ObligationBlock,
     },
-    /// A check that discharges an obligation of the claim failed at the judged revision, by a counting run or a fresh
-    /// counting result. A passing chain for another check does not outweigh it.
+    /// A check that discharges an obligation of the claim failed at the judged revision: by a run in the facts, whether or
+    /// not it counts (O93), or by a fresh result that counts, or any fresh failed result at a revision with a base (O93). A
+    /// passing chain for another check does not outweigh it.
     CheckFailed {
         /// The check that failed.
         check: RecordId,
@@ -130,8 +131,9 @@ pub enum Corroboration {
 /// results are at the judged revision. A run in `facts` must agree with the result `recorded` holds for its check at the
 /// judged revision, and a disagreement is refused.
 ///
-/// A claim is held when any check that discharges one of its obligations failed at the judged revision, whether by a
-/// counting run in `facts` or by a fresh counting result. A claim that was `corroborated` and is held is `Lapsed`.
+/// A claim is held when any check that discharges one of its obligations failed at the judged revision: by a run in `facts`,
+/// whether or not it counts (O93), or by a fresh failed result, which must count unless the revision has a base. A claim that
+/// was `corroborated` and is held is `Lapsed`.
 ///
 /// Fails when `current` has no revision, when `previous` is at the same revision as `current` (use [`corroborate_built`]
 /// for a fresh build), when `facts` does not name the revisions of `previous` and `current`, when a run is not a check of

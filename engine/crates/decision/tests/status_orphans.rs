@@ -825,6 +825,24 @@ fn a_passed_run_that_does_not_count_corroborates_nothing_as_before() {
             "control {control}, witness {witness}"
         );
     }
+    // With no second check there is no counting chain, so the same passed run leaves the claim observed.
+    let previous = network_of(&fixture_values());
+    for (control, witness) in [("error", true), ("failed", false), ("passed", true)] {
+        let mut values = judged_values();
+        mirror(&mut values, RESULT, ("passed", control, witness));
+        let current = network_of(&values);
+        let facts = facts(
+            &all(),
+            &[(CHECK, run_at("passed", control, witness, NEW_REV))],
+        );
+        assert!(
+            matches!(
+                outcome_of(&previous, &current, &facts, FULL),
+                Corroboration::Stays(_)
+            ),
+            "no second check: control {control}, witness {witness}"
+        );
+    }
 }
 
 #[test]
