@@ -422,10 +422,11 @@ with no trailing newline:
 
 ```text
 {
-  "format": "hypertrial-adapter-log/1",
+  "format": "hypertrial-adapter-log/2",
   "result": <result record id>,
   "revision": <revision>,
   "package": <package>,
+  "purpose": "base" | "changed",
   "harness": {"name": "python", "sha256": <pinned digest>},
   "snapshot": {"tree_sha256": <snapshot_digest of the snapshot>},
   "runs": [                                          // body, control, witness, in that order
@@ -510,19 +511,13 @@ the parent passes to it. The facts descriptor is an unlinked temporary file, so 
 facts only after the executor exits with status 0, and alone prints the report. `json.dumps` is captured before the
 target is imported.
 
-**The pinned digest changed once, for lint only.** The harness's SHA-256 is now
-`19398bf111373387a38ddc34e3424f42dc52980d16cbe15dcc32d8bb77fdf6f9` (it was
-`7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`). The file was reformatted with the repository's
-locked ruff (0.17.5), so `ruff format --check` and `ruff check` pass. The two import-failure raises now use `from exc`
-(B904), and three `zip` calls take `strict=True` (B905). The run's behaviour is unchanged: the three `zip` calls follow
-length checks in `facts_problem`, so they cannot raise, and the raises keep their text. The harness hashes its own file at
-run time, so the digest had to change with the bytes.
-
-A build stopped under the old digest, `7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`, cannot finish
-its remaining checks on this commit. A resume replays the checks already stored, then refuses the first check or stub run
-that is still to run with `ResumeEnvironment`, because its recorded harness digest is not this runner's (the orchestration
-crate's `build/mod.rs`, `environment_ready` and the `mismatch` computed at resume). A build with no check left to run
-finishes. To run the remaining checks, resume under a checkout that embeds the recorded harness, or start a new run.
+**The pinned digest.** The harness's SHA-256 is `a18d037b271c866b66f96c10138447e98a0077d9bc8cc07467a5440a22416109`
+(`PYTHON_SHA256`). The harness hashes its own file at run time, so the digest changes with any change to `harness.py`, and
+`src/harness.rs` must be updated with it. A build stopped under an earlier digest cannot finish its remaining checks on a
+later commit: a resume replays the checks already stored, then refuses the first check or stub run still to run with
+`ResumeEnvironment`, because its recorded harness digest is not this runner's (the orchestration crate's
+`build/mod.rs`, `environment_ready` and the `mismatch` computed at resume). A build with no check left to run finishes.
+To run the remaining checks, resume under a checkout that embeds the recorded harness, or start a new run.
 
 ## Threat model
 
@@ -560,6 +555,10 @@ above is one the target can run.
 target code and receives only the returned values over a pipe would keep the judging out of the target's reach. It still
 trusts the values it receives, because the target produces them. That design is not implemented here.
 
+**What the target can read.** The target runs in the executor's process, and the trace file is in its work directory, so
+the target can read the expectations and the purpose of the run. The parent judges from its own copy of the trace, so a
+target that reads its expectations cannot change the verdict by changing the facts, but it can see what is expected.
+
 **What the isolation guarantees.** The non-dumpable step is the only defence that keeps the parent's standard output and
 standard input out of the target's reach. It is covered by the live suite only:
 
@@ -594,14 +593,19 @@ digest. Any other difference fails the test.
 A `passed` outcome therefore means "the executor's facts say the trace matched on this code, observed by a reporter in the
 target's own process". It is not proof that the target is correct.
 
-## What the waiting-queue target can and cannot express
+## What the trace can and cannot express
 
 The live check (`tests/fixtures/full_queue_check.json`) uses `WaitingQueue(capacity=…)`, `enqueue`, `dequeue`, and the
-`capacity` property. Known limits:
+`capacity` property. The trace language (O90) can also make repeats, keep a result under a name (`save`), pass a kept value
+or one of its fields as `$saved`, read an attribute, a saved field or `len()` of a class's own `__len__` as an observation,
+and assign to a public attribute of a bound instance. Known limits:
 
-- `len(queue)` is a dunder and is not reachable.
-- The trace has one instance per class, so two queues in one trace are not possible.
-- Objects cannot be passed as arguments, and `_items` is private and not reachable.
+- `len(queue)` is reached only through a `length` observation, and only when the class's `__len__` is the package's own.
+- A trace has one instance per class, so two queues in one trace are not possible.
+- A kept result is passed back as it is: a function, a method, a builtin, a module or a class cannot be kept, and a value
+  with no form (see Results with no form above) is a mismatch at `changed` and not attempted at `base`.
+- An attribute served by `__getattr__` or an overridden `__getattribute__` is not read: it is unattempted at both purposes.
+- An operation's parts are public identifiers. `__init__` is the one dunder allowed, as the last part of a constructor.
 - Concurrency is not modelled.
 
 ## Verification

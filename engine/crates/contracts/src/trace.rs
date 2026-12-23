@@ -558,6 +558,9 @@ fn check_assign(
     rounds: Option<u32>,
     kept: &BTreeSet<SaveName>,
 ) -> Result<(), InvalidValue> {
+    if !assign.assign.name.as_str().contains('.') {
+        return Err(invalid("an assignment names Class.attribute"));
+    }
     check_value(&assign.assign.value, rounds, kept)?;
     match &assign.expect {
         Expectation::Returns(Value::Scalar(Scalar::Null)) | Expectation::Raises(_) => {}

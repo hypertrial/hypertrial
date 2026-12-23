@@ -7,7 +7,7 @@ pub const PYTHON_SOURCE: &[u8] = include_bytes!("../harness/python/harness.py");
 /// The SHA-256 of [`PYTHON_SOURCE`], as 64 lowercase hexadecimal digits. The crate refuses to stage a harness whose bytes
 /// differ, and every result records this digest. A test recomputes it. Changing the harness means changing this value,
 /// and that change is reviewed on its own.
-pub const PYTHON_SHA256: &str = "787cb41619abce3e41a10110cc9b84d03dcb66eacd842c20fded6e8f413632a5";
+pub const PYTHON_SHA256: &str = "a18d037b271c866b66f96c10138447e98a0077d9bc8cc07467a5440a22416109";
 
 mod sealed {
     /// Implemented only by this crate's harnesses. A caller cannot add one, so every harness `run_check` accepts is

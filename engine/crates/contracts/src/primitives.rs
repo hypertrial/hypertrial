@@ -124,6 +124,26 @@ impl Symbol {
     }
 }
 
+/// Why a normal run is made (O92). `Base` is a build, and a check of a revision with no base. `Changed` is a run at a
+/// revision that has a base, judged as a change. Trace documents, logs and reports carry its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// A run judged as it stands: a build, or a check with no base.
+    Base,
+    /// A run at a revision with a base, judged by the rules of O92.
+    Changed,
+}
+
+impl Purpose {
+    /// The name the trace document, the log and the report carry: `base` or `changed`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Changed => "changed",
+        }
+    }
+}
+
 string_newtype!(
     /// A normalised path relative to the target root, with `/` separators. No empty, `.` or `..` segments, no
     /// backslash, no control characters, and no leading `/`.

@@ -405,8 +405,9 @@ def exception_name(exc):
 
 
 def message(exc):
+    """The text of an exception, cut to MAX_TEXT. A lone surrogate in it is replaced, so the report still parses."""
     try:
-        return str(exc)[:MAX_TEXT]
+        return str(exc)[:MAX_TEXT].encode("utf-8", "replace").decode("utf-8")
     except Exception:
         return ""
 
@@ -545,8 +546,21 @@ def encode(value):
     return _encode(value, 0, set())
 
 
+def well_formed(text):
+    """Whether text can be written as UTF-8. A lone surrogate cannot, and the report must parse."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _encode(value, level, active):
-    if value is None or type(value) in (bool, str):
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is str:
+        if not well_formed(value):
+            raise NoForm("text with a lone surrogate")
         return value
     if type(value) is int:
         if valid_number(value):
@@ -567,6 +581,8 @@ def _encode(value, level, active):
             for key, item in value.items():
                 if type(key) is not str or key.startswith("$"):
                     raise NoForm("a map key is text that does not start with $")
+                if not well_formed(key):
+                    raise NoForm("a map key with a lone surrogate")
                 encoded[key] = _encode(item, level + 1, active)
             return encoded
         return [_encode(item, level + 1, active) for item in value]
@@ -731,19 +747,6 @@ def install_stub(replace, package):
     return state
 
 
-def constructor_class_of(operation, package):
-    """The class a constructor operation names, or None. Used only to clear a class whose construction did not run."""
-    if not operation.endswith(".__init__"):
-        return None
-    try:
-        located = locate(operation.split(".")[:-1], package)
-    except BaseException:
-        return None
-    if located is not None and inspect.isclass(located[0]) and not located[1]:
-        return located[0]
-    return None
-
-
 def defining_class(instance, attribute):
     """The class that defines an attribute of an instance: the first class of its order whose own dictionary holds the
     name, or the instance's class when only the instance holds it."""
@@ -753,13 +756,114 @@ def defining_class(instance, attribute):
     return type(instance)
 
 
-def expectation_facts(expect, resolve):
-    """The facts of an expectation: its kind, and the value or the name it stands for. `resolve` resolves a value."""
+def expectation_facts(expect):
+    """The kind of an expectation, and the exception name a raise names. The value of a return is judged by the parent,
+    against the trace, so the executor does not read it."""
     if "returns" in expect:
-        return {"kind": "returns", **form_or_reason(resolve(expect["returns"]))}
+        return {"kind": "returns"}
     if "raises" in expect:
         return {"kind": "raises", "name": expect["raises"]}
     return {"kind": "completes"}
+
+
+def dynamic_lookup(obj):
+    """Whether the class of `obj` may serve a name it does not hold, through its own `__getattr__` or `__getattribute__`.
+    Such a name is not read by the trace: it is unattempted at both purposes."""
+    cls = type(obj)
+    return getattr(cls, "__getattr__", None) is not None or cls.__getattribute__ is not object.__getattribute__
+
+
+def unset_slot(obj, field, exc):
+    """Whether an AttributeError came from a slot the class declares and the instance has not set."""
+    return isinstance(exc, AttributeError) and isinstance(
+        inspect.getattr_static(obj, field, None), types.MemberDescriptorType
+    )
+
+
+def saved_refs(value):
+    """The `$saved` references of a trace value, in the order a walk of it meets them. The walk is the one `resolve` makes,
+    and `compose` takes the executor's forms in the same order."""
+    if isinstance(value, list):
+        for item in value:
+            yield from saved_refs(item)
+    elif isinstance(value, dict):
+        if "$bytes" in value:
+            return
+        if "$saved" in value:
+            yield value["$saved"]
+            return
+        if "$round" in value:
+            return
+        for item in value.values():
+            yield from saved_refs(item)
+
+
+def depth_of(value):
+    """The number of nested lists and maps in a form, counted as `encode` counts them. A `$bytes` form is not one."""
+    if isinstance(value, list):
+        return 1 + max((depth_of(item) for item in value), default=0)
+    if isinstance(value, dict):
+        if "$bytes" in value:
+            return 0
+        return 1 + max((depth_of(item) for item in value.values()), default=0)
+    return 0
+
+
+def compose(tree, forms, rnd):
+    """The form a trace's expected value has in round `rnd`: its literals, `$bytes` and `$round` as the trace writes them,
+    and each `$saved` as the executor's form of the kept value, taken in the order `saved_refs` walks. Raises NoForm when
+    the value has none: a saved value with no form, or a value nested deeper than 16 levels."""
+    leaves = iter(forms)
+    value = _compose(tree, leaves, rnd)
+    if depth_of(value) > MAX_VALUE_DEPTH:
+        raise NoForm("nested deeper than 16 levels")
+    return value
+
+
+def _compose(tree, leaves, rnd):
+    if tree is None or isinstance(tree, (bool, str, int)):
+        return tree
+    if isinstance(tree, list):
+        return [_compose(item, leaves, rnd) for item in tree]
+    if "$bytes" in tree:
+        return tree
+    if "$saved" in tree:
+        leaf = next(leaves, None)
+        if leaf is None:
+            raise NoForm("the executor reported no form for a saved value")
+        if not leaf["form"]:
+            raise NoForm(leaf["reason"])
+        return leaf["value"]
+    if "$round" in tree:
+        number = tree["$round"]
+        return number["times"] * rnd + number["plus"]
+    return {key: _compose(item, leaves, rnd) for key, item in tree.items()}
+
+
+def expected_of(tree, forms, rnd):
+    """A trace value as its expectation in round `rnd`: `{"form": true, "value": ...}`, or `{"form": false, "reason": ...}`."""
+    try:
+        return {"form": True, "value": compose(tree, forms, rnd)}
+    except NoForm as exc:
+        return {"form": False, "reason": str(exc)}
+
+
+def expectation_of(expect, forms, rnd):
+    """A call's or assignment's expectation as the parent judges it: its kind and its exception name come from the trace,
+    and the value of a return is composed."""
+    if "returns" in expect:
+        return {"kind": "returns", **expected_of(expect["returns"], forms, rnd)}
+    if "raises" in expect:
+        return {"kind": "raises", "name": expect["raises"]}
+    return {"kind": "completes"}
+
+
+def constructor_of(located):
+    """The class that a located `Class.__init__` names, or None. `located` is what `attempt(locate)` returned."""
+    if located[0] != "returned" or located[1] is None:
+        return None
+    obj, rest = located[1]
+    return obj if inspect.isclass(obj) and rest == ["__init__"] else None
 
 
 class Run:
@@ -809,12 +913,21 @@ class Run:
         if field is None:
             return found
         if inspect.getattr_static(found, field, _MISSING) is _MISSING:
+            if dynamic_lookup(found):
+                raise Unresolved(f"{name}.{field} is served by a dynamic lookup, which the trace does not read")
             raise Missing(f"{name}.{field} names no field of the kept result")
         kind, value = attempt(lambda: getattr(found, field))
         if kind == "raised":
+            if unset_slot(found, field, value):
+                raise Missing(f"{name}.{field} is declared but not set")
             raise Unresolved(f"reading {name}.{field} raised {exception_name(value)}")
         refuse_routine(value, f"the field {name}.{field}")
         return value
+
+    def saved_forms(self, tree):
+        """The forms of the `$saved` references of a trace value, in the order `saved_refs` walks them. Raises Lost,
+        Missing or Unresolved as `saved` does."""
+        return [form_or_reason(self.saved(reference)) for reference in saved_refs(tree)]
 
     # Steps ---------------------------------------------------------------------------------------------------------
 
@@ -835,70 +948,79 @@ class Run:
             self.bound.pop(ctor, None)
             self.lost_classes.add(ctor)
 
+    def prepare(self, values, expect):
+        """Resolves a step's values, and the forms of the saved values its expectation names. Returns (early, values, forms):
+        `early` is the facts of a step that cannot run, or None. It runs inside the tracer and the step's alarm."""
+        try:
+            resolved = [self.resolve(value) for value in values]
+            forms = self.saved_forms(expect.get("returns"))
+        except Lost as exc:
+            return {"status": "skipped", "reason": str(exc)}, [], []
+        except Missing as exc:
+            return {"status": "missing", "reason": str(exc)}, [], []
+        except Unresolved as exc:
+            return {"status": "unattempted", "reason": str(exc)}, [], []
+        return None, resolved, forms
+
+    def skip_observations(self, step):
+        """The facts of a step's reads when the step did not run: each is skipped, and has no forms."""
+        facts = [{"status": "skipped", "reason": "the step did not run"} for _ in step["observations"]]
+        return facts, [[] for _ in facts]
+
     def run_call(self, step, written, rnd):
         call = step["call"]
         save = step.get("save")
-        ctor = constructor_class_of(call["operation"], self.package)
         names = set()
-        expect = None
-        try:
-            args = [self.resolve(argument) for argument in call["args"]]
-            expect = expectation_facts(step["expect"], self.resolve)
-            early = None
-        except Lost as exc:
-            args, early = [], {"status": "skipped", "reason": str(exc)}
-        except Missing as exc:
-            args, early = [], {"status": "missing", "reason": str(exc)}
-        except Unresolved as exc:
-            args, early = [], {"status": "unattempted", "reason": str(exc)}
-        if early is not None:
-            self.leave_empty(save, ctor)
-            self.finish(written, rnd, early, None, names, self.skipped_facts(step))
-            return
-        if save is not None:
-            self.kept.pop(save, None)
-            self.lost_names.add(save)
         with self.traced(names):
             with step_alarm(self.step_seconds):
-                outcome, produced = self.invoke(call["operation"], args, ctor)
-                ended = expected_way(outcome, expect)
-                if ctor is not None:
-                    # A constructor that ended the expected way is no mismatch, so its class is not lost: an expected
-                    # raise leaves no instance, and a later use of the class is not attempted, as it was before.
-                    if ended:
-                        self.lost_classes.discard(ctor)
+                located = attempt(lambda: locate(call["operation"].split("."), self.package))
+                ctor = constructor_of(located)
+                early, args, forms = self.prepare(call["args"], step["expect"])
+                if early is not None:
+                    self.leave_empty(save, ctor)
+                    outcome = early
+                    observations, observation_forms = self.skip_observations(step)
+                else:
+                    if save is not None:
+                        self.kept.pop(save, None)
+                        self.lost_names.add(save)
+                    outcome, produced = self.invoke(call["operation"], args, located)
+                    ended = expected_way(outcome, expectation_facts(step["expect"]))
+                    if ctor is not None:
+                        # A constructor that made an instance keeps it, whatever it was expected to do: the mismatch is
+                        # judged on that instance. A constructor that made none leaves its class without one, unless
+                        # the raise it was expected to make happened, which is no mismatch.
+                        if outcome["status"] == "returned" or ended:
+                            self.lost_classes.discard(ctor)
+                        else:
+                            self.bound.pop(ctor, None)
+                            self.lost_classes.add(ctor)
+                    if save is not None and ended:
+                        refuse_routine(produced, f"the kept result {save}")
+                        self.kept[save] = produced
+                        self.lost_names.discard(save)
+                    if outcome["status"] == "skipped":
+                        observations, observation_forms = self.skip_observations(step)
                     else:
-                        self.bound.pop(ctor, None)
-                        self.lost_classes.add(ctor)
-                if save is not None and ended:
-                    refuse_routine(produced, f"the kept result {save}")
-                    self.kept[save] = produced
-                    self.lost_names.discard(save)
-                observations = self.observe_all(step["observations"], names)
-        self.finish(written, rnd, outcome, expect, names, observations)
+                        observations, observation_forms = self.observe_all(step["observations"], names)
+        self.finish(written, rnd, outcome, names, observations, forms, observation_forms)
 
     def run_assign(self, step, written, rnd):
         body = step["assign"]
-        expect = None
         names = set()
-        try:
-            value = self.resolve(body["value"])
-            expect = expectation_facts(step["expect"], self.resolve)
-            early = None
-        except Lost as exc:
-            value, early = None, {"status": "skipped", "reason": str(exc)}
-        except Missing as exc:
-            value, early = None, {"status": "missing", "reason": str(exc)}
-        except Unresolved as exc:
-            value, early = None, {"status": "unattempted", "reason": str(exc)}
-        if early is not None:
-            self.finish(written, rnd, early, None, names, self.skipped_facts(step))
-            return
         with self.traced(names):
             with step_alarm(self.step_seconds):
-                outcome = self.assign(body["name"], value, names)
-                observations = self.observe_all(step["observations"], names)
-        self.finish(written, rnd, outcome, expect, names, observations)
+                early, values, forms = self.prepare([body["value"]], step["expect"])
+                if early is not None:
+                    outcome = early
+                    observations, observation_forms = self.skip_observations(step)
+                else:
+                    outcome = self.assign(body["name"], values[0], names)
+                    if outcome["status"] == "skipped":
+                        observations, observation_forms = self.skip_observations(step)
+                    else:
+                        observations, observation_forms = self.observe_all(step["observations"], names)
+        self.finish(written, rnd, outcome, names, observations, forms, observation_forms)
 
     @contextlib.contextmanager
     def traced(self, names):
@@ -912,12 +1034,12 @@ class Run:
             names.update(self.tracer.names)
             self.tracer.names = set()
 
-    def invoke(self, operation, args, ctor):
-        """One call, and the object it produces: the instance for a constructor, the result otherwise."""
+    def invoke(self, operation, args, located):
+        """One call, and the object it produces: the instance for a constructor, the result otherwise. The operation was
+        located once, by the caller, and the object it produces is returned with the outcome, raised or not."""
         package = self.package
-        located = attempt(lambda: locate(operation.split("."), package))
         if located[0] == "raised":
-            return raised(located[1], self.classes), None
+            return raised(located[1], self.classes), located[1]
         found = located[1]
         if found is None:
             return {"status": "unattempted", "reason": f"{operation} names nothing in the target package"}, None
@@ -931,7 +1053,7 @@ class Run:
                 if kind == "returned":
                     self.bound[obj] = payload
                     return returned(None), payload
-                return raised(payload, self.classes), None
+                return raised(payload, self.classes), payload
             if len(rest) == 1 and PUBLIC_NAME.match(rest[0]):
                 if obj not in self.bound:
                     if obj in self.lost_classes:
@@ -942,7 +1064,7 @@ class Run:
                     return {"status": "unattempted", "reason": f"{obj.__name__} has no member {rest[0]}"}, None
                 kind, member = attempt(lambda: getattr(instance, rest[0]))
                 if kind == "raised":
-                    return raised(member, self.classes), None
+                    return raised(member, self.classes), member
                 if not callable(member):
                     return {"status": "unattempted", "reason": f"{rest[0]} is not a method"}, None
                 function = member.__func__ if inspect.ismethod(member) else member
@@ -957,7 +1079,8 @@ class Run:
         return {"status": "unattempted", "reason": f"{operation} does not name a class or a function"}, None
 
     def assign(self, name, value, names):
-        """One assignment to a public attribute of the bound instance. The attribute it enters is named in `names`."""
+        """One assignment to a public attribute of the bound instance. The attribute it enters is named in `names`. The
+        instance must be of a class the package defines: an object another package made is refused."""
         parts = name.split(".")
         package = self.package
         located = attempt(lambda: locate(parts[:-1], package))
@@ -972,6 +1095,8 @@ class Run:
                 return {"status": "skipped", "reason": f"the {cls.__name__} instance was left absent by a mismatch"}
             return {"status": "unattempted", "reason": f"no {cls.__name__} has been constructed in this trace"}
         instance = self.bound[cls]
+        if not owned(type(instance), package):
+            raise Refused(f"{name} is set on a {type(instance).__qualname__}, which the target package does not define")
         attribute = parts[-1]
         if inspect.getattr_static(instance, attribute, _MISSING) is _MISSING:
             if not self.changed:
@@ -979,38 +1104,40 @@ class Run:
             return {"status": "missing", "reason": f"{name} names no attribute of the instance"}
         owner = defining_class(instance, attribute)
         if owner.__module__ == package or str(owner.__module__).startswith(package + "."):
-            names.add(f"{owner.__module__}.{owner.__qualname__}.{attribute}")
+            qualified = [part for part in owner.__qualname__.split(".") if part != "<locals>"]
+            names.add(".".join([owner.__module__, *qualified, attribute]))
         kind, payload = attempt(lambda: setattr(instance, attribute, value))
         if kind == "raised":
             return raised(payload, self.classes)
         return returned(None)
 
     def observe_all(self, observations, names):
-        """The reads of one step, in order. A read after a step that did not run is skipped."""
-        facts = []
+        """The reads of one step, in order, and the forms of each read's expectation. A read after a step that did not run
+        is skipped."""
+        facts, forms = [], []
         for observation in observations:
             try:
-                fact = self.observe(observation, names)
+                fact, leaf_forms = self.observe(observation, names)
             except Lost as exc:
-                fact = {"status": "skipped", "reason": str(exc)}
+                fact, leaf_forms = {"status": "skipped", "reason": str(exc)}, []
             except Missing as exc:
-                fact = {"status": "missing", "reason": str(exc)}
+                fact, leaf_forms = {"status": "missing", "reason": str(exc)}, []
             except Unresolved as exc:
-                fact = {"status": "unattempted", "reason": str(exc)}
+                fact, leaf_forms = {"status": "unattempted", "reason": str(exc)}, []
             facts.append(fact)
-        return facts
+            forms.append(leaf_forms)
+        return facts, forms
 
     def observe(self, observation, names):
-        """One observation: what the read gives, and the value it is expected to give."""
+        """One read, and the forms of the saved values its expected value names, when the read gave a value."""
         if "name" in observation:
             fact = self.read_attribute(observation["name"], names)
         elif "saved" in observation:
             fact = self.read_saved(observation["saved"])
         else:
             fact = self.read_length(observation["length"], names)
-        if fact["status"] == "returned" or fact["status"] == "raised":
-            fact["expected"] = form_or_reason(self.resolve(observation["value"]))
-        return fact
+        forms = self.saved_forms(observation["value"]) if fact["status"] in ("returned", "raised") else []
+        return fact, forms
 
     def read_attribute(self, name, names):
         """`Class.attribute` on the instance bound to Class."""
@@ -1029,15 +1156,14 @@ class Run:
             return {"status": "unattempted", "reason": f"no {cls.__name__} has been constructed in this trace"}
         instance = self.bound[cls]
         if inspect.getattr_static(instance, parts[-1], _MISSING) is _MISSING:
+            if dynamic_lookup(instance):
+                return {"status": "unattempted", "reason": f"{name} is served by a dynamic lookup, which the trace does not read"}
             return {"status": "missing", "reason": f"{name} names no attribute"}
         kind, value = attempt(lambda: getattr(instance, parts[-1]))
-        if kind == "raised" and isinstance(value, AttributeError):
-            if isinstance(
-                inspect.getattr_static(instance, parts[-1], None), types.MemberDescriptorType
-            ):
-                return {"status": "unattempted", "reason": f"{name} is declared but not set"}
+        if kind == "raised" and unset_slot(instance, parts[-1], value):
+            return {"status": "missing", "reason": f"{name} is declared but not set"}
         if kind == "returned" and callable(value):
-            return {"status": "unattempted", "reason": f"{name} is a method, not an attribute"}
+            return {"status": "missing", "reason": f"{name} is a method, not an attribute"}
         return outcome_of(kind, value, {})
 
     def read_saved(self, reference):
@@ -1052,8 +1178,12 @@ class Run:
         if field is None:
             return returned(found)
         if inspect.getattr_static(found, field, _MISSING) is _MISSING:
+            if dynamic_lookup(found):
+                return {"status": "unattempted", "reason": f"{name}.{field} is served by a dynamic lookup, which the trace does not read"}
             return {"status": "missing", "reason": f"{name}.{field} names no field of the kept result"}
         kind, value = attempt(lambda: getattr(found, field))
+        if kind == "raised" and unset_slot(found, field, value):
+            return {"status": "missing", "reason": f"{name}.{field} is declared but not set"}
         if kind == "returned":
             refuse_routine(value, f"the field {name}.{field}")
         return outcome_of(kind, value, {})
@@ -1080,19 +1210,17 @@ class Run:
         kind, value = attempt(lambda: len(instance))
         return outcome_of(kind, value, {})
 
-    def skipped_facts(self, step):
-        """The facts of a step's reads when the step did not run: each is skipped."""
-        return [{"status": "skipped", "reason": "the step did not run"} for _ in step["observations"]]
-
-    def finish(self, written, rnd, call, expect, names, observations):
-        """Appends the facts of one executed item."""
+    def finish(self, written, rnd, call, names, observations, expect_forms, observation_forms):
+        """Appends the facts of one executed item: its outcome, the symbols it entered, and the forms the parent composes
+        its expectations from. The parent judges against the trace, not against these."""
         self.items.append(
             {
                 "written": written,
                 "round": rnd,
                 "call": call,
-                "expect": expect,
+                "expect_forms": expect_forms,
                 "observations": observations,
+                "observation_forms": observation_forms,
                 "reached": sorted(names),
             }
         )
@@ -1277,10 +1405,11 @@ def judge_outcome(outcome, expected, kind, unresolved, changed):
     """One outcome against its expectation: `matched`, `mismatched`, `skipped` or `unattempted`, with a reason for the last.
     A return is matched by canonical JSON, so 1 and true differ and no value is coerced. A raise is matched when the
     expected name is one of the classes the raise is an instance of (the class itself or a subclass; see the README).
-    `expected` is the expectation of a call, or the expected value of an observation.
+    `expected` is the expectation of a call, or the expected value of an observation, composed from the trace.
 
-    At `changed` (O92) a value with no form and an attribute or field missing from an object that exists are mismatches,
-    since the base run had them and so would have passed. At `base` they are not attempted."""
+    At `changed` (O92) a value with no form, an attribute or field missing from an object that exists, and a saved value
+    that has no form to compare with are mismatches, since the base run had them and so would have passed. At `base` they
+    are not attempted."""
     status = outcome["status"]
     if kind == "call" and expected["kind"] == "raises" and expected["name"] in unresolved:
         return "unattempted", f"{expected['name']} names no exception class in the package or builtins"
@@ -1302,21 +1431,26 @@ def judge_outcome(outcome, expected, kind, unresolved, changed):
         if changed:
             return "mismatched", None
         return "unattempted", f"it returned a value that has no form: {outcome['reason']}"
-    if not expected.get("form"):
-        return "unattempted", "the expected value has no form"
+    if not expected["form"]:
+        if changed:
+            return "mismatched", None
+        return "unattempted", f"the expected value has no form: {expected['reason']}"
     same = canonical(outcome["value"]) == canonical(expected["value"])
     return ("matched" if same else "mismatched"), None
 
 
-def judge_item(item, unresolved, changed):
-    """One executed item judged: its status, the judgement of each outcome, and the first reason it could not be judged."""
-    call_status, call_reason = judge_outcome(item["call"], item["expect"], "call", unresolved, changed)
+def judge_item(item, step, unresolved, changed):
+    """One executed item judged against its step in the trace: its status, the judgement of each outcome, and the first
+    reason it could not be judged. The expectations are composed here, from the trace and the executor's forms."""
+    expected = expectation_of(step["expect"], item["expect_forms"], item["round"])
+    call_status, call_reason = judge_outcome(item["call"], expected, "call", unresolved, changed)
     verdicts = [(call_status, call_reason)]
     observed = []
-    for fact in item["observations"]:
-        status, reason = judge_outcome(fact, fact.get("expected"), "observation", unresolved, changed)
+    for spec, fact, forms in zip(step["observations"], item["observations"], item["observation_forms"]):
+        wanted = expected_of(spec["value"], forms, item["round"])
+        status, reason = judge_outcome(fact, wanted, "observation", unresolved, changed)
         verdicts.append((status, reason))
-        observed.append({"verdict": status, "fact": fact})
+        observed.append({"verdict": status, "fact": {**fact, "expected": wanted}})
     status = next(
         (name for name in STATUS_ORDER if any(verdict == name for verdict, _ in verdicts)),
         "matched",
@@ -1333,9 +1467,46 @@ def judge_item(item, unresolved, changed):
     }
 
 
+def trace_sequence(doc):
+    """Every item the trace writes, in the order the executor runs them, as (written index, round, step). A repeat's items
+    run once in each round, and each keeps its written index."""
+    written = 0
+    for step in doc["steps"]:
+        if "repeat" in step:
+            body = step["repeat"]
+            for rnd in range(body["times"]):
+                for offset, item in enumerate(body["steps"]):
+                    yield written + offset, rnd, item
+            written += len(body["steps"])
+        else:
+            yield written, None, step
+            written += 1
+
+
+FACT_STATUSES = ("returned", "raised", "unattempted", "skipped", "missing")
+
+
+def forms_fit(forms, refs, judged):
+    """Whether the executor's forms are one for each `$saved` reference of the value, when the value was judged. When it
+    was not, they are none, or one for each: the executor may have stopped after composing them."""
+    if not isinstance(forms, list):
+        return False
+    for form in forms:
+        if not isinstance(form, dict) or not isinstance(form.get("form"), bool):
+            return False
+        if form["form"] and "value" not in form:
+            return False
+        if not form["form"] and not isinstance(form.get("reason"), str):
+            return False
+    if judged:
+        return len(forms) == refs
+    return len(forms) in (0, refs)
+
+
 def facts_problem(facts, doc):
     """Why the executor's facts cannot be judged, or None. Facts that are malformed, incomplete or aborted are an error
-    of the run, never a verdict on the code."""
+    of the run, never a verdict on the code. The facts must follow the trace: the same items, in the same order, with the
+    same observations."""
     if not isinstance(facts, dict):
         return "the executor's facts are not an object"
     if facts.get("abort"):
@@ -1343,41 +1514,38 @@ def facts_problem(facts, doc):
     if facts.get("import") != "ok":
         return f"the target package did not import: {facts.get('import')}"
     items = facts.get("items")
-    expected = sum(
-        step["repeat"]["times"] * len(step["repeat"]["steps"]) if "repeat" in step else 1
-        for step in doc["steps"]
-    )
-    if not facts.get("complete") or not isinstance(items, list) or len(items) != expected:
+    sequence = list(trace_sequence(doc))
+    if not facts.get("complete") or not isinstance(items, list) or len(items) != len(sequence):
         return "the executor did not finish every step"
     unresolved = facts.get("unresolved")
     if not isinstance(unresolved, list) or not all(isinstance(name, str) for name in unresolved):
         return "the executor's expectations are malformed"
-    for item in items:
-        if not isinstance(item, dict) or not isinstance(item.get("written"), int):
-            return "a step's facts are malformed"
+    for item, (written, rnd, step) in zip(items, sequence):
+        if not isinstance(item, dict) or item.get("written") != written or item.get("round") != rnd:
+            return "the executor's steps do not follow the trace"
         call = item.get("call")
-        if not isinstance(call, dict) or call.get("status") not in (
-            "returned",
-            "raised",
-            "unattempted",
-            "skipped",
-            "missing",
+        if not isinstance(call, dict) or call.get("status") not in FACT_STATUSES:
+            return "a step's facts are malformed"
+        judged = call["status"] in ("returned", "raised")
+        if not forms_fit(item.get("expect_forms"), len(list(saved_refs(step["expect"].get("returns")))), judged):
+            return "a step's expected forms are malformed"
+        observations = item.get("observations")
+        observation_forms = item.get("observation_forms")
+        if (
+            not isinstance(observations, list)
+            or not isinstance(observation_forms, list)
+            or len(observations) != len(step["observations"])
+            or len(observation_forms) != len(observations)
         ):
             return "a step's facts are malformed"
-        observations = item.get("observations")
-        if not isinstance(observations, list):
-            return "a step's facts are malformed"
-        for fact in observations:
-            if not isinstance(fact, dict) or fact.get("status") not in (
-                "returned",
-                "raised",
-                "unattempted",
-                "skipped",
-                "missing",
-            ):
+        for fact, spec, forms in zip(observations, step["observations"], observation_forms):
+            if not isinstance(fact, dict) or fact.get("status") not in FACT_STATUSES:
                 return "a step's facts are malformed"
             if fact["status"] == "raised" and not isinstance(fact.get("matches"), list):
                 return "a step's facts are malformed"
+            refs = len(list(saved_refs(spec["value"])))
+            if not forms_fit(forms, refs, fact["status"] in ("returned", "raised")):
+                return "a step's expected forms are malformed"
         reached = item.get("reached")
         if not isinstance(reached, list) or not all(
             isinstance(name, str) and SYMBOL.match(name) for name in reached
@@ -1396,7 +1564,10 @@ def judge(doc, facts):
         return "error", problem, [], {}
     unresolved = set(facts["unresolved"])
     changed = doc["purpose"] == "changed"
-    judged = [judge_item(item, unresolved, changed) for item in facts["items"]]
+    judged = [
+        judge_item(item, step, unresolved, changed)
+        for item, (_, _, step) in zip(facts["items"], trace_sequence(doc))
+    ]
     entered = {}
     for position, item in enumerate(judged):
         for name in item["reached"]:
@@ -1451,13 +1622,17 @@ def steps_report(judged, count):
 
 def shrink(form, force):
     """A form ({"form": true, "value": ...}) with its value replaced by its length and digest when the canonical text is
-    above 1 KiB, or always when `force`. A form that has no value is returned as it is."""
+    above 1 KiB, or always when `force`, and only when the replacement is shorter than the value. A form that has no value
+    is returned as it is."""
     if not form.get("form"):
         return form
     text = canonical(form["value"]).encode("utf-8")
     if not force and len(text) <= MAX_REPORT_VALUE_BYTES:
         return form
-    return {"form": True, "value": {"truncated": {"length": len(text), "digest": sha256_hex(text)}}}
+    replacement = {"truncated": {"length": len(text), "digest": sha256_hex(text)}}
+    if len(canonical(replacement).encode("utf-8")) >= len(text):
+        return form
+    return {"form": True, "value": replacement}
 
 
 def truncated(fact, force):
@@ -1603,6 +1778,10 @@ def parent(args):
             report["stub"] = echo
         if len(canonical(report).encode("utf-8")) + 1 > MAX_REPORT_BYTES:
             report["steps"] = shaped(list(steps), True)
+        if len(canonical(report).encode("utf-8")) + 1 > MAX_REPORT_BYTES:
+            # The steps' reached lists are the last to go: the reader takes the entered positions and the mismatches.
+            for entry in report["steps"]:
+                entry.pop("reached", None)
         emit(report)
         return 0
 
