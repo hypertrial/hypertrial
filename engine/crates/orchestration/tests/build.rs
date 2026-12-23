@@ -3149,8 +3149,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/11",
-            "983354f30eeccafc6088a96416d8e73ca490b88b051ab62e03046c2e95ea237b",
+            "checks/12",
+            "384c78aa93892ad196907dda92cd127de62812eb105bd3b5cfff4c04cc0c8f3c",
         ),
     ),
     (
@@ -9254,7 +9254,117 @@ fn an_empty_reason_is_refused_and_its_repair_is_accepted() {
 }
 
 #[test]
-fn every_form_of_a_trace_is_stored_as_the_model_wrote_it() {
+fn a_second_reason_for_an_obligation_is_refused_and_the_first_is_kept() {
+    // Two reasons for one obligation are two answers: the first is kept and listed, and the second is refused (O94). No
+    // repair is asked, since the reply is well formed.
+    let fixture = Fixture::new(&[]);
+    let reply = json!({
+        "inexpressible": [
+            {"obligation": 1, "reason": "the clock is needed"},
+            {"obligation": 1, "reason": "a retry is needed"},
+        ],
+        "checks": [],
+    });
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 1);
+    let refusals = refusals_in(&report, "checks");
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].ends_with(": a second answer for this obligation, which is refused"),
+        "{refusals:?}"
+    );
+    let listed: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| item.contains("cannot be expressed: "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    // The first given is kept, not the first in text order: "a retry is needed" sorts first.
+    assert!(
+        listed[0].ends_with("cannot be expressed: the clock is needed"),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn an_inexpressible_entry_for_an_obligation_not_asked_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [{"obligation": 9, "reason": "no trace can show it"}],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model).contains("obligation 9 is not in the list"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn an_extra_field_in_an_inexpressible_entry_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [{"obligation": 1, "reason": "no trace can show it", "extra": true}],
+        "checks": [],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("the entry has the field `extra`, which is not allowed"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn an_extra_field_in_the_reply_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+        "notes": "the queue is full",
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("the reply has the field `notes`, which is not allowed"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn a_long_reason_is_cut_in_the_report() {
+    // The reason is kept for the report and the index, cut to 256 bytes and marked with `...` (O94), so a long reason cannot
+    // fill the report.
+    let fixture = Fixture::new(&[]);
+    let long = "a".repeat(300);
+    let reply = json!({"inexpressible": [{"obligation": 1, "reason": long}], "checks": []});
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 1);
+    let listed: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| item.contains("cannot be expressed: "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].ends_with("..."), "{listed:?}");
+    assert!(!listed[0].contains(&"a".repeat(300)), "{listed:?}");
+}
+
+#[test]
+fn every_form_of_a_trace_is_stored_as_canonical_json() {
     // One body with each form of O90: a kept object, a repeat with a round, an assignment, bytes, a list, a map, a kept
     // exception read by one field, a kept value passed back, and a length of a class of the package that defines `__len__`
     // (`Quiet`, from `zextra.py`, which sorts after the file of the enqueue claim). The check is accepted and its stored body is the trace as written.

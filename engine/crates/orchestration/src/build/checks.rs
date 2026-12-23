@@ -14,8 +14,9 @@ use crate::validate::contract::{Hierarchy, Unsearchable, echo};
 use crate::validate::traces::{StubSearch, check_rules, parse_check};
 use crate::validate::{array, exact_keys, string};
 use hypertrial_contracts::{
-    Check, CheckRef, Discharges, Obligation, ObligationRef, Record, RecordId, Symbol,
+    Check, CheckRef, Discharges, Obligation, ObligationRef, Record, RecordId, Revision, Symbol,
 };
+use hypertrial_repository::SymbolIndex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -57,6 +58,16 @@ impl Answer {
         match self {
             Self::Check(proposal) => &proposal.obligation,
             Self::Inexpressible { obligation, .. } => obligation,
+        }
+    }
+
+    /// The order the answers are kept in (O94): by obligation, then a check before a reason, then a check by its key. A reason
+    /// has no key of its own, so a stable sort keeps the reasons of one obligation in the order they were given, and the first
+    /// given is kept. The reason's text is not part of the order.
+    fn order(&self) -> (RecordId, u8, String) {
+        match self {
+            Self::Check(proposal) => (proposal.obligation.clone(), 0, proposal.key()),
+            Self::Inexpressible { obligation, .. } => (obligation.clone(), 1, String::new()),
         }
     }
 }
@@ -157,16 +168,27 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                         &inventory.package,
                     )?;
                     run.gather(prompt_checks::STAGE, &prompt, out, &|value, info| {
-                        validate_reply(inventory, &numbered, value, info)
+                        validate_reply(
+                            &inventory.index,
+                            &inventory.package,
+                            &inventory.revision,
+                            &numbered,
+                            value,
+                            info,
+                        )
                     })
                 },
             )?);
         }
     }
-    answers.sort_by_key(|answer| answer.key());
-    answers.dedup_by(|a, b| a.key() == b.key());
-    // Exactly one answer per obligation: one check, or one reason (O94). The first in key order is kept, and each other is
-    // refused and listed.
+    answers.sort_by_key(Answer::order);
+    // Two identical checks are one check. Reasons are never merged, so a repeated reason is a second answer.
+    answers.dedup_by(|later, kept| match (later, kept) {
+        (Answer::Check(a), Answer::Check(b)) => a.key() == b.key(),
+        _ => false,
+    });
+    // Exactly one answer per obligation: one check, or one reason (O94). The first given is kept, and each other is refused and
+    // listed.
     let mut answered: BTreeSet<RecordId> = BTreeSet::new();
     let mut kept = Vec::new();
     for answer in answers {
@@ -255,6 +277,10 @@ fn subjects_of_obligations(state: &State) -> BTreeMap<RecordId, Symbol> {
         .collect()
 }
 
+/// The stub switch of a checks reply (O75). The build refuses a check on a subject the search cannot stub, and it reads a
+/// strict subject's unsettled steps as the strict rule does. Only the build's own calls use this constant.
+const REPLY_STUBS: StubSearch = StubSearch::Required;
+
 /// Which list of the reply an entry is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -275,24 +301,26 @@ struct Entry {
 /// item is labelled `check N` for the obligation N it names, so a repair's answer to N is the same label as the refusal. An
 /// entry that names no obligation in the request is labelled by its position.
 fn validate_reply(
-    inventory: &Inventory,
+    index: &SymbolIndex,
+    package: &str,
+    revision: &Revision,
     numbered: &[(RecordId, Symbol)],
     value: &Value,
     info: &CallInfo,
 ) -> Checked<Answer> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(object, &["checks", "inexpressible"], "the reply")?;
-    let read = |kind: Kind, index: usize, item: &Value| -> Entry {
+    let read = |kind: Kind, position: usize, item: &Value| -> Entry {
         let number = item.get("obligation").and_then(Value::as_i64);
         let label = match number {
             Some(number) => format!("check {number}"),
             None => match kind {
-                Kind::Check => format!("checks[{index}]"),
-                Kind::Inexpressible => format!("inexpressible[{index}]"),
+                Kind::Check => format!("checks[{position}]"),
+                Kind::Inexpressible => format!("inexpressible[{position}]"),
             },
         };
         let reading = match kind {
-            Kind::Check => check_item(inventory, numbered, item, info),
+            Kind::Check => check_item(index, package, revision, numbered, item, info),
             Kind::Inexpressible => inexpressible_item(numbered, item),
         };
         Entry {
@@ -368,7 +396,9 @@ fn named_obligation<'n>(
 /// One check: its three traces, each the text of its JSON, read by the contracts parser and checked by the engine's rules (O94).
 /// The subject is one the search can use, as the build requires (O75).
 fn check_item(
-    inventory: &Inventory,
+    index: &SymbolIndex,
+    package: &str,
+    revision: &Revision,
     numbered: &[(RecordId, Symbol)],
     value: &Value,
     info: &CallInfo,
@@ -381,19 +411,13 @@ fn check_item(
     )?;
     let (obligation, subject) = named_obligation(numbered, object)?;
     let check = parse_check(
-        &inventory.revision,
+        revision,
         &model(info),
         string(object, "body")?,
         string(object, "failing_control")?,
         string(object, "witness")?,
     )?;
-    check_rules(
-        &inventory.index,
-        &inventory.package,
-        subject,
-        &check,
-        StubSearch::Required,
-    )?;
+    check_rules(index, package, subject, &check, REPLY_STUBS)?;
     Ok(Answer::Check(Box::new(Proposal {
         obligation: obligation.clone(),
         check,
@@ -414,4 +438,90 @@ fn inexpressible_item(numbered: &[(RecordId, Symbol)], value: &Value) -> Result<
         obligation: obligation.clone(),
         reason: reason.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_reply;
+    use crate::build::journal::CallInfo;
+    use hypertrial_contracts::{Cost, RecordId, Revision, Symbol, Text};
+    use hypertrial_repository::{Python, Snapshot, SymbolIndex};
+    use serde_json::{Value, json};
+
+    const QUEUE: &str = "\
+class WaitingQueue:
+    def __init__(self, capacity):
+        self._capacity = capacity
+
+    def enqueue(self, item):
+        self._capacity = item
+";
+
+    /// The index of a small package, written to a temporary source tree and read as the build reads it.
+    fn index() -> SymbolIndex {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in [
+            ("pkg/__init__.py", "from .queue import WaitingQueue\n"),
+            ("pkg/queue.py", QUEUE),
+        ] {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    fn info() -> CallInfo {
+        CallInfo {
+            call: RecordId::new("call-checks").expect("a call identifier"),
+            model: Text::new("a-model").expect("a model"),
+            cost: Cost::from_micro_dollars(5_000),
+            prompt_version: Text::new("checks/12").expect("a prompt version"),
+        }
+    }
+
+    /// A reply whose one check is on the class `pkg.queue.WaitingQueue`, with well-formed traces.
+    fn class_reply() -> Value {
+        let trace = json!({"steps": [{
+            "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+            "expect": {"returns": null},
+            "observations": [],
+        }]});
+        json!({
+            "inexpressible": [],
+            "checks": [{
+                "obligation": 1,
+                "body": trace.to_string(),
+                "failing_control": json!({"steps": [{
+                    "call": {"operation": "WaitingQueue.__init__", "args": [2]},
+                    "expect": {"returns": null},
+                    "observations": [],
+                }]}).to_string(),
+                "witness": trace.to_string(),
+            }],
+        })
+    }
+
+    #[test]
+    fn a_reply_on_a_class_the_search_cannot_stub_is_refused_as_not_checkable() {
+        // The build passes the stub switch Required (O75): a class is unstubbable, so its check is refused whatever the traces
+        // do. The stage never asks a class, so this reply is the only path that reaches the rule.
+        let index = index();
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let numbered = vec![(
+            RecordId::new("o1").expect("an identifier"),
+            Symbol::new("pkg.queue.WaitingQueue").expect("a subject"),
+        )];
+        let items = validate_reply(&index, "pkg", &revision, &numbered, &class_reply(), &info())
+            .expect("a reply that is an object");
+        let (label, reading) = items.into_iter().next().expect("one item");
+        assert_eq!(label, "check 1");
+        match reading {
+            Err(refusal) => assert!(refusal.contains("is not checkable"), "{refusal}"),
+            Ok(_) => panic!("a class subject is refused under the build's stub switch"),
+        }
+    }
 }

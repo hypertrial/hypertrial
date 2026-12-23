@@ -61,14 +61,6 @@ pub enum Step {
 }
 
 impl Step {
-    /// The call, when this step is a call. The harness-contract checks of the engine read calls only, so they use this.
-    pub fn as_call(&self) -> Option<&CallStep> {
-        match self {
-            Self::Call(call) => Some(call),
-            Self::Assign(_) | Self::Repeat(_) => None,
-        }
-    }
-
     fn written(&self) -> usize {
         match self {
             Self::Call(_) | Self::Assign(_) => 1,
@@ -212,17 +204,6 @@ pub struct Observation {
     pub read: Observed,
     /// The expected value.
     pub value: Value,
-}
-
-impl Observation {
-    /// The attribute the observation reads, when it reads one (`Class.attribute`). The harness-contract checks of the
-    /// engine read attributes only, so they use this.
-    pub fn attribute(&self) -> Option<&Symbol> {
-        match &self.read {
-            Observed::Attribute(name) => Some(name),
-            Observed::Saved(_) | Observed::Length(_) => None,
-        }
-    }
 }
 
 impl Serialize for Observation {

@@ -187,7 +187,7 @@ fn the_typed_forms_are_the_ones_the_parser_builds() {
         panic!("a saved observation");
     };
     assert_eq!(saved, &SavedRef::new("x").expect("reference"));
-    assert_eq!(call.observations[0].attribute(), None);
+    assert!(!matches!(call.observations[0].read, Observed::Attribute(_)));
     assert_eq!(
         call.observations[0].value,
         Value::Scalar(Scalar::Int(Integer::new(1).expect("integer")))
@@ -247,15 +247,15 @@ fn an_observation_reads_exactly_one_of_an_attribute_a_kept_result_or_a_length() 
         read: Observed::Attribute(Symbol::new("WaitingQueue.size").expect("symbol")),
         value: Value::Scalar(Scalar::Null),
     };
-    assert_eq!(
-        attribute.attribute().map(Symbol::as_str),
-        Some("WaitingQueue.size")
-    );
+    assert!(matches!(
+        &attribute.read,
+        Observed::Attribute(name) if name.as_str() == "WaitingQueue.size"
+    ));
     let length = Observation {
         read: Observed::Length(Symbol::new("WaitingQueue").expect("symbol")),
         value: Value::Scalar(Scalar::Null),
     };
-    assert_eq!(length.attribute(), None);
+    assert!(matches!(length.read, Observed::Length(_)));
 }
 
 #[test]

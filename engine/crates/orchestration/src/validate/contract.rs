@@ -606,6 +606,13 @@ fn observed_length(
     let shown = echo(written);
     let at = format!("{at} reads the length of {shown}");
     let parts = relative_parts(package, written);
+    // A class is named by its public names, before the class is looked up, so an unsettled name is checked too.
+    if let Some(part) = refused_part(&parts, false) {
+        return Err(format!(
+            "{at}, which has {}: a length names a class by its public names",
+            echo(part)
+        ));
+    }
     let not_a_class = || {
         format!("{at}: {shown} does not name a class of the package, so its length cannot be read")
     };

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/11";
+pub const PROMPT_VERSION: &str = "checks/12";
 
 /// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
 /// model says cannot be expressed. The engine refuses an obligation that is in both lists.
@@ -80,40 +80,41 @@ pub(crate) const EXAMPLE_REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"c
 /// A whole trace that keeps an object and passes it on, and expects the value it gives.
 pub(crate) const EXAMPLE_KEPT: &str = r#"{"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"returns": 2}, "observations": []}]}"#;
 /// A step that keeps the exception it expects, and reads one field of it.
-pub(crate) const EXAMPLE_EXCEPTION: &str = r#"{"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "counting.errors.TooBig"}, "observations": [{"saved": "err.limit", "value": 5}], "save": "err"}"#;
+pub(crate) const EXAMPLE_EXCEPTION: &str = r#"{"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": [{"saved": "err.limit", "value": 5}], "save": "err"}"#;
 /// An observation that compares with a value kept earlier.
 pub(crate) const EXAMPLE_COMPARE: &str =
     r#"{"name": "Counter.total", "value": {"$saved": "start"}}"#;
 
 /// The instruction, with the package and the examples filled in. Every example is a value the contracts parser reads.
 fn instruction(package: &str) -> String {
+    // The package is filled last, so that the examples' names are filled as well.
     INSTRUCTION
-        .replace("{package}", package)
         .replace("{call}", EXAMPLE_CALL)
         .replace("{assign}", EXAMPLE_ASSIGN)
         .replace("{repeat}", EXAMPLE_REPEAT)
         .replace("{kept}", EXAMPLE_KEPT)
         .replace("{exception}", EXAMPLE_EXCEPTION)
         .replace("{compare}", EXAMPLE_COMPARE)
+        .replace("{package}", package)
 }
 
 const INSTRUCTION: &str = "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order given. Each obligation is a record; its sentence says what the code must meet. The file follows them.
 
-For each obligation, write one check, or list it under `inexpressible` with a reason. Each obligation is in exactly one list. A check has three traces. Each trace is the JSON text of a trace, written as a string:
+For each obligation, write one check, or list it under `inexpressible` with a reason. Each obligation is in exactly one list. A check has three traces, each the JSON text of a trace, written as a string:
 - body: a trace that tests the obligation.
 - failing_control: a different trace that the code must fail, with an expectation the code does not meet. That expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the code it calls, or, for a plain property (one decorated only with `@property` or one of its setter, getter or deleter), a step whose observation reads it. A disagreement at any other step does not count, and the run then gives no verdict.
 - witness: a trace that shows the case the obligation is about can occur.
 
-When a trace cannot express the obligation, give a reason under `inexpressible`. Give a reason instead of a substitute that tests something else: a substitute is refused. A reason is kept as written, and the obligation stays unchecked.
+Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, in one short sentence. The obligation then stays unchecked.
 
 A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
-- a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception.
-- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed, and expects returns null or a raise.
+- a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception. A constructor step may carry its own observations.
+- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it. It expects returns null or a raise.
 - a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
 
-`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result).
+`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An instance or other object has no form to compare, so `returns` on it gives no verdict: keep it with `completes` and a `save`, then pass it on or read one field. A constructor that raises leaves no instance, and constructing a class again replaces its instance. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result). Each step has `expect` and `observations`, and no other field except `save` on a call. A save name is a lowercase letter, then lowercase letters, digits or `_`.
 
-A value is null, true, false, an integer within ±(2^53 − 1), a string, a list, or a map whose keys are text and do not start with `$`. It can also be `{\"$bytes\": \"...\"}`, each character one byte from U+0000 to U+00FF; `{\"$saved\": \"name\"}` or `{\"$saved\": \"name.field\"}`, the kept value; or `{\"$round\": {\"plus\": p, \"times\": t}}`, which is t × round + p inside a repeat.
+A value is null, true, false, an integer within ±(2^53 − 1), a string, a list, or a map whose keys are text and do not start with `$`. It can also be `{\"$bytes\": \"...\"}`, each character one byte from U+0000 to U+00FF; `{\"$saved\": \"name\"}` or `{\"$saved\": \"name.field\"}`, the kept value; or `{\"$round\": {\"plus\": p, \"times\": t}}`, which is t × round + p, only inside a repeat.
 
 Examples:
 - Keep an object and pass it on: {kept}
@@ -125,8 +126,9 @@ Rules:
 - Write each operation and observation relative to the package: `Counter.add` names `{package}.Counter.add`. Every operation is defined in the package. Use public names: no part starts with an underscore, and no dunder such as `__len__` is called, except `Class.__init__` as a constructor.
 - Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never named alone.
 - An observation names `Class.attribute` and reads a property or an instance attribute, never a method. A property is read, never called.
-- Name a package exception by its dotted name, such as `{package}.module.Name`. Name a builtin exception by its bare name, such as `ValueError`.
+- Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
 - A call that writes a file can name only a relative file in the working directory. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
+- A trace runs at most 10,000 steps. A `__len__` set outside the class body (`Late.__len__ = f`) does not count, so a length of that class is refused.
 
 Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
 ";
@@ -152,7 +154,10 @@ mod tests {
             format!(r#"{{"steps": [{EXAMPLE_ASSIGN}]}}"#),
             format!(r#"{{"steps": [{EXAMPLE_REPEAT}]}}"#),
             EXAMPLE_KEPT.to_owned(),
-            format!(r#"{{"steps": [{EXAMPLE_EXCEPTION}]}}"#),
+            format!(
+                r#"{{"steps": [{}]}}"#,
+                EXAMPLE_EXCEPTION.replace("{package}", "pkg")
+            ),
             observed,
         ];
         let revision = Revision::new(&"a".repeat(40)).expect("a revision");
