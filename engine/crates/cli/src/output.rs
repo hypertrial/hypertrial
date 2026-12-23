@@ -185,7 +185,12 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
     let report: Value = serde_json::from_slice(&stored.report)?;
     let mut faults = repository_faults("base", &stored.base_faults);
     faults.extend(repository_faults("changed", &stored.changed_faults));
-    let lines = fault_lines(&faults, "revise");
+    let mut lines = fault_lines(&faults, "revise");
+    if let Some(run) = &stored.unfinished {
+        lines.push(format!(
+            "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run}"
+        ));
+    }
     let downgraded = report
         .get("new_checks")
         .and_then(|checks| checks.get("downgraded"))
@@ -247,13 +252,31 @@ fn value<T: Serialize + ?Sized>(report: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{detail, fault_lines};
+    use super::{StoredRevise, detail, fault_lines};
+    use hypertrial_contracts::RecordId;
     use serde_json::json;
 
     #[test]
     fn a_detail_names_its_path_unless_the_problem_is_the_whole_target() {
         assert_eq!(detail("a/b.py", "does not parse"), "a/b.py: does not parse");
         assert_eq!(detail("", "the lock is held"), "the lock is held");
+    }
+
+    #[test]
+    fn a_repeat_of_an_unfinished_run_names_the_run_to_resume() {
+        let stored = StoredRevise {
+            report: br#"{"format":"x"}"#.to_vec(),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            unfinished: Some(RecordId::new("run-0007").expect("a run")),
+        };
+        let (_, lines) = super::stored_revise(&stored).expect("the stored report");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("run-0007") && line.contains("--resume run-0007")),
+            "{lines:?}"
+        );
     }
 
     #[test]

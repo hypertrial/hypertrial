@@ -109,6 +109,8 @@ pub struct StoredRevise {
     pub base_faults: Vec<FaultEntry>,
     /// Places in the changed tree that the repository could not read, in path order.
     pub changed_faults: Vec<FaultEntry>,
+    /// The run of the new checks, when its `complete` entry is not written yet: `--resume` with it finishes the revise.
+    pub unfinished: Option<RecordId>,
 }
 
 /// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
@@ -362,10 +364,15 @@ pub fn revise(
                     extend::finish(&mut open, key, &changed_inventory, &existing)?;
                 }
             }
+            let unfinished = match ledger.completed_run(&existing)? {
+                Some(_) => None,
+                None => Some(run),
+            };
             return Ok(Revised::Stored(StoredRevise {
                 report: bytes,
                 base_faults,
                 changed_faults,
+                unfinished,
             }));
         }
         if after_step(ledger, &revision, &existing)? {

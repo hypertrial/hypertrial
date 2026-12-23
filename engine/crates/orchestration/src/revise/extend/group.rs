@@ -529,7 +529,20 @@ fn staged(
 ) -> Result<Option<State>, Ended> {
     let mut state = State::default();
     match run.stage(name, &mut state, work) {
-        Ok(()) => Ok(Some(state)),
+        Ok(()) => {
+            // A repair that was malformed in final mode keeps the first reply's accepted items, and is named here (SF2).
+            let repaired = [checks_change::STAGE, check_review::STAGE]
+                .iter()
+                .any(|stage| {
+                    state
+                        .counts
+                        .contains_key(&format!("{stage}.repair_malformed"))
+                });
+            if repaired {
+                out.malformed.push(name.to_owned());
+            }
+            Ok(Some(state))
+        }
         Err(Halt::Malformed { .. }) => {
             out.malformed.push(name.to_owned());
             Ok(None)
@@ -717,23 +730,18 @@ fn review_stage(
     }
     match gathered {
         Gathered::Items(reviews) => {
-            let stands: BTreeSet<usize> = check_review::settle(&reviews)
-                .iter()
-                .map(|review| review.check)
-                .collect();
+            let (kept, refusals) = check_review::settle(&reviews);
             for (index, obligation) in obligations.iter().enumerate() {
                 let number = index + 1;
-                if stands.contains(&number) {
+                if kept.iter().any(|review| review.check == number) {
                     continue;
                 }
-                let refused = reviews.iter().find(|review| {
-                    review.check == number && !(review.tests_obligation && review.only_required)
-                });
+                let refused = refusals.iter().find(|refusal| refusal.check == number);
                 match refused {
-                    Some(review) => out.rejected.push(Rejected {
+                    Some(refusal) => out.rejected.push(Rejected {
                         stage: name.to_owned(),
                         item: format!("obligation {}", obligation.common.id),
-                        reason: review.reason.clone(),
+                        reason: refusal.reason.clone(),
                         record: None,
                     }),
                     None => out.rejected.push(Rejected {
