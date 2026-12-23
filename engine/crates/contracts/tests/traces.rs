@@ -519,6 +519,7 @@ fn an_assignment_names_a_class_and_an_attribute() {
     assert!(at_body(&refused(named("capacity"))));
 }
 
+#[test]
 fn an_assignment_expects_null_or_a_raise() {
     let assign = |expect: Json| json!([{"assign": {"name": "WaitingQueue.capacity", "value": 1}, "expect": expect, "observations": []}]);
     assert!(body(assign(json!({"returns": null}))).is_ok());
