@@ -731,8 +731,8 @@ included. Container runs and wall time are reported, not gated. Expected to be z
 
 ## 3a. Wider traces and new checks for a change (Phase 2A)
 
-Specified on 2026-12-23, before the code. The owner approved the substance on 2026-12-23 (`docs/v2-phase-2.md`, Phase 2A). The
-forms, limits and orders below are the orchestrator's.
+Specified on 2026-12-23, before the code, and revised the same day after an independent review. The owner approved the substance on 2026-12-23
+(`docs/v2-phase-2.md`, Phase 2A). The forms, limits and orders below are the orchestrator's. Rows O90 to O97 say where they go beyond the approved words.
 
 ### Trace content (O90)
 
@@ -747,89 +747,112 @@ A trace stays data: a list of steps. A record that is valid today keeps its mean
 | Map with text keys | a JSON object of values. No key starts with `$` |
 | Bytes | `{"$bytes": "..."}`: each character is one byte, U+0000 to U+00FF |
 | A kept result, or one public field of it | `{"$saved": "name"}` or `{"$saved": "name.field"}` |
-| A number that depends on the round | `{"$round": {"plus": p, "times": t}}`, the integer t x round + p, with rounds counted from 0 |
+| A number that depends on the round | `{"$round": {"plus": p, "times": t}}`, both required: the integer t x round + p, with rounds counted from 0 |
 
-Values nest to a depth of at most 16. A `$round` stands only inside a repeat, and it is a safe integer in every round. A
-`$saved` names something an earlier step keeps, or, in an observation, its own step. Floats and other objects have no form.
+A scalar has depth 0, and a list or map is one deeper than its deepest value, to at most 16. A `$round` stands only inside a repeat, and it is a safe
+integer in every round. A `$saved` names something an earlier written step keeps, or, in an observation, its own step. Floats and other objects have no form.
 
 **Steps.** An item of `steps` is one of:
 
-- **A call**: `{"call", "expect", "observations"}` as today, with an optional `"save": "name"`. A name is `[a-z][a-z0-9_]*`.
-  It keeps what the call returned; for `Class.__init__`, the instance; for an expected raise, the exception.
-- **An assignment**: `{"assign": {"name": "Class.attribute", "value": V}, "expect", "observations"}`, or with
-  `"saved": "name.field"` in place of `name`. It expects `{"returns": null}` or a raise.
-- **A repeat**: `{"repeat": {"times": n, "steps": [...]}}`, with n from 1 to 10,000. Its items are calls and assignments. A repeat holds no
-  repeat.
+- **A call**: `{"call", "expect", "observations"}` as today, with an optional `"save": "name"`. A name is `[a-z][a-z0-9_]*`. It keeps what the call
+  returned; for `Class.__init__`, the instance; for an expected raise, the exception. A name may be saved again.
+- **An assignment**: `{"assign": {"name": "Class.attribute", "value": V}, "expect", "observations"}`. It expects `{"returns": null}` or a raise.
+- **A repeat**: `{"repeat": {"times": n, "steps": [...]}}`, with n at least 1. Its items are calls and assignments, never a repeat.
 
 A trace has 1 to 200 written steps, where the steps inside a repeat count and the repeat itself does not. It makes at most 10,000 steps when it runs.
 
-**Expectations.** `{"returns": V}`, `{"raises": "name"}`, and `{"completes": true}`: the call returns, whatever the value.
-`completes` is accepted only with `save`, for a call that returns an object.
+**Expectations.** `{"returns": V}`, `{"raises": "name"}`, and `{"completes": true}`: the call returns, whatever the value. `completes` requires `save`.
 
-**Observations.** `{"name": "Class.attribute", "value": V}` as today, `{"saved": "name.field", "value": V}`,
-`{"length": "Class", "value": V}` and `{"saved_length": "name" or "name.field", "value": V}`.
+**Observations.** `{"name": "Class.attribute", "value": V}` as today, `{"saved": "name", "value": V}` or `{"saved": "name.field", "value": V}`, and
+`{"length": "Class", "value": V}`, the `len()` of the instance.
 
-The `contracts` crate enforces all of this except whether a name exists in the target.
+The `contracts` crate enforces all of this. Whether a name exists in the target is not its concern.
 
 ### Harness and report (O91)
 
-- **Equality** is the equality of canonical JSON, as today. A returned tuple is read as a list, so a trace cannot tell the two apart. A
-  map's order is not compared, and a map with a key that is not text, or a value with no form, cannot be expressed.
-- **What target code may be reached** does not widen. A kept result is only passed back, read by public field or measured. An assignment is made only on
-  an instance of a class the package owns, to a public attribute that exists.
-- **`len()`** runs the class's `__len__`. An assignment counts as entering `module.Class.attribute`, where `Class` is the class that defines
-  the attribute, or the instance's class when only the instance holds it.
-- **Skipped steps.** When a step mismatches and so leaves no instance or no kept result, a later step that needs it is `skipped`. It is neither a
-  mismatch nor unattempted, so the run is `failed` and not an error. Today a constructor that breaks hides the failure behind an error.
-- **Repeats** are reported once for each written step: the number of rounds; the status; the first round that mismatched, with its outcomes; and what the control and body rules
-  need (the symbols entered in the rounds that mismatched, and whether a mismatch came at or after the first entry of a subject, in the order the steps ran). A trace of 10,000 steps fits the
-  output limit and the time limit.
-- **A subject is entered** when the subject or a member of it is entered, so a class can be the subject of a check.
-- The trace format becomes `hypertrial-trace/2` and the report version 2.
+**Values at run time.**
+
+- Equality is the equality of canonical JSON, as today. A tuple is read as a list, so a trace cannot tell the two apart. The order of a map is not compared.
+- A result has a form only when it is built from null, booleans, integers in the safe range, text, and the exact types `list`, `tuple`, `dict` and `bytes`. A named tuple, another
+  subclass of a container, a map with a key that is not text or that starts with `$`, a value deeper than 16 and a cyclic value have none.
+- Each call gets fresh copies of the lists and maps written in the trace, so a target that changes its argument does not change a later round. A kept result is the object
+  itself, not a copy, and is read when it is used.
+- The kept value is cleared before its step runs. It is kept when the call ended the expected way (returned, or raised the expected exception), even when the value mismatched.
+
+**What target code may be reached** does not widen. A kept result is only passed back, or read by one public field. A kept result or a field that is callable, a module or a class refuses the run. An assignment is made
+only on an instance of a class the package owns, to a public attribute that exists. `length` runs the class's `__len__`, which must be the package's.
+
+**Skipped steps.** When a step mismatches and so leaves no instance or no kept result, a later step that needs it is `skipped`. That is neither a mismatch nor
+unattempted, so the run is `failed`. Today the later step makes the run an error, which hides the failure. This changes some base runs from error to failed; the control and body rules then judge them as they judge any failure.
+
+**Entering a subject.** A subject is entered when it, or a member of it, is entered. One rule, used by the adapters (`reached`, `witness_reached`, the gaps, the control and body rules) and by
+`validate_against`. So a class can be the subject of a check. An assignment enters `module.Class.attribute`, where `Class` is the class that defines the attribute, or the instance's class when only the instance holds it.
+
+**Report.** The parent process still judges, from the executor's facts. The facts hold every step that ran, and for an expected `$saved` the value it stood for; their limit rises to 32 MiB. The report has one entry for each written step: the number of rounds that ran; the
+status; the outcomes of the first round that mismatched, or of the last round; and what the two rules need (the symbols entered in the rounds that mismatched, and whether a mismatch came at or after
+the first entry of a subject, in the order the steps ran). A reported value above 4 KiB is replaced by its length and digest. The trace format becomes `hypertrial-trace/2` and the report version 2.
 
 ### Judging a changed revision (O92, O93)
 
-**Adapters (O92).** A run states its purpose, `base` or `changed`. A build and a `check` use `base`, whose rules do not change. A `revise` uses `changed` at the
-new revision. There the control and the witness still run, and their outcomes are recorded, an error included, but they never withhold the result. A body
-that fails counts wherever its mismatch is. A returned value that has no form is a mismatch, and not an error, because the base returned one that has. A
-body that errors (a timeout, a failed import, a missing name) still gives no result. `CheckOutcome::validate_against` follows the purpose.
+**Adapters (O92).** A run states its purpose, `base` or `changed`, and its log records it. A build and a `check` use `base`. A `revise` uses `changed` at the new revision, where:
 
-**Decision (O93).** Behavior Changed is raised when the check's counting results at the base all passed and its run at the changed revision
-failed. Whether the changed run's control failed, or its witness was reached, is not asked. This holds for stored checks and new ones. Corroboration does
-not change: a claim is corroborated at a revision only by results that count there (V2-010).
+- The control and the witness still run and their outcomes are recorded, but they never withhold the result. A control that errors is recorded as `error`. A witness that errors is recorded as not reached, and the log keeps
+  its error. A runner that is unavailable still stops the revise.
+- A body that fails counts wherever its mismatch is, and a body need not enter a subject. `validate_against` follows this.
+- A returned or read value that has no form is a mismatch, and so is an attribute or field that is missing from an object that exists. The base had both, or its run would not have passed.
+- A timeout, a `RecursionError`, a failed import and a name that is gone from the package still give no result, and are listed in `check_errors` as today.
 
-### Checks the model cannot express (O94)
+**Decision (O93).** Behavior Changed is raised when the check's counting results at the base all passed and its run at the changed revision failed. Whether the changed run's control failed, or its witness was
+reached, is not asked. This holds for stored checks and new ones. A claim is corroborated only by results that count (V2-010), as today, and a failed run holds it back whether or not it counts, so no claim is corroborated and changed at once.
 
-The reply to a checks request has, for each obligation, three traces or a reason in `inexpressible`, never both. A reason is accepted as the answer, with no
-repair. The obligation stays a gap, is listed with the reason, and is counted (`checks.inexpressible`). The instruction says to give a reason, not a
-substitute that tests something else. This holds in the build too.
+### The checks reply (O94)
+
+Each trace in the reply is one string that holds the trace's JSON in the form above. It is parsed strictly, with a repeated key refused, and read by `contracts`. This replaces the `kind` and `value` nodes: the
+schema subset has no unions or recursion, and the text is shorter. A trace that does not parse refuses its item.
+
+The reply is `{"checks": [{"obligation", "body", "failing_control", "witness"}], "inexpressible": [{"obligation", "reason"}]}`. Each obligation asked is in exactly one of the two. An obligation in both, or a reason that is empty, is refused. A
+reason is the answer: there is no repair, the obligation stays a gap, it is listed with the reason, and it is counted (`checks.inexpressible`). The instruction says to give a reason, not a substitute that tests something else. This
+holds in the build too. The prompt also says that only relative file names in the working directory can be written, and that arguments are positional.
+
+**Validators.** An assignment, a `length` and a step inside a repeat reach a subject as a call does. A `save` binds in written order. A name the harness would refuse is refused, and what the engine cannot settle is left to the harness, as today (O74).
 
 ### New checks in `revise` (O95 to O97)
 
-The step runs only when `revise` is given the model flags the build takes (`--credentials`, `--max-dollars` and the rest) and not `--no-new-checks`. Otherwise `revise` does what it does today, byte for byte, apart from O92 and O93. It runs after the
-stored checks, in `revise/extend.rs`, and uses the build's stages, journal, repair and cut-off recovery through a run of its own. The run's key names the base network and the changed snapshot. A `revise` that was stopped
-is resumed with `--resume RUN`, and pays for no completed call twice.
+The step runs only when `revise` is given the model flags the build takes (`--credentials`, `--max-dollars` and the rest) and not `--no-new-checks`. Otherwise `revise` does what it does today, apart from O91 to O93, and its report has no `new_checks`
+key. It runs after the stored checks, in `revise/extend.rs`, and uses the build's stages, journal, repair and cut-off recovery through a run of its own, whose key names the base network and the changed snapshot.
 
-1. **Select (O95).** Take the symbols that were changed or removed, or whose change is unknown. Leave out imports and added symbols. Tier 1 is the claims whose subject is one of them, or a class with one of them as a member.
-   Tier 2 is the claims with a check that reached one of them, and, when lines outside every definition changed in a code file, the claims whose subject is in that file. Proposed claims are left out. Order by
-   tier, then stated before inferred, then identifier. Take their obligations in that order, up to `--max-new-obligations` (default 40). The rest are counted as not asked. An obligation is taken whether or not it has a passing check. The skips of O75 do not apply; what the harness refuses is still refused.
-2. **Fill.** A changed function, method or class of the base that has no claim, on itself or on its class, gets inferred claims and obligations from the **base** snapshot, by the build's stages, before
-   the selection is cut. Imports, private names and added symbols get none.
-3. **Write (O96).** Stage `checks-change`, in the groups of O73. The model gets the base file, the text of each changed definition before and after the change, and the obligations. It is asked for traces that the base passes, within
-   the obligation, on inputs where the two versions could differ: other sizes, longer histories, other orders, equal and repeated values, other types, and the constants and conditions the change introduces. The validators and the repair rule are those of `checks`.
-4. **Run on the base.** A check that does not count there, or whose body fails, is asked for once more, with the harness's reason but not the value the code returned. If the second does not count and pass either, it is dropped and listed. It is never a finding.
-5. **Compare with the obligation.** Stage `check-review`: for each check that counts, the model says whether the body sets up the obligation's condition and observes its guarantee. It sees the obligation, the code file at the base and the traces, and neither the change
-   nor any result at the changed revision. A check that does not is dropped and listed with the reason.
-6. **Run on the changed revision** (`changed`). When a body fails, the check is run once more on both revisions, and the finding is raised only if the base passes and the change fails again. The finding is an ordinary Behavior Changed.
-7. **Sources Disagree (O97).** When a document or a test changed, each pair of stated claims on one subject that cites a changed file is judged again at the changed revision, by the build's stage. A pair that disagrees is listed under `suspected`, as in a build, and is not a finding. No new claim is taken from the changed text.
-8. **Keep.** New claims, obligations and checks, and the results at the changed revision, go into the changed revision's network. The base's network and head do not change, so two changes to one base stay
-   independent. The results at the base are stored as objects, and the report names them.
+1. **Select (O95).** Take the symbols that were changed, or whose change is unknown. Leave out imports, added symbols, and symbols that no longer resolve at the changed revision: a removed subject is already an orphan.
+   Tier 1 is the claims whose subject is one of them, or a class with one of them as a member. Tier 2 is the claims with a check that reached one of them, and, when the code of a file changed outside every definition (by tokens, so a comment does
+   not count), the claims whose subject is in that file. Proposed claims are left out. Order by tier, then stated before inferred, then identifier. Take their obligations in that order, up to `--max-new-obligations` (default 40), whether or not they have
+   a passing check. The rest are counted as not asked.
+2. **Fill.** A changed function, method or class that has no claim, on itself or on its class, gets inferred claims from the **base** snapshot, before the cap is applied. The stages are `claims-inferred`, `obligations` and
+   `fidelity`, once each. The request names the symbols, and a claim about another symbol is dropped. Private names get none.
+3. **Write (O96).** The obligations are put into groups of at most five on one subject, and the groups are ordered by their best-ranked obligation. Each group goes through steps 3 to 6 before the next begins. Stage `checks-change` gets the base file, the text of each changed
+   definition before and after the change, and the obligations. It is asked for traces that the base passes, within the obligation, on inputs where the two versions could differ: other sizes, longer histories, other orders, equal and repeated values,
+   other types, and the constants and conditions the change introduces. The reply, the repair and the cut-off recovery are those of `checks`. The validators are too, except that the refusal of subjects the stub search cannot use (O75) is off.
+4. **Run on the base.** The checks of the group that do not count there, or whose body fails, are asked for once more together, each with the harness's reason but not the value the code returned. A check that then does not count and pass is dropped and listed. It is never a finding.
+5. **Compare with the obligations.** Stage `check-review`, one call for the group's checks that count. For each, the model says whether the body sets up the obligation's condition and observes its guarantee, and whether every expectation in it is required by the obligation or by the
+   setup it needs. It sees the obligations, the code file at the base and the traces, and neither the change nor any result at the changed revision. A check that fails either question is dropped and listed with the reason.
+6. **Run on the changed revision** (`changed`). When a body fails, the check is run once more on both revisions. The first result at the changed revision is kept, and the finding raised, only if the base passes and the change fails again. Otherwise the check is dropped and listed as unstable. A new
+   check with no result at the changed revision is dropped and listed too, so it never makes an orphan of its claim. No fault of one new check stops the revise.
+7. **Sources Disagree (O97).** When a document or a test changed, each pair of stated claims on one subject that cites a changed file is judged again at the changed revision, by the build's stage. A pair whose cited file is gone, or
+   no longer holds the cited lines, is skipped. A pair that disagrees is listed under `suspected`, as in a build, and is not a finding. No new claim is taken from the changed text.
+8. **Keep.** New claims, obligations and checks, and the results at the changed revision, go into the changed revision's network. The stored base network and its head do not change, so two changes to one base stay independent.
 
-**Report.** The engine report gains `new_checks`, `null` when the step did not run: the run; the claims selected, with their tier; the obligations not asked; the claims added; each check kept, with its result at the base; what was dropped and
-why; what cannot be expressed; `suspected`; the cost; and `stopped`, the reason when a budget stop or a failed call ended the step early. `model_cost` is the step's cost. A stop loses nothing found before it: the stored checks' findings and the finished checks are kept, and the revise is committed. **Already applied**: a repeated `revise` of a revision
-whose report has `new_checks` returns the stored report, marked `already_applied`, after checking that the head and the base are the ones it names.
+**What decision is given.** `previous` is a network held in memory: the base's records, with the new claims, obligations and checks stamped at the base, and their results there. So a new check is judged by the rule of O93 like any other, and its finding is an ordinary Behavior
+Changed. A new claim is written at the changed revision with a `succeeds` edge to the base revision, so the gate of V2-004 sees that it was inferred from the base. New claims are not counted in `identity`. `missing_sources` is computed over the new records too. The new records at the base and
+their results are stored as objects and named by the run's index, so `verify` finds them referenced.
 
-**Limits.** A change that shows only in what traces cannot express is a gap. A new check judges the base's behaviour within a claim, so an intended change that a claim forbids is reported.
+**The run.** Its index keys a check by check, revision and attempt, and names a stage entry for each group and attempt. `checks-change` recovers from a cut-off answer as `checks` does (O87). A cut-off `check-review` drops its group's checks.
+
+**Stop, resume and repeat.** A budget stop, or a call that fails, ends the step early. What is finished is kept, the revise is committed, and `new_checks.stopped` says why. It is not resumed. `--resume RUN` is for a run that ended before the commit, by a crash or an unavailable runner. It
+pays for no completed call twice. A repeat of a committed revise with the step returns the stored report, marked `already_applied`, once its head and base are found to be the ones it names, whether or not model flags are given. Two repeats are refused with a typed error that says why:
+one with model flags whose head was made without the step, and one whose head was moved by a `check` after the step.
+
+**Report.** `new_checks` holds: the run; the claims selected, with their tier; the count of obligations not asked; the claims added; each check kept, with its result at the base and whether its claim was added by step 2; what was dropped and why; what cannot be expressed; `suspected`; the
+cost; and `stopped`. `model_cost` is the step's cost.
+
+**Limits.** A change that shows only in what traces cannot express is a gap. Traces cannot call a method of a kept object, pass an argument by keyword, or read two fields deep. An added claim describes the base's behaviour, so an intended change to it is reported; the report marks such findings, so that the gate can count them apart.
 
 ## 4. Pass bars
 
@@ -1193,10 +1216,10 @@ cost and can take spend past it; the budget then refuses later calls (the model 
 | O88 | `revise` refuses a base whose checks ran under another harness or image. | Decided 2026-12-22 (Phase 2A, orchestrator). Behavior Changed compares a result at the base with one at the new revision. If the harness changed between them, the difference may be the harness's. The engine report gains `environment` (`harness_sha256`, `image_id`): for a `check` or a `revise`, the environment of the runner it was given, also when the network has no check; for a build, its run manifest's. A no-op's returned report carries the base's, and an already applied change's carries the one recorded for the stored head, since neither runs a check. The field is additive under `hypertrial-engine-report/1`, and it is `null` only where a report from before this change recorded none. It moves the bytes and digests of stored reports, so the end-to-end goldens change. `revise` reads the environment of the base's head, from the stored report the head names or the build's run manifest. It refuses with a typed error when that differs from the runner's, or is not recorded, before any check runs and before anything is written. The error names both environments and says what to do: run `check` on the base revision first. A no-op and an already applied change run no check, so they are not refused. `check` is not refused: it re-runs every check, and it records the current environment. **Limit.** `check` refuses a revision that another network was built from (`Superseded`), and a revision with a head is not built again (O49). So a base that already has a revise can be moved to a new harness only by building it in a new state directory. The error says so when the base has a successor. | A revise under another harness digest, and under another image, is refused and leaves the store byte-identical. After a `check` under the new environment it runs. A stored report without the field is read as not recorded, `verify` passes on it, and `report` returns it unchanged. A no-op under another harness still returns. A base with a successor gets the second message. |
 | O89 | The obligation a changed check stands for is decided in `decision`. | Decided 2026-12-22 (Phase 2A, orchestrator). O81 picks that obligation in `revise/mod.rs` (`findings_of`): among the obligations the claim derives and the check discharges, the one with the lowest identifier. That is a judgement, so it moves to the decision crate: `Finding::BehaviorChanged` names each changed check with its obligation's identifier, and orchestration only copies the sentences. `carry_findings` takes the network the report was carried from and looks the obligation up there, so the carry-over report does not change. A changed check with no such obligation is a decision error, as it is an internal error today. Carry-over lists only checks that discharge one of the claim's obligations, so the error means that the network given is not the one the report was carried from. The `findings` of a report do not change by a byte. | The rule's tests move to `decision` and name identifiers; the sentence tests stay in orchestration. The end-to-end goldens' `findings` are unchanged. |
 | O90 | Wider traces: repeats, assignments, lengths, lists, maps, bytes and kept results. | Decided 2026-12-23 (Phase 2A; the additions are the owner's, the forms the orchestrator's). Section 3a, trace content. `$`-tagged objects keep one encoding in the record, the trace document and the model's reply, and leave every existing record's bytes as they are. `completes`, keeping an exception and comparing with a kept result go beyond the approved table's words. They are what keeping a result needs on ledger, where a call returns an object, every refusal is one exception type told apart by a field, and transaction identifiers are random. | Every form round-trips and every refusal has a test in `contracts`; the Phase 1 fixture's digests do not move. |
-| O91 | How the harness runs and reports the wider traces. | Decided 2026-12-23 (Phase 2A, orchestrator). Section 3a, harness and report. | Harness tests for each form and refusal; a trace of 10,000 steps within the limits; a constructor that breaks gives `failed`; the control and body rules over repeats. |
-| O92 | A run at a changed revision is judged on its body. | Decided 2026-12-23 (Phase 2A; the owner approved the rule). Section 3a. It amends O76 for runs with purpose `changed` only. | A changed run whose control passes, whose control errors and whose witness fails each keeps its result; the same runs with purpose `base` do not change. |
-| O93 | Behavior Changed does not ask for the changed run's control or witness. | Decided 2026-12-23 (Phase 2A; the owner approved the rule). Section 3a. `run_of` in `decision/src/carry.rs`. | A passing base and a failed changed run with a passed control, or an unreached witness, is a finding; corroboration of the same run does not change. |
-| O94 | "Cannot be expressed" is an answer to a checks request. | Decided 2026-12-23 (Phase 2A; the owner approved it for the new step, and the orchestrator applies it to the build, which shares the stage). Section 3a. | An answer with a reason is listed and not repaired; one with a reason and a trace, or with neither, is refused. |
+| O91 | How the harness runs and reports the wider traces. | Decided 2026-12-23 (Phase 2A, orchestrator). Section 3a, harness and report. The skipped step and the subject-or-member rule go beyond the approved words. Without the first, a constructor that breaks is an error; without the second, a claim about a class can have no check. | Harness tests for each form and refusal; a trace of 10,000 steps with observations within the limits; a constructor that breaks gives `failed`; a target that changes its argument; the control and body rules over repeats; a class subject. |
+| O92 | A run at a changed revision is judged on its body. | Decided 2026-12-23 (Phase 2A; the owner approved the rule). Section 3a. It amends O76 for runs with purpose `changed` only. That a value with no form, or a missing attribute, is a mismatch there goes beyond the approved words. | A changed run whose control passes, whose control errors and whose witness fails each keeps its result; a missing attribute and a value with no form are mismatches; the same runs with purpose `base` do not change; a passing body that enters nothing does not stop the revise. |
+| O93 | Behavior Changed does not ask for the changed run's control or witness. | Decided 2026-12-23 (Phase 2A; the owner approved the rule). Section 3a. `run_of` in `decision/src/carry.rs`. | A passing base and a failed changed run with a passed control, or an unreached witness, is a finding, and its claim is not corroborated; a passed run that does not count corroborates nothing. |
+| O94 | The checks reply: traces as text, and "cannot be expressed" as an answer. | Decided 2026-12-23 (Phase 2A; the owner approved the answer for the new step, and the orchestrator applies it to the build, which shares the stage). Section 3a. | A repeated key, a trace that does not parse, an obligation in both lists and an empty reason are each refused; a reason is listed and not repaired. |
 | O95 | Which claims a change selects, and which get new ones. | Decided 2026-12-23 (Phase 2A, orchestrator, from the diagnosis). Section 3a, steps 1 and 2. | Each tier, the order, the cap and each exclusion. |
-| O96 | How a new check is written, run, compared and kept. | Decided 2026-12-23 (Phase 2A, orchestrator). Section 3a, steps 3 to 6 and 8. The second request in step 4, and the repeated run in step 6, are additions to the brief. The first recovers checks lost to a wrong prediction; the second stops a random result from becoming a finding. | Scripted models: a defect no stored check sees becomes a finding; a healthy rewrite gives none; a check that fails on the base never does; a check the review refuses never does; a budget stop keeps the stored findings; a resume pays nothing twice; two changes to one base do not affect each other. |
+| O96 | How a new check is written, run, compared and kept. | Decided 2026-12-23 (Phase 2A, orchestrator). Section 3a, steps 3 to 6 and 8. The second request in step 4, the question about unrelated expectations in step 5 and the repeated run in step 6 are additions to the brief. The first recovers checks lost to a wrong prediction; the other two guard against false findings. | Scripted models: a defect no stored check sees becomes a finding, on a stored claim and on an added one; a healthy rewrite gives none; a check that fails on the base, one the review refuses and an unstable one never do; a new check that times out makes no orphan; a budget stop keeps the stored findings and the finished groups; a crash and a resume pay nothing twice; two changes to one base do not affect each other; `verify` is clean after each. |
 | O97 | Sources Disagree again on touched claims. | Decided 2026-12-23 (Phase 2A, orchestrator). Section 3a, step 7. | A changed document re-judges only the pairs that cite it; an unchanged one makes no call. |
