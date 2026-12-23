@@ -8,8 +8,8 @@ use super::ledger::Ledger;
 use super::report::CheckError;
 use crate::ports::{CheckInputs, CheckOutcome, IdKind};
 use hypertrial_contracts::{
-    Check, CheckRef, CheckResult, Common, Evidences, Provenance, Record, RecordId, ResultRef,
-    Revision, RunOutcome, Symbol,
+    Check, CheckRef, CheckResult, Common, Evidences, Provenance, Purpose, Record, RecordId,
+    ResultRef, Revision, RunOutcome, Symbol,
 };
 use hypertrial_repository::Snapshot;
 use std::collections::BTreeMap;
@@ -26,7 +26,8 @@ pub(super) struct Round {
     pub(super) errors: Vec<CheckError>,
 }
 
-/// Runs every check in `checks` against `snapshot` at `revision`, in the order given.
+/// Runs every check in `checks` against `snapshot` at `revision`, in the order given. `purpose` is given to each run and
+/// the outcome is validated with it (O92).
 ///
 /// Each run's result identifier and `evidences` edge identifier are allocated before the runner is called, so a failure
 /// to allocate an identifier stops the round before any run it could not record. A run that returns an error, or an
@@ -37,6 +38,7 @@ pub(super) fn run_all(
     ledger: &dyn Ledger,
     snapshot: &Snapshot,
     revision: &Revision,
+    purpose: Purpose,
     checks: &[(Check, Vec<Symbol>)],
     ports: &Ports<'_>,
 ) -> Result<Round, ReviseError> {
@@ -55,6 +57,7 @@ pub(super) fn run_all(
             revision: revision.clone(),
             nonce: ports.nonces.next_nonce(),
             subjects: subjects.clone(),
+            purpose,
         };
         round.check_runs += 1;
         let outcome = match ports.runner.run_check(snapshot, check, &inputs) {
@@ -73,7 +76,7 @@ pub(super) fn run_all(
                 continue;
             }
         };
-        validate(&outcome, check, &inputs)?;
+        validate(&outcome, check, &inputs, purpose)?;
         // An errored run's log is not stored: no result names it, so a committed revise would leave it unreferenced.
         // Its reason says only that the run ended in an error.
         if outcome.result.outcome == RunOutcome::Error {
@@ -107,15 +110,16 @@ fn evidences_id(result: &RecordId, check: &RecordId) -> Result<RecordId, ReviseE
         .map_err(|error| ReviseError::Contracts(error.to_string()))
 }
 
-/// Refuses an outcome that does not belong to its inputs (the runner's own check, `validate_against`), or whose result's
+/// Refuses an outcome that does not belong to its inputs (the runner's own check, `validate_against_for`), or whose result's
 /// method is not the check's method, which `validate_against` does not test.
 fn validate(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,
+    purpose: Purpose,
 ) -> Result<(), ReviseError> {
     outcome
-        .validate_against(inputs)
+        .validate_against_for(inputs, purpose)
         .map_err(|mismatch| ReviseError::Outcome {
             check: check.common.id.clone(),
             reason: mismatch.reason,

@@ -291,6 +291,7 @@ fn fake_checks_count_runs_and_a_check_without_a_script_does_not_run() {
         revision: revision(),
         nonce: "nonce-000000".to_owned(),
         subjects: Vec::new(),
+        purpose: Purpose::Base,
     };
     let ran = checks
         .run_check(&snapshot, &check_for("chk-0001"), &inputs)
@@ -308,6 +309,7 @@ fn inputs_for(result_id: &str) -> CheckInputs {
         revision: revision(),
         nonce: "nonce-000000".to_owned(),
         subjects: vec![subject()],
+        purpose: Purpose::Base,
     }
 }
 
