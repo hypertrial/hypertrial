@@ -234,8 +234,16 @@ fn round(plus: i64, times: i64) -> Value {
 /// Runs the real harness on `doc` against the fixture package. The nonce goes on standard input, as the crate sends it.
 /// Returns the standard output and the exit status.
 fn run_harness(doc: &Value, step_seconds: u64) -> (String, i32) {
+    run_harness_with(doc, step_seconds, &[])
+}
+
+/// As `run_harness`, with extra modules written into the fixture package before the run.
+fn run_harness_with(doc: &Value, step_seconds: u64, extra: &[(&str, String)]) -> (String, i32) {
     let scratch = Scratch::new("host-rules");
     write_rules(scratch.snapshot());
+    for (name, source) in extra {
+        fs::write(scratch.snapshot().join("src").join("rulespkg").join(name), source).expect("extra module");
+    }
     let trace_path = scratch.work().join("trace.json");
     fs::write(&trace_path, doc.to_string()).expect("trace");
     let harness_path = scratch.work().join("harness.py");
@@ -1039,3 +1047,27 @@ fn a_lone_surrogate_has_no_form_and_the_report_still_parses() {
     let base = judged_at(steps, "base");
     assert_eq!(outcome_of(&base), "error", "{base}");
 }
+
+#[test]
+fn a_report_still_over_the_limit_drops_each_steps_reached_list() {
+    // One call enters about 2,500 symbols: 40 such steps put more than a mebibyte of reached lists in the report.
+    let calls: Vec<String> = (0..2500).map(|index| format!("f{index}()")).collect();
+    let mut source = String::new();
+    for index in 0..2500 {
+        source.push_str(&format!("def f{index}():\n    return {index}\n\n"));
+    }
+    source.push_str(&format!("def touch():\n    [{}]\n    return None\n", calls.join(", ")));
+    let steps: Vec<Value> = (0..40)
+        .map(|_| {
+            json!({"call": {"operation": "rulespkg.many.touch", "args": []}, "expect": {"returns": null}, "observations": []})
+        })
+        .collect();
+    let (stdout, status) = run_harness_with(&document("base", steps), 30, &[("many.py", source)]);
+    assert_eq!(status, 0);
+    assert!(stdout.len() < 1024 * 1024, "the report fits the limit: {} bytes", stdout.len());
+    let report: Value = serde_json::from_str(stdout.trim()).expect("a report");
+    assert_eq!(outcome_of(&report), "passed", "{report}");
+    assert!(report["steps"][0].get("reached").is_none(), "the step's reached list is dropped");
+    assert!(report["entered"].as_object().expect("entered").len() > 2500, "entered keeps every symbol");
+}
+

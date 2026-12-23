@@ -1622,13 +1622,17 @@ def steps_report(judged, count):
 
 def shrink(form, force):
     """A form ({"form": true, "value": ...}) with its value replaced by its length and digest when the canonical text is
-    above 1 KiB, or always when `force`. A form that has no value is returned as it is."""
+    above 1 KiB, or always when `force`, and only when the replacement is shorter than the value. A form that has no value
+    is returned as it is."""
     if not form.get("form"):
         return form
     text = canonical(form["value"]).encode("utf-8")
     if not force and len(text) <= MAX_REPORT_VALUE_BYTES:
         return form
-    return {"form": True, "value": {"truncated": {"length": len(text), "digest": sha256_hex(text)}}}
+    replacement = {"truncated": {"length": len(text), "digest": sha256_hex(text)}}
+    if len(canonical(replacement).encode("utf-8")) >= len(text):
+        return form
+    return {"form": True, "value": replacement}
 
 
 def truncated(fact, force):
@@ -1774,6 +1778,10 @@ def parent(args):
             report["stub"] = echo
         if len(canonical(report).encode("utf-8")) + 1 > MAX_REPORT_BYTES:
             report["steps"] = shaped(list(steps), True)
+        if len(canonical(report).encode("utf-8")) + 1 > MAX_REPORT_BYTES:
+            # The steps' reached lists are the last to go: the reader takes the entered positions and the mismatches.
+            for entry in report["steps"]:
+                entry.pop("reached", None)
         emit(report)
         return 0
 
