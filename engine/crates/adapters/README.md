@@ -638,6 +638,6 @@ HYPERTRIAL_ADAPTERS_TARGET=<path of a waiting-queue git checkout, read only thro
 cargo test --locked -p hypertrial-adapters --test live -- --ignored --test-threads=1
 ```
 
-`HYPERTRIAL_RUNNER_COLIMA` is the path of the `colima` binary, `/opt/homebrew/bin/colima` when it is unset. `colima` calls
-`limactl`, so the folder that holds it must be on `PATH`. Without the first three variables the live tests fail. They do not
-skip.
+`HYPERTRIAL_RUNNER_COLIMA` is the absolute path of the `colima` binary, `/opt/homebrew/bin/colima` when it is unset. `colima` calls
+`limactl`, so the folder that holds it must be on `PATH`. Without the first two variables the live tests fail; they do not
+skip. Only the tests on the real target need the third.
