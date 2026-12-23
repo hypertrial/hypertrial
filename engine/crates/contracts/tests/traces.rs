@@ -513,6 +513,12 @@ fn a_call_that_completes_names_a_save_and_completes_is_true() {
 }
 
 #[test]
+fn an_assignment_names_a_class_and_an_attribute() {
+    let named = |name: &str| json!([{"assign": {"name": name, "value": 1}, "expect": {"returns": null}, "observations": []}]);
+    assert!(body(named("WaitingQueue.capacity")).is_ok());
+    assert!(at_body(&refused(named("capacity"))));
+}
+
 fn an_assignment_expects_null_or_a_raise() {
     let assign = |expect: Json| json!([{"assign": {"name": "WaitingQueue.capacity", "value": 1}, "expect": expect, "observations": []}]);
     assert!(body(assign(json!({"returns": null}))).is_ok());
