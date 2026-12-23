@@ -799,7 +799,7 @@ mismatch. The report also has the position at which each symbol was first entere
 - The control and the witness still run and their outcomes are recorded, but they never withhold the result. A control that errors is recorded as `error`. A witness that errors is recorded as not reached, and the log keeps
   its error. A runner that is unavailable still stops the revise.
 - A body that fails counts wherever its mismatch is, and a body need not enter a subject. `validate_against` follows this.
-- A returned or read value that has no form is a mismatch, and so is an attribute or field that is missing from an object that exists, and a read that raises. The base had both, or its run would not have passed.
+- A returned or read value that has no form is a mismatch, and so is an attribute or field that is missing from an object that exists, and a read that raises. The base read each of them, or its run would not have passed.
 - A timeout, a `RecursionError`, a failed import and a name that is gone from the package still give no result, and are listed in `check_errors` as today.
 
 **Decision (O93).** Behavior Changed is raised when the check's counting results at the base all passed and its run at the changed revision failed. Whether the changed run's control failed, or its witness was
