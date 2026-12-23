@@ -2,9 +2,9 @@
 //! them, and step 2, which changed symbols would get inferred claims from the base.
 //!
 //! Both steps are pure. The change side is read once into an [`Analysis`] of a change: the two indexes, the changed symbols
-//! folded to their outermost function or method, the code outside definitions and which changed symbols a check can name.
-//! Each step takes a network, so a second selection after a fill reads the same [`Analysis`] and only the network differs.
-//! Nothing in `revise` calls them yet, so their outputs are not reported.
+//! folded to their outermost function or method, and the code outside definitions. Each step takes a network, so a second
+//! selection after a fill reads the same [`Analysis`] and only the network differs. Nothing in `revise` calls them yet, so
+//! their outputs are not reported.
 
 #![cfg_attr(
     not(test),
@@ -15,7 +15,7 @@
 )]
 
 use super::error::ReviseError;
-use crate::validate::contract::{Hierarchy, is_public_name, resolve_call_in};
+use crate::validate::contract::is_public_name;
 use hypertrial_contracts::{
     Basis, CheckResult, Claim, ClaimStatus, Network, Record, RecordId, RelPath, Symbol,
 };
@@ -28,12 +28,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The tier of a selected claim (O95, step 1). Tier one comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Tier {
-    /// The claim's subject is changed, or is a class with a changed, added or removed member, or a check of the claim
-    /// reached a removed symbol.
+    /// The claim's subject is changed, or is a class with one of its members changed, added or removed, or a check of the
+    /// claim reached a removed symbol.
     One,
     /// A check of the claim reached a changed symbol, or the claim's subject is in a file whose code changed outside every
-    /// definition, or on a member of a class whose code changed outside its members, or in the file of a changed symbol that
-    /// no check can name and no check reached.
+    /// definition, or on a member of a class whose code changed outside its members, or in the file of a changed symbol of
+    /// the package that has no claim and that no check reached.
     Two,
 }
 
@@ -70,7 +70,7 @@ pub(crate) struct Fill {
 /// What the change side reads: the package under review, the base snapshot, the classification of the change and the
 /// target's languages.
 pub(crate) struct Input<'a> {
-    /// The package under review, such as `waiting_queue`. Only its symbols get a fill.
+    /// The package under review, such as `waiting_queue`. Only its symbols get a claim or a fill.
     pub(crate) package: &'a str,
     /// The base snapshot.
     pub(crate) base: &'a Snapshot,
@@ -80,8 +80,8 @@ pub(crate) struct Input<'a> {
     pub(crate) languages: &'a [&'a dyn Language],
 }
 
-/// The change side of one change, read once: what changed, folded to the functions that hold it, and which changed symbols
-/// a check can name. A selection reads a network against it.
+/// The change side of one change, read once: what changed, folded to the functions that hold it. A selection reads a
+/// network against it.
 pub(crate) struct Analysis<'a> {
     /// The package under review.
     package: &'a str,
@@ -96,8 +96,8 @@ pub(crate) struct Analysis<'a> {
     outside_files: BTreeSet<RelPath>,
     /// The classes whose code outside their members changed.
     outside_classes: BTreeSet<Symbol>,
-    /// The changed symbols that a check can name, judged on the base snapshot (O95, step 2).
-    nameable: BTreeSet<Symbol>,
+    /// The module of each file of the changed snapshot, so a definition's module comes from its file (O95, step 2).
+    modules: BTreeMap<RelPath, Symbol>,
 }
 
 /// The claims, obligations, checks and results of one network, read once for a selection.
@@ -112,25 +112,8 @@ struct Records<'a> {
     results: BTreeMap<&'a RecordId, Vec<&'a CheckResult>>,
 }
 
-/// What the base snapshot says about names, read once for the nameability rule (O95, step 2).
-struct Naming {
-    /// The definitions of the base snapshot, the first of each name.
-    definitions: BTreeMap<Symbol, Definition>,
-    /// The files whose imports bind a name under each dotted name: every prefix of an import's target, with the file of the
-    /// import.
-    imports: BTreeMap<Symbol, BTreeSet<RelPath>>,
-    /// The files with a star import. A star import does not record the module it imports from.
-    star_files: BTreeSet<RelPath>,
-    /// The classes that an import binds to a public name.
-    bound: BTreeSet<Symbol>,
-    /// The last part of each base that a class of the base lists, as written.
-    base_names: BTreeSet<String>,
-    /// The classes that are exceptions, or nested in another class: the trace validator refuses their constructor.
-    exceptions: BTreeSet<Symbol>,
-}
-
 impl<'a> Analysis<'a> {
-    /// Reads the change side once: both indexes, the folded changes, the code outside definitions and what a check can name.
+    /// Reads the change side once: both indexes, the folded changes and the code outside definitions.
     pub(crate) fn new(input: &Input<'a>) -> Result<Self, ReviseError> {
         let base_index = SymbolIndex::build(input.base, input.languages)?;
         let index = SymbolIndex::build(&input.change.changed, input.languages)?;
@@ -185,11 +168,10 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
-        let naming = Naming::new(&base_index, input.package);
-        let nameable = changes
-            .keys()
-            .filter(|symbol| nameable(&naming, symbol))
-            .cloned()
+        let modules = index
+            .definitions()
+            .filter(|definition| definition.kind == SymbolKind::Module)
+            .map(|definition| (definition.path.clone(), definition.symbol.clone()))
             .collect();
         Ok(Self {
             package: input.package,
@@ -198,7 +180,7 @@ impl<'a> Analysis<'a> {
             index,
             outside_files,
             outside_classes,
-            nameable,
+            modules,
         })
     }
 
@@ -220,11 +202,6 @@ impl<'a> Analysis<'a> {
                 _ => None,
             }
         })
-    }
-
-    /// Whether `symbol` is a name of the package under review.
-    fn in_package(&self, symbol: &Symbol) -> bool {
-        symbol.as_str().split('.').next() == Some(self.package)
     }
 
     /// Whether the classification lists `symbol` with `kind`.
@@ -250,21 +227,26 @@ impl<'a> Analysis<'a> {
         reached
     }
 
-    /// The files of the changed symbols that no check can name and no check of any claim reached (O95, tier two). Only a
-    /// function, method or class with a body change counts, since those are what step 2 would fill.
-    fn unnameable_files(&self, records: &Records<'_>) -> BTreeSet<RelPath> {
+    /// The files of the changed symbols that fall back to the claims of their file (O95, step 1): a changed symbol of the
+    /// package, with a body change only, that has no claim on itself or on its class, and that no check of a claim reached.
+    /// Whether step 2 fills it does not matter, so `filled` are the symbols that step 2 filled: the claims it added do not count
+    /// as claims here.
+    fn fallback_files(&self, records: &Records<'_>, filled: &[Symbol]) -> BTreeSet<RelPath> {
         let reached: BTreeSet<Symbol> = records
             .claims
             .keys()
             .flat_map(|claim| self.reached(records, claim))
             .collect();
+        let claimed = records.claimed(filled);
         let mut files = BTreeSet::new();
         for (symbol, kinds) in &self.changes {
-            if kinds.len() != 1
-                || !kinds.contains(&SymbolChangeKind::BodyChanged)
+            if !is_changed_or_unknown(kinds)
                 || !self.in_package(symbol)
-                || self.nameable.contains(symbol)
                 || reached.contains(symbol)
+                || claimed.contains(symbol)
+                || self
+                    .class_of(symbol)
+                    .is_some_and(|class| claimed.contains(&class))
             {
                 continue;
             }
@@ -277,11 +259,16 @@ impl<'a> Analysis<'a> {
         files
     }
 
+    /// Whether `symbol` is a name of the package under review.
+    fn in_package(&self, symbol: &Symbol) -> bool {
+        symbol.as_str().split('.').next() == Some(self.package)
+    }
+
     /// The tier of `claim`, or `None` when the change does not select it.
     fn tier(
         &self,
         records: &Records<'_>,
-        unnameable: &BTreeSet<RelPath>,
+        fallback: &BTreeSet<RelPath>,
         claim: &Claim,
     ) -> Option<Tier> {
         if claim.status() == ClaimStatus::Proposed {
@@ -311,20 +298,22 @@ impl<'a> Analysis<'a> {
         if changed_reached
             || member_of_outside_class
             || self.outside_files.contains(&definition.path)
-            || unnameable.contains(&definition.path)
+            || fallback.contains(&definition.path)
         {
             return Some(Tier::Two);
         }
         None
     }
 
-    /// Step 1 (O95): the claims of `network` the change selects, and the obligations to ask for them up to `cap`.
-    pub(crate) fn select(&self, network: &Network, cap: usize) -> Selection {
+    /// Step 1 (O95): the claims of `network` the change selects, and the obligations to ask for them up to `cap`. `filled` are
+    /// the symbols step 2 filled from an earlier selection of this change, whose added claims do not count as claims here.
+    /// The first selection passes none.
+    pub(crate) fn select(&self, network: &Network, cap: usize, filled: &[Symbol]) -> Selection {
         let records = Records::new(network);
-        let unnameable = self.unnameable_files(&records);
+        let fallback = self.fallback_files(&records, filled);
         let mut tiered: Vec<(Tier, u8, &RecordId)> = Vec::new();
         for (&id, &claim) in &records.claims {
-            if let Some(tier) = self.tier(&records, &unnameable, claim) {
+            if let Some(tier) = self.tier(&records, &fallback, claim) {
                 // Stated before inferred: an inferred claim sorts after a stated one of the same tier.
                 let inferred = u8::from(claim.basis() != Basis::Stated);
                 tiered.push((tier, inferred, id));
@@ -373,25 +362,27 @@ impl<'a> Analysis<'a> {
             }
         }
         let skipped = tier_one.len() >= cap;
-        let claimed: BTreeSet<&Symbol> = records
-            .claims
-            .iter()
-            .filter(|(id, _)| records.has_obligation(id))
-            .map(|(_, claim)| claim.subject())
-            .collect();
+        let claimed = records.claimed(&[]);
         let mut symbols = Vec::new();
         for (symbol, kinds) in &self.changes {
             // A changed symbol is one whose only listing is a body change. Added, removed and unknown ones get no claim.
             if kinds.len() != 1 || !kinds.contains(&SymbolChangeKind::BodyChanged) {
                 continue;
             }
-            if !self.in_package(symbol) || !self.nameable.contains(symbol) {
-                continue;
-            }
             let Some(definition) = self.resolved(symbol) else {
                 continue;
             };
+            let Some(module) = self.modules.get(&definition.path) else {
+                continue;
+            };
+            if !named_as_written(self.package, module.as_str(), symbol.as_str()) {
+                continue;
+            }
             if !fillable(definition.kind) || claimed.contains(symbol) {
+                continue;
+            }
+            // A dunder is named only as a method of a class: `__init__` of a module-level function is not one.
+            if last_part(symbol).starts_with("__") && definition.kind != SymbolKind::Method {
                 continue;
             }
             if let Some(class) = self.class_of(symbol)
@@ -457,61 +448,15 @@ impl<'a> Records<'a> {
             .get(claim)
             .is_some_and(|obligations| !obligations.is_empty())
     }
-}
 
-impl Naming {
-    /// Reads the names of the base snapshot's index once.
-    fn new(index: &SymbolIndex, package: &str) -> Self {
-        let mut definitions: BTreeMap<Symbol, Definition> = BTreeMap::new();
-        let mut base_names = BTreeSet::new();
-        for definition in index.definitions() {
-            for base in &definition.bases {
-                base_names.insert(last_text(base).to_owned());
-            }
-            definitions
-                .entry(definition.symbol.clone())
-                .or_insert_with(|| definition.clone());
-        }
-        let mut imports: BTreeMap<Symbol, BTreeSet<RelPath>> = BTreeMap::new();
-        let mut bound = BTreeSet::new();
-        for binding in index.bindings() {
-            let BindingRole::Import { target } = &binding.role else {
-                continue;
-            };
-            let parts: Vec<&str> = target.as_str().split('.').collect();
-            for end in 1..=parts.len() {
-                if let Ok(prefix) = Symbol::new(&parts[..end].join(".")) {
-                    imports
-                        .entry(prefix)
-                        .or_default()
-                        .insert(binding.path.clone());
-                }
-            }
-            if is_public_name(last_part(&binding.symbol))
-                && let Resolution::Defined(found) = index.resolve(target)
-            {
-                bound.insert(found.symbol);
-            }
-        }
-        // An exception's constructor is refused by the validator, whatever its bases, so the validator names it an exception.
-        let mut hierarchy = Hierarchy::new(index, package);
-        let exceptions = definitions
-            .values()
-            .filter(|definition| {
-                definition.kind == SymbolKind::Class
-                    && resolve_call_in(&mut hierarchy, &format!("{}.__init__", definition.symbol))
-                        .is_err()
-            })
-            .map(|definition| definition.symbol.clone())
-            .collect();
-        Self {
-            definitions,
-            imports,
-            star_files: index.star_import_files().cloned().collect(),
-            bound,
-            base_names,
-            exceptions,
-        }
+    /// The subjects of the claims with an obligation, except those of the `filled` symbols: the claims step 2 added.
+    fn claimed(&self, filled: &[Symbol]) -> BTreeSet<&Symbol> {
+        self.claims
+            .iter()
+            .filter(|(id, _)| self.has_obligation(id))
+            .map(|(_, claim)| claim.subject())
+            .filter(|subject| !filled.contains(subject))
+            .collect()
     }
 }
 
@@ -533,101 +478,54 @@ fn outermost(functions: &BTreeSet<Symbol>, symbol: &Symbol) -> Symbol {
         .unwrap_or_else(|| symbol.clone())
 }
 
-/// Whether a check can name `symbol`, judged on the base snapshot, part by part and generously (O95, step 2): a wrong yes
-/// costs a few calls, and a wrong no is a silent miss. The symbol's own name is public, or it is `__len__` of a class or the
-/// `__init__` of a class, or a module-level function that an import binds to a public name. Its class is not an exception,
-/// and is public, or a base of a class of the package, or bound to a public name. A class symbol is its own class. A class
-/// nested in another class is an exception here, since the validator refuses its constructor. Each module of its path below
-/// the package is public, or another file of the package imports it or something from it. `__main__` never counts.
-fn nameable(naming: &Naming, symbol: &Symbol) -> bool {
-    if symbol.as_str().split('.').any(|part| part == "__main__") {
-        return false;
-    }
-    let Some(definition) = naming.definitions.get(symbol) else {
+/// Whether step 2 names `name` as written (O95), a symbol defined in the file of `module`. Only the parts after the module's
+/// path are judged: each is public, except that the last may be `__len__`, `__init__` or `__post_init__`. The module must be
+/// in `package`, and no part of it may be `__main__`. It reads the names alone, so a wrong yes costs a few calls and a wrong
+/// no is covered by the fallback of step 1.
+fn named_as_written(package: &str, module: &str, name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(module)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
         return false;
     };
-    let own = last_part(symbol);
-    let named = if definition.kind == SymbolKind::Class {
-        class_nameable(naming, symbol)
-    } else if let Some(class) = parent_of(symbol).filter(|parent| {
-        naming
-            .definitions
-            .get(parent)
-            .is_some_and(|d| d.kind == SymbolKind::Class)
-    }) {
-        (is_public_name(own) || own == "__len__" || own == "__init__")
-            && class_nameable(naming, &class)
-    } else {
-        is_public_name(own) || naming.bound.contains(symbol)
+    let parts: Vec<&str> = rest.split('.').collect();
+    let Some((last, below)) = parts.split_last() else {
+        return false;
     };
-    named && modules_nameable(naming, symbol)
+    let module_parts: Vec<&str> = module.split('.').collect();
+    module_parts.first() == Some(&package)
+        && !module_parts.contains(&"__main__")
+        && below.iter().all(|part| is_public_name(part))
+        && (is_public_name(last) || matches!(*last, "__len__" | "__init__" | "__post_init__"))
 }
 
-/// Whether the class `class` passes the class part of [`nameable`].
-fn class_nameable(naming: &Naming, class: &Symbol) -> bool {
-    if !naming
-        .definitions
-        .get(class)
-        .is_some_and(|definition| definition.kind == SymbolKind::Class)
-    {
-        return false;
-    }
-    if naming.exceptions.contains(class) {
-        return false;
-    }
-    let name = last_part(class);
-    is_public_name(name) || naming.base_names.contains(name) || naming.bound.contains(class)
-}
-
-/// Whether each module of `symbol`'s path below the package is public, or is imported from another file of the package.
-fn modules_nameable(naming: &Naming, symbol: &Symbol) -> bool {
-    let parts: Vec<&str> = symbol.as_str().split('.').collect();
-    (2..parts.len()).all(|end| {
-        let Ok(module) = Symbol::new(&parts[..end].join(".")) else {
-            return false;
-        };
-        let Some(definition) = naming.definitions.get(&module) else {
-            return true;
-        };
-        if definition.kind != SymbolKind::Module {
-            return true;
-        }
-        is_public_name(parts[end - 1])
-            || naming
-                .star_files
-                .iter()
-                .chain(naming.imports.get(&module).into_iter().flatten())
-                .any(|file| *file != definition.path)
-    })
-}
-
-/// The name of the enclosing definition of `symbol`, when it has one.
-fn parent_of(symbol: &Symbol) -> Option<Symbol> {
-    let (parent, _) = symbol.as_str().rsplit_once('.')?;
-    Symbol::new(parent).ok()
+/// Whether a symbol's listings say it changed or that its change is unknown (O95, step 1). Added and removed symbols are not
+/// in this set.
+fn is_changed_or_unknown(kinds: &BTreeSet<SymbolChangeKind>) -> bool {
+    !kinds.is_empty()
+        && kinds.iter().all(|kind| {
+            matches!(
+                kind,
+                SymbolChangeKind::BodyChanged | SymbolChangeKind::Unknown
+            )
+        })
 }
 
 /// The last part of a dotted name.
 fn last_part(symbol: &Symbol) -> &str {
-    last_text(symbol.as_str())
-}
-
-/// The last part of a dotted name, as text.
-fn last_text(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or("")
+    symbol.as_str().rsplit('.').next().unwrap_or("")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::traces::{StubSearch, check_rules};
     use hypertrial_contracts::{
-        Artifact, Check, CheckRef, ClaimRef, Common, Correspondence, Coverage, CoverageDegree,
-        Derives, Digest, Discharges, Evidences, Method, Obligation, ObligationRef, Provenance,
-        ResultRef, Revision, RunOutcome, Statement, Text,
+        Artifact, CheckRef, ClaimRef, Common, Correspondence, Coverage, CoverageDegree, Derives,
+        Digest, Discharges, Evidences, Method, Obligation, ObligationRef, Provenance, ResultRef,
+        Revision, RunOutcome, Statement, Text,
     };
     use hypertrial_repository::{ChangeSource, Python, SymbolChange, apply_change};
-    use serde_json::{Value, json};
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -779,25 +677,20 @@ mod tests {
         }
 
         fn selection(&self, cap: usize) -> Selection {
-            self.analysis().select(&self.network, cap)
+            self.analysis().select(&self.network, cap, &[])
         }
 
         fn filled(&self, cap: usize) -> Fill {
             let analysis = self.analysis();
-            analysis.fill(&self.network, &analysis.select(&self.network, cap), cap)
+            analysis.fill(
+                &self.network,
+                &analysis.select(&self.network, cap, &[]),
+                cap,
+            )
         }
     }
 
     /// A base snapshot of `files`, and the directory that holds it, which must outlive it.
-    fn base_of(files: &[(&str, &str)]) -> (TempDir, Snapshot) {
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let source = dir.path().join("source");
-        write_tree(&source, files);
-        let snapshot =
-            Snapshot::copy_directory(&source, &dir.path().join("base")).expect("the base copies");
-        (dir, snapshot)
-    }
-
     fn write_tree(root: &Path, files: &[(&str, &str)]) {
         for (path, text) in files {
             let target = root.join(path);
@@ -1257,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn a_public_function_in_a_private_module_gets_no_fill() {
+    fn a_public_function_in_a_private_module_is_filled() {
         let helpers = "def pick(items):\n    return items[0]\n";
         let changed = "def pick(items):\n    return items[1]\n";
         let base = [
@@ -1273,8 +1166,8 @@ mod tests {
         let filled = Scenario::new(&base, &after, &[]).filled(40);
         assert_eq!(
             filled.symbols,
-            Vec::<Symbol>::new(),
-            "pick is public, but waiting_queue._helpers is a private module, so no check can name it"
+            symbols(&["waiting_queue._helpers.pick"]),
+            "pick is public below its module, and the name is judged below the module"
         );
     }
 
@@ -1327,589 +1220,8 @@ mod tests {
     /// A check whose body and witness make one call of `operation` with `args` and `observations`, and whose failing control
     /// makes the same call with another argument. A method's instance is made first, by the `constructor` step when there is
     /// one. The rest of the record is the fixture's.
-    fn check_calling(
-        constructor: Option<&str>,
-        operation: &str,
-        args: Value,
-        observations: Value,
-    ) -> Check {
-        let text = include_str!("../../../contracts/tests/fixtures/waiting_queue.json");
-        let values: Vec<Value> = serde_json::from_str(text).expect("the fixture");
-        let mut value = values
-            .into_iter()
-            .find(|value| value["type"] == "check")
-            .expect("a fixture check");
-        let made: Vec<Value> = constructor
-            .map(|name| json!({"call": {"operation": name, "args": [1]}, "expect": {"returns": null}, "observations": []}))
-            .into_iter()
-            .collect();
-        let trace = |args: Value, observations: Value| {
-            let call = json!({"call": {"operation": operation, "args": args}, "expect": {"returns": null}, "observations": observations});
-            let mut steps = made.clone();
-            steps.push(call);
-            json!({ "steps": steps })
-        };
-        value["body"] = trace(args.clone(), observations.clone());
-        value["failing_control"] = trace(json!([99]), observations.clone());
-        value["witness"] = trace(args, observations);
-        match Record::from_value(&value).expect("a check record") {
-            Record::Check(check) => check,
-            other => panic!("not a check: {other:?}"),
-        }
-    }
-
-    /// The files of one package of the nameability table, as path and text.
-    type Files = Vec<(&'static str, &'static str)>;
-
-    /// One row of the nameability table: a definition, and a check of `operation` on it, with `constructor` first when given.
-    /// `accepted` is the trace validator's answer on that check, which the test asserts. `exception` gives the reason when the
-    /// validator accepts the check and the rule still says no.
-    struct Row {
-        definition: &'static str,
-        accepted: bool,
-        constructor: Option<&'static str>,
-        operation: &'static str,
-        args: Value,
-        observations: Value,
-        exception: Option<&'static str>,
-    }
-
-    impl Row {
-        fn new(
-            definition: &'static str,
-            accepted: bool,
-            constructor: Option<&'static str>,
-            operation: &'static str,
-        ) -> Self {
-            Self {
-                definition,
-                accepted,
-                constructor,
-                operation,
-                args: json!([]),
-                observations: json!([]),
-                exception: None,
-            }
-        }
-
-        fn args(mut self, args: Value) -> Self {
-            self.args = args;
-            self
-        }
-
-        fn observed(mut self, observations: Value) -> Self {
-            self.observations = observations;
-            self
-        }
-
-        fn excepted(mut self, reason: &'static str) -> Self {
-            self.exception = Some(reason);
-            self
-        }
-    }
-
-    /// The module of a package used by the probes: a function, a class with a method, a private class and its subclass.
-    const PROBE: &str = "class Q:\n    def __init__(self):\n        self.n = 0\n    def put(self):\n        return 1\n\ndef run():\n    return 1\n\ndef _h():\n    return 1\n\nclass _B:\n    LIMIT = 1\n    def go(self):\n        return 1\n\nclass S(_B):\n    pass\n";
-
-    /// The nameability table: each package, with the rows checked on it.
-    fn nameability_table() -> Vec<(Files, Vec<Row>)> {
-        const QUEUE_INIT: &str = "waiting_queue.Queue.__init__";
-        let queue = vec![
-            (
-                "waiting_queue/__init__.py",
-                "from ._impl import Queue, run, Sub\n",
-            ),
-            ("waiting_queue/_impl.py", IMPL),
-            (
-                "waiting_queue/_helpers.py",
-                "def pick(items):\n    return items[0]\n",
-            ),
-            ("waiting_queue/__main__.py", "def main():\n    return 1\n"),
-        ];
-        let queue_rows = vec![
-            Row::new("waiting_queue._impl.run", true, None, "waiting_queue.run"),
-            Row::new(
-                "waiting_queue._impl.Queue.put",
-                true,
-                Some(QUEUE_INIT),
-                "waiting_queue.Queue.put",
-            )
-            .args(json!(["a"])),
-            Row::new("waiting_queue._impl.Queue.__init__", true, None, QUEUE_INIT).args(json!([1])),
-            Row::new("waiting_queue._impl.Queue.__len__", true, None, QUEUE_INIT)
-                .args(json!([1]))
-                .observed(json!([{"length": "waiting_queue.Queue", "value": 0}])),
-            Row::new("waiting_queue._impl.Queue", true, None, QUEUE_INIT).args(json!([1])),
-            Row::new(
-                "waiting_queue._impl.Queue.__eq__",
-                false,
-                Some(QUEUE_INIT),
-                "waiting_queue.Queue.__eq__",
-            )
-            .args(json!([1])),
-            Row::new(
-                "waiting_queue._impl.Oops.__init__",
-                false,
-                None,
-                "waiting_queue.Oops.__init__",
-            )
-            .args(json!([1])),
-            Row::new(
-                "waiting_queue._impl._Base.go",
-                true,
-                Some("waiting_queue.Sub.__init__"),
-                "waiting_queue.Sub.go",
-            ),
-            Row::new(
-                "waiting_queue._impl._Hidden.go",
-                false,
-                None,
-                "waiting_queue._impl._Hidden.go",
-            ),
-            Row::new(
-                "waiting_queue._helpers.pick",
-                false,
-                None,
-                "waiting_queue._helpers.pick",
-            )
-            .args(json!(["a"])),
-            Row::new(
-                "waiting_queue.__main__.main",
-                false,
-                None,
-                "waiting_queue.__main__.main",
-            ),
-        ];
-        // The probes: the packages of the reviewer's probes, under `waiting_queue`, with the definitions and operations written
-        // as the reviewer wrote them.
-        vec![
-            (queue, queue_rows),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._api import Q, run\n"),
-                    ("waiting_queue/_api.py", "from ._impl import Q, run\n"),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put"),
-                    Row::new("waiting_queue._impl.Q", true, None, "Q.__init__").args(json!([1])),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._impl import *\n"),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put"),
-                    Row::new("waiting_queue._impl.Q", true, None, "Q.__init__").args(json!([1])),
-                    Row::new("waiting_queue._impl._B.go", true, Some("S.__init__"), "S.go"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._impl import *\n"),
-                    (
-                        "waiting_queue/_impl.py",
-                        "__all__ = ['run', 'Q']\nclass Q:\n    def put(self):\n        return 1\n\ndef run():\n    return 1\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put"),
-                ],
-            ),
-            (
-                vec![
-                    (
-                        "waiting_queue/__init__.py",
-                        "try:\n    from ._impl import run, Q\nexcept ImportError:\n    from ._slow import run, Q\n",
-                    ),
-                    ("waiting_queue/_impl.py", PROBE),
-                    ("waiting_queue/_slow.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put"),
-                ],
-            ),
-            (
-                vec![
-                    (
-                        "waiting_queue/__init__.py",
-                        "from . import _impl\nrun = _impl.run\nQ = _impl.Q\n",
-                    ),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from . import _impl as impl\n"),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "impl.run"),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("impl.Q.__init__"), "impl.Q.put"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._impl import S\n"),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl._B", true, Some("S.__init__"), "S.go"),
-                    Row::new("waiting_queue._impl._B.go", true, Some("S.__init__"), "S.go"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class _A:\n    def go(self):\n        return 1\nclass _B(_A):\n    pass\nclass _C:\n    def go(self):\n        return 2\nclass D(_B, _C):\n    pass\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.m._A.go", true, Some("m.D.__init__"), "m.D.go"),
-                    Row::new("waiting_queue.m._C.go", false, Some("m.D.__init__"), "m.D.go"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class _A:\n    def go(self):\n        return 1\nclass _B(_A):\n    pass\nclass _C(_A):\n    def go(self):\n        return 2\nclass D(_B, _C):\n    pass\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.m._A.go", false, Some("m.D.__init__"), "m.D.go"),
-                    Row::new("waiting_queue.m._C.go", true, Some("m.D.__init__"), "m.D.go"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class _P:\n    class I:\n        def go(self):\n            return 1\nclass O:\n    class I:\n        def go(self):\n            return 1\nclass V(O.I):\n    pass\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.m._P.I.go", false, None, "m._P.I.go"),
-                    Row::new("waiting_queue.m.O.I.go", false, Some("m.O.I.__init__"), "m.O.I.go"),
-                    Row::new("waiting_queue.m.O", true, None, "m.O.__init__").args(json!([1])),
-                    Row::new("waiting_queue.m.O.I.go", true, Some("m.V.__init__"), "m.V.go")
-                        .excepted(
-                            "a nested class that a public class inherits: the validator refuses the constructor of a nested class, so the rule says no",
-                        ),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from .run import run\n"),
-                    (
-                        "waiting_queue/run.py",
-                        "def run():\n    return 1\ndef other():\n    return 1\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.run.run", true, None, "run"),
-                    Row::new("waiting_queue.run.run", true, None, "run.run"),
-                    Row::new("waiting_queue.run.other", true, None, "run.other"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class Q:\n    def _put(self):\n        return 1\n    put = _put\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.m.Q._put", true, Some("m.Q.__init__"), "m.Q.put").excepted(
-                        "a class body alias `put = _put`: the rule judges the name `_put`, which is private, and the text does not reach an alias",
-                    ),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class D(dict):\n    def put(self):\n        return 1\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue.m.D.put", true, Some("m.D.__init__"), "m.D.put")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/_b.py",
-                        "class _A:\n    def go(self):\n        return 1\nclass Base(_A):\n    pass\n",
-                    ),
-                    ("waiting_queue/m.py", "from ._b import *\nclass D(Base):\n    pass\n"),
-                ],
-                vec![Row::new("waiting_queue._b._A.go", true, Some("m.D.__init__"), "m.D.go")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/_b.py",
-                        "class A:\n    def go(self):\n        return 1\n",
-                    ),
-                    (
-                        "waiting_queue/m.py",
-                        "from . import _b\nclass D(_b.A):\n    pass\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue._b.A.go", true, Some("m.D.__init__"), "m.D.go")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "import waiting_queue\nimport waiting_queue._x as x\n",
-                    ),
-                    ("waiting_queue/_x.py", "def f():\n    return 1\n"),
-                ],
-                vec![Row::new("waiting_queue._x.f", true, None, "m.x.f")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "class Q:\n    def __call__(self):\n        return 1\n    async def go(self):\n        return 1\n    @staticmethod\n    def st():\n        return 1\n",
-                    ),
-                ],
-                vec![
-                    Row::new("waiting_queue.m.Q.go", true, Some("m.Q.__init__"), "m.Q.go"),
-                    Row::new("waiting_queue.m.Q.st", true, Some("m.Q.__init__"), "m.Q.st"),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "def d(x):\n    return x\n@d\nclass Q:\n    def go(self):\n        return 1\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue.m.Q.go", true, Some("m.Q.__init__"), "m.Q.go")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "import abc\nclass _A(abc.ABC):\n    def go(self):\n        return 1\nclass D(_A):\n    pass\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue.m._A.go", true, Some("m.D.__init__"), "m.D.go")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    (
-                        "waiting_queue/m.py",
-                        "def __init__():\n    return 1\ndef __len__():\n    return 1\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue.m.__init__", true, None, "m.__init__").excepted(
-                    "a module-level function named `__init__`: the text names the `__init__` of a class only",
-                )],
-            ),
-            (
-                vec![
-                    (
-                        "waiting_queue/__init__.py",
-                        "def __getattr__(name):\n    from . import _impl\n    return getattr(_impl, name)\n",
-                    ),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![
-                    Row::new("waiting_queue._impl.run", true, None, "run").excepted(
-                        "a module-level `__getattr__`: its import of `_impl` is inside a function, which the index does not record",
-                    ),
-                    Row::new("waiting_queue._impl.Q.put", true, Some("Q.__init__"), "Q.put").excepted(
-                        "a module-level `__getattr__`: its import of `_impl` is inside a function, which the index does not record",
-                    ),
-                ],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._impl import _Hidden as Visible\n"),
-                    ("waiting_queue/_impl.py", "class _Hidden:\n    def go(self):\n        return 1\n"),
-                ],
-                vec![Row::new(
-                    "waiting_queue._impl._Hidden.go",
-                    true,
-                    Some("Visible.__init__"),
-                    "Visible.go",
-                )],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", "from ._impl import _h as h\n"),
-                    ("waiting_queue/_impl.py", PROBE),
-                ],
-                vec![Row::new("waiting_queue._impl._h", true, None, "h")],
-            ),
-            (
-                vec![
-                    ("waiting_queue/__init__.py", ""),
-                    ("waiting_queue/_impl.py", PROBE),
-                    (
-                        "waiting_queue/m.py",
-                        "import waiting_queue._impl\nRun = waiting_queue._impl.run\n",
-                    ),
-                ],
-                vec![Row::new("waiting_queue._impl.run", true, None, "m.Run").excepted(
-                    "`import p._impl` without an alias binds `p`, not `p._impl`, so the index records no import of `_impl`",
-                )],
-            ),
-        ]
-    }
-
     #[test]
-    fn a_name_the_trace_validator_accepts_is_nameable_by_the_rule() {
-        for (files, rows) in nameability_table() {
-            let (_dir, base) = base_of(&files);
-            let index = SymbolIndex::build(&base, &[&Python]).expect("the index builds");
-            let naming = Naming::new(&index, "waiting_queue");
-            for row in rows {
-                let subject = Symbol::new(row.definition).expect("a symbol");
-                let check = check_calling(
-                    row.constructor,
-                    row.operation,
-                    row.args.clone(),
-                    row.observations.clone(),
-                );
-                let verdict = check_rules(
-                    &index,
-                    "waiting_queue",
-                    &subject,
-                    &check,
-                    StubSearch::NotRequired,
-                );
-                assert_eq!(
-                    verdict.is_ok(),
-                    row.accepted,
-                    "{subject} by {}: the validator says {verdict:?}",
-                    row.operation
-                );
-                let named = nameable(&naming, &subject);
-                match row.exception {
-                    Some(reason) => {
-                        assert!(
-                            row.accepted,
-                            "{subject}: an exception the validator refuses"
-                        );
-                        assert!(
-                            !named,
-                            "{subject}: listed as an exception ({reason}), but the rule says yes"
-                        );
-                    }
-                    None => assert!(
-                        named || !row.accepted,
-                        "{subject} by {}: the validator accepts it and the rule says no",
-                        row.operation
-                    ),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_name_the_text_refuses_is_not_nameable() {
-        let queue = [
-            (
-                "waiting_queue/__init__.py",
-                "from ._impl import Queue, run, Sub, Oops, _Hidden\n",
-            ),
-            ("waiting_queue/_impl.py", IMPL),
-            (
-                "waiting_queue/_helpers.py",
-                "def pick(items):\n    return items[0]\n",
-            ),
-            ("waiting_queue/__main__.py", "def main():\n    return 1\n"),
-            ("waiting_queue/_lonely.py", "def f():\n    return 1\n"),
-        ];
-        let nested = [
-            ("waiting_queue/__init__.py", ""),
-            (
-                "waiting_queue/m.py",
-                "class O:\n    class I:\n        def go(self):\n            return 1\nclass _P:\n    def _put(self):\n        return 1\n",
-            ),
-        ];
-        let main_imported = [
-            ("waiting_queue/__init__.py", "from . import __main__\n"),
-            ("waiting_queue/__main__.py", "def main():\n    return 1\n"),
-        ];
-        type Case<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
-        let cases: [Case<'_>; 3] = [
-            (
-                &queue,
-                &[
-                    // Its own name is not public.
-                    "waiting_queue._impl.Queue.__eq__",
-                    // A private class that no class of the package derives from, and no import binds to a public name.
-                    "waiting_queue._impl._Hidden.go",
-                    "waiting_queue._impl._Hidden",
-                    // The `__init__` of an exception, and the exception class itself.
-                    "waiting_queue._impl.Oops.__init__",
-                    "waiting_queue._impl.Oops",
-                    // A module that is private and that no other file imports.
-                    "waiting_queue._helpers.pick",
-                    "waiting_queue._lonely.f",
-                    // `__main__` never counts.
-                    "waiting_queue.__main__.main",
-                ],
-            ),
-            (
-                &nested,
-                &[
-                    // A class nested in another class.
-                    "waiting_queue.m.O.I.go",
-                    "waiting_queue.m.O.I",
-                    // A private name of a public class.
-                    "waiting_queue.m._P._put",
-                ],
-            ),
-            (
-                &main_imported,
-                // `__main__` never counts, even when another file imports it.
-                &["waiting_queue.__main__.main"],
-            ),
-        ];
-        for (files, definitions) in cases {
-            let (_dir, base) = base_of(files);
-            let index = SymbolIndex::build(&base, &[&Python]).expect("the index builds");
-            let naming = Naming::new(&index, "waiting_queue");
-            for definition in definitions {
-                let subject = Symbol::new(definition).expect("a symbol");
-                assert!(
-                    !nameable(&naming, &subject),
-                    "{subject}: the text refuses it, and the rule says yes"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_changed_method_of_a_private_base_is_filled_through_a_public_subclass_but_one_with_none_is_not()
+    fn a_changed_method_of_a_private_module_or_class_is_not_filled_even_when_a_public_subclass_names_it()
      {
         let init = "from ._impl import Sub\n";
         let base = with(&[
@@ -1927,10 +1239,12 @@ mod tests {
             ("waiting_queue/__init__.py", init),
         ]);
         let scenario = Scenario::new(&base, &changed, &[]);
+        // `_Base` is private below its module `_impl`, so the name is not named (O95, step 2). The file's claims fall back in
+        // step 1 instead.
         assert_eq!(
             scenario.filled(40).symbols,
-            symbols(&["waiting_queue._impl._Base.go"]),
-            "_Base.go is named by Sub.go; _Hidden.go has no public name"
+            symbols(&[]),
+            "_Base.go, _Hidden.go: a private part of the name"
         );
     }
 
@@ -2220,6 +1534,46 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_listed_unknown_falls_back_to_the_claims_of_its_file_in_tier_two() {
+        let base = package(BASE_QUEUE);
+        let mut scenario = Scenario::new(&base, &base, &[spec("size", SIZE, &[])]);
+        scenario.change.symbols.push(SymbolChange {
+            symbol: Symbol::new(ENQUEUE).expect("a symbol"),
+            kind: SymbolChangeKind::Unknown,
+            path: RelPath::new("waiting_queue/queue.py").expect("a path"),
+            fault: None,
+        });
+        assert_eq!(
+            tiers(&scenario.selection(40)),
+            named(&[("size", Tier::Two)])
+        );
+    }
+
+    #[test]
+    fn an_added_function_does_not_fall_back_to_the_claims_of_its_file() {
+        let base = with(&[
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Other:\n    def go(self):\n        return 1\n",
+            ),
+        ]);
+        let changed = with(&[
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Other:\n    def go(self):\n        return 1\n\n\ndef fresh():\n    return 1\n",
+            ),
+        ]);
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[spec("other", "waiting_queue.m.Other.go", &[])],
+        );
+        assert_eq!(tiers(&scenario.selection(40)), named(&[]));
+    }
+
+    #[test]
     fn a_module_level_constant_changed_is_not_filled() {
         let base = with(&[("waiting_queue/consts.py", "LIMIT = 3\n")]);
         let changed = with(&[("waiting_queue/consts.py", "LIMIT = 4\n")]);
@@ -2247,9 +1601,11 @@ mod tests {
             &changed,
             &[spec("sub", "waiting_queue._impl.Sub", &[])],
         );
-        assert!(
-            scenario.filled(40).symbols.is_empty(),
-            "an exception's constructor cannot be named"
+        // The name is judged as written, so the exception's `__init__` is named and filled, though the validator refuses it.
+        // That is the wrong yes the text accepts (O95, step 2). The class's file claims are selected in tier two.
+        assert_eq!(
+            scenario.filled(40).symbols,
+            symbols(&["waiting_queue._impl.Oops.__init__"])
         );
         assert_eq!(tiers(&scenario.selection(40)), named(&[("sub", Tier::Two)]));
     }
@@ -2355,7 +1711,7 @@ mod tests {
         let scenario = Scenario::new(&base, &changed, &[spec("zeta", "waiting_queue.m.a", &[])]);
         // One analysis serves both selections: the second reads the filled claims, and nothing else changes.
         let analysis = scenario.analysis();
-        let first = analysis.select(&scenario.network, 40);
+        let first = analysis.select(&scenario.network, 40, &[]);
         assert_eq!(tiers(&first), named(&[("zeta", Tier::One)]));
         let fill = analysis.fill(&scenario.network, &first, 40);
         assert_eq!(
@@ -2367,7 +1723,7 @@ mod tests {
             spec("beta", "waiting_queue.m.c", &[]).inferred(),
             spec("alpha", "waiting_queue.m.b", &[]).inferred(),
         ]);
-        let second = analysis.select(&grown, 40);
+        let second = analysis.select(&grown, 40, &fill.symbols);
         assert_eq!(
             tiers(&second),
             named(&[
@@ -2376,5 +1732,202 @@ mod tests {
                 ("beta", Tier::One)
             ])
         );
+    }
+
+    #[test]
+    fn a_name_is_named_as_written_below_its_module_and_its_dunders_are_those_of_a_class() {
+        let rows = [
+            ("waiting_queue._impl", "waiting_queue._impl.pick", true),
+            ("waiting_queue._impl", "waiting_queue._impl.Queue.put", true),
+            ("waiting_queue._impl", "waiting_queue._impl._pick", false),
+            ("waiting_queue.mod", "waiting_queue.mod._Q.put", false),
+            (
+                "waiting_queue.__main__",
+                "waiting_queue.__main__.main",
+                false,
+            ),
+            ("waiting_queue.m", "waiting_queue.m.Queue.__init__", true),
+            ("waiting_queue.m", "waiting_queue.m.Queue.__len__", true),
+            (
+                "waiting_queue.m",
+                "waiting_queue.m.Queue.__post_init__",
+                true,
+            ),
+            ("waiting_queue.m", "waiting_queue.m.Queue.__eq__", false),
+            ("waiting_queue.m", "waiting_queue.m.Queue._put", false),
+            ("waiting_queue.m", "waiting_queue.m.Queue.__main__", false),
+            ("waiting_queue", "waiting_queue.pick", true),
+            ("waiting_queue.m", "waiting_queue.m", false),
+            ("waiting_queue.m", "waiting_queue.mx.run", false),
+            ("other.m", "other.m.run", false),
+        ];
+        for (module, name, expected) in rows {
+            assert_eq!(
+                named_as_written("waiting_queue", module, name),
+                expected,
+                "{name} in {module}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_method_that_a_private_helper_of_its_file_reaches_is_selected_in_tier_two_before_and_after_a_fill()
+     {
+        let base = [
+            ("waiting_queue/__init__.py", "from ._impl import Queue\n"),
+            (
+                "waiting_queue/_impl.py",
+                "class Queue:\n    def put(self, x):\n        return pick(x) if x > 5 else x\n\n\ndef pick(x):\n    return x\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", "from ._impl import Queue\n"),
+            (
+                "waiting_queue/_impl.py",
+                "class Queue:\n    def put(self, x):\n        return pick(x) if x > 5 else x\n\n\ndef pick(x):\n    return x + 1\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[spec("enqueue", "waiting_queue._impl.Queue.put", &[])],
+        );
+        let analysis = scenario.analysis();
+        let first = analysis.select(&scenario.network, 40, &[]);
+        assert_eq!(tiers(&first), named(&[("enqueue", Tier::Two)]));
+        // `pick` is public below its private module, so step 2 fills it. The claim on `put` stays in tier two after the fill.
+        let fill = analysis.fill(&scenario.network, &first, 40);
+        assert_eq!(fill.symbols, symbols(&["waiting_queue._impl.pick"]));
+        let grown = network(&[
+            spec("enqueue", "waiting_queue._impl.Queue.put", &[]),
+            spec("pick", "waiting_queue._impl.pick", &[]).inferred(),
+        ]);
+        assert_eq!(
+            tiers(&analysis.select(&grown, 40, &fill.symbols)),
+            named(&[("pick", Tier::One), ("enqueue", Tier::Two)])
+        );
+    }
+
+    #[test]
+    fn the_file_claims_of_a_fallback_are_still_selected_after_the_fill_adds_claims_on_its_symbols()
+    {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def put(self):\n        return 1\n\n\ndef a():\n    return 1\n\n\ndef b():\n    return 1\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def put(self):\n        return 1\n\n\ndef a():\n    return 2\n\n\ndef b():\n    return 2\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[spec("zeta", "waiting_queue.m.Q.put", &[])],
+        );
+        let analysis = scenario.analysis();
+        let first = analysis.select(&scenario.network, 40, &[]);
+        assert_eq!(tiers(&first), named(&[("zeta", Tier::Two)]));
+        let fill = analysis.fill(&scenario.network, &first, 40);
+        assert_eq!(
+            fill.symbols,
+            symbols(&["waiting_queue.m.a", "waiting_queue.m.b"])
+        );
+        // The claims step 2 adds on `a` and `b` do not stop the fallback of their file.
+        let grown = network(&[
+            spec("zeta", "waiting_queue.m.Q.put", &[]),
+            spec("alpha", "waiting_queue.m.a", &[]).inferred(),
+            spec("beta", "waiting_queue.m.b", &[]).inferred(),
+        ]);
+        assert_eq!(
+            tiers(&analysis.select(&grown, 40, &fill.symbols)),
+            named(&[
+                ("alpha", Tier::One),
+                ("beta", Tier::One),
+                ("zeta", Tier::Two)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_changed_method_whose_class_has_a_claim_does_not_fall_back_to_its_file() {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def size(self):\n        return 1\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def size(self):\n        return 2\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[
+                spec("klass", "waiting_queue.m.Q", &[]),
+                spec("other", "waiting_queue.m.Other.go", &[]),
+            ],
+        );
+        assert_eq!(
+            tiers(&scenario.selection(40)),
+            named(&[("klass", Tier::One)])
+        );
+    }
+
+    #[test]
+    fn a_changed_symbol_with_a_claim_of_its_own_does_not_fall_back_to_its_file() {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def put(self):\n        return 1\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "class Q:\n    def put(self):\n        return 2\n\n\nclass Other:\n    def go(self):\n        return 1\n",
+            ),
+        ];
+        let scenario = Scenario::new(
+            &base,
+            &changed,
+            &[
+                spec("put", "waiting_queue.m.Q.put", &[]),
+                spec("other", "waiting_queue.m.Other.go", &[]),
+            ],
+        );
+        assert_eq!(tiers(&scenario.selection(40)), named(&[("put", Tier::One)]));
+    }
+
+    #[test]
+    fn a_module_level_dunder_is_not_filled_because_it_is_not_a_method() {
+        let base = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def __len__():\n    return 1\n\n\ndef __init__():\n    return 1\n",
+            ),
+        ];
+        let changed = [
+            ("waiting_queue/__init__.py", ""),
+            (
+                "waiting_queue/m.py",
+                "def __len__():\n    return 2\n\n\ndef __init__():\n    return 2\n",
+            ),
+        ];
+        let scenario = Scenario::new(&base, &changed, &[]);
+        assert_eq!(scenario.filled(40).symbols, symbols(&[]));
     }
 }

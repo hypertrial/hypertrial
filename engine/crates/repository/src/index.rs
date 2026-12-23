@@ -263,15 +263,6 @@ impl SymbolIndex {
         self.bindings.values().flatten()
     }
 
-    /// The files with a star import. A star import binds names this index cannot read, and it does not record the module it
-    /// imports from, so any module may be the one.
-    pub fn star_import_files(&self) -> impl Iterator<Item = &RelPath> {
-        self.dynamic_modules
-            .values()
-            .filter(|module| !module.star_lines.is_empty())
-            .map(|module| &module.path)
-    }
-
     /// The places that could not be read, in path order.
     pub fn faults(&self) -> &[FileFault] {
         &self.faults
