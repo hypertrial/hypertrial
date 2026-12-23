@@ -88,8 +88,9 @@ fn read_trace(
             _ => check.witness,
         }),
         Ok(_) => Err(format!("the {slot} is not read as a check")),
-        // A duplicate key is reported as one. Other syntax errors, such as a number out of range or nesting past the limit, are
-        // reported as they are. serde's position is the probe's, not the trace's, so the position is cut.
+        // Only a repeated key is reported without serde's position, which is the probe's, not the trace's. Other syntax
+        // errors, such as a number out of range or nesting past the limit, keep serde's text in full, so a lone surrogate
+        // reports "at line 1 column 8".
         Err(RecordError::InvalidJson { reason }) if reason.contains("duplicate key") => {
             Err(format!(
                 "the {slot} repeats a key: {}",
@@ -3163,10 +3164,64 @@ class NoInit:
             let reason = core_rules(subject, &body, &control, &witness, StubSearch::Required)
                 .expect_err("a plain class attribute reaches no function or method");
             assert!(
-                reason.contains("does not call the subject"),
+                reason.starts_with("the body does not call the subject"),
                 "{subject}: {reason}"
             );
         }
+    }
+
+    /// An unsettled assignment, `Sub.size`, to a member under an unknown decorator, so the name is unsettled. `Sub` is built
+    /// by its own settled `__init__`: an unsettled call would reach any subject by itself, so the body has none.
+    fn unsettled_assignment_rules(subject: &str, stubs: StubSearch) -> Result<(), String> {
+        let index = index_of(&[
+            ("pkg/__init__.py", "from .ext import Prop, Sub\n"),
+            (
+                "pkg/ext.py",
+                "class Sub:\n    def __init__(self):\n        pass\n\n    @unknown_decorator\n    def size(self):\n        return 1\n\n\nclass Prop:\n    def __init__(self):\n        self._size = 1\n\n    @property\n    def size(self):\n        return self._size\n\n    @size.setter\n    def size(self, value):\n        self._size = value\n",
+            ),
+        ]);
+        let lazy = call_with(
+            "Sub.__init__",
+            json!([]),
+            json!({"returns": null}),
+            json!([]),
+        );
+        let body = trace(vec![lazy.clone(), assign("Sub.size", json!(5))]);
+        let control = trace(vec![
+            lazy.clone(),
+            json!({"assign": {"name": "Sub.size", "value": 5}, "expect": {"raises": "ValueError"}, "observations": []}),
+        ]);
+        let witness = trace(vec![lazy, assign("Sub.size", json!(4))]);
+        let check = check(&body, &control, &witness)?;
+        check_rules(
+            &index,
+            "pkg",
+            &Symbol::new(subject).expect("a subject"),
+            &check,
+            stubs,
+        )
+    }
+
+    #[test]
+    fn an_unsettled_assignment_reaches_a_property_subject() {
+        // The setter of `Prop.size` may be the one that `Sub.size` runs, so the unsettled assignment counts (O90).
+        assert_eq!(
+            unsettled_assignment_rules("pkg.ext.Prop.size", StubSearch::Required),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_unsettled_assignment_reaches_a_class_subject_only_without_the_search() {
+        // An assignment may enter a class through its member, so it counts for a class; the search refuses the class first.
+        let class = "pkg.ext.Prop";
+        assert_eq!(
+            unsettled_assignment_rules(class, StubSearch::NotRequired),
+            Ok(())
+        );
+        let refusal = unsettled_assignment_rules(class, StubSearch::Required)
+            .expect_err("a class is unstubbable under the search");
+        assert!(refusal.contains("is not checkable"), "{refusal}");
     }
 
     #[test]

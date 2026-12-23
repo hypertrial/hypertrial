@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/14";
+pub const PROMPT_VERSION: &str = "checks/15";
 
 /// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
 /// model says cannot be expressed. The engine refuses an obligation that is in both lists.
@@ -109,7 +109,7 @@ Do not write a substitute that tests something else. Give a reason under `inexpr
 
 A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
 - a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception. A constructor step may carry its own observations.
-- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it, or the run is refused (or, after an earlier change, the step reads as missing). It expects returns null or a raise.
+- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it, or the run is refused. It expects returns null or a raise.
 - a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
 
 `expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An instance or other object has no form to compare, so `returns` on it gives no verdict: keep it with `completes` and a `save`, then pass it on or read one field. A constructor that raises leaves no instance, and constructing a class again replaces its instance. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result). A call and an assignment each have `expect` and `observations`; a call may also have `save`. A repeat has only `repeat`. A save name is a lowercase letter, then lowercase letters, digits or `_`.
@@ -122,9 +122,9 @@ Examples:
 - Compare with a value kept earlier, after a step that saves `start`: {compare}
 
 Rules:
-- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a plain property, a trace reads it in an observation or sets it by an assignment. A call of a plain property that is the subject is refused; a call of any other gives no verdict.
+- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a property, a trace reads it in an observation or sets it by an assignment; it is never called. A call of a plain property that is the subject is refused, and a call of any other property gives no verdict.
 - Write each operation and observation relative to the package: `Counter.add` names `{package}.Counter.add`. Every operation is defined in the package. Use public names: no part starts with an underscore, and no dunder such as `__len__` is called, except `Class.__init__` as a constructor.
-- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never called by its name alone.
+- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never called by its name alone. An exception cannot be constructed by a step: keep the exception from the step that raises it. Nor can a class whose `__init__` or `__new__` comes from outside the package, other than `object`, such as a subclass of `list` or `dict`, an enum, a named tuple or a protocol.
 - An observation with `name` reads a property or an instance attribute, never a method.
 - Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
 - A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
