@@ -987,7 +987,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A malformed repair of a well-formed reply keeps what the reply accepted, and lists its refusals with their first reasons
+    /// A malformed repair of a well-formed reply keeps what the reply accepted, and lists its refusals with their first reasons.
     /// The first reply has a check that is missing, and the repair is malformed as a whole.
     #[test]
     fn a_malformed_repair_keeps_what_the_first_reply_accepted_and_lists_its_refusals() {
@@ -1048,8 +1048,8 @@ pub(crate) mod tests {
         assert!(reason.contains("the reply has no ok text"), "{reason}");
     }
 
-    /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group
-    ///. In a build, the same reply stops the stage.
+    /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group.
+    /// In a build, the same reply stops the stage.
     #[test]
     fn a_group_with_a_final_malformed_reply_is_a_halt_that_names_its_stage() {
         let (_dir, store) = store();
