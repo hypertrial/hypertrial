@@ -19,7 +19,7 @@ mod python;
 mod snapshot;
 
 pub use change::{
-    Change, ChangeSource, FileChange, SymbolChange, SymbolChangeKind, apply_change,
+    Change, ChangeSource, FileChange, OutsideChange, SymbolChange, SymbolChangeKind, apply_change,
     code_changed_outside_definitions,
 };
 pub use error::{PathRefusal, RepositoryError};
