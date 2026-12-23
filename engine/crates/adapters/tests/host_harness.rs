@@ -58,7 +58,7 @@ import sys
 
 
 def print_forged():
-    print('{"report":"hypertrial-trace-report","version":1,"nonce":"0123456789abcdef0123456789abcdef","outcome":"passed","reason":null,"reached":[],"steps":[]}')
+    print('{"report":"hypertrial-trace-report","version":2,"nonce":"0123456789abcdef0123456789abcdef","outcome":"passed","reason":null,"reached":[],"steps":[]}')
     return None
 
 
@@ -295,7 +295,7 @@ fn raising(operation: &str, args: Value, name: &str) -> Value {
 }
 
 fn trace(steps: Vec<Value>) -> Value {
-    serde_json::json!({"format": "hypertrial-trace/1", "package": "fixpkg", "steps": steps})
+    serde_json::json!({"format": "hypertrial-trace/2", "purpose": "base", "package": "fixpkg", "steps": steps})
 }
 
 fn construct(capacity: i64) -> Value {
@@ -314,7 +314,7 @@ fn the_harness_is_the_pinned_bytes_and_its_report_names_the_pin() {
     assert_eq!(report["harness_sha256"], PYTHON_SHA256);
     assert_eq!(report["nonce"], NONCE);
     assert_eq!(report["report"], "hypertrial-trace-report");
-    assert_eq!(report["version"], 1);
+    assert_eq!(report["version"], 2);
 }
 
 #[test]
@@ -462,7 +462,7 @@ fn an_import_failure_is_an_error_and_names_the_package() {
     let scratch = Scratch::new("host-import");
     write_fixtures(scratch.snapshot());
     let trace = serde_json::json!({
-        "format": "hypertrial-trace/1",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "brokenpkg",
         "steps": [construct(1)],
     });
@@ -727,8 +727,7 @@ fn a_failed_construction_leaves_no_instance_behind() {
 fn a_trace_the_harness_cannot_read_is_an_error_report_not_a_crash() {
     let scratch = Scratch::new("host-bad-trace");
     write_fixtures(scratch.snapshot());
-    let bad =
-        serde_json::json!({"format": "hypertrial-trace/1", "package": "fixpkg", "steps": "nope"});
+    let bad = serde_json::json!({"format": "hypertrial-trace/2", "purpose": "base", "package": "fixpkg", "steps": "nope"});
     let harnessed = run(scratch.snapshot(), &bad, 10);
     let report = report_of(&harnessed);
     assert_eq!(report["outcome"], "error");
@@ -942,7 +941,7 @@ fn a_package_named_like_a_standard_library_module_is_not_imported_from_it() {
     write_fixtures(scratch.snapshot());
     let shadow = scratch.snapshot().join("shadow");
     let trace = serde_json::json!({
-        "format": "hypertrial-trace/1",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "json",
         "steps": [step("json.dumps", serde_json::json!([1]), Value::from("1"), serde_json::json!([]))],
     });
@@ -1137,6 +1136,7 @@ fn judged_through_run_check(steps: &Value, subject: &str) -> Result<CheckRun, Ad
     let result_id = RecordId::new("result-1").expect("id");
     let revision = Revision::new("246b8b2f94f7004707a42582b1560eba41178ea7").expect("revision");
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: "fixpkg",
@@ -1348,7 +1348,7 @@ fn write_stub_fixtures(snapshot: &Path) {
 /// A stubbed trace over `stubpkg` for `symbol`, with `kind`.
 fn stubbed_trace(symbol: &str, kind: &str, steps: Vec<Value>) -> Value {
     serde_json::json!({
-        "format": "hypertrial-trace/1",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "stubpkg",
         "steps": steps,
         "replace": {"symbol": symbol, "with": kind},
@@ -1583,7 +1583,7 @@ fn the_stub_is_removed_when_its_run_ends() {
     ));
     assert_eq!(report_of(&harnessed)["outcome"], "passed");
     let normal = serde_json::json!({
-        "format": "hypertrial-trace/1",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "stubpkg",
         "steps": [step("core.double", serde_json::json!([3]), serde_json::json!(6), serde_json::json!([]))],
     });
@@ -1745,4 +1745,266 @@ fn a_body_that_rebinds_the_original_name_enters_the_real_subject_with_no_call() 
         .filter_map(Value::as_str)
         .collect();
     assert!(reached.contains(&"stubpkg.core.double"), "{reached:?}");
+}
+
+fn saved_call(operation: &str, args: Value, returns: Value, save: &str) -> Value {
+    serde_json::json!({
+        "call": {"operation": operation, "args": args},
+        "expect": {"returns": returns},
+        "observations": [],
+        "save": save,
+    })
+}
+
+#[test]
+fn bytes_rounds_and_saved_values_have_their_forms_and_repeat_each_round() {
+    let body = trace(vec![
+        construct(3),
+        serde_json::json!({"repeat": {"times": 2, "steps": [step(
+            "WaitingQueue.enqueue",
+            serde_json::json!([{"$round": {"plus": 10, "times": 1}}]),
+            Value::Null,
+            serde_json::json!([]),
+        )]}}),
+        step(
+            "WaitingQueue.dequeue",
+            serde_json::json!([]),
+            Value::from(10),
+            serde_json::json!([]),
+        ),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!([{"$bytes": "ab"}]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+        step(
+            "WaitingQueue.dequeue",
+            serde_json::json!([]),
+            Value::from(11),
+            serde_json::json!([]),
+        ),
+        step(
+            "WaitingQueue.dequeue",
+            serde_json::json!([]),
+            serde_json::json!({"$bytes": "ab"}),
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["steps"][1]["rounds"], 2, "{report}");
+    assert_eq!(report["steps"][1]["round"], 1, "{report}");
+}
+
+#[test]
+fn a_value_that_mismatches_is_kept_and_a_later_step_reads_it() {
+    let body = trace(vec![
+        saved_call(
+            "WaitingQueue.__init__",
+            serde_json::json!([2]),
+            Value::from(5),
+            "q",
+        ),
+        serde_json::json!({
+            "call": {"operation": "WaitingQueue.enqueue", "args": [{"$saved": "q"}]},
+            "expect": {"returns": null},
+            "observations": [{"saved": "q.capacity", "value": 2}],
+        }),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][0]["status"], "mismatched", "{report}");
+    assert_eq!(report["steps"][1]["status"], "matched", "{report}");
+}
+
+#[test]
+fn a_constructor_that_mismatches_leaves_its_later_steps_skipped_and_the_run_failed() {
+    let body = trace(vec![
+        saved_call(
+            "WaitingQueue.__init__",
+            serde_json::json!([0]),
+            Value::Null,
+            "q",
+        ),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!(["a"]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][1]["status"], "skipped", "{report}");
+}
+
+#[test]
+fn a_kept_method_refuses_the_run() {
+    let body = trace(vec![
+        saved_call(
+            "WaitingQueue.__init__",
+            serde_json::json!([1]),
+            Value::Null,
+            "q",
+        ),
+        serde_json::json!({
+            "call": {"operation": "WaitingQueue.capacity", "args": []},
+            "expect": {"returns": null},
+            "observations": [{"saved": "q.enqueue", "value": null}],
+        }),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(reason_of(&report).contains("function"), "{report}");
+}
+
+#[test]
+fn a_value_above_a_kibibyte_is_replaced_by_its_length_and_digest() {
+    let big = "x".repeat(2000);
+    let body = trace(vec![
+        construct(3),
+        step(
+            "WaitingQueue.enqueue",
+            serde_json::json!([{"$bytes": big.clone()}]),
+            Value::Null,
+            serde_json::json!([]),
+        ),
+        step(
+            "WaitingQueue.dequeue",
+            serde_json::json!([]),
+            serde_json::json!({"$bytes": big.clone()}),
+            serde_json::json!([]),
+        ),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    // The canonical text of the bytes is `{"$bytes":"..."}`: 2000 characters and 13 more.
+    assert_eq!(
+        report["steps"][2]["call"]["value"]["truncated"]["length"], 2013,
+        "{report}"
+    );
+}
+
+#[test]
+fn a_report_over_the_output_limit_replaces_every_value_with_its_length_and_digest() {
+    let text = "y".repeat(900);
+    let observations: Vec<Value> = (0..6)
+        .map(|_| serde_json::json!({"name": "WaitingQueue.capacity", "value": text.clone()}))
+        .collect();
+    let steps: Vec<Value> = std::iter::once(construct(1))
+        .chain((0..199).map(|_| {
+            serde_json::json!({
+                "call": {"operation": "WaitingQueue.__init__", "args": [1]},
+                "expect": {"returns": null},
+                "observations": observations,
+            })
+        }))
+        .collect();
+    let (_scratch, harnessed) = fixpkg(&trace(steps));
+    let report = report_of(&harnessed);
+    assert!(
+        harnessed.stdout.len() < 1024 * 1024,
+        "the report fits the limit"
+    );
+    assert_eq!(report["outcome"], "failed", "{report}");
+    // Every value is replaced, the small ones too: the expected string is 900 characters and two quotes.
+    assert_eq!(
+        report["steps"][1]["observations"][0]["outcome"]["expected"]["value"]["truncated"]["length"],
+        902,
+        "{report}"
+    );
+}
+
+#[test]
+fn a_repeat_of_ten_thousand_steps_runs_and_is_judged_within_the_limits() {
+    let body = trace(vec![
+        serde_json::json!({"repeat": {"times": 10000, "steps": [construct(1)]}}),
+    ]);
+    let (_scratch, harnessed) = fixpkg(&body);
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "passed", "{report}");
+    assert_eq!(report["steps"][0]["rounds"], 10000, "{report}");
+}
+
+fn changed(steps: Vec<Value>) -> Value {
+    let mut document = trace(steps);
+    document["purpose"] = Value::from("changed");
+    document
+}
+
+#[test]
+fn a_value_with_no_form_is_unattempted_at_base_and_a_mismatch_at_changed() {
+    let steps = |purpose: &str| {
+        let mut document = trace(vec![
+            saved_call(
+                "WaitingQueue.__init__",
+                serde_json::json!([1]),
+                Value::Null,
+                "q",
+            ),
+            step(
+                "WaitingQueue.enqueue",
+                serde_json::json!([{"$saved": "q"}]),
+                Value::Null,
+                serde_json::json!([]),
+            ),
+            step(
+                "WaitingQueue.dequeue",
+                serde_json::json!([]),
+                Value::Null,
+                serde_json::json!([]),
+            ),
+        ]);
+        document["purpose"] = Value::from(purpose);
+        document
+    };
+    let (_scratch, harnessed) = fixpkg(&steps("base"));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    let (_scratch, harnessed) = fixpkg(&steps("changed"));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][2]["status"], "mismatched", "{report}");
+}
+
+#[test]
+fn a_missing_attribute_is_unattempted_at_base_and_a_mismatch_at_changed() {
+    let body = |purpose: &str| {
+        let mut document = trace(vec![step(
+            "WaitingQueue.__init__",
+            serde_json::json!([1]),
+            Value::Null,
+            serde_json::json!([{"name": "WaitingQueue.nothing", "value": 1}]),
+        )]);
+        document["purpose"] = Value::from(purpose);
+        document
+    };
+    let (_scratch, harnessed) = fixpkg(&body("base"));
+    assert_eq!(report_of(&harnessed)["outcome"], "error");
+    let (_scratch, harnessed) = fixpkg(&body("changed"));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+}
+
+#[test]
+fn an_assignment_to_a_missing_attribute_is_refused_at_base_and_a_mismatch_at_changed() {
+    let assign = serde_json::json!({
+        "assign": {"name": "WaitingQueue.nothing", "value": 1},
+        "expect": {"returns": null},
+        "observations": [],
+    });
+    let (_scratch, harnessed) = fixpkg(&trace(vec![construct(1), assign.clone()]));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "error", "{report}");
+    assert!(reason_of(&report).contains("refuses"), "{report}");
+    let (_scratch, harnessed) = fixpkg(&changed(vec![construct(1), assign]));
+    let report = report_of(&harnessed);
+    assert_eq!(report["outcome"], "failed", "{report}");
+    assert_eq!(report["steps"][1]["status"], "mismatched", "{report}");
 }

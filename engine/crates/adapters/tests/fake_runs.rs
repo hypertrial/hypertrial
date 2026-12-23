@@ -4,8 +4,8 @@
 mod support;
 
 use hypertrial_adapters::{
-    AdapterError, CONTROL_OUTSIDE_SUBJECTS, PYTHON_SHA256, PYTHON_SOURCE, PythonHarness, Role,
-    RunInputs, run_check,
+    AdapterError, CONTROL_OUTSIDE_SUBJECTS, PYTHON_SHA256, PYTHON_SOURCE, Purpose, PythonHarness,
+    Role, RunInputs, run_check,
 };
 use hypertrial_contracts::{
     Check, Correspondence, CoverageDegree, Method, Record, RecordId, Revision, RunOutcome, Symbol,
@@ -46,16 +46,28 @@ fn runner(results: [Result<RunResult, RunError>; 3]) -> FakeRunner {
     fake
 }
 
-/// Runs the check on the fake with the given subjects, in a fresh work directory the test removes.
+/// Runs the check on the fake with the given subjects, at the base, in a fresh work directory the test removes.
 fn run(
     fake: &FakeRunner,
     check: &Check,
     subjects: &[Symbol],
     scratch: &Scratch,
 ) -> Result<hypertrial_adapters::CheckRun, AdapterError> {
+    run_as(fake, check, subjects, scratch, Purpose::Base)
+}
+
+/// Runs the check on the fake for `purpose`, with the given subjects, in a fresh work directory the test removes.
+fn run_as(
+    fake: &FakeRunner,
+    check: &Check,
+    subjects: &[Symbol],
+    scratch: &Scratch,
+    purpose: Purpose,
+) -> Result<hypertrial_adapters::CheckRun, AdapterError> {
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose,
         result_id: &result_id,
         revision: &revision,
         package: "waiting_queue",
@@ -71,6 +83,22 @@ fn run(
         check,
         &inputs,
     )
+}
+
+/// A run whose harness reported an error.
+fn errored() -> Result<RunResult, RunError> {
+    Ok(result(
+        Outcome::Exited { code: 0 },
+        report("error", NONCE, &[]),
+    ))
+}
+
+/// A body whose mismatch is at a step that enters nothing the check is about.
+fn failed_outside() -> Result<RunResult, RunError> {
+    Ok(result(
+        Outcome::Exited { code: 0 },
+        report_with_steps("failed", NONCE, &[], &[("mismatched", &[])]),
+    ))
 }
 
 fn passed() -> Result<RunResult, RunError> {
@@ -368,6 +396,7 @@ fn a_nonce_that_is_not_lowercase_hex_of_the_right_length_is_refused_before_anyth
         let result_id = RecordId::new("result-1").expect("id");
         let revision = revision();
         let inputs = RunInputs {
+            purpose: hypertrial_adapters::Purpose::Base,
             result_id: &result_id,
             revision: &revision,
             package: "waiting_queue",
@@ -401,6 +430,7 @@ fn a_package_that_is_not_a_public_identifier_is_refused_before_anything_runs() {
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: "_private",
@@ -466,7 +496,7 @@ fn each_run_stages_the_pinned_harness_and_its_trace_and_takes_the_nonce_on_stdin
         let trace: Value =
             serde_json::from_slice(&fs::read(inputs.join("trace.json")).expect("trace staged"))
                 .expect("trace is json");
-        assert_eq!(trace["format"], "hypertrial-trace/1");
+        assert_eq!(trace["format"], "hypertrial-trace/2");
         assert_eq!(trace["package"], "waiting_queue");
     }
     assert!(
@@ -485,7 +515,7 @@ fn the_log_backs_the_result_and_names_the_harness_image_and_each_run() {
         hypertrial_contracts::Digest::of_bytes(&run.log)
     );
     let log: Value = serde_json::from_slice(&run.log).expect("log is json");
-    assert_eq!(log["format"], "hypertrial-adapter-log/1");
+    assert_eq!(log["format"], "hypertrial-adapter-log/2");
     assert_eq!(log["harness"]["sha256"], PYTHON_SHA256);
     assert_eq!(log["harness"]["name"], "python");
     assert_eq!(log["result"], "result-1");
@@ -727,6 +757,7 @@ fn run_with_nonce(nonce: &str, scratch: &Scratch) -> hypertrial_adapters::CheckR
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: "waiting_queue",
@@ -1015,6 +1046,7 @@ fn a_snapshot_that_changes_during_the_check_makes_no_record() {
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: "waiting_queue",
@@ -1034,4 +1066,113 @@ fn a_snapshot_that_changes_during_the_check_makes_no_record() {
         matches!(outcome, Err(AdapterError::Snapshot { .. })),
         "{outcome:?}"
     );
+}
+
+#[test]
+fn at_changed_a_control_error_is_recorded_and_does_not_withhold_the_result() {
+    let scratch = Scratch::new("changed-control-error");
+    let fake = runner([passed(), errored(), passed()]);
+    let record = run_as(&fake, &check(), &[subject()], &scratch, Purpose::Changed)
+        .expect("the result is made")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Passed);
+    assert_eq!(record.control_outcome, RunOutcome::Error);
+    assert!(record.witness_reached);
+}
+
+#[test]
+fn at_base_a_control_error_still_makes_no_record() {
+    let scratch = Scratch::new("base-control-error");
+    let fake = runner([passed(), errored(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch).expect_err("no record");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Control,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn at_changed_a_witness_error_is_recorded_as_not_reached() {
+    let scratch = Scratch::new("changed-witness-error");
+    let fake = runner([passed(), failed(), errored()]);
+    let record = run_as(&fake, &check(), &[subject()], &scratch, Purpose::Changed)
+        .expect("the result is made")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Passed);
+    assert!(!record.witness_reached);
+}
+
+#[test]
+fn at_changed_a_failing_control_outside_the_subjects_is_recorded_not_withheld() {
+    let scratch = Scratch::new("changed-control-outside");
+    let other = Symbol::new("waiting_queue.queue.WaitingQueue.dequeue").expect("symbol");
+    let fake = runner([passed(), failed(), passed()]);
+    let record = run_as(&fake, &check(), &[other], &scratch, Purpose::Changed)
+        .expect("the result is made")
+        .result;
+    assert_eq!(record.control_outcome, RunOutcome::Failed);
+    assert!(!record.counts_as_evidence());
+    let scratch = Scratch::new("base-control-outside");
+    let fake = runner([passed(), failed(), passed()]);
+    let error = run(
+        &fake,
+        &check(),
+        &[Symbol::new("waiting_queue.queue.WaitingQueue.dequeue").expect("symbol")],
+        &scratch,
+    )
+    .expect_err("at base the same control withholds the result");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Control,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn at_changed_a_failing_body_counts_wherever_its_mismatch_is() {
+    let scratch = Scratch::new("changed-body-outside");
+    let fake = runner([failed_outside(), passed(), passed()]);
+    let record = run_as(&fake, &check(), &[subject()], &scratch, Purpose::Changed)
+        .expect("the result is made")
+        .result;
+    assert_eq!(record.outcome, RunOutcome::Failed);
+    let scratch = Scratch::new("base-body-outside");
+    let fake = runner([failed_outside(), passed(), passed()]);
+    let error = run(&fake, &check(), &[subject()], &scratch)
+        .expect_err("at base it is not a failed result");
+    assert!(matches!(
+        error,
+        AdapterError::Incomplete {
+            role: Role::Body,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_subject_is_entered_when_one_of_its_members_is() {
+    let scratch = Scratch::new("member-subject");
+    let class = Symbol::new("waiting_queue.queue.WaitingQueue").expect("symbol");
+    let fake = runner([passed(), failed(), passed()]);
+    let record = run(&fake, &check(), std::slice::from_ref(&class), &scratch)
+        .expect("the control's mismatch entered a member of the class")
+        .result;
+    assert!(record.coverage.gaps().is_empty());
+    assert_eq!(record.correspondence, Correspondence::Tested);
+    assert!(record.witness_reached);
+}
+
+#[test]
+fn the_log_records_the_purpose_and_its_format() {
+    let scratch = Scratch::new("log-purpose");
+    let fake = runner([passed(), passed(), passed()]);
+    let run = run_as(&fake, &check(), &[subject()], &scratch, Purpose::Changed).expect("runs");
+    let log: serde_json::Value = serde_json::from_slice(&run.log).expect("the log is JSON");
+    assert_eq!(log["format"], "hypertrial-adapter-log/2");
+    assert_eq!(log["purpose"], "changed");
 }

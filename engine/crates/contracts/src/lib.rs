@@ -35,8 +35,12 @@ pub use nodes::{
     Assumption, AssumptionRef, AssumptionStatement, Check, CheckRef, Claim, ClaimRef, LineRange,
     Obligation, ObligationRef, Source, SourceRef, Statement,
 };
-pub use primitives::{Cost, InvalidValue, RecordId, RelPath, Revision, Symbol, Text};
+pub use primitives::{Cost, InvalidValue, Purpose, RecordId, RelPath, Revision, Symbol, Text};
 pub use record::{Endpoints, Record};
 pub use result::{CheckResult, Coverage, ResultRef};
 pub use sentence::Sentence;
-pub use trace::{Call, Expectation, Integer, Observation, Scalar, Step, Trace};
+pub use trace::{
+    Assign, AssignStep, Call, CallStep, Expectation, Field, Integer, MAX_RUN_STEPS,
+    MAX_VALUE_DEPTH, MAX_WRITTEN_STEPS, Observation, Observed, Repeat, RepeatItem, Round, SaveName,
+    SavedRef, Scalar, Step, Trace, Value,
+};

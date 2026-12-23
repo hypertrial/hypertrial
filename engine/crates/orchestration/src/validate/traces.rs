@@ -6,7 +6,10 @@ use super::contract::{
     resolve_observation_in,
 };
 use super::{array, exact_keys, string};
-use hypertrial_contracts::{Check, Integer, Method, Provenance, Record, Revision, Symbol, Trace};
+use hypertrial_contracts::{
+    CallStep, Check, Expectation, Integer, Method, Observation, Provenance, Record, Revision, Step,
+    Symbol, Trace, Value as TraceValue,
+};
 use hypertrial_repository::{Resolution, SymbolIndex, SymbolKind};
 use serde_json::{Map, Value, json};
 
@@ -170,7 +173,8 @@ pub fn check_rules(
     // One hierarchy serves every operation and trace of the check, so each class order is computed once.
     let mut hierarchy = Hierarchy::new(index, package);
     for (name, trace) in traces(check) {
-        for step in trace.steps() {
+        expressible(name, trace)?;
+        for step in call_steps(trace) {
             resolve_call_in(&mut hierarchy, step.call.operation.as_str())
                 .map_err(|reason| format!("the {name} {reason}"))?;
         }
@@ -197,6 +201,73 @@ pub fn check_rules(
         harness_contract_in(&mut hierarchy, name, trace)?;
     }
     Ok(())
+}
+
+/// Refuses a trace that uses a form the checks reply does not express yet: a repeat, an assignment, a saved result, a
+/// `completes`, a list, map, bytes or round, or an observation that reads something other than `Class.attribute`. The
+/// reply decodes scalars and calls only, so no model trace has these forms today; a parsed record that has them is
+/// refused here, before any rule reads its steps. Every rule below reads the calls and the attribute observations that
+/// this leaves.
+pub(crate) fn expressible(name: &str, trace: &Trace) -> Result<(), String> {
+    for step in trace.steps() {
+        let call = match step {
+            Step::Call(call) => call,
+            Step::Assign(_) => {
+                return Err(format!(
+                    "the {name} assigns an attribute, which the checks reply does not express yet"
+                ));
+            }
+            Step::Repeat(_) => {
+                return Err(format!(
+                    "the {name} repeats steps, which the checks reply does not express yet"
+                ));
+            }
+        };
+        if call.save.is_some() || call.expect == Expectation::Completes {
+            return Err(format!(
+                "the {name} keeps a result of a call, which the checks reply does not express yet"
+            ));
+        }
+        for value in call.call.args.iter().chain(expected_value(&call.expect)) {
+            plain_scalar(name, value)?;
+        }
+        for observation in &call.observations {
+            if observation.attribute().is_none() {
+                return Err(format!(
+                    "the {name} reads a kept result or a length, which the checks reply does not express yet"
+                ));
+            }
+            plain_scalar(name, &observation.value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The value an expectation names, when it names one.
+fn expected_value(expect: &Expectation) -> Option<&TraceValue> {
+    match expect {
+        Expectation::Returns(value) => Some(value),
+        Expectation::Raises(_) | Expectation::Completes => None,
+    }
+}
+
+/// Refuses a value that is not a scalar, as `expressible` does.
+fn plain_scalar(name: &str, value: &TraceValue) -> Result<(), String> {
+    match value {
+        TraceValue::Scalar(_) => Ok(()),
+        TraceValue::List(_)
+        | TraceValue::Map(_)
+        | TraceValue::Bytes(_)
+        | TraceValue::Saved(_)
+        | TraceValue::Round(_) => Err(format!(
+            "the {name} uses a list, map, bytes, a kept result or a round, which the checks reply does not express yet"
+        )),
+    }
+}
+
+/// The call steps of a trace. The rules read only these, after `expressible` has refused the other forms.
+fn call_steps(trace: &Trace) -> impl Iterator<Item = &CallStep> {
+    trace.steps().iter().filter_map(Step::as_call)
 }
 
 /// The three traces of a check, with the names the refusals use.
@@ -258,15 +329,19 @@ fn calls(
     strict: bool,
     observed: Observed,
 ) -> bool {
-    trace.steps().iter().any(|step| {
+    call_steps(trace).any(|step| {
         let called = resolve_call_in(hierarchy, step.call.operation.as_str())
             .is_ok_and(|named| counts_as_call(&named, subject, strict));
         called
             || (observed != Observed::Never
-                && step.observations.iter().any(|observation| {
-                    resolve_observation_in(hierarchy, observation.name.as_str())
-                        .is_some_and(|named| counts_as_read(&named, subject, strict, observed))
-                }))
+                && step
+                    .observations
+                    .iter()
+                    .filter_map(Observation::attribute)
+                    .any(|attribute| {
+                        resolve_observation_in(hierarchy, attribute.as_str())
+                            .is_some_and(|named| counts_as_read(&named, subject, strict, observed))
+                    }))
     })
 }
 
@@ -283,7 +358,7 @@ fn counts_as_read(named: &Named, subject: &str, strict: bool, observed: Observed
 /// Whether some settled step of `trace` calls `subject` itself. Used for a plain property, which the harness reads and does not
 /// call: a non-callable value is left unattempted (harness.py 404-405), so such a call cannot give a verdict (O79).
 fn calls_property(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
-    trace.steps().iter().any(|step| {
+    call_steps(trace).any(|step| {
         resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
             !named.unsettled && named.symbols.iter().any(|symbol| symbol == subject)
         })
@@ -1672,10 +1747,16 @@ class D(B, C):
     #[test]
     fn a_trace_longer_than_the_harness_runs_is_refused() {
         assert_eq!(contract_of(vec![construct(); 200]), Ok(()));
-        assert_eq!(
-            contract_of(vec![construct(); 201]),
-            Err("the body has 201 steps, and the harness runs at most 200".to_owned())
+        // The contracts crate refuses 201 written steps when the check is parsed, so the harness contract is not asked.
+        let body = json!({"steps": vec![construct(); 201]});
+        let parsed = parse_check(
+            &Revision::new(&"a".repeat(40)).expect("a revision"),
+            &Provenance::Engine,
+            &body,
+            &json!({"steps": [construct()]}),
+            &json!({"steps": [construct()]}),
         );
+        assert!(parsed.is_err_and(|reason| reason.contains("at most 200 steps")));
     }
 
     #[test]

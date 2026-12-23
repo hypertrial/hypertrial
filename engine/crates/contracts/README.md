@@ -35,6 +35,16 @@ change, and stored records carry no compatibility promise.
   lowercase hex digits. The canonicalizer's RFC 8785 examples are tested here.
 - **Costs.** `Cost` is an integer count of micro-dollars. It is written as a decimal string with exactly six fractional
   digits (`"0.012345"`), so there is one spelling per value and no binary float.
+- **Traces (O90).** A `Trace` is a list of 1 to 200 written steps, and it makes at most 10,000 steps when it runs. A step
+  is a `call` (with an optional `save` name), an `assign` of `Class.attribute`, or a `repeat` of calls and assignments, whose
+  `times` is at least 1 and whose steps are never repeats. An expectation is `returns`, `raises`, or `completes` (which needs
+  a `save`). An observation reads `name` (`Class.attribute`), `saved` (`name` or `name.field`) or `length` (`Class`).
+  A value is a scalar, a list, a map whose keys do not start with `$`, `{"$bytes": text}` with one character per byte from
+  U+0000 to U+00FF, `{"$saved": "name"}` or `{"$saved": "name.field"}`, or `{"$round": {"plus": p, "times": t}}`. A value
+  is at most 16 levels deep, with a scalar at depth 0. A `$round` stands only inside a repeat and is a safe integer in every
+  round. A `$saved` names a result an earlier written step keeps (a `saved` observation may name its own step).
+  A name is `[a-z][a-z0-9_]*` and a field is a letter then letters, digits or `_`. A record with none of these forms keeps
+  the bytes and digest it had before.
 - **Strings and controls.** Trace scalars may hold control characters, since harness data is not prose. The canonical
   form escapes them, so they round-trip. `Text` (sentence and claim text) refuses them.
 - **Results.** A result stores `outcome`, `control_outcome` and `witness_reached` as facts. It does not refuse a
@@ -59,7 +69,8 @@ change, and stored records carry no compatibility promise.
 
 ## What the crate leaves to other crates
 
-- **Meaning of checks.** It checks the shape of a `Trace`, not what a harness does with its steps. Running `failing_control`
+- **Meaning of checks.** It checks the shape of a `Trace`, not what a harness does with its steps. Whether a name, a field
+  or a class exists in the target, and whether a step's `$saved` is kept at run time, belong to the harness. Running `failing_control`
   (which must fail) and `witness` (which must reach the case) belongs to the harness and the `adapters` crate.
 - **Sources and symbols against code.** `content_digest`, `path`, `lines` and a claim's `subject` are not compared with
   any file or symbol table. That is the `repository` crate.

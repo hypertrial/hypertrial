@@ -7,7 +7,7 @@ pub const PYTHON_SOURCE: &[u8] = include_bytes!("../harness/python/harness.py");
 /// The SHA-256 of [`PYTHON_SOURCE`], as 64 lowercase hexadecimal digits. The crate refuses to stage a harness whose bytes
 /// differ, and every result records this digest. A test recomputes it. Changing the harness means changing this value,
 /// and that change is reviewed on its own.
-pub const PYTHON_SHA256: &str = "19398bf111373387a38ddc34e3424f42dc52980d16cbe15dcc32d8bb77fdf6f9";
+pub const PYTHON_SHA256: &str = "79f883d73713f049cc3fc902a561c53171858c67d8474d554689887e84f23597";
 
 mod sealed {
     /// Implemented only by this crate's harnesses. A caller cannot add one, so every harness `run_check` accepts is
@@ -70,7 +70,7 @@ impl Harness for PythonHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AdapterError, RunInputs, run_check};
+    use crate::{AdapterError, Purpose, RunInputs, run_check};
     use hypertrial_contracts::{Record, RecordId, Revision};
     use hypertrial_runner::FakeRunner;
     use std::path::Path;
@@ -116,6 +116,7 @@ mod tests {
         let revision = Revision::new("246b8b2f94f7004707a42582b1560eba41178ea7").expect("revision");
         let inputs = RunInputs {
             result_id: &result_id,
+            purpose: Purpose::Base,
             revision: &revision,
             package: "waiting_queue",
             nonce: "0123456789abcdef0123456789abcdef",

@@ -105,11 +105,17 @@ says the trace does not discriminate, so it is not evidence.
 A trace is a list of steps (`contracts::Trace`). The crate writes it as a document, serialized with sorted keys:
 
 ```json
-{"format": "hypertrial-trace/1", "package": "waiting_queue", "steps": [ ... ]}
+{"format": "hypertrial-trace/2", "package": "waiting_queue", "purpose": "base", "steps": [ ... ]}
 ```
 
-Each step is a `call` (an `operation` and `args`), an `expect` of either `{"returns": X}` or `{"raises": "name"}`, and
-`observations` as a list of `{"name", "value"}`. Steps run in order, in one process, against one import of the package.
+`purpose` is `base` or `changed`, the revision the run judges.
+
+The forms are those `contracts` checks (O90). A step is a `call` (an `operation` and `args`) with an optional `save`, an
+`assign` of a public attribute of a bound instance, or a `repeat` of calls and assignments. Its `expect` is `{"returns": V}`,
+`{"raises": "name"}` or, for a call with a `save`, `{"completes": true}`. Its `observations` read `{"name", "value"}` (an
+attribute of the bound instance), `{"saved", "value"}` (a kept result, or one public field of it) or `{"length", "value"}`
+(the `len()` of the bound instance). The harness checks the document's shape and its limits (1 to 200 written steps, at
+most 10,000 steps run). Steps run in order, in one process, against one import of the package.
 
 **Names and calls.**
 
@@ -118,8 +124,9 @@ Each step is a `call` (an `operation` and `args`), an `expect` of either `{"retu
 - `Class.method` calls a method on that bound instance. A module-level function is called directly.
 - Only public names are allowed, except `__init__` as the last part of a constructor. Dunder names such as `__len__` are
   refused and the whole run is an error.
-- A name that does not exist in the package is **not attempted**, not a raise. A method or attribute that the instance
-  lacks is also not attempted. The harness never turns a missing member into an `AttributeError` for the target.
+- A name that does not exist in the package, or a method that the instance lacks, is **not attempted** at either purpose, so
+  the run is an error. An attribute that the instance lacks, read as an observation or a saved field, is a mismatch at
+  `changed` and **not attempted** at `base`. The harness never turns a missing member into an `AttributeError` for the target.
 - A method called on an instance of a different class with the same name is not attempted. Instances are keyed by the
   class object, not its name.
 
@@ -136,16 +143,37 @@ Submodules are imported when a trace names them. **Any** failure to import one i
 raised at import time, or a missing dependency. It is never a raise by the target, so `raises: Exception` does not match
 it, and it is never `failed`. Only an exception raised by a target callable while a step runs is a raise.
 
-**Unset attributes.** An attribute declared with `__slots__` but never assigned, when a trace observes it directly, is
-**not attempted**, not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
+**Unset attributes.** An attribute declared with `__slots__` but never assigned, when a trace reads it by name or through a
+saved field, is a mismatch at `changed` and **not attempted** at `base`, so the run is an error at `base`. It is not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
 code, and that is a raise by the target like any other.
 
-**Arguments and results.** Arguments and expected values are JSON scalars: null, booleans, strings and integers with
-absolute value below 2^53. Floats and containers are not scalars. A returned list, tuple or object cannot match an
-expected scalar, so the step is not attempted, and so the run is an error.
+**Values.** An argument, an assigned value and an expected value are null, booleans, strings, integers with absolute
+value below 2^53, lists, maps with text keys that do not start with `$`, bytes (`{"$bytes": text}`, each character one
+byte from U+0000 to U+00FF), a kept result or one public field of it (`{"$saved": "name"}` or `"name.field"`), or a
+number that depends on the round (`{"$round": {"plus", "times"}}`, inside a repeat). Floats and other objects have no
+form. A value nests at most 16 levels deep.
+
+Each call gets fresh copies of the lists and maps written in the trace, so a target that changes its argument does not
+change a later round. A kept result is the object itself, read when it is used.
+
+**Results with no form.** A returned value that is not built from the forms above (a named tuple, a subclass of a
+container, a map with a key that is not text, a cyclic value, a float or another object) has no form. A returned value
+with no form is a mismatch at `changed` and **not attempted** at `base`, so the run is an error at `base`.
+
+**Saves.** A call's `save` keeps its result when the call ended the expected way: it returned, for `returns` or
+`completes`, or it raised the expected exception. It keeps the result even when the value mismatched. For `Class.__init__`
+the result is the instance. The save name is cleared before the call is made, after its arguments are resolved, so a
+step can pass the value it replaces. A name that a later step needs and that no step kept is not attempted.
+
+**Refused values.** A kept result, or a field read from one, that is a function, a method, a builtin, a module or a
+class refuses the run. A callable instance, such as a connection, is kept and passed back; the harness never calls it.
+
+**Skipped steps.** A step that needs an instance or a kept result left absent by an earlier step that mismatched or was
+skipped is `skipped`. A skipped step is neither a mismatch nor not attempted, so a run whose only failure is a skip is
+`failed`, not `error`.
 
 **Equality.** A return matches when its canonical JSON equals the expected value's. Booleans and integers differ:
-`true` is not `1`. Nothing is coerced.
+`true` is not `1`. Nothing is coerced. The order of a map is not compared.
 
 **Raises.** `{"raises": name}` matches a raised exception when the exception is an instance of the class the name stands
 for. That is the class itself or a subclass. A bare name stands for a builtin (`ValueError`). A dotted name is resolved
@@ -154,11 +182,20 @@ that stands for no exception class is not attempted, so the run is an error. A r
 `MemoryError` and `RecursionError` end the run as errors, and are never a raise.
 
 **Observations.** `Class.attribute` reads an attribute of the bound instance and compares it with `value` exactly as a
-return. An attribute that is missing, unset or a callable is not attempted. An attribute whose read raises an exception
-from target code is a mismatch.
+return. At `changed`, an attribute that is missing, unset, or that became a method is a mismatch; at `base` it is not
+attempted. An attribute that a class serves through `__getattr__`, or through a `__getattribute__` defined in Python, is
+not attempted at either purpose, because the trace cannot write what it serves. An attribute whose read raises an exception
+from target code is a mismatch. A property that raises when read for an argument, an assigned value or an expected value is
+a mismatch at `changed` and not attempted at `base`. `saved` reads a kept result, or one public field of it, and may name the step's own
+`save`. `length` runs the class's `__len__`, which must be the package's.
 
-**What a step entered.** Each step records the package functions entered while the step ran: the call and its
-observations. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
+**Assignments.** `Class.attribute` set to a value on the bound instance of a class the package owns. The attribute must
+exist at `base`: an assignment to one that does not is refused there and is a mismatch at `changed`. An attribute that a
+class serves dynamically is unattempted at both purposes. It enters `module.Class.attribute`, where `Class` is the class that
+defines the attribute.
+
+**What a step entered.** Each step records the package functions entered while it ran, in each of its rounds: the call,
+its observations, and the getters read for its arguments and expected values. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
 imported lazily during a step. A step that only imports a module enters nothing.
 
 ## Verdicts
@@ -170,12 +207,40 @@ Each run's report has one outcome. Every step and observation is judged, then:
 - `failed` when every step and observation was attempted and at least one expectation mismatched.
 - `passed` when every step and observation was attempted and matched.
 
-Each step is also reported with its own status (`matched`, `mismatched` or `unattempted`) and the symbols it entered.
+Each step is also reported with its own status over its rounds: the first that any round had of `unattempted`,
+`mismatched`, `skipped` and `matched`. Its report entry gives the call and observation facts of the first round that
+mismatched, or of the last round, the symbols it entered, and the position of its last mismatch. The top-level
+`entered` gives the position, in the order the steps ran, at which each reached symbol was first entered.
+
+## Purpose
+
+Every normal run states its purpose, `base` or `changed` (`Purpose`). It is recorded in the trace document (`purpose`) and
+in the log (`purpose`, format `hypertrial-adapter-log/2`). A build, and a check of a revision with no base, are `base`. A
+revise at the changed revision, and a check of a revision that has a base, are `changed`. The callers pass `base` until
+the wiring of `changed` lands; no caller passes `changed` yet. A stubbed run is always `base`.
+
+At `base` the rules below are as stated. At `changed` (O92):
+
+- The control and the witness still run and their outcomes are recorded. A control that errors is recorded with
+  `control_outcome` `error`; neither the control nor the witness ever withholds the result. A witness that errors is
+  recorded as not reached, and its error stays in the log. A runner that cannot run still stops the check.
+- The control rule and the body rule do not apply. A failing body counts wherever its mismatch is, and need not enter a
+  subject. A failing control is recorded as it is.
+- A returned or read value with no form is a mismatch, and so is an attribute or a field that is missing from an object
+  that exists. At `base` both are not attempted, so the run is an error. A method that is missing is still not attempted.
+- An assignment to an attribute the instance lacks is refused at `base`, and is a mismatch at `changed`.
+
+The harness judges these, since it holds the values; the purpose reaches it in the trace document.
+
+**Subject or member.** A subject is entered when it, or a member of it, is entered: a symbol equal to the subject, or one
+that the subject followed by a dot begins (`Symbol::is_within` in `contracts`). The reached set, `witness_reached`, the
+gaps, the control and body rules, and `validate_against` in orchestration all use this one rule. A stubbed run's entry
+test (see "Stubbed checks") is exact, as before.
 
 ## The control rule
 
 A failing control counts only when a step whose call or observation mismatched entered a subject of the check (the
-`mismatch_entered_subject` predicate, per step). The control must fail at the claim's own step: a mismatch in setup, or at
+`mismatch_entered_subject` predicate, per step, subject or member). The control must fail at the claim's own step: a mismatch in setup, or at
 a step that enters no subject, says nothing about the claim. Such a control ends in `AdapterError::Incomplete` with role
 `control`. The control is judged first. Concretely:
 
@@ -188,8 +253,9 @@ a step that enters no subject, says nothing about the claim. Such a control ends
 
 ## The body rule
 
-A failing body counts only when a mismatch is at or after the first step whose entered symbols include a subject of the
-check (the `body_mismatch_counts` predicate, causal). Steps run in order in one process, so a subject's bad state set at an
+A failing body counts only when a mismatch is at or after the first position at which a subject, or a member of one, was
+entered (the `body_mismatch_counts` predicate, causal, over the report's positions). This applies at `base` only; see
+"Purpose". Steps run in order in one process, so a subject's bad state set at an
 earlier step can surface as a mismatch at a later step that enters no subject. Such a mismatch is kept, which is why the
 body rule is not per step. A mismatch before the first subject step (setup, or an expectation wrong before the subject
 runs) says nothing about the subject, and a body with no subject step has no such mismatch to keep. Either case ends in
@@ -219,9 +285,9 @@ function's documentation.
 
 ## The witness rule
 
-`witness_reached` is true only when the witness run **passed** and some step of it entered a subject during the step
-itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a subject. With no
-subjects it is false.
+`witness_reached` is true only when the witness run **passed** and some step of it entered a subject, or a member of one,
+during the step itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a
+subject. With no subjects it is false.
 
 ## Stubbed checks
 
@@ -335,7 +401,7 @@ is not a dotted name of at least two parts beginning with the package; and a stu
 
 ## Report and nonce
 
-The harness prints one JSON report on standard output, with an optional trailing newline. The crate accepts a report
+The harness prints one JSON report (`report` `hypertrial-trace-report`, `version` 2) on standard output, with an optional trailing newline. The crate accepts a report
 only when its `nonce` is the nonce sent, its `harness_sha256` is the pinned digest and its `isolation` is
 `"non-dumpable"`. Anything else is an error. The verified `nonce` field is then dropped before the report is stored, so
 the log does not contain the nonce. A stubbed run's report must also carry its stub's echo (see "Stubbed checks"), and a
@@ -363,10 +429,11 @@ with no trailing newline:
 
 ```text
 {
-  "format": "hypertrial-adapter-log/1",
+  "format": "hypertrial-adapter-log/2",
   "result": <result record id>,
   "revision": <revision>,
   "package": <package>,
+  "purpose": "base" | "changed",
   "harness": {"name": "python", "sha256": <pinned digest>},
   "snapshot": {"tree_sha256": <snapshot_digest of the snapshot>},
   "runs": [                                          // body, control, witness, in that order
@@ -426,7 +493,11 @@ adding it here would need an edit outside this crate.
 |-------------------------------------|-----------------------------|-------------|
 | Time per step                       | 10 s                        | harness     |
 | Time for all steps                  | 60 s                        | harness     |
-| Steps per trace                     | 1 to 200                    | harness     |
+| Written steps per trace             | 1 to 200 (repeats count once) | contracts, harness |
+| Steps run per trace                 | at most 10,000              | contracts, harness |
+| Nesting of a value                  | at most 16 levels           | contracts, harness |
+| Value in a report                   | above 1 KiB replaced by its length and digest, only when the digest is shorter; every such value when the report would pass 1 MiB | harness |
+| Facts from the executor             | 32 MiB                      | harness     |
 | Report text (messages, reprs)       | truncated to 256 characters | harness     |
 | Trace file size                     | 4 MiB                       | harness     |
 | Wall clock per run                  | 120 s                       | runner      |
@@ -447,19 +518,12 @@ the parent passes to it. The facts descriptor is an unlinked temporary file, so 
 facts only after the executor exits with status 0, and alone prints the report. `json.dumps` is captured before the
 target is imported.
 
-**The pinned digest changed once, for lint only.** The harness's SHA-256 is now
-`19398bf111373387a38ddc34e3424f42dc52980d16cbe15dcc32d8bb77fdf6f9` (it was
-`7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`). The file was reformatted with the repository's
-locked ruff (0.17.5), so `ruff format --check` and `ruff check` pass. The two import-failure raises now use `from exc`
-(B904), and three `zip` calls take `strict=True` (B905). The run's behaviour is unchanged: the three `zip` calls follow
-length checks in `facts_problem`, so they cannot raise, and the raises keep their text. The harness hashes its own file at
-run time, so the digest had to change with the bytes.
-
-A build stopped under the old digest, `7cac0a9518a7a1aa05c1080acc0066ef5533682594f70f61d9856fc61d09feb0`, cannot finish
-its remaining checks on this commit. A resume replays the checks already stored, then refuses the first check or stub run
-that is still to run with `ResumeEnvironment`, because its recorded harness digest is not this runner's (the orchestration
-crate's `build/mod.rs`, `environment_ready` and the `mismatch` computed at resume). A build with no check left to run
-finishes. To run the remaining checks, resume under a checkout that embeds the recorded harness, or start a new run.
+**The pinned digest.** `PYTHON_SHA256` in `src/harness.rs` holds the harness's SHA-256. The harness hashes its own file at run time, so the digest changes with any change to `harness.py`, and
+`src/harness.rs` must be updated with it. A build stopped under an earlier digest cannot finish its remaining checks on a
+later commit: a resume replays the checks already stored, then refuses the first check or stub run still to run with
+`ResumeEnvironment`, because its recorded harness digest is not this runner's (the orchestration crate's
+`build/mod.rs`, `environment_ready` and the `mismatch` computed at resume). A build with no check left to run finishes.
+To run the remaining checks, resume under a checkout that embeds the recorded harness, or start a new run.
 
 ## Threat model
 
@@ -497,6 +561,9 @@ above is one the target can run.
 target code and receives only the returned values over a pipe would keep the judging out of the target's reach. It still
 trusts the values it receives, because the target produces them. That design is not implemented here.
 
+**What the target can read.** The target runs in the executor's process, and the trace file is under `/inputs`, not in its work directory, so
+the target can read the expectations and the purpose of the run. The expectations come from the parent's own copy of the trace.
+
 **What the isolation guarantees.** The non-dumpable step is the only defence that keeps the parent's standard output and
 standard input out of the target's reach. It is covered by the live suite only:
 
@@ -526,19 +593,27 @@ The stubbed-check live tests, also `#[ignore]`, use the fixture package `stubpkg
 `a_normal_run_log_matches_the_checked_in_golden_except_the_harness_digest` compares a normal run's log with
 `tests/fixtures/normal_run_log.json`. It replaces the harness digest in the log and in each report, and the two digests of
 the captured stdout that the log keeps, `stdout_sha256` and `log_digest`, since the report line contains the harness
-digest. Any other difference fails the test.
+digest. Any other difference fails the test. To regenerate the golden,
+edit the test for one run so that it writes its normalized log to a file in the same layout (two-space indent, sorted keys,
+final newline), undo the edit, and run the test again.
 
 A `passed` outcome therefore means "the executor's facts say the trace matched on this code, observed by a reporter in the
 target's own process". It is not proof that the target is correct.
 
-## What the waiting-queue target can and cannot express
+## What the trace can and cannot express
 
 The live check (`tests/fixtures/full_queue_check.json`) uses `WaitingQueue(capacity=…)`, `enqueue`, `dequeue`, and the
-`capacity` property. Known limits:
+`capacity` property. The trace language (O90) can also make repeats, keep a result under a name (`save`), pass a kept value
+or one of its fields as `$saved`, read an attribute, a saved field or `len()` of a class's own `__len__` as an observation,
+and assign to a public attribute of a bound instance. Known limits:
 
-- `len(queue)` is a dunder and is not reachable.
-- The trace has one instance per class, so two queues in one trace are not possible.
-- Objects cannot be passed as arguments, and `_items` is private and not reachable.
+- `len(queue)` is reached only through a `length` observation, and only when the class's `__len__` is the package's own.
+- A trace has one instance per class, so two queues in one trace are not possible.
+- A kept result is passed back as it is: a function, a method, a builtin, a module or a class cannot be kept, and a value
+  with no form (see Results with no form above) is a mismatch at `changed` and not attempted at `base`.
+- An attribute served by `__getattr__` or an overridden `__getattribute__` is not read: it is unattempted at both purposes.
+- An operation's parts are public identifiers. `__init__` is the one dunder allowed, as the last part of a constructor.
+- Target code that catches the step timeout and raises something else turns a timeout into a raise.
 - Concurrency is not modelled.
 
 ## Verification

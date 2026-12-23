@@ -21,10 +21,15 @@ use crate::nodes::{
 use crate::primitives::{Cost, InvalidValue, RecordId, RelPath, Revision, Symbol, Text};
 use crate::record::Record;
 use crate::result::{CheckResult, Coverage, ResultRef};
-use crate::trace::{Call, Expectation, Integer, Observation, Scalar, Step, Trace};
+use crate::trace::{
+    Assign, AssignStep, Call, CallStep, Expectation, Integer, MAX_VALUE_DEPTH, Observation,
+    Observed, Repeat, RepeatItem, Round, SaveName, SavedRef, Scalar, Step, Trace,
+    Value as TraceValue,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 
 const TYPED: &[&str] = &["type"];
@@ -511,10 +516,82 @@ fn trace(fields: &Fields) -> Result<Trace, RecordError> {
 }
 
 fn step(fields: &Fields) -> Result<Step, RecordError> {
-    fields.only(&[&["call", "expect", "observations"]])?;
+    if fields.opt("repeat").is_some() {
+        return repeat(fields).map(Step::Repeat);
+    }
+    if fields.opt("assign").is_some() {
+        return assign(fields).map(Step::Assign);
+    }
+    call_step(fields).map(Step::Call)
+}
+
+fn repeat(fields: &Fields) -> Result<Repeat, RecordError> {
+    fields.only(&[&["repeat"]])?;
+    let body = fields.object("repeat")?;
+    body.only(&[&["times", "steps"]])?;
+    let times = body
+        .get("times")?
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .ok_or_else(|| body.wrong_type("times", "an integer from 1 to 4294967295"))?;
+    let steps = body
+        .array("steps")?
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            repeat_item(&Fields::at(
+                item,
+                body.child_path(&format!("steps.{index}")),
+            )?)
+        })
+        .collect::<Result<Vec<RepeatItem>, RecordError>>()?;
+    Ok(Repeat { times, steps })
+}
+
+fn repeat_item(fields: &Fields) -> Result<RepeatItem, RecordError> {
+    if fields.opt("repeat").is_some() {
+        return Err(fields.invalid("a repeat holds calls and assignments, not a repeat"));
+    }
+    if fields.opt("assign").is_some() {
+        return assign(fields).map(RepeatItem::Assign);
+    }
+    call_step(fields).map(RepeatItem::Call)
+}
+
+fn call_step(fields: &Fields) -> Result<CallStep, RecordError> {
+    fields.only(&[&["call", "expect", "observations", "save"]])?;
     let call = call(&fields.object("call")?)?;
+    let save = match fields.opt("save") {
+        Some(_) => Some(fields.parsed("save", SaveName::new)?),
+        None => None,
+    };
     let expect = expectation(&fields.object("expect")?)?;
-    let observations = fields
+    Ok(CallStep {
+        call,
+        save,
+        expect,
+        observations: observations(fields)?,
+    })
+}
+
+fn assign(fields: &Fields) -> Result<AssignStep, RecordError> {
+    fields.only(&[&["assign", "expect", "observations"]])?;
+    let body = fields.object("assign")?;
+    body.only(&[&["name", "value"]])?;
+    let assign = Assign {
+        name: body.parsed("name", Symbol::new)?,
+        value: bounded(body.get("value")?, body.child_path("value"))?,
+    };
+    let expect = expectation(&fields.object("expect")?)?;
+    Ok(AssignStep {
+        assign,
+        expect,
+        observations: observations(fields)?,
+    })
+}
+
+fn observations(fields: &Fields) -> Result<Vec<Observation>, RecordError> {
+    fields
         .array("observations")?
         .iter()
         .enumerate()
@@ -524,12 +601,7 @@ fn step(fields: &Fields) -> Result<Step, RecordError> {
                 fields.child_path(&format!("observations.{index}")),
             )?)
         })
-        .collect::<Result<Vec<Observation>, RecordError>>()?;
-    Ok(Step {
-        call,
-        expect,
-        observations,
-    })
+        .collect()
 }
 
 fn call(fields: &Fields) -> Result<Call, RecordError> {
@@ -538,8 +610,8 @@ fn call(fields: &Fields) -> Result<Call, RecordError> {
         .array("args")?
         .iter()
         .enumerate()
-        .map(|(index, item)| scalar(item, fields.child_path(&format!("args.{index}"))))
-        .collect::<Result<Vec<Scalar>, RecordError>>()?;
+        .map(|(index, item)| bounded(item, fields.child_path(&format!("args.{index}"))))
+        .collect::<Result<Vec<TraceValue>, RecordError>>()?;
     Ok(Call {
         operation: fields.parsed("operation", Symbol::new)?,
         args,
@@ -547,23 +619,156 @@ fn call(fields: &Fields) -> Result<Call, RecordError> {
 }
 
 fn expectation(fields: &Fields) -> Result<Expectation, RecordError> {
-    fields.only(&[&["returns", "raises"]])?;
-    match (fields.opt("returns"), fields.opt("raises")) {
-        (Some(value), None) => Ok(Expectation::Returns(scalar(
-            value,
+    fields.only(&[&["returns", "raises", "completes"]])?;
+    match (
+        fields.opt("returns"),
+        fields.opt("raises"),
+        fields.opt("completes"),
+    ) {
+        (Some(found), None, None) => Ok(Expectation::Returns(bounded(
+            found,
             fields.child_path("returns"),
         )?)),
-        (None, Some(_)) => Ok(Expectation::Raises(fields.parsed("raises", Symbol::new)?)),
-        _ => Err(fields.invalid("exactly one of returns or raises is required")),
+        (None, Some(_), None) => Ok(Expectation::Raises(fields.parsed("raises", Symbol::new)?)),
+        (None, None, Some(_)) => {
+            if fields.bool("completes")? {
+                Ok(Expectation::Completes)
+            } else {
+                Err(RecordError::Invalid {
+                    path: fields.child_path("completes"),
+                    reason: "completes is true; a call that may return anything is written so",
+                })
+            }
+        }
+        _ => Err(fields.invalid("exactly one of returns, raises or completes is required")),
     }
 }
 
 fn observation(fields: &Fields) -> Result<Observation, RecordError> {
-    fields.only(&[&["name", "value"]])?;
+    fields.only(&[&["name", "saved", "length", "value"]])?;
+    let read = match (
+        fields.opt("name"),
+        fields.opt("saved"),
+        fields.opt("length"),
+    ) {
+        (Some(_), None, None) => Observed::Attribute(fields.parsed("name", Symbol::new)?),
+        (None, Some(_), None) => Observed::Saved(fields.parsed("saved", SavedRef::new)?),
+        (None, None, Some(_)) => Observed::Length(fields.parsed("length", Symbol::new)?),
+        _ => {
+            return Err(fields.invalid("exactly one of name, saved or length is required"));
+        }
+    };
     Ok(Observation {
-        name: fields.parsed("name", Symbol::new)?,
-        value: scalar(fields.get("value")?, fields.child_path("value"))?,
+        read,
+        value: bounded(fields.get("value")?, fields.child_path("value"))?,
     })
+}
+
+/// A value at `path`, refused at that path when it is nested deeper than [`MAX_VALUE_DEPTH`].
+fn bounded(found: &Value, path: String) -> Result<TraceValue, RecordError> {
+    let parsed = value(found, path.clone())?;
+    if parsed.depth() > MAX_VALUE_DEPTH {
+        return Err(RecordError::Invalid {
+            path,
+            reason: "a value is nested deeper than 16 levels",
+        });
+    }
+    Ok(parsed)
+}
+
+/// A value as JSON: a scalar, a list, a map, or an object whose one key starts with `$` and names a form (bytes, a kept
+/// result or a round). Any other object is a map, and no key of a map may start with `$`.
+fn value(found: &Value, path: String) -> Result<TraceValue, RecordError> {
+    match found {
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| value(item, format!("{path}.{index}")))
+            .collect::<Result<Vec<TraceValue>, RecordError>>()
+            .map(TraceValue::List),
+        Value::Object(map) if map.keys().any(|key| key.starts_with('$')) => tagged(map, path),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| {
+                if key.starts_with('$') {
+                    return Err(RecordError::Invalid {
+                        path: format!("{path}.{key}"),
+                        reason: "a map key does not start with '$'",
+                    });
+                }
+                value(item, format!("{path}.{key}")).map(|item| (key.clone(), item))
+            })
+            .collect::<Result<BTreeMap<String, TraceValue>, RecordError>>()
+            .map(TraceValue::Map),
+        _ => scalar(found, path).map(TraceValue::Scalar),
+    }
+}
+
+/// The form of an object whose key starts with `$`: exactly one key, `$bytes`, `$saved` or `$round`.
+fn tagged(map: &Map<String, Value>, path: String) -> Result<TraceValue, RecordError> {
+    let mut entries = map.iter();
+    let (key, inner) = match (entries.next(), entries.next()) {
+        (Some(only), None) => only,
+        _ => {
+            return Err(RecordError::Invalid {
+                path,
+                reason: "a key that starts with '$' stands alone, as $bytes, $saved or $round",
+            });
+        }
+    };
+    let at = format!("{path}.{key}");
+    match key.as_str() {
+        "$bytes" => {
+            let text = inner.as_str().ok_or_else(|| RecordError::WrongType {
+                path: at.clone(),
+                expected: "a string",
+            })?;
+            text.chars()
+                .map(|character| {
+                    u8::try_from(u32::from(character)).map_err(|_| RecordError::Invalid {
+                        path: at.clone(),
+                        reason: "each character of $bytes is one byte, from U+0000 to U+00FF",
+                    })
+                })
+                .collect::<Result<Vec<u8>, RecordError>>()
+                .map(TraceValue::Bytes)
+        }
+        "$saved" => {
+            let text = inner.as_str().ok_or_else(|| RecordError::WrongType {
+                path: at.clone(),
+                expected: "a string",
+            })?;
+            SavedRef::new(text)
+                .map(TraceValue::Saved)
+                .map_err(|error| RecordError::Invalid {
+                    path: at,
+                    reason: error.reason,
+                })
+        }
+        "$round" => {
+            let fields = Fields::at(inner, at)?;
+            fields.only(&[&["plus", "times"]])?;
+            Ok(TraceValue::Round(Round::new(
+                integer(fields.get("plus")?, fields.child_path("plus"))?,
+                integer(fields.get("times")?, fields.child_path("times"))?,
+            )))
+        }
+        _ => Err(RecordError::Invalid {
+            path: at,
+            reason: "a key that starts with '$' is $bytes, $saved or $round",
+        }),
+    }
+}
+
+/// An integer value, for the parts of a round.
+fn integer(found: &Value, path: String) -> Result<Integer, RecordError> {
+    match scalar(found, path.clone())? {
+        Scalar::Int(integer) => Ok(integer),
+        _ => Err(RecordError::WrongType {
+            path,
+            expected: "an integer",
+        }),
+    }
 }
 
 fn check_result(fields: &Fields) -> Result<CheckResult, RecordError> {

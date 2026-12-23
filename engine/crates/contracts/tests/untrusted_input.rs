@@ -137,7 +137,11 @@ proptest! {
         let edited = without_key(&value, path);
         let error = parse(&edited).expect_err("a record without a required key is refused");
         let in_expect = path.len() >= 2 && path[path.len() - 2] == "expect";
-        if in_expect {
+        // An observation needs one of name, saved and length, so removing that key leaves none: refused at the observation.
+        let in_observation = path.len() >= 3
+            && path[path.len() - 3] == "observations"
+            && matches!(path.last().map(String::as_str), Some("name" | "saved" | "length"));
+        if in_expect || in_observation {
             prop_assert!(
                 matches!(&error, RecordError::Invalid { path: at, .. } if *at == dotted(&path[..path.len() - 1])),
                 "{}: {error:?}",
@@ -306,11 +310,11 @@ fn deeply_nested_input_is_a_typed_error_without_overflowing_the_stack() {
 
 #[test]
 fn nesting_within_the_parser_limit_is_refused_at_the_argument() {
-    // Depth 100 of arrays is inside the parser's recursion limit, so the record's own rules decide.
+    // Depth 100 of arrays is inside the parser's recursion limit, so the value's own depth rule decides, at the argument.
     let nested = format!("{}{}", "[".repeat(100), "]".repeat(100));
     assert!(matches!(
         Record::from_json(&check_text(&nested)),
-        Err(RecordError::WrongType { path, .. }) if path == "witness.steps.0.call.args.0"
+        Err(RecordError::Invalid { path, .. }) if path == "witness.steps.0.call.args.0"
     ));
 }
 

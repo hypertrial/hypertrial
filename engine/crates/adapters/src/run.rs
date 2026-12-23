@@ -31,12 +31,18 @@ const PROCESSES: u64 = 256;
 const SCRATCH_MIB: u64 = 256;
 const OUTPUT_BYTES: u64 = 1024 * 1024;
 /// The format of the log's document.
-pub const LOG_FORMAT: &str = "hypertrial-adapter-log/1";
+pub const LOG_FORMAT: &str = "hypertrial-adapter-log/2";
 
-/// What the caller supplies besides the check: the identity of the result record, the target package, the nonce and the
-/// subject symbols the claim is about.
+/// Why a normal run is made: see [`Purpose`]. A revise at the changed revision and a check of a revision that has a base are
+/// `Changed`, where the rules of O92 apply.
+pub use hypertrial_contracts::Purpose;
+
+/// What the caller supplies besides the check: the identity of the result record, the target package, the nonce, the
+/// purpose of the runs and the subject symbols the claim is about.
 #[derive(Debug, Clone, Copy)]
 pub struct RunInputs<'a> {
+    /// Why the runs are made. Recorded in the trace document and in the log.
+    pub purpose: Purpose,
     /// The identifier of the result record to make.
     pub result_id: &'a RecordId,
     /// The target commit the snapshot was taken from. The result is made at this revision.
@@ -93,6 +99,7 @@ struct Session<'a> {
     work: &'a Path,
     package: &'a str,
     nonce: &'a str,
+    purpose: Purpose,
     stub: Option<&'a Stub>,
 }
 
@@ -100,8 +107,8 @@ impl Session<'_> {
     /// One run of `trace`: its document staged, the container run, and the verdict on what the harness reported.
     fn run(&self, role: Role, trace: &Trace) -> Result<RunRecord, AdapterError> {
         let document = match self.stub {
-            None => trace_file::encode(self.package, trace)?,
-            Some(stub) => trace_file::encode_stubbed(self.package, trace, stub)?,
+            None => trace_file::encode(self.package, trace, self.purpose)?,
+            Some(stub) => trace_file::encode_stubbed(self.package, trace, self.purpose, stub)?,
         };
         let directory = stage(self.work, role, self.harness, &document)?;
         let request = request(
@@ -230,8 +237,12 @@ pub fn run_check(
         work,
         package: inputs.package,
         nonce: inputs.nonce,
+        purpose: inputs.purpose,
         stub: None,
     };
+    // At `changed` (O92) an error of the control or the witness is recorded, not an incomplete check: the control and the
+    // witness never withhold the result. A runner that cannot run stops the check at every purpose.
+    let changed = inputs.purpose == Purpose::Changed;
     let mut runs = Vec::with_capacity(3);
     for (role, trace) in [
         (Role::Body, &check.body),
@@ -239,7 +250,7 @@ pub fn run_check(
         (Role::Witness, &check.witness),
     ] {
         let run = session.run(role, trace)?;
-        if run.verdict.outcome == RunOutcome::Error {
+        if run.verdict.outcome == RunOutcome::Error && (role == Role::Body || !changed) {
             return Err(incomplete(role, &run.verdict));
         }
         runs.push(run);
@@ -257,8 +268,9 @@ pub fn run_check(
     let control = &runs[1];
     let witness = &runs[2];
     // The control rule (O76): a failing control counts only when a step that mismatched entered a subject. Its failure must
-    // be at the claim's own step, so the rule is per step.
-    if control.verdict.outcome == RunOutcome::Failed
+    // be at the claim's own step, so the rule is per step. At `changed` it never withholds the result (O92).
+    if !changed
+        && control.verdict.outcome == RunOutcome::Failed
         && !mismatch_entered_subject(&control.verdict, inputs.subjects)
     {
         return Err(AdapterError::Incomplete {
@@ -267,8 +279,10 @@ pub fn run_check(
         });
     }
     // The body rule (O76): a failing body counts only when a mismatch is at or after the first step that entered a
-    // subject. Steps run in order in one process, so a mismatch can surface after the subject ran.
-    if body.verdict.outcome == RunOutcome::Failed
+    // subject. Steps run in order in one process, so a mismatch can surface after the subject ran. At `changed` a failing
+    // body counts wherever its mismatch is, and need not enter a subject (O92).
+    if !changed
+        && body.verdict.outcome == RunOutcome::Failed
         && !body_mismatch_counts(&body.verdict, inputs.subjects)
     {
         return Err(AdapterError::Incomplete {
@@ -280,7 +294,7 @@ pub fn run_check(
     let mut gaps: Vec<Symbol> = inputs
         .subjects
         .iter()
-        .filter(|subject| reached.binary_search(subject).is_err())
+        .filter(|subject| !reached.iter().any(|symbol| symbol.is_within(subject)))
         .cloned()
         .collect();
     gaps.sort();
@@ -298,10 +312,13 @@ pub fn run_check(
         CoverageDegree::Sampled
     };
     let witness_reached = witness.verdict.outcome == RunOutcome::Passed
-        && inputs
-            .subjects
-            .iter()
-            .any(|subject| witness.verdict.reached.binary_search(subject).is_ok());
+        && inputs.subjects.iter().any(|subject| {
+            witness
+                .verdict
+                .reached
+                .iter()
+                .any(|symbol| symbol.is_within(subject))
+        });
     let coverage = Coverage::new(degree, reached, gaps).map_err(|error| AdapterError::Record {
         detail: error.to_string(),
     })?;
@@ -367,6 +384,8 @@ pub fn run_check_stubbed(
         work,
         package: inputs.package,
         nonce: inputs.nonce,
+        // A stubbed run is made only at the base: the search that asks for it judges the base's body (O39).
+        purpose: Purpose::Base,
         stub: Some(inputs.stub),
     };
     let mut runs = Vec::with_capacity(1);
@@ -469,29 +488,38 @@ fn stub_log_bytes(
     })
 }
 
-/// The control's rule (O76): whether a step whose call or observation mismatched entered one of the subjects. A control
-/// that fails anywhere else, such as in setup, does not count: its failure must be at the claim's own step.
+/// The control's rule (O76): whether a step whose call or observation mismatched entered one of the subjects, in one of
+/// the rounds that mismatched. A control that fails anywhere else, such as in setup, does not count: its failure must be
+/// at the claim's own step.
 fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
     verdict.steps.iter().any(|step| {
         step.mismatched
-            && subjects
+            && step
+                .mismatch_reached
                 .iter()
-                .any(|subject| step.reached.contains(subject))
+                .any(|symbol| subjects.iter().any(|subject| symbol.is_within(subject)))
     })
 }
 
-/// The body's rule (O76): whether a mismatch is at or after the first step that entered a subject. The steps run in order in
-/// one process, so a subject whose state a step left bad can show as a mismatch at a later step that enters no subject. That
-/// mismatch is kept. A mismatch before any subject step (setup, or an expectation wrong before the subject runs) says nothing
-/// about the subject, and a body with no subject step has no such mismatch to keep. The harness report cannot tell a later
-/// mismatch caused by other code after the subject ran from one caused by the subject, so the rule attributes it to the
-/// subject.
+/// The body's rule (O76): whether a mismatch is at or after the first position at which a subject was entered. The items
+/// run in order in one process, so a subject whose state a step left bad can show as a mismatch at a later step that
+/// enters no subject. That mismatch is kept. A mismatch before any subject was entered (setup, or an expectation wrong
+/// before the subject runs) says nothing about the subject, and a body that enters no subject has no such mismatch to
+/// keep. The harness report cannot tell a later mismatch caused by other code after the subject ran from one caused by
+/// the subject, so the rule attributes it to the subject.
 fn body_mismatch_counts(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
     let first_entered = verdict
+        .entered
+        .iter()
+        .filter(|(symbol, _)| subjects.iter().any(|subject| symbol.is_within(subject)))
+        .map(|(_, position)| *position)
+        .min();
+    let last_mismatch = verdict
         .steps
         .iter()
-        .position(|step| step.reached.iter().any(|symbol| subjects.contains(symbol)));
-    first_entered.is_some_and(|first| verdict.steps[first..].iter().any(|step| step.mismatched))
+        .filter_map(|step| step.last_mismatch)
+        .max();
+    matches!((first_entered, last_mismatch), (Some(first), Some(last)) if last >= first)
 }
 
 fn validate_nonce(nonce: &str) -> Result<(), AdapterError> {
@@ -573,6 +601,7 @@ fn log_bytes(
         "format": LOG_FORMAT,
         "result": inputs.result_id.as_str(),
         "revision": inputs.revision.as_str(),
+        "purpose": inputs.purpose.name(),
         "package": inputs.package,
         "harness": {"name": harness.name(), "sha256": harness.pinned_sha256()},
         "snapshot": {"tree_sha256": snapshot.to_string()},

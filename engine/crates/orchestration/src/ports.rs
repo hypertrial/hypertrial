@@ -7,8 +7,8 @@
 
 use crate::Error;
 use hypertrial_contracts::{
-    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, RecordId, RelPath, Revision,
-    RunOutcome, Symbol, Text,
+    Check, CheckResult, Cost, Digest, InvalidValue, LineRange, Purpose, RecordId, RelPath,
+    Revision, RunOutcome, Symbol, Text,
 };
 use hypertrial_repository::{Snapshot, SourceText};
 use std::fmt;
@@ -178,11 +178,20 @@ impl CheckOutcome {
         Digest::of_bytes(&self.log) == self.result.log_digest
     }
 
-    /// Checks that this outcome belongs to `inputs`: the result's identifier is `inputs.result_id`, its revision is
-    /// `inputs.revision`, and its log matches its digest. A passing or failing result also reached at least one of
-    /// `inputs.subjects`, since a run that reached none of the check's subjects cannot judge a claim about them. Orchestration
-    /// calls this on every outcome it receives.
+    /// Checks that this outcome belongs to `inputs` at the base: see [`CheckOutcome::validate_against_for`].
     pub fn validate_against(&self, inputs: &CheckInputs) -> Result<(), OutcomeMismatch> {
+        self.validate_against_for(inputs, Purpose::Base)
+    }
+
+    /// Checks that this outcome belongs to `inputs`: the result's identifier is `inputs.result_id`, its revision is
+    /// `inputs.revision`, and its log matches its digest. At `base` a passing or failing result also reached at least one
+    /// of `inputs.subjects`, or a member of one, since a run that reached none of the check's subjects cannot judge a
+    /// claim about them. At `changed` it need not (O92). Orchestration calls this on every outcome it receives.
+    pub fn validate_against_for(
+        &self,
+        inputs: &CheckInputs,
+        purpose: Purpose,
+    ) -> Result<(), OutcomeMismatch> {
         let verdict = matches!(self.result.outcome, RunOutcome::Passed | RunOutcome::Failed);
         let reached = self.result.coverage.reached();
         let reason = if self.result.common.id != inputs.result_id {
@@ -196,10 +205,11 @@ impl CheckOutcome {
                 self.result.common.revision, inputs.revision
             )
         } else if verdict
+            && purpose == Purpose::Base
             && !inputs
                 .subjects
                 .iter()
-                .any(|subject| reached.contains(subject))
+                .any(|subject| reached.iter().any(|symbol| symbol.is_within(subject)))
         {
             "the run reached none of the check's subjects".to_owned()
         } else if !self.log_matches_result() {

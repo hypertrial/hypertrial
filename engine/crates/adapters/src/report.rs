@@ -6,11 +6,12 @@ use crate::stub::Stub;
 use hypertrial_contracts::{RunOutcome, Symbol};
 use hypertrial_runner::{Outcome, RunResult};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// The `report` field every report carries.
 pub const REPORT_KIND: &str = "hypertrial-trace-report";
 /// The `version` field every report carries.
-pub const REPORT_VERSION: u64 = 1;
+pub const REPORT_VERSION: u64 = 2;
 /// The isolation a report must claim before the crate reads it as evidence.
 pub const ISOLATION: &str = "non-dumpable";
 
@@ -23,9 +24,12 @@ pub struct RunVerdict {
     pub reason: Option<String>,
     /// The symbols the run entered, sorted and without repeats. Empty unless the report was well formed.
     pub reached: Vec<Symbol>,
-    /// Each step of the trace, in order: whether its expectation mismatched, and the symbols it entered while it ran.
-    /// Empty unless the report was well formed.
+    /// Each step of the trace, in order: whether one of its rounds mismatched, the symbols it entered, and the position of
+    /// its last mismatch. Empty unless the report was well formed.
     pub(crate) steps: Vec<StepReach>,
+    /// The position, in the order the steps ran, at which each reached symbol was first entered. Empty unless the report
+    /// was well formed.
+    pub(crate) entered: BTreeMap<Symbol, usize>,
     /// The report as parsed, without its `nonce` field, or `null` when none could be read. It is recorded in the log.
     pub report: Value,
     /// True when the run was stubbed and the harness could not apply the stub to the subject. The outcome is `error`.
@@ -41,6 +45,7 @@ impl RunVerdict {
             reason: Some(reason.into()),
             reached: Vec::new(),
             steps: Vec::new(),
+            entered: BTreeMap::new(),
             report,
             not_applicable: false,
             stub_calls: 0,
@@ -48,14 +53,16 @@ impl RunVerdict {
     }
 }
 
-/// One step as the harness judged it: whether an expectation or observation of the step mismatched, and the symbols
-/// the step entered.
+/// One step as the harness judged it, over all its rounds: whether a round mismatched, the symbols it entered, and the
+/// position of its last mismatch. The positions count the executed items in the order they ran, as `entered` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StepReach {
-    /// True when the step's call or one of its observations mismatched its expectation.
+    /// True when a round's call or one of its observations mismatched its expectation.
     pub(crate) mismatched: bool,
-    /// The symbols entered while the step ran, not counting import time.
-    pub(crate) reached: Vec<Symbol>,
+    /// The symbols entered in the rounds that mismatched.
+    pub(crate) mismatch_reached: Vec<Symbol>,
+    /// The position of the step's last mismatch, or `None` when no round mismatched.
+    pub(crate) last_mismatch: Option<usize>,
 }
 
 /// The verdict on one run. `nonce` is the nonce the run was given on standard input; `pinned_sha256` is the digest the
@@ -176,6 +183,9 @@ fn judge_report(
         Some(symbols) => symbols,
         None => return RunVerdict::error("the report's reached symbols are malformed", report),
     };
+    let Some(entered) = entered_positions(fields.get("entered"), &reached) else {
+        return RunVerdict::error("the report's entered positions are malformed", report);
+    };
     let reason = match outcome {
         RunOutcome::Error => Some(
             text_field("reason")
@@ -188,6 +198,7 @@ fn judge_report(
         reason,
         reached,
         steps,
+        entered,
         report,
         not_applicable,
         stub_calls,
@@ -253,7 +264,25 @@ fn reached_symbols(field: Option<&Value>) -> Option<Vec<Symbol>> {
     Some(symbols)
 }
 
-/// The steps of a report: each a status and a list of symbols. `None` when the field is not a list of such steps.
+/// The entered positions of a report: an object from each reached symbol to the position it was first entered. `None`
+/// when the field is not such an object, or its symbols are not exactly the reached symbols.
+fn entered_positions(field: Option<&Value>, reached: &[Symbol]) -> Option<BTreeMap<Symbol, usize>> {
+    let fields = field?.as_object()?;
+    let entered = fields
+        .iter()
+        .map(|(name, position)| {
+            let symbol = Symbol::new(name).ok()?;
+            let position = usize::try_from(position.as_u64()?).ok()?;
+            Some((symbol, position))
+        })
+        .collect::<Option<BTreeMap<Symbol, usize>>>()?;
+    let keys: Vec<&Symbol> = entered.keys().collect();
+    let expected: Vec<&Symbol> = reached.iter().collect();
+    (keys == expected).then_some(entered)
+}
+
+/// The steps of a report: each a status, the symbols its mismatched rounds entered, and the position of its last
+/// mismatch. `None` when the field is not a list of such steps.
 fn step_reaches(field: Option<&Value>) -> Option<Vec<StepReach>> {
     field?
         .as_array()?
@@ -261,12 +290,17 @@ fn step_reaches(field: Option<&Value>) -> Option<Vec<StepReach>> {
         .map(|step| {
             let mismatched = match step.get("status")?.as_str()? {
                 "mismatched" => true,
-                "matched" | "unattempted" => false,
+                "matched" | "unattempted" | "skipped" => false,
                 _ => return None,
+            };
+            let last_mismatch = match step.get("last_mismatch")? {
+                Value::Null => None,
+                position => Some(usize::try_from(position.as_u64()?).ok()?),
             };
             Some(StepReach {
                 mismatched,
-                reached: reached_symbols(step.get("reached"))?,
+                mismatch_reached: reached_symbols(step.get("mismatch_reached"))?,
+                last_mismatch,
             })
         })
         .collect()

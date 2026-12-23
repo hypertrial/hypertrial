@@ -93,28 +93,44 @@ fn reply(
     steps: &[(&str, &[&str])],
     echo: Option<Value>,
 ) -> Result<RunResult, RunError> {
+    let entered: serde_json::Map<String, Value> = reached
+        .iter()
+        .map(|symbol| {
+            let position = steps
+                .iter()
+                .position(|(_, names)| names.contains(symbol))
+                .unwrap_or(0);
+            ((*symbol).to_owned(), json!(position))
+        })
+        .collect();
     let steps: Vec<Value> = steps
         .iter()
         .enumerate()
-        .map(|(index, (status, entered))| {
+        .map(|(index, (status, names))| {
+            let mismatched = *status == "mismatched";
             json!({
                 "index": index,
+                "rounds": 1,
+                "round": null,
                 "status": status,
                 "call": {"status": "returned", "value": null},
                 "observations": [],
-                "reached": entered,
+                "reached": names,
+                "mismatch_reached": if mismatched { *names } else { &[] as &[&str] },
+                "last_mismatch": if mismatched { json!(index) } else { Value::Null },
             })
         })
         .collect();
     let mut document = json!({
         "report": "hypertrial-trace-report",
-        "version": 1,
+        "version": 2,
         "nonce": nonce,
         "harness_sha256": PYTHON_SHA256,
         "isolation": "non-dumpable",
         "outcome": outcome,
         "reason": reason,
         "reached": reached,
+        "entered": entered,
         "steps": steps,
         "target": null,
         "interpreter": "3.14.5",
@@ -299,6 +315,7 @@ fn a_stubbed_run_stages_only_the_body_with_its_stub_and_a_normal_run_stages_none
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: PACKAGE,
@@ -613,6 +630,7 @@ fn a_normal_run_whose_report_carries_a_stub_is_refused() {
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: PACKAGE,

@@ -23,35 +23,51 @@ pub fn report(outcome: &str, nonce: &str, reached: &[&str]) -> String {
 }
 
 /// The JSON report a pinned harness writes. `steps` gives each step's status (`matched`, `mismatched` or `unattempted`)
-/// and the symbols it entered.
+/// and the symbols it entered. A symbol's position is the first step that entered it, or 0 when no step did.
 pub fn report_with_steps(
     outcome: &str,
     nonce: &str,
     reached: &[&str],
     steps: &[(&str, &[&str])],
 ) -> String {
+    let entered: serde_json::Map<String, serde_json::Value> = reached
+        .iter()
+        .map(|symbol| {
+            let position = steps
+                .iter()
+                .position(|(_, names)| names.contains(symbol))
+                .unwrap_or(0);
+            ((*symbol).to_owned(), serde_json::json!(position))
+        })
+        .collect();
     let steps: Vec<serde_json::Value> = steps
         .iter()
         .enumerate()
-        .map(|(index, (status, entered))| {
+        .map(|(index, (status, names))| {
+            let mismatched = *status == "mismatched";
             serde_json::json!({
                 "index": index,
+                "rounds": 1,
+                "round": null,
                 "status": status,
                 "call": {"status": "returned", "value": null},
                 "observations": [],
-                "reached": entered,
+                "reached": names,
+                "mismatch_reached": if mismatched { *names } else { &[] as &[&str] },
+                "last_mismatch": if mismatched { serde_json::json!(index) } else { serde_json::Value::Null },
             })
         })
         .collect();
     let document = serde_json::json!({
         "report": "hypertrial-trace-report",
-        "version": 1,
+        "version": 2,
         "nonce": nonce,
         "harness_sha256": PYTHON_SHA256,
         "isolation": "non-dumpable",
         "outcome": outcome,
         "reason": if outcome == "error" { serde_json::json!("scripted error") } else { serde_json::Value::Null },
         "reached": reached,
+        "entered": entered,
         "steps": steps,
         "target": null,
         "interpreter": "3.14.5",
