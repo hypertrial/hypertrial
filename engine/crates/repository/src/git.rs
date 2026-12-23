@@ -9,7 +9,7 @@ use crate::snapshot::{
 use hypertrial_contracts::{Digest, RelPath, Revision};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -458,7 +458,8 @@ fn check_storage(root: &Path) -> Result<(), RepositoryError> {
 }
 
 /// Refuses a symbolic link at any depth under `dir`, a directory of `.git` that Git reads objects or refs from. A
-/// missing directory is left to Git, which reports it. Entries are classified without following links.
+/// missing directory is left to Git, which reports it. Entries are classified without following links. Git may remove
+/// an entry while this walks, as when it packs loose objects: an entry that is gone holds no link, so it is skipped.
 fn refuse_links_under(root: &Path, dir: &Path) -> Result<(), RepositoryError> {
     match fs::symlink_metadata(dir) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -469,9 +470,14 @@ fn refuse_links_under(root: &Path, dir: &Path) -> Result<(), RepositoryError> {
     }
     let mut pending = vec![dir.to_owned()];
     while let Some(current) = pending.pop() {
-        for entry in fs::read_dir(&current).map_err(io_at(&current))? {
+        let Some(entries) = unless_gone(fs::read_dir(&current), &current)? else {
+            continue;
+        };
+        for entry in entries {
             let entry = entry.map_err(io_at(&current))?;
-            let file_type = entry.file_type().map_err(io_at(&entry.path()))?;
+            let Some(file_type) = unless_gone(entry.file_type(), &entry.path())? else {
+                continue;
+            };
             if file_type.is_symlink() {
                 return Err(storage_link(root));
             }
@@ -481,6 +487,15 @@ fn refuse_links_under(root: &Path, dir: &Path) -> Result<(), RepositoryError> {
         }
     }
     Ok(())
+}
+
+/// What was read at `path`, or `None` when nothing is there any more. Every other failure is an error.
+fn unless_gone<T>(read: io::Result<T>, path: &Path) -> Result<Option<T>, RepositoryError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_at(path)(error)),
+    }
 }
 
 /// The refusal for a symbolic link that Git would read as storage.
@@ -534,5 +549,60 @@ fn git_failure(command: &'static str, output: &Output) -> RepositoryError {
             output.status,
             surfaced(String::from_utf8_lossy(&output.stderr).trim())
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_directory_that_vanishes_during_the_walk_is_skipped() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let objects = root.path().join("objects");
+        fs::create_dir(&objects).expect("objects");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for name in 0..64 {
+                        fs::create_dir(objects.join(format!("{name:02x}"))).expect("creates");
+                    }
+                    for name in 0..64 {
+                        fs::remove_dir(objects.join(format!("{name:02x}"))).expect("removes");
+                    }
+                }
+            });
+            let walks: Vec<_> = (0..500)
+                .map(|_| refuse_links_under(root.path(), &objects))
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            for walk in walks {
+                walk.expect("a vanished directory is not an error");
+            }
+        });
+        symlink("elsewhere", objects.join("link")).expect("links");
+        assert!(matches!(
+            refuse_links_under(root.path(), &objects),
+            Err(RepositoryError::UnsafeStorage { .. })
+        ));
+    }
+
+    #[test]
+    fn only_a_missing_entry_is_skipped() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let missing = root.path().join("missing");
+        assert!(matches!(
+            unless_gone(fs::read_dir(&missing), &missing),
+            Ok(None)
+        ));
+        let file = root.path().join("file");
+        fs::write(&file, "").expect("writes");
+        assert!(matches!(
+            unless_gone(fs::read_dir(&file), &file),
+            Err(RepositoryError::Io { .. })
+        ));
     }
 }

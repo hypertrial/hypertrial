@@ -22,7 +22,8 @@ Unix only: file modes and permissions are Unix modes.
   (`extensions.partialClone`), a promisor remote (`remote.*.promisor`) or a partial-clone filter
   (`remote.*.partialclonefilter`). Git would otherwise fetch missing objects from elsewhere. A symbolic link at
   `objects/info`, `info`, `packed-refs`, `HEAD` or `config` inside `.git`, or at any depth under `objects` or `refs`, is
-  refused for the same reason. The directories under `objects` and `refs` are walked on open and on export.
+  refused for the same reason. The directories under `objects` and `refs` are walked on open and on export. An entry that Git
+  removes during the walk is skipped.
 - **Never writes to the target.** Git runs only read-only subcommands (`rev-parse --show-toplevel`, `config --list`,
   `cat-file`, `ls-tree`) with `GIT_OPTIONAL_LOCKS=0`. An export must not overlap the repository, so it cannot write
   into it. Tests fingerprint `.git` and the work tree before and after.

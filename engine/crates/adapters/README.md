@@ -105,8 +105,10 @@ says the trace does not discriminate, so it is not evidence.
 A trace is a list of steps (`contracts::Trace`). The crate writes it as a document, serialized with sorted keys:
 
 ```json
-{"format": "hypertrial-trace/2", "package": "waiting_queue", "steps": [ ... ]}
+{"format": "hypertrial-trace/2", "package": "waiting_queue", "purpose": "base", "steps": [ ... ]}
 ```
+
+`purpose` is `base` or `changed`, the revision the run judges.
 
 The forms are those `contracts` checks (O90). A step is a `call` (an `operation` and `args`) with an optional `save`, an
 `assign` of a public attribute of a bound instance, or a `repeat` of calls and assignments. Its `expect` is `{"returns": V}`,
@@ -140,8 +142,8 @@ Submodules are imported when a trace names them. **Any** failure to import one i
 raised at import time, or a missing dependency. It is never a raise by the target, so `raises: Exception` does not match
 it, and it is never `failed`. Only an exception raised by a target callable while a step runs is a raise.
 
-**Unset attributes.** An attribute declared with `__slots__` but never assigned, when a trace observes it directly, is
-**not attempted**, not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
+**Unset attributes.** An attribute declared with `__slots__` but never assigned, when a trace reads it by name or through a
+saved field, is a mismatch at `changed` and **not attempted** at `base`, so the run is an error at `base`. It is not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
 code, and that is a raise by the target like any other.
 
 **Values.** An argument, an assigned value and an expected value are null, booleans, strings, integers with absolute
@@ -155,7 +157,7 @@ change a later round. A kept result is the object itself, read when it is used.
 
 **Results with no form.** A returned value that is not built from the forms above (a named tuple, a subclass of a
 container, a map with a key that is not text, a cyclic value, a float or another object) has no form. A returned value
-with no form is **not attempted**, so the run is an error.
+with no form is a mismatch at `changed` and **not attempted** at `base`, so the run is an error at `base`.
 
 **Saves.** A call's `save` keeps its result when the call ended the expected way: it returned, for `returns` or
 `completes`, or it raised the expected exception. It keeps the result even when the value mismatched. For `Class.__init__`
@@ -179,16 +181,19 @@ that stands for no exception class is not attempted, so the run is an error. A r
 `MemoryError` and `RecursionError` end the run as errors, and are never a raise.
 
 **Observations.** `Class.attribute` reads an attribute of the bound instance and compares it with `value` exactly as a
-return. An attribute that is missing, unset or a callable is not attempted. An attribute whose read raises an exception
-from target code is a mismatch. `saved` reads a kept result, or one public field of it, and may name the step's own
+return. At `changed`, an attribute that is missing, unset, or that became a method is a mismatch; at `base` it is not
+attempted. An attribute that a class serves through `__getattr__`, or through a `__getattribute__` defined in Python, is
+not attempted at either purpose, because the trace cannot write what it serves. An attribute whose read raises an exception
+from target code is a mismatch. A property that raises when read for an argument, an assigned value or an expected value is
+a mismatch at `changed` and not attempted at `base`. `saved` reads a kept result, or one public field of it, and may name the step's own
 `save`. `length` runs the class's `__len__`, which must be the package's.
 
 **Assignments.** `Class.attribute` set to a value on the bound instance of a class the package owns. The attribute must
 exist; an assignment to one that does not is refused. It enters `module.Class.attribute`, where `Class` is the class that
 defines the attribute.
 
-**What a step entered.** Each step records the package functions entered while it ran, in each of its rounds: the call and
-its observations. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
+**What a step entered.** Each step records the package functions entered while it ran, in each of its rounds: the call,
+its observations, and the getters read for its arguments and expected values. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
 imported lazily during a step. A step that only imports a module enters nothing.
 
 ## Verdicts
@@ -489,7 +494,7 @@ adding it here would need an edit outside this crate.
 | Written steps per trace             | 1 to 200 (repeats count once) | contracts, harness |
 | Steps run per trace                 | at most 10,000              | contracts, harness |
 | Nesting of a value                  | at most 16 levels           | contracts, harness |
-| Value in a report                   | above 1 KiB replaced by its length and digest; all of them when the report would pass 1 MiB | harness |
+| Value in a report                   | above 1 KiB replaced by its length and digest, only when the digest is shorter; every such value when the report would pass 1 MiB | harness |
 | Facts from the executor             | 32 MiB                      | harness     |
 | Report text (messages, reprs)       | truncated to 256 characters | harness     |
 | Trace file size                     | 4 MiB                       | harness     |
@@ -556,8 +561,7 @@ target code and receives only the returned values over a pipe would keep the jud
 trusts the values it receives, because the target produces them. That design is not implemented here.
 
 **What the target can read.** The target runs in the executor's process, and the trace file is in its work directory, so
-the target can read the expectations and the purpose of the run. The parent judges from its own copy of the trace, so a
-target that reads its expectations cannot change the verdict by changing the facts, but it can see what is expected.
+the target can read the expectations and the purpose of the run. The expectations come from the parent's own copy of the trace.
 
 **What the isolation guarantees.** The non-dumpable step is the only defence that keeps the parent's standard output and
 standard input out of the target's reach. It is covered by the live suite only:
