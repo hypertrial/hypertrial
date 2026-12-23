@@ -555,6 +555,38 @@ fn a_cut_off_checks_change_answer_is_split_and_each_half_is_asked_on_its_own() {
 }
 
 #[test]
+fn a_malformed_half_of_a_cut_off_answer_drops_only_its_own_obligations() {
+    let case = Case::new(&[
+        (ENQUEUE, "enqueue raises when the queue is full"),
+        (ENQUEUE, "enqueue keeps the item it refuses out"),
+    ]);
+    case.models.script("checks-change", truncated());
+    // The first half gives its check. The second half is malformed, and so is its repair.
+    case.models
+        .script("checks-change", reply(checks_reply(&[1])));
+    case.models.script("checks-change", malformed());
+    case.models.script("checks-change", malformed());
+    case.models.script("check-review", reply(approve(&[1])));
+    script(&case, &[Verdict::Pass], &[Verdict::Pass]);
+    let extension = case.run().expect("the step runs");
+    assert_eq!(extension.report.checks.len(), 1, "{:?}", extension.report);
+    assert_eq!(
+        extension.report.checks[0].obligation,
+        RecordId::new("obl-0001").expect("an id"),
+        "{:?}",
+        extension.report.checks
+    );
+    assert_eq!(extension.report.dropped.len(), 1, "{:?}", extension.report);
+    assert_eq!(
+        extension.report.dropped[0].obligation,
+        RecordId::new("obl-0002").expect("an id"),
+        "{:?}",
+        extension.report.dropped
+    );
+    assert_eq!(extension.report.dropped[0].why, Why::Malformed);
+}
+
+#[test]
 fn a_failure_that_does_not_repeat_is_unstable() {
     let case = kept_case();
     case.models
