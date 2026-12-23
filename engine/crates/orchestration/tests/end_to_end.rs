@@ -238,13 +238,6 @@ fn ok(call: &str, micro: u64, value: Value) -> Result<ModelReply, ModelCallError
 }
 
 fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Value {
-    let args: Vec<Value> = args
-        .as_array()
-        .expect("arguments are an array")
-        .iter()
-        .cloned()
-        .map(node)
-        .collect();
     json!({
         "call": {"operation": operation, "args": args},
         "expect": expect,
@@ -252,27 +245,16 @@ fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Val
     })
 }
 
-/// A scalar as the model writes it: a node of its `kind` and its text `value`.
-fn node(value: Value) -> Value {
-    match value {
-        Value::Null => json!({"kind": "null", "value": ""}),
-        Value::Bool(flag) => json!({"kind": "boolean", "value": flag.to_string()}),
-        Value::Number(number) => json!({"kind": "integer", "value": number.to_string()}),
-        Value::String(text) => json!({"kind": "string", "value": text}),
-        other => panic!("not a scalar: {other}"),
-    }
-}
-
 fn returns(value: Value) -> Value {
-    json!({"kind": "returns", "value": node(value)})
+    json!({"returns": value})
 }
 
 fn raises(name: &str) -> Value {
-    json!({"kind": "raises", "value": node(json!(name))})
+    json!({"raises": name})
 }
 
 fn size(value: i64) -> Value {
-    json!([{"name": "WaitingQueue.size", "value": node(json!(value))}])
+    json!([{"name": "WaitingQueue.size", "value": value}])
 }
 
 fn trace(steps: Vec<Value>) -> Value {
@@ -345,9 +327,9 @@ fn fidelity_reply(verdicts: &[&str], covered: bool) -> Value {
     })
 }
 
-/// A check for an obligation numbered from 1.
+/// A check for an obligation numbered from 1. Each trace is written as the text of its JSON (O94).
 fn check_item(obligation: u64, body: Value, control: Value, witness: Value) -> Value {
-    json!({"obligation": obligation, "body": body, "failing_control": control, "witness": witness})
+    json!({"obligation": obligation, "body": body.to_string(), "failing_control": control.to_string(), "witness": witness.to_string()})
 }
 
 fn enqueue_body() -> Value {
@@ -381,7 +363,7 @@ fn enqueue_witness() -> Value {
 /// The check of the enqueue guard: the one `checks` call of the happy fixture. The class's capacity obligation is not asked
 /// (O75, shape 4).
 fn enqueue_reply() -> Value {
-    json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
+    json!({"inexpressible": [], "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
 }
 
 /// The model's replies for the whole happy path, except the stated stage. Each stage's reply has a call identifier and a

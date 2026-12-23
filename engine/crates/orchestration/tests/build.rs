@@ -293,13 +293,6 @@ fn ok(call: &str, micro: u64, value: Value) -> Result<ModelReply, ModelCallError
 }
 
 fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Value {
-    let args: Vec<Value> = args
-        .as_array()
-        .expect("arguments are an array")
-        .iter()
-        .cloned()
-        .map(node)
-        .collect();
     json!({
         "call": {"operation": operation, "args": args},
         "expect": expect,
@@ -307,27 +300,16 @@ fn step(operation: &str, args: Value, expect: Value, observations: Value) -> Val
     })
 }
 
-/// A scalar as the model writes it: a node of its `kind` and its text `value`.
-fn node(value: Value) -> Value {
-    match value {
-        Value::Null => json!({"kind": "null", "value": ""}),
-        Value::Bool(flag) => json!({"kind": "boolean", "value": flag.to_string()}),
-        Value::Number(number) => json!({"kind": "integer", "value": number.to_string()}),
-        Value::String(text) => json!({"kind": "string", "value": text}),
-        other => panic!("not a scalar: {other}"),
-    }
-}
-
 fn returns(value: Value) -> Value {
-    json!({"kind": "returns", "value": node(value)})
+    json!({"returns": value})
 }
 
 fn raises(name: &str) -> Value {
-    json!({"kind": "raises", "value": node(json!(name))})
+    json!({"raises": name})
 }
 
 fn size(value: i64) -> Value {
-    json!([{"name": "WaitingQueue.size", "value": node(json!(value))}])
+    json!([{"name": "WaitingQueue.size", "value": value}])
 }
 
 fn trace(steps: Vec<Value>) -> Value {
@@ -400,8 +382,18 @@ fn fidelity_reply(verdicts: &[&str], covered: bool) -> Value {
     })
 }
 
-/// A check for an obligation numbered from 1.
+/// A check for an obligation numbered from 1. Each trace is written as the text of its JSON (O94).
 fn check_item(obligation: u64, body: Value, control: Value, witness: Value) -> Value {
+    check_text(
+        obligation,
+        &body.to_string(),
+        &control.to_string(),
+        &witness.to_string(),
+    )
+}
+
+/// A check whose three traces are given as their text, so a test can write a trace that is not JSON.
+fn check_text(obligation: u64, body: &str, control: &str, witness: &str) -> Value {
     json!({"obligation": obligation, "body": body, "failing_control": control, "witness": witness})
 }
 
@@ -459,14 +451,14 @@ fn capacity_witness() -> Value {
             ENQUEUE,
             json!(["a"]),
             returns(Value::Null),
-            json!([{"name": "WaitingQueue.is_empty", "value": node(json!(false))}]),
+            json!([{"name": "WaitingQueue.is_empty", "value": false}]),
         ),
     ])
 }
 
 /// The check of the enqueue guard: the second `checks` call of the happy fixture.
 fn enqueue_reply() -> Value {
-    json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
+    json!({"inexpressible": [], "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]})
 }
 
 /// The happy fixture's checks replies, one per call, in the order the calls are asked. The class's capacity obligation is not
@@ -662,11 +654,12 @@ fn rejected_in(report: &BuildReport, stage: &str) -> Vec<String> {
         .collect()
 }
 
-/// The refusals of a stage: its rejected items without the obligations listed as not checkable (O75), which are not refusals.
+/// The refusals of a stage: its rejected items without the obligations listed as not checkable (O75) and those listed as
+/// inexpressible (O94), which are not refusals.
 fn refusals_in(report: &BuildReport, stage: &str) -> Vec<String> {
     rejected_in(report, stage)
         .into_iter()
-        .filter(|item| !item.contains("not checkable: "))
+        .filter(|item| !item.contains("not checkable: ") && !item.contains("cannot be expressed: "))
         .collect()
 }
 
@@ -991,8 +984,7 @@ fn obligations_judged_stronger_or_unrelated_are_not_written() {
         ok("call-rederive", 1_000, json!({"obligations": []})),
     );
     // Only the surviving obligation is numbered in the checks prompt, so its one check is the only item.
-    let survivor =
-        json!({"checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]});
+    let survivor = json!({"inexpressible": [], "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())]});
     model.script("checks", ok("call-checks", 5_000, survivor));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     assert_eq!(report.obligations.written, 1);
@@ -1033,8 +1025,7 @@ fn a_body_identical_to_its_control_is_refused() {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    let same =
-        json!({"checks": [check_item(1, enqueue_body(), enqueue_body(), enqueue_witness())]});
+    let same = json!({"inexpressible": [], "checks": [check_item(1, enqueue_body(), enqueue_body(), enqueue_witness())]});
     script_checks(&model, &[same]);
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
@@ -1045,10 +1036,9 @@ fn a_body_identical_to_its_control_is_refused() {
 }
 
 #[test]
-fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
-    // The enqueue group's reply has the integer node "007" in its check, which is not canonical decimal. That check is
-    // refused and the group is repaired. The capacity group's reply is well formed, and the repair supplies the corrected
-    // enqueue check.
+fn a_trace_that_is_not_json_refuses_its_check_and_the_repair_is_accepted() {
+    // The enqueue group's reply has the integer 007 in its body, which is not JSON. That check is refused and the group is
+    // repaired, and the repair supplies the corrected enqueue check.
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
@@ -1077,10 +1067,14 @@ fn a_non_canonical_scalar_node_refuses_its_check_and_the_repair_is_accepted() {
             fidelity_reply(&["part_of_claim"], true),
         ),
     );
-    let mut bad_body = enqueue_body();
-    bad_body["steps"][0]["call"]["args"][0] = json!({"kind": "integer", "value": "007"});
-    let bad = check_item(1, bad_body, enqueue_control(), enqueue_witness());
-    script_checks(&model, &[json!({"checks": [bad]})]);
+    let bad_body = enqueue_body().to_string().replacen("[1]", "[007]", 1);
+    let bad = check_text(
+        1,
+        &bad_body,
+        &enqueue_control().to_string(),
+        &enqueue_witness().to_string(),
+    );
+    script_checks(&model, &[json!({"inexpressible": [], "checks": [bad]})]);
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     let refused = refusals_in(&report, "checks");
@@ -1173,7 +1167,7 @@ fn a_bare_package_exception_in_any_trace_of_a_check_is_repaired_at_the_checks_st
     ] {
         let fixture = Fixture::new(&[]);
         let model = model_before_checks();
-        script_checks(&model, &[json!({"checks": [bad]})]);
+        script_checks(&model, &[json!({"inexpressible": [], "checks": [bad]})]);
         model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
         let report = run(&fixture, &model, &Runner::default()).expect("build");
         let refused = refusals_in(&report, "checks");
@@ -1237,7 +1231,7 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
         json!([]),
     )]);
     let bad = check_item(1, enqueue_body(), enqueue_control(), outside);
-    script_checks(&model, &[json!({"checks": [bad]})]);
+    script_checks(&model, &[json!({"inexpressible": [], "checks": [bad]})]);
     model.script("checks", ok("call-repair", 5_000, enqueue_reply()));
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     // The repair fixes the refusal, so it is not recorded.
@@ -1248,6 +1242,11 @@ fn a_trace_that_names_a_symbol_outside_the_package_is_refused() {
 
 /// The fixture's happy model with the checks replies replaced, one per call.
 fn model_with_checks(checks: &[Value]) -> FakeModel {
+    model_with_fidelity(&["part_of_claim", "stronger"], checks)
+}
+
+/// A model whose first fidelity judgement has the given verdicts, so the enqueue group has as many obligations as they keep.
+fn model_with_fidelity(verdicts: &[&str], checks: &[Value]) -> FakeModel {
     let model = FakeModel::new();
     model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
     model.script(
@@ -1261,11 +1260,7 @@ fn model_with_checks(checks: &[Value]) -> FakeModel {
     );
     model.script(
         "fidelity",
-        ok(
-            "call-fidelity-1",
-            3_000,
-            fidelity_reply(&["part_of_claim", "stronger"], true),
-        ),
+        ok("call-fidelity-1", 3_000, fidelity_reply(verdicts, true)),
     );
     model.script(
         "fidelity",
@@ -2513,7 +2508,10 @@ fn unchecked_obligations_and_uncovered_claims_are_listed() {
     let fixture = Fixture::new(&[]);
     // The enqueue group's answer is empty, and so is its repair, so its obligation is unchecked. The class's obligation is not
     // asked (O75, shape 4), so it is unchecked too, as listed not checkable.
-    let model = model_with_checks(&[json!({"checks": []}), json!({"checks": []})]);
+    let model = model_with_checks(&[
+        json!({"inexpressible": [], "checks": []}),
+        json!({"inexpressible": [], "checks": []}),
+    ]);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     assert!(report.network.is_some());
     assert_eq!(
@@ -2560,12 +2558,12 @@ fn a_reply_that_leaves_out_an_obligation_is_repaired_and_nothing_is_recorded() {
     // The capacity group's first reply has no check for its obligation. The repair supplies it, so the obligation is
     // discharged, and the omission is not recorded because the repair fixes it.
     let fixture = Fixture::new(&[]);
-    let model = model_with_checks(&[json!({"checks": []}), enqueue_reply()]);
+    let model = model_with_checks(&[json!({"inexpressible": [], "checks": []}), enqueue_reply()]);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
     assert!(
         rejected_in(&report, "checks")
             .iter()
-            .all(|item| !item.contains("no check for obligation")),
+            .all(|item| !item.contains("no check or reason for obligation")),
         "{:?}",
         report.rejected
     );
@@ -2586,11 +2584,11 @@ fn a_repair_refusal_for_an_obligation_the_first_reply_accepted_is_not_recorded()
     // check stands from the first reply, so the repair's refusal of its label is not recorded. Obligation 2's is.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_body(), capacity_control(), capacity_witness()),
             check_item(2, capacity_body(), capacity_control(), capacity_witness()),
         ]}),
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_control(), capacity_control(), capacity_witness()),
             check_item(2, capacity_body(), capacity_control(), capacity_witness()),
         ]}),
@@ -2612,10 +2610,10 @@ fn a_repair_refusal_for_a_label_only_the_same_repair_accepts_is_recorded() {
     // applies only to a label an earlier reply accepted.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_control(), capacity_control(), capacity_witness()),
         ]}),
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_body(), capacity_control(), capacity_witness()),
             check_item(1, capacity_control(), capacity_control(), capacity_witness()),
         ]}),
@@ -2634,11 +2632,11 @@ fn a_first_reply_refusal_the_repair_does_not_answer_is_recorded() {
     // accepted.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_body(), capacity_control(), capacity_witness()),
             check_item(2, capacity_body(), capacity_control(), capacity_witness()),
         ]}),
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_body(), capacity_control(), capacity_witness()),
         ]}),
     ]);
@@ -2658,11 +2656,11 @@ fn a_first_reply_refusal_the_repair_refuses_again_is_recorded_once() {
     // dropped.
     let fixture = Fixture::new(&[]);
     let model = model_with_checks(&[
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_body(), capacity_control(), capacity_witness()),
             check_item(1, capacity_control(), capacity_control(), capacity_witness()),
         ]}),
-        json!({"checks": [
+        json!({"inexpressible": [], "checks": [
             check_item(1, capacity_control(), capacity_control(), capacity_witness()),
         ]}),
     ]);
@@ -3058,10 +3056,10 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/10: checks/7 came from PR #281, when the
+    // digest, so the version and the digest must change together. The version is checks/15: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
-    // it stated the control's disagreement rule and the property read (O78, O79), and checks/10 when the schema lost its
-    // step bounds (O86). The digest is re-pinned whenever they change.
+    // it stated the control's disagreement rule and the property read (O78, O79), checks/10 when the schema lost its
+    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3152,8 +3150,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/10",
-            "70d0504a20650de3266b1afbe22c4eb77d57010f6cf0214e9829a022afc60d8e",
+            "checks/15",
+            "6b80133365963ecf909b865d5bc82cc1d63374569ad13a1a29c70e23dc1b34ee",
         ),
     ),
     (
@@ -4159,7 +4157,7 @@ fn a_stated_claim_that_derives_no_obligation_is_listed_as_suspected() {
         ok(
             "call-checks",
             5_000,
-            json!({"checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]}),
+            json!({"inexpressible": [], "checks": [check_item(1, capacity_body(), capacity_control(), capacity_witness())]}),
         ),
     );
     let report = run_searching(
@@ -7030,6 +7028,9 @@ struct Reading<'m> {
     empty_at: Vec<usize>,
     /// The checks requests (counted from 1, repairs included) whose first body is 201 steps long (O86).
     long_at: Vec<usize>,
+    /// The checks requests (counted from 1, repairs included) whose first obligation is listed as inexpressible (O94), and
+    /// whose other checks are answered in full.
+    inexpressible_at: Vec<usize>,
     /// The checks requests (counted from 1, repairs included) whose answer reaches the output limit (O87).
     cut_at: Vec<usize>,
     /// The checks requests (counted from 1, repairs included) whose reply is malformed as a whole (O87).
@@ -7053,6 +7054,7 @@ impl<'m> Reading<'m> {
             call_property_at: Vec::new(),
             empty_at: Vec::new(),
             long_at: Vec::new(),
+            inexpressible_at: Vec::new(),
             cut_at: Vec::new(),
             whole_at: Vec::new(),
             counts: SUBJECTS.to_vec(),
@@ -7098,13 +7100,14 @@ impl ModelCalls for Reading<'_> {
                     });
                 }
                 if self.whole_at.contains(&number) || (repair && self.malform_at == Some(number)) {
-                    json!({"checks": "malformed"})
+                    json!({"inexpressible": [], "checks": "malformed"})
                 } else {
                     let refuse = self.refuse_at.contains(&number);
                     let property = self.call_property_at.contains(&number);
                     let empty = self.empty_at.contains(&number);
                     let long = self.long_at.contains(&number);
-                    checks_answer(request, refuse, property, empty, long)
+                    let inexpressible = self.inexpressible_at.contains(&number);
+                    checks_answer(request, refuse, property, empty, long, inexpressible)
                 }
             }
         };
@@ -7189,6 +7192,7 @@ fn checks_answer(
     property: bool,
     empty: bool,
     long: bool,
+    inexpressible: bool,
 ) -> Value {
     let mut checks: Vec<Value> = obligations_of(request)
         .iter()
@@ -7204,14 +7208,20 @@ fn checks_answer(
         .collect();
     if let Some(first) = checks.first_mut() {
         if empty {
-            first["body"] = json!({"steps": []});
+            first["body"] = json!(json!({"steps": []}).to_string());
         }
         if long {
             let step_of_init = step(INIT, json!([1]), returns(Value::Null), json!([]));
-            first["body"] = trace(vec![step_of_init; 201]);
+            first["body"] = json!(trace(vec![step_of_init; 201]).to_string());
         }
     }
-    json!({"checks": checks})
+    let mut listed = Vec::new();
+    if inexpressible {
+        // The first obligation is listed with a reason, and its check is left out of the reply.
+        listed.push(json!({"obligation": 1, "reason": "no trace can show it without the clock"}));
+        checks.remove(0);
+    }
+    json!({"inexpressible": listed, "checks": checks})
 }
 
 /// A check of an obligation about `subject`. Each trace calls the subject, and follows the harness contract where the subject
@@ -7690,7 +7700,7 @@ fn a_refusal_that_the_repair_keeps_is_recorded_once() {
     assert!(
         refused
             .iter()
-            .any(|item| item.contains("no check for obligation 1")),
+            .any(|item| item.contains("no check or reason for obligation 1")),
         "{refused:?}"
     );
     assert_eq!(report.checks.accepted, 19);
@@ -8702,8 +8712,8 @@ fn a_cut_off_repair_keeps_the_accepted_items_of_its_first_reply_and_records_thei
     assert_eq!(
         refusals_in(&report, "checks"),
         [
+            "check 1: no check or reason for obligation 1".to_owned(),
             "check 0: obligation 0 is not in the list".to_owned(),
-            "check 1: no check for obligation 1".to_owned(),
         ]
     );
     assert_eq!(report.checks.accepted, 19);
@@ -9135,4 +9145,308 @@ fn an_uninterrupted_cut_off_build_and_a_killed_and_resumed_one_give_the_same_net
     assert_eq!(resumed.stopped, None);
     assert_eq!(resumed.network, clean.network);
     assert_eq!(rejected_of(&resumed), rejected_of(&clean));
+}
+
+/// The instruction of the repair that follows a checks reply, which names what the reply got wrong.
+fn repair_instruction(model: &FakeModel) -> String {
+    let requests = model.requests();
+    let repair = requests
+        .iter()
+        .filter(|request| request.stage.as_str() == "checks")
+        .nth(1)
+        .expect("a repair request");
+    repair
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Instruction(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn a_mixed_reply_keeps_its_checks_and_lists_its_reason_without_a_repair() {
+    // The first request lists its first obligation as inexpressible (O94) and answers the other four in full. The listed
+    // obligation is a gap: it is counted and listed with its reason, and no repair asks for it.
+    let baseline_model = thirty_five_model();
+    let baseline = run_on(
+        &Fixture::new(&[]),
+        &Reading::new(&baseline_model),
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    let fixture = Fixture::new(&[]);
+    let model = thirty_five_model();
+    let mut reading = Reading::new(&model);
+    reading.inexpressible_at = vec![1];
+    let report = run_on(
+        &fixture,
+        &reading,
+        &Runner::default(),
+        &CounterNonce::default(),
+        None,
+    )
+    .expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 1);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    let listed: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| item.contains("cannot be expressed: "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].starts_with("obligation "), "{listed:?}");
+    assert!(
+        listed[0].ends_with("cannot be expressed: no trace can show it without the clock"),
+        "{listed:?}"
+    );
+    assert!(
+        reading
+            .checks_calls
+            .borrow()
+            .iter()
+            .all(|(_, repair)| !repair),
+        "a reason is an answer, so nothing is repaired"
+    );
+    assert_eq!(
+        report.checks.accepted + 1,
+        baseline.checks.accepted,
+        "the listed obligation is a gap"
+    );
+}
+
+#[test]
+fn an_obligation_both_checked_and_listed_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [{"obligation": 1, "reason": "no trace can show it"}],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("obligation 1 is both checked and listed as inexpressible: give one of them"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn an_empty_reason_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({"inexpressible": [{"obligation": 1, "reason": "  "}], "checks": []});
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("the reason is empty: say why the obligation cannot be expressed"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn a_second_reason_for_an_obligation_is_refused_and_the_first_is_kept() {
+    // Two reasons for one obligation are two answers: the first is kept and listed, and the second is refused (O94). No
+    // repair is asked, since the reply is well formed.
+    let fixture = Fixture::new(&[]);
+    let reply = json!({
+        "inexpressible": [
+            {"obligation": 1, "reason": "the clock is needed"},
+            {"obligation": 1, "reason": "a retry is needed"},
+        ],
+        "checks": [],
+    });
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 1);
+    let refusals = refusals_in(&report, "checks");
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(
+        refusals[0].ends_with(": a second answer for this obligation, which is refused"),
+        "{refusals:?}"
+    );
+    let listed: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| item.contains("cannot be expressed: "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    // The first given is kept, not the first in text order: "a retry is needed" sorts first.
+    assert!(
+        listed[0].ends_with("cannot be expressed: the clock is needed"),
+        "{listed:?}"
+    );
+}
+
+#[test]
+fn an_inexpressible_entry_for_an_obligation_not_asked_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [{"obligation": 9, "reason": "no trace can show it"}],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model).contains("obligation 9 is not in the list"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn an_extra_field_in_an_inexpressible_entry_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [{"obligation": 1, "reason": "no trace can show it", "extra": true}],
+        "checks": [],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("the entry has the field `extra`, which is not allowed"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn an_extra_field_in_the_reply_is_refused_and_its_repair_is_accepted() {
+    let fixture = Fixture::new(&[]);
+    let bad = json!({
+        "inexpressible": [],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+        "notes": "the queue is full",
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert!(
+        repair_instruction(&model)
+            .contains("the reply has the field `notes`, which is not allowed"),
+        "the repair names the refusal"
+    );
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn a_long_reason_is_cut_in_the_report() {
+    // The reason is kept for the report and the index, cut to 256 bytes and marked with `...` (O94), so a long reason cannot
+    // fill the report.
+    let fixture = Fixture::new(&[]);
+    let long = "a".repeat(300);
+    let reply = json!({"inexpressible": [{"obligation": 1, "reason": long}], "checks": []});
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 1);
+    let listed: Vec<String> = rejected_in(&report, "checks")
+        .into_iter()
+        .filter(|item| item.contains("cannot be expressed: "))
+        .collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed[0].ends_with("..."), "{listed:?}");
+    assert!(!listed[0].contains(&"a".repeat(300)), "{listed:?}");
+}
+
+#[test]
+fn a_check_beats_a_reason_for_the_same_obligation_given_in_another_reply() {
+    // The first reply lists obligation 2 as inexpressible and checks obligation 1. It also names obligation 9, which is refused,
+    // so the group is repaired. The repair checks obligation 2: the check is kept and the reason is refused (O94).
+    let fixture = Fixture::new(&[]);
+    let first = json!({
+        "inexpressible": [
+            {"obligation": 2, "reason": "the clock is needed"},
+            {"obligation": 9, "reason": "no trace can show it"},
+        ],
+        "checks": [check_item(1, enqueue_body(), enqueue_control(), enqueue_witness())],
+    });
+    let repair = json!({
+        "inexpressible": [],
+        "checks": [
+            check_item(1, enqueue_body(), enqueue_control(), enqueue_witness()),
+            check_item(2, enqueue_body(), enqueue_control(), enqueue_witness()),
+        ],
+    });
+    let model = model_with_fidelity(&["part_of_claim", "part_of_claim"], &[first, repair]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.checks.inexpressible, 0);
+    assert_eq!(report.checks.accepted, 2);
+    let second: Vec<String> = refusals_in(&report, "checks")
+        .into_iter()
+        .filter(|refusal| {
+            refusal.ends_with(": a second answer for this obligation, which is refused")
+        })
+        .collect();
+    assert_eq!(second.len(), 1, "{second:?}");
+}
+
+#[test]
+fn identical_checks_for_one_obligation_are_merged_into_one() {
+    let fixture = Fixture::new(&[]);
+    let item = check_item(1, enqueue_body(), enqueue_control(), enqueue_witness());
+    let reply = json!({"inexpressible": [], "checks": [item.clone(), item]});
+    let model = model_with_checks(&[reply]);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 1);
+}
+
+#[test]
+fn every_form_of_a_trace_is_stored_as_canonical_json() {
+    // One body with each form of O90: a kept object, a repeat with a round, an assignment, bytes, a list, a map, a kept
+    // exception read by one field, a kept value passed back, and a length of a class of the package that defines `__len__`
+    // (`Quiet`, from `zextra.py`, which sorts after the file of the enqueue claim). The check is accepted and its stored body is the trace as written.
+    let body = json!({"steps": [
+        {"call": {"operation": "WaitingQueue.__init__", "args": [1]}, "expect": {"returns": null}, "observations": [], "save": "queue"},
+        {"assign": {"name": "WaitingQueue.capacity", "value": 2}, "expect": {"returns": null}, "observations": []},
+        {"repeat": {"times": 2, "steps": [
+            {"call": {"operation": "WaitingQueue.enqueue", "args": [{"$round": {"plus": 1, "times": 2}}]}, "expect": {"returns": null}, "observations": []}
+        ]}},
+        {"call": {"operation": "waiting_queue.zextra.Quiet.__init__", "args": [1]}, "expect": {"returns": null}, "observations": []},
+        {"call": {"operation": "WaitingQueue.enqueue", "args": [{"$bytes": "\u{0}\u{ff}"}]}, "expect": {"raises": "waiting_queue.QueueFull"}, "observations": [{"saved": "err.limit", "value": 1}], "save": "err"},
+        {"call": {"operation": "WaitingQueue.enqueue", "args": [[1, {"k": 2}]]}, "expect": {"completes": true}, "observations": [], "save": "done"},
+        {"call": {"operation": "WaitingQueue.enqueue", "args": [{"$saved": "queue"}]}, "expect": {"returns": null}, "observations": [{"length": "waiting_queue.zextra.Quiet", "value": 1}]}
+    ]});
+    let fixture = Fixture::new(&[("waiting_queue/zextra.py", EXTRA_CLASSES)]);
+    let bad = json!({
+        "inexpressible": [],
+        "checks": [check_text(1, &body.to_string(), &enqueue_control().to_string(), &enqueue_witness().to_string())],
+    });
+    let model = model_with_checks(&[bad, enqueue_reply()]);
+    // The extra file has one inferred call of its own, which claims nothing, after the file of the enqueue claim.
+    model.script(
+        "claims-inferred",
+        ok("call-inferred-zextra", 8_000, json!({"claims": []})),
+    );
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None);
+    assert_eq!(refusals_in(&report, "checks"), Vec::<String>::new());
+    assert_eq!(report.checks.accepted, 1);
+    let stored: Vec<String> = check_discharges(&fixture)
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored[0]).expect("the stored body is JSON"),
+        body
+    );
 }
