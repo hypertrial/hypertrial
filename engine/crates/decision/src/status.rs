@@ -2,7 +2,7 @@
 //! chain of evidence at that revision, and no check that discharges one of its obligations has failed there. The rules are
 //! in the crate's README.
 //!
-//! Two entry points share one rule. [`corroborate_built`] judges a fresh build of one revision, with no carry-over.
+//! Two entry points share one rule. [`corroborate_built`] judges one revision, from a build or a check, with no carry-over.
 //! [`corroborate_all`] judges a change from a previous revision, and takes its orphans from carry-over.
 
 use crate::carry::{

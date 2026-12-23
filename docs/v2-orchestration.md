@@ -702,7 +702,7 @@ the first `previous` at another revision (`revise::base_of`). That keeps a repea
 `already_applied` (O65).
 `revise` never replaces a head. A revision whose head already exists from the same base runs nothing and writes
 nothing. Its report is recomputed from the stored per-run records and marked `already_applied`. If the recomputation is not
-the stored network, the loop refuses, because the stored network was changed after it was made. `check` replaces the head
+the stored network, the loop refuses, because the stored network was changed after it was made, or was made by an engine with other judging rules (O93). `check` replaces the head
 of its own revision, and it refuses, before running anything, when a stored network names that head as its `previous`
 (`Store::successors`). A head that appears between the check and the commit is refused before anything is written.
 
@@ -803,7 +803,7 @@ mismatch. The report also has the position at which each symbol was first entere
 - A timeout, a `RecursionError`, a failed import and a name that is gone from the package still give no result, and are listed in `check_errors` as today.
 
 **Decision (O93).** Behavior Changed is raised when the check's counting results at the base all passed and its run at the changed revision failed. Whether the changed run's control failed, or its witness was
-reached, is not asked. This holds for stored checks and new ones. A claim is corroborated only by results that count (V2-010), as today. At a revision that has a base, a failed run holds its claim back whether or not it counts, in `revise` and in a later `check`, so no claim is corroborated and changed at once. A build, and a `check` of a revision with no base, keep the rule that only a counting failure holds (O76). `judge_proposals` still needs runs that count. A repeat of a revise judges the stored results by the current rules. A store made by an engine with other rules may be refused or judged differently, and is revised again into a new store. Gaps still count only results that count, and an orphan with a changed check keeps its finding, as today.
+reached, is not asked. This holds for stored checks and new ones. A claim is corroborated only by results that count (V2-010), as today. At a revision that has a base, a failed run holds its claim back whether or not it counts, in `revise` and in a later `check`, so no claim is corroborated and changed at once. A build, and a `check` of a revision with no base, keep the rule that only a counting failure holds (O76). `judge_proposals` still needs runs that count. A repeat of a revise judges the stored results by the current rules. A store made by an engine with other rules may be refused or judged differently, and is revised again into a new store. Gaps still count only results that count, and an orphan with a changed check keeps its finding. A failure that does not count now raises one there too.
 
 ### The checks reply (O94)
 

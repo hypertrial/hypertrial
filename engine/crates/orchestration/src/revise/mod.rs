@@ -88,7 +88,8 @@ pub struct Ports<'a> {
 ///
 /// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from, and with
 /// [`ReviseError::Superseded`] when a stored network names this network as its previous: rewriting the head would change
-/// the network that one was built from. Nothing is written in either case.
+/// the network that one was built from. Fails with [`ReviseError::Store`] when an earlier network of the revision cannot be
+/// read, since the base cannot be found (O93). Nothing is written in any of these cases.
 pub fn check(
     ledger: &dyn Ledger,
     revision: &Revision,
