@@ -16,9 +16,10 @@ pub mod obligations;
 pub mod sources_disagree;
 
 use crate::ports::{Included, ModelRequest, Part};
-use hypertrial_contracts::{Record, RecordId, RelPath, Text};
+use hypertrial_contracts::{Record, RecordId, RelPath, Symbol, Text};
 use hypertrial_repository::{RepositoryError, Snapshot, SymbolIndex, SymbolKind};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// The most output tokens one stage call may produce.
@@ -187,15 +188,21 @@ pub fn record_part(record: &Record) -> Result<Part, PromptError> {
 }
 
 /// The symbols a claim may be about, one per line: the qualified name, its kind, and the file and lines that define it.
-/// Only classes, functions and methods of `package` are listed, and only those defined in `scope` when it is given. A
-/// module is not a subject, so it is not listed.
-pub fn symbol_list(index: &SymbolIndex, package: &str, scope: Option<&RelPath>) -> String {
+/// Only classes, functions and methods of `package` are listed, and only those defined in `scope` when it is given, and only
+/// those in `only` when it is given. A module is not a subject, so it is not listed.
+pub fn symbol_list(
+    index: &SymbolIndex,
+    package: &str,
+    scope: Option<&RelPath>,
+    only: Option<&BTreeSet<Symbol>>,
+) -> String {
     let mut out = String::new();
     let inside = format!("{package}.");
     for definition in index.definitions() {
         if definition.kind == SymbolKind::Module
             || !definition.symbol.as_str().starts_with(&inside)
             || scope.is_some_and(|file| &definition.path != file)
+            || only.is_some_and(|symbols| !symbols.contains(&definition.symbol))
         {
             continue;
         }
@@ -236,7 +243,7 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 mod tests {
     use super::{
         MAX_REASON_CHARS, checks, claims_inferred, claims_stated, edges, fidelity, missing_claim,
-        obligations, one_line, reason_line, sources_disagree,
+        obligations, one_line, reason_line, sources_disagree, symbol_list,
     };
     use serde_json::Value;
 
@@ -283,6 +290,40 @@ mod tests {
             bounds_in(&schema, &mut found);
             assert!(found.is_empty(), "the {stage} schema holds {found:?}");
         }
+    }
+
+    #[test]
+    fn symbol_list_names_only_the_symbols_given() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in [
+            (
+                "pkg/queue.py",
+                "class WaitingQueue:\n    def enqueue(self, item):\n        self.items = item\n",
+            ),
+            (
+                "pkg/other.py",
+                "def fill(values):\n    return list(values)\n",
+            ),
+        ] {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            hypertrial_repository::Snapshot::copy_directory(&source, &dir.path().join("snapshot"))
+                .expect("the snapshot");
+        let index =
+            hypertrial_repository::SymbolIndex::build(&snapshot, &[&hypertrial_repository::Python])
+                .expect("the index");
+        let only =
+            std::collections::BTreeSet::from([
+                hypertrial_contracts::Symbol::new("pkg.other.fill").expect("a symbol")
+            ]);
+        let listed = symbol_list(&index, "pkg", None, Some(&only));
+        assert!(listed.contains("pkg.other.fill"), "{listed}");
+        assert!(!listed.contains("WaitingQueue"), "{listed}");
+        assert_eq!(symbol_list(&index, "pkg", None, None).lines().count(), 3);
     }
 
     #[test]

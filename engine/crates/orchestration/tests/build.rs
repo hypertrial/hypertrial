@@ -6110,6 +6110,69 @@ fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
     );
 }
 
+/// Appends one line to a run's index, in canonical JSON, after the lines it has.
+fn append_index_line(fixture: &Fixture, run: &RecordId, line: &Value) {
+    let path = index_path(fixture, run);
+    let mut text = fs::read_to_string(&path).expect("index");
+    text.push_str(&serde_json_canonicalizer::to_string(line).expect("canonical line"));
+    text.push('\n');
+    fs::write(&path, text).expect("rewrite the index");
+}
+
+#[test]
+fn a_stage_line_that_names_its_records_makes_them_referenced_and_a_missing_one_is_a_fault() {
+    // A stage line may name the records it wrote, as a check line does. A record that a line names is not a notice, and a
+    // record that no line names is one. A line that names a record the store does not hold is a fault.
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let run_id = only_run(&fixture);
+    let id = fixture.store.allocate_id(IdKind::Claim).expect("an id");
+    let object = fixture
+        .store
+        .put_record(&common::claim(
+            id.as_str(),
+            "a stage named this object",
+            Basis::Stated,
+            1,
+        ))
+        .expect("object");
+    let log = fixture.store.put_log(b"the log of a stage\n").expect("log");
+    let is_notice = |report: &hypertrial_orchestration::store::StoreReport| {
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.path.as_str().ends_with(&format!("{object}.json")))
+    };
+    assert!(is_notice(&fixture.store.verify()), "no line names it yet");
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-records",
+            "log": log.to_string(),
+            "records": [object.to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(!is_notice(&report), "{:?}", report.notices);
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-a-missing-record",
+            "log": log.to_string(),
+            "records": [Digest::of_bytes(b"a record the store does not hold").to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(!report.ok(), "{report:?}");
+}
+
 #[test]
 fn a_clean_build_has_no_notices_and_an_orphaned_log_or_object_is_one() {
     let fixture = Fixture::new(&[]);

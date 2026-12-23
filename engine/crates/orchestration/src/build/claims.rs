@@ -62,7 +62,7 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         &prompt,
         &mut out,
         None,
-        &|value, info| validate_reply(inventory, Basis::Stated, value, info),
+        &|value, info| validate_reply(inventory, Basis::Stated, None, value, info),
     )?;
     write(
         run,
@@ -76,16 +76,27 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
     Ok(out)
 }
 
-/// Stage S1b: the inferred claims, one call per code file of the package. A file with no code is not sent.
-pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+/// Stage S1b: the inferred claims, one call per code file of the package. A file with no code is not sent. With `only`, the
+/// claims are about those symbols alone: only the files that define one of them are sent, and a claim about another symbol
+/// is left out of the reply without a refusal.
+pub(crate) fn inferred(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    only: Option<&BTreeSet<Symbol>>,
+) -> Step<StageOut> {
     let mut out = StageOut::default();
     let mut items = Vec::new();
     for file in inventory.code_files() {
+        if !sent_for(inventory, only, &file) {
+            continue;
+        }
         let prompt = claims_inferred::prompt(
             inventory.snapshot,
             &inventory.index,
             &inventory.package,
             &file,
+            only,
         )?;
         items.extend(gather_claims(
             run,
@@ -93,7 +104,7 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
             &prompt,
             &mut out,
             Some(&file),
-            &|value, info| validate_reply(inventory, Basis::Inferred, value, info),
+            &|value, info| validate_reply(inventory, Basis::Inferred, only, value, info),
         )?);
     }
     write(
@@ -153,10 +164,21 @@ fn gather_claims(
     }
 }
 
-/// The shape of a reply: a list of claims.
+/// Whether a code file is sent to the inferred stage: every code file is, and with `only`, a file that defines one of its
+/// symbols is.
+fn sent_for(inventory: &Inventory, only: Option<&BTreeSet<Symbol>>, file: &RelPath) -> bool {
+    only.is_none_or(|symbols| {
+        symbols
+            .iter()
+            .any(|symbol| inventory.file_of(symbol).as_ref() == Some(file))
+    })
+}
+
+/// The shape of a reply: a list of claims. With `only`, a claim about a symbol outside it is left out.
 pub(crate) fn validate_reply(
     inventory: &Inventory,
     basis: Basis,
+    only: Option<&BTreeSet<Symbol>>,
     value: &Value,
     info: &CallInfo,
 ) -> Checked<Candidate> {
@@ -171,6 +193,10 @@ pub(crate) fn validate_reply(
                 claim_label(item, index),
                 check_item(inventory, basis, item, info),
             )
+        })
+        .filter(|(_, reading)| match (only, reading) {
+            (Some(symbols), Ok(candidate)) => symbols.contains(&candidate.subject),
+            _ => true,
         })
         .collect())
 }
@@ -408,5 +434,96 @@ pub(crate) fn model(info: &CallInfo) -> Provenance {
         prompt_version: info.prompt_version.clone(),
         call: info.call.clone(),
         cost: info.cost,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sent_for, validate_reply};
+    use crate::build::inventory::Inventory;
+    use crate::build::journal::CallInfo;
+    use hypertrial_contracts::{Basis, Cost, RecordId, RelPath, Revision, Symbol, Text};
+    use hypertrial_repository::Snapshot;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+
+    const QUEUE: &str = "\
+class WaitingQueue:
+    def enqueue(self, item):
+        self.items = item
+";
+    const OTHER: &str = "\
+def fill(values):
+    return list(values)
+";
+
+    /// An inventory of a package of two code files, read as the build reads it.
+    fn inventory(snapshot: &Snapshot) -> Inventory<'_> {
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        Inventory::of(revision, snapshot, &Symbol::new("pkg").expect("a package"))
+            .expect("the inventory")
+    }
+
+    fn snapshot() -> (tempfile::TempDir, Snapshot) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in [("pkg/queue.py", QUEUE), ("pkg/other.py", OTHER)] {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        (dir, snapshot)
+    }
+
+    fn info() -> CallInfo {
+        CallInfo {
+            call: RecordId::new("call-claims").expect("a call identifier"),
+            model: Text::new("a-model").expect("a model"),
+            cost: Cost::from_micro_dollars(5_000),
+            prompt_version: Text::new("claims-inferred/2").expect("a prompt version"),
+        }
+    }
+
+    /// A claim about `subject`, cited by one line of the file it is in.
+    fn claim(subject: &str, path: &str, line: u32, quote: &str) -> Value {
+        json!({
+            "subject": subject,
+            "condition": "the input is given",
+            "guarantee": "the value is returned",
+            "citations": [{"path": path, "start": line, "end": line, "quote": quote}],
+            "assumptions": [],
+        })
+    }
+
+    #[test]
+    fn with_only_a_claim_about_another_symbol_is_left_out_without_a_refusal() {
+        let (_dir, snapshot) = snapshot();
+        let inventory = inventory(&snapshot);
+        let value = json!({"claims": [
+            claim("pkg.other.fill", "pkg/other.py", 2, "return list(values)"),
+            claim("pkg.queue.WaitingQueue.enqueue", "pkg/queue.py", 3, "self.items = item"),
+        ]});
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let kept = validate_reply(&inventory, Basis::Inferred, Some(&only), &value, &info())
+            .expect("a reply that is an object");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].1.is_ok(), "{kept:?}");
+        let every = validate_reply(&inventory, Basis::Inferred, None, &value, &info())
+            .expect("a reply that is an object");
+        assert_eq!(every.len(), 2, "{every:?}");
+    }
+
+    #[test]
+    fn with_only_a_file_is_sent_when_it_defines_one_of_the_symbols() {
+        let (_dir, snapshot) = snapshot();
+        let inventory = inventory(&snapshot);
+        let queue = RelPath::new("pkg/queue.py").expect("a path");
+        let other = RelPath::new("pkg/other.py").expect("a path");
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        assert!(sent_for(&inventory, None, &queue));
+        assert!(sent_for(&inventory, Some(&only), &other));
+        assert!(!sent_for(&inventory, Some(&only), &queue));
     }
 }

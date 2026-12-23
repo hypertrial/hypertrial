@@ -2,9 +2,10 @@
 
 use super::claims_stated::claims_schema;
 use super::{Prompt, PromptError, Repair, included, symbol_list};
-use hypertrial_contracts::RelPath;
+use hypertrial_contracts::{RelPath, Symbol};
 use hypertrial_repository::{Snapshot, SymbolIndex};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "claims-inferred";
@@ -16,24 +17,31 @@ pub fn schema() -> Value {
     claims_schema()
 }
 
-/// The prompt for one code file: the symbol list, then the file, read from the snapshot.
+/// The prompt for one code file: the symbol list, then the file, read from the snapshot. With `only`, the list names those
+/// symbols alone.
 pub fn prompt(
     snapshot: &Snapshot,
     index: &SymbolIndex,
     package: &str,
     file: &RelPath,
+    only: Option<&BTreeSet<Symbol>>,
 ) -> Result<Prompt, PromptError> {
     Ok(Prompt {
         stage: STAGE,
         prompt_version: PROMPT_VERSION,
-        instruction: instruction(index, package, file),
+        instruction: instruction(index, package, file, only),
         parts: vec![included(snapshot, file)?],
         schema: schema(),
         repair: Repair::RefusedClaims,
     })
 }
 
-fn instruction(index: &SymbolIndex, package: &str, file: &RelPath) -> String {
+fn instruction(
+    index: &SymbolIndex,
+    package: &str,
+    file: &RelPath,
+    only: Option<&BTreeSet<Symbol>>,
+) -> String {
     format!(
         "You read one Python file of a package and state what its code guarantees about the symbols of the package.\n\
          \n\
@@ -57,6 +65,6 @@ fn instruction(index: &SymbolIndex, package: &str, file: &RelPath) -> String {
          Symbols of the package:\n\
          {}\n\
          The file follows.\n",
-        symbol_list(index, package, Some(file))
+        symbol_list(index, package, Some(file), only)
     )
 }

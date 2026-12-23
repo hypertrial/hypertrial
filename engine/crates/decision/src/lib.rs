@@ -25,7 +25,8 @@ pub use carry::{
 };
 pub use error::DecisionError;
 pub use finding::{
-    Candidate, ChangedCheck, Finding, carry_findings, source_candidates, survivor_findings,
+    Candidate, ChangedCheck, Finding, carry_findings, source_candidates, source_candidates_where,
+    survivor_findings,
 };
 pub use search::{ImplementationRuns, SearchOutcome, SearchVerdict, judge_search};
 pub use status::{

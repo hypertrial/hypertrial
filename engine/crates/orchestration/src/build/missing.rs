@@ -36,7 +36,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
         )?;
         let items = run
             .gather(missing_claim::STAGE, &prompt, &mut out, &|value, info| {
-                let checked = claims::validate_reply(inventory, Basis::Stated, value, info)?;
+                let checked = claims::validate_reply(inventory, Basis::Stated, None, value, info)?;
                 Ok(checked
                     .into_iter()
                     .map(|(label, item)| match item {

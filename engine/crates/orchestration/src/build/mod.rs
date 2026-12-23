@@ -588,7 +588,7 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         claims::stated(run, inventory, state)
     })?;
     run.stage(prompt::claims_inferred::STAGE, state, |run, state| {
-        claims::inferred(run, inventory, state)
+        claims::inferred(run, inventory, state, None)
     })?;
     run.stage(prompt::edges::STAGE, state, |run, state| {
         edges::derive(run, state)
@@ -631,7 +631,7 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         })?;
     }
     run.stage(prompt::sources_disagree::STAGE, state, |run, state| {
-        disagree::run(run, inventory, state)
+        disagree::run(run, inventory, state, &|_, _| true)
     })?;
     state.disagree_status = Some(StageStatus::Ran);
     status::commit(run, inventory, state).map(Some)

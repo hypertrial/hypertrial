@@ -11,8 +11,8 @@ use super::{BuildError, Halt, Run, Step};
 use crate::prompt::sources_disagree;
 use crate::validate::citations::{self, Cite};
 use crate::validate::{exact_keys, string, text};
-use hypertrial_contracts::{Network, Record, RecordId, RelPath};
-use hypertrial_decision::{Candidate, source_candidates};
+use hypertrial_contracts::{Network, Record, RecordId, RelPath, Source};
+use hypertrial_decision::{Candidate, source_candidates_where};
 use serde_json::Value;
 
 /// A judged candidate: the two claims, the file each claim cites, and the model's reading of the two passages.
@@ -29,11 +29,17 @@ impl Keyed for Judgement {
     }
 }
 
-/// Asks the model about each Sources Disagree candidate, and lists each pair it judges to disagree.
-pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+/// Asks the model about each Sources Disagree candidate, and lists each pair it judges to disagree. `keep` chooses the pair
+/// of sources a claim pair is judged by, when it has several (see `source_candidates_where`).
+pub(crate) fn run(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    keep: &dyn Fn(&Source, &Source) -> bool,
+) -> Step<StageOut> {
     let mut out = StageOut::default();
     let network = Network::new(state.records.values().cloned().collect())?;
-    for candidate in source_candidates(&network) {
+    for candidate in source_candidates_where(&network, keep) {
         let Candidate::SourcesDisagree {
             claims, sources, ..
         } = candidate
