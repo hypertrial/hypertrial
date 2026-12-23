@@ -88,7 +88,8 @@ pub struct Ports<'a> {
 ///
 /// Fails with [`ReviseError::Base`] when `snapshot` is not the snapshot the network was made from, and with
 /// [`ReviseError::Superseded`] when a stored network names this network as its previous: rewriting the head would change
-/// the network that one was built from. Nothing is written in either case.
+/// the network that one was built from. Fails with [`ReviseError::Store`] when an earlier network of the revision cannot be
+/// read, since the base cannot be found (O93). Nothing is written in any of these cases.
 pub fn check(
     ledger: &dyn Ledger,
     revision: &Revision,
@@ -121,13 +122,15 @@ pub fn check(
             records.push(restamp::restamp(record, revision, snapshot, &missing_ids)?);
         }
     }
+    // Read before any check runs, so an unreadable ancestor stops the check before anything is run or written (O93).
+    let has_base = base_of(ledger, &manifest)?.is_some();
     let checks = checks_of(&records);
     let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
     records.extend(round.records);
     let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
-    let outcomes = corroborate_built(&judged, &judged, &resolving)?;
+    let outcomes = corroborate_built(&judged, &judged, &resolving, has_base)?;
     let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
     let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;
@@ -171,7 +174,8 @@ pub fn check(
 ///   The report then names the base revision and network, carries every claim, and sets `already_applied`.
 /// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
 ///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
-///   stored network, the loop refuses with [`ReviseError::Internal`] (the stored network was changed after it was made).
+///   stored network, the loop refuses with [`ReviseError::Internal`]: the store was changed after it was made, or an engine
+///   with other judging rules made it, and then the change must be revised into a new store.
 /// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
 ///   status rule judges them. Orphans are kept in the network and listed.
 ///
@@ -286,7 +290,7 @@ pub fn revise(
         let assembled = assemble(&change_view, restamped, per_run, &[])?;
         if network_of(&assembled.records)? != stored {
             return Err(ReviseError::Internal(format!(
-                "the stored network of revision {revision} is not the one this change makes; it was changed after it was made"
+                "the stored network of revision {revision} is not the one this change makes: the store was changed after it was made, or an engine with other judging rules made it; in the second case, revise into a new store"
             )));
         }
         return Ok(ReviseReport {
