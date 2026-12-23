@@ -85,7 +85,8 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
   are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
   reply reported usage. A reply that reports usage is charged that usage. A credential that cannot be read is charged
-  nothing, because that attempt sends nothing (see "Secret handling").
+  nothing, because that attempt sends nothing (see "Secret handling"). A streamed reply that is cut short or holds an `error`
+  event has no final usage, and neither does a 200 that is not an event stream, so each is charged the worst case.
 - **Retries.** Only rate limits, overload and connections that cannot be opened before any byte is sent are retried. An invalid
   request is never retried. A retry that the budget cannot reserve is not made: the call ends with
   `CallError::RetryOverBudget`. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
@@ -93,6 +94,24 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   each attempt at the provider's time limit and each wait. The crate reads no wall clock, so the deadline is an accounted
   bound from the time limits, not a measurement. The transfer log's `elapsed_ms` is measured by a monotonic clock, and no
   deadline reads it.
+- **Streamed replies.** The request sets `"stream": true`, so the reply is an event stream. The whole stream is read, up to
+  8 MiB, before anything is judged, and no part of it is returned. A 200 whose `Content-Type` is not `text/event-stream` is
+  malformed (`the reply is not an event stream`). The stream is framed by its public format: a line ends with LF, CRLF or CR;
+  `event:` and `data:` fields are read, and several `data:` lines are joined with a newline; a line starting with `:` is a
+  comment; a blank line ends an event. Invalid UTF-8 is malformed (`the reply is not valid UTF-8`), and an event that the body
+  ends inside was not received. Each event's data goes through the strict parser, and its `type` must agree with its `event:`
+  field when both are present. The events must come in the order the API sends them: `message_start`, then each content
+  block in turn, numbered from 0 and each started, filled and stopped, then `message_delta`, then `message_stop`. A `ping`
+  and any event type the crate does not know are skipped once their data parses. A known event out of order, including any
+  known event after `message_stop`, is malformed (`a stream event is out of order`), and so is a delta that does not fit its
+  block, such as a `text_delta` in a thinking block (`a stream delta does not fit its content block`). An `error` event is
+  malformed (`the stream reported an error`) wherever it comes. A stream that ends before `message_stop` is cut short (`the
+  reply was cut short`). The text deltas of a text block are joined in order. `thinking` and `redacted_thinking` blocks are
+  assembled, with their text, signature or data, so the reply rules skip them and still check them for the key. Any other
+  block is kept as it started, and the reply rules refuse it. The counts in `message_delta` replace those of
+  `message_start`, because they are cumulative. The assembled message then passes the same rules as an unstreamed reply,
+  through the same code. The key check covers the raw stream, every decoded string of every event, and the assembled text,
+  so a key split over two deltas is refused, and the refused reply is charged its usage as before.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
@@ -104,7 +123,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   block type that is not `text` is refused as malformed. A reply with no non-empty text, whether it has no `text` block or
   only empty ones, such as one with only thinking blocks, is refused as malformed for every request, structured or not,
   and its usage is charged when it reads, as for any malformed reply.
-- **Strict JSON.** Every provider reply body, every structured answer, every transfer-log line and the price table is read
+- **Strict JSON.** Every provider reply body, the data of every event of a streamed reply, every structured answer, every transfer-log line and the price table is read
   by one strict parser (`src/strict.rs`), and the fake provider uses the same parser. A duplicate object key is refused at any depth. Keys are compared after
   escapes are decoded, so `"a"` and `"\u0061"` are one key. A parser that keeps the last of two keys would read the same
   bytes two ways. Nesting is bounded at 64 levels of arrays and objects, and the outermost one is level 1. A refused reply
@@ -156,7 +175,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. It is charged from its usage, and its content is not returned. Two response headers are read: `request-id`, checked as an identifier as above, and `retry-after`, parsed as whole seconds.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. For a streamed reply, the body is the raw stream, and the check covers it as described under "Streamed replies". It is charged from its usage, and its content is not returned. Two response headers are read: `request-id`, checked as an identifier as above, and `retry-after`, parsed as whole seconds.
 A `retry-after` that is not a whole number is ignored. No other header is read, so a key echoed in another header is not
 checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
@@ -317,7 +336,7 @@ An outcome records the fields of `TransferEntry`. Three are optional, and a line
   status (400, 401, 403, 404, 413, 422, 429, 503, 529 or any other), and a reply above its bound. Each attempt of a
   retried call records its own reply. The provider sends the request id in its response headers. It is absent when the
   provider sent none, and a value that is not a plausible identifier (or that carries the key) is recorded as `invalid`.
-  `response_digest` is the SHA-256 of the body bytes received, and `response_bytes` is their number. A body that could
+  `response_digest` is the SHA-256 of the body bytes received, and `response_bytes` is their number. For a streamed reply, those bytes are the raw event stream as read, whether or not it was cut short. A body that could
   not be read whole gives the digest and length of the bytes received, so the whole body's length is then not known: a
   body cut short, a read that timed out after the headers, and a body over the read limit, for which the digest and
   length cover the first bytes up to the limit (8 MiB), and the outcome is `malformed` as before. Nothing is set when no
@@ -348,11 +367,14 @@ that wrote them. The reply facts for each outcome kind are tested in `tests/clau
 - **Token bound.** The input reservation is the body's byte length plus 8,192 tokens. This assumes the tokenizer never
   produces more tokens than there are bytes. That assumption is not verified here. A reply above the bound is a bound
   violation (see above).
-- **Output cap.** A non-streaming request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
+- **Output cap.** A request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
   the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation.
 - **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured. The name lookup before
   each send is in the accounted time, at its 30-second limit (see "Transport failures").
-- **Non-streaming only.** The request sends no thinking or effort field and no tools.
+- **Streaming.** The request sends `"stream": true`, and no thinking or effort field and no tools. The reply is judged only
+  when its stream has ended. A stream that stops early is an error, never a partial answer. The 8 MiB reply limit applies
+  to the raw stream, and the 300-second limit on an attempt covers the whole read, so a stream that goes quiet is not
+  cut by its silence, only by that total time.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
   `CallError::Log` carries the cost. The intent for that attempt stays in the log, so `spend_so_far` charges it its
   reserved worst case, which is at least what was billed.
@@ -393,6 +415,10 @@ in the phase notes:
 7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
    list above, and `zero_status_confirmed` is set for a model only after this is confirmed. Until then, every such status
    is charged the worst case.
+8. The streamed reply, as the stream reader expects it: the event names and their order, that each block's `index` counts from
+   0, that `message_delta` carries the cumulative output count, and that a 200 is `text/event-stream`. The reader follows the
+   public streaming format, and no live call has confirmed it. Record the event names the live call receives, and whether the
+   assembled text matches the answer.
 
 ## Live probe
 

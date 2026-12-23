@@ -367,6 +367,7 @@ at the table level only.
 Before live mode is used, one supervised call must confirm each of these. None of them is verified offline.
 
 - The structured-output field name in the Anthropic request and reply, as the model crate sends and reads it.
+- The streamed reply's event names, order and fields, as the model crate reads them (the request carries `"stream": true`).
 - The request-id response header name, as the model crate reads it.
 - The model ids, and that `--model` accepts each one.
 - The `ant` sign-in: that `ant auth print-credentials --access-token` prints one bare token of the shape the model crate
