@@ -9,24 +9,28 @@
 //! `revise` opens the run with [`open`], selects with [`select`], runs the groups with [`run`], writes the run's `step` line
 //! with [`record`], and completes the run with [`finish`] once its network is committed.
 
+mod fill;
 mod group;
 mod runs;
 #[cfg(test)]
 mod tests;
 
 use super::ReviseError;
-use super::select::{Analysis, Selection};
+use super::select::{Analysis, Fill, Selection};
 use crate::Error as StoreError;
-use crate::build::inventory::Inventory;
-use crate::build::state::{SearchStatus, StageStatus, State};
+use crate::build::disagree;
+use crate::build::inventory::{Inventory, role_of};
+use crate::build::state::{SearchStatus, StageStatus, State, Suspected};
 use crate::build::{self, BuildError, Halt, Run};
 use crate::ports::{CheckRunner, ModelCalls, NonceSource};
-use crate::prompt::PromptError;
+use crate::prompt::{PromptError, sources_disagree};
 use crate::store::Store;
-use hypertrial_contracts::{Digest, Network, Obligation, Record, RecordId, Revision};
+use hypertrial_contracts::{
+    Digest, Network, Obligation, Record, RecordId, RelPath, Revision, Source, SourceRole, Symbol,
+};
 use hypertrial_repository::{Change, FileChange, Language, RepositoryError, Snapshot};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The stage name of the step's `step` line. It names the base records the step stored, and its log.
 const STEP: &str = "step";
@@ -76,6 +80,12 @@ pub(super) struct Extension {
     pub(super) check_runs: usize,
     /// The groups that finished, in order. A stopped step has fewer than it asked.
     pub(super) groups: usize,
+    /// Whether the fill ran (O95).
+    pub(super) filled: bool,
+    /// Whether Sources Disagree ran to its end (O97).
+    pub(super) sources: bool,
+    /// The pairs of Sources Disagree that disagree. They are questions, not findings, and the report lists them as `suspected`.
+    pub(super) suspected: Vec<Suspected>,
 }
 
 /// The report's `new_checks` (O95 to O97), as the loop decides it.
@@ -222,8 +232,9 @@ pub(super) fn run(
     run: &mut Run<'_>,
     sides: &Sides<'_>,
     asked: &[&Obligation],
+    begin: Extension,
 ) -> Result<Extension, Ended> {
-    let mut extension = Extension::default();
+    let mut extension = begin;
     let (groups, unsent) = group::groups(sides, asked);
     extension.report.dropped.extend(unsent);
     let (diffs, no_diff) = group::diffs(sides)?;
@@ -340,15 +351,36 @@ pub(super) fn failed(ended: Ended, run: &RecordId) -> ReviseError {
     }
 }
 
-/// Step 1 and the count of step 2 (O95), read from the base network and the change. Returns the selection and how many
-/// symbols step 2 would have filled, which this build does not fill (O96). `base` is the base snapshot.
-pub(super) fn select(
+/// What steps 1 and 2 give the step (O95). `selection` is what the groups ask from: the base's selection, or the selection of the
+/// base with the fill's records when the fill made any, in which case `network` is that network.
+pub(super) struct Planned {
+    /// The selection, in `network` when it is `Some` and in the base network otherwise.
+    pub(super) selection: Selection,
+    /// The base records with the fill's records, when the fill made records.
+    pub(super) network: Option<Network>,
+    /// The symbols that the fill did not fill, which are counted (O95).
+    pub(super) not_filled: usize,
+    /// The records of the fill: the claims with an obligation, their obligations, and the sources the stages wrote.
+    pub(super) fill: Vec<Record>,
+    /// Whether the fill ran.
+    pub(super) filled: bool,
+    /// Set when a budget stop ended the fill. The step then asks no stored claim.
+    pub(super) stopped: Option<Stopped>,
+}
+
+/// Steps 1 and 2 (O95): selects from the base, fills the symbols with no claim, and selects again with the fill's claims.
+/// `base_inventory` is the base's inventory, which the fill's stages read. A fill that is skipped leaves `not_filled` at the
+/// count of its symbols.
+pub(super) fn plan(
     extend: &Extend<'_>,
+    run: &mut Run<'_>,
+    base_inventory: &Inventory<'_>,
     base: &Snapshot,
+    base_records: &[Record],
     base_network: &Network,
     change: &Change,
     languages: &[&dyn Language],
-) -> Result<(Selection, usize), ReviseError> {
+) -> Result<Planned, ReviseError> {
     let input = super::select::Input {
         package: extend.package,
         base,
@@ -358,8 +390,62 @@ pub(super) fn select(
     let analysis = Analysis::new(&input)?;
     let cap = extend.max_new_obligations;
     let selection = analysis.select(base_network, cap, &[]);
-    let not_filled = analysis.fill(base_network, &selection, cap).symbols.len();
-    Ok((selection, not_filled))
+    let Fill { symbols, skipped } = analysis.fill(base_network, &selection, cap);
+    let total = symbols.len();
+    if skipped || symbols.is_empty() {
+        return Ok(Planned {
+            selection,
+            network: None,
+            not_filled: total,
+            fill: Vec::new(),
+            filled: false,
+            stopped: None,
+        });
+    }
+    let wanted: BTreeSet<Symbol> = symbols.into_iter().collect();
+    let unfinished = selection.obligations.len();
+    let run_id = run.dir.id().clone();
+    let made = fill::run(run, base_inventory, base_records, &wanted, unfinished)
+        .map_err(|ended| failed(ended, &run_id))?;
+    if made.stopped.is_some() {
+        return Ok(Planned {
+            selection,
+            network: None,
+            not_filled: total,
+            fill: Vec::new(),
+            filled: false,
+            stopped: made.stopped,
+        });
+    }
+    let joined: Vec<Record> = base_records
+        .iter()
+        .chain(made.records.iter())
+        .cloned()
+        .collect();
+    let network = super::network_of(&joined)?;
+    let filled: Vec<Symbol> = made.filled.iter().cloned().collect();
+    let selection = analysis.select(&network, cap, &filled);
+    Ok(Planned {
+        selection,
+        network: Some(network),
+        not_filled: total.saturating_sub(made.filled.len()),
+        fill: made.records,
+        filled: true,
+        stopped: None,
+    })
+}
+
+/// The extension a step begins with: the fill's records and what the fill did.
+pub(super) fn begin(planned: &Planned) -> Extension {
+    Extension {
+        base: planned.fill.clone(),
+        filled: planned.filled,
+        report: NewChecks {
+            stopped: planned.stopped.clone(),
+            ..NewChecks::default()
+        },
+        ..Extension::default()
+    }
 }
 
 /// The obligations of `selection`, looked up in `network`, in the order the selection gives them.
@@ -394,9 +480,9 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
         }),
     };
     let payload = json!({
-        "filled": false,
+        "filled": extension.filled,
         "groups": extension.groups,
-        "sources": false,
+        "sources": extension.sources,
         "stopped": stopped,
     });
     let bytes = serde_json_canonicalizer::to_vec(&payload)
@@ -417,6 +503,92 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
     }
 }
 
+/// What Sources Disagree gave: its pairs that disagree, whether its reply was malformed, and a budget stop, which ends it.
+pub(super) struct Sources {
+    /// The pairs that disagree.
+    pub(super) suspected: Vec<Suspected>,
+    /// Whether the reply of the stage was malformed, so its pairs were not judged.
+    pub(super) malformed: bool,
+    /// The budget stop, when one ended the stage.
+    pub(super) stopped: Option<Stopped>,
+}
+
+/// Step 7 (O97): when a document or a test of the change changed, each pair of stated claims on one subject that cites a changed
+/// file is judged again by the build's stage, over `records` at the changed revision. A pair whose source is missing (`missing`) is
+/// skipped. Returns `None` when no document or test changed, so the stage does not run.
+pub(super) fn sources(
+    run: &mut Run<'_>,
+    changed: &Inventory<'_>,
+    records: &[Record],
+    files: &[FileChange],
+    missing: &BTreeSet<RecordId>,
+) -> Result<Option<Sources>, ReviseError> {
+    let paths: BTreeSet<RelPath> = files.iter().flat_map(group::paths_of).collect();
+    let package = changed.package.as_str();
+    let documents = paths.iter().any(|path| {
+        matches!(
+            role_of(package, path),
+            Some(SourceRole::Doc | SourceRole::Test)
+        )
+    });
+    if !documents {
+        return Ok(None);
+    }
+    let keep = |one: &Source, two: &Source| {
+        (paths.contains(&one.path) || paths.contains(&two.path))
+            && !missing.contains(&one.common.id)
+            && !missing.contains(&two.common.id)
+    };
+    let mut state = State {
+        records: records
+            .iter()
+            .map(|record| (record.id().clone(), record.clone()))
+            .collect(),
+        ..State::default()
+    };
+    match run.stage(sources_disagree::STAGE, &mut state, |run, state| {
+        disagree::run(run, changed, state, &keep)
+    }) {
+        Ok(()) => Ok(Some(Sources {
+            suspected: state.suspected,
+            malformed: false,
+            stopped: None,
+        })),
+        Err(Halt::Malformed { .. }) => Ok(Some(Sources {
+            suspected: Vec::new(),
+            malformed: true,
+            stopped: None,
+        })),
+        Err(Halt::Stop { stage, reason }) => Ok(Some(Sources {
+            suspected: Vec::new(),
+            malformed: false,
+            stopped: Some(Stopped {
+                stage: stage.to_owned(),
+                reason,
+                unfinished: 0,
+            }),
+        })),
+        Err(halt) => {
+            let run_id = run.dir.id().clone();
+            Err(failed(Ended::from(halt), &run_id))
+        }
+    }
+}
+
+/// Whether the `step` line of `run` says that Sources Disagree ran. The line is written before the commit, so a run that a
+/// resume completes has it.
+pub(super) fn stored_sources(run: &Run<'_>) -> Result<bool, ReviseError> {
+    let Some(digest) = run.index.stage(STEP) else {
+        return Err(ReviseError::Internal(
+            "the step's run has no step line".to_owned(),
+        ));
+    };
+    let bytes = run.store.get_log(&digest).map_err(ReviseError::Store)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
+    Ok(value.get("sources").and_then(Value::as_bool).unwrap_or(false))
+}
+
 /// Completes the run of the step once the revise made `network` (O96): stores its manifest, then appends its `complete` entry.
 /// Nothing is appended when the run is complete already.
 pub(super) fn finish(
@@ -424,6 +596,7 @@ pub(super) fn finish(
     key: &str,
     inventory: &Inventory<'_>,
     network: &Digest,
+    sources: bool,
 ) -> Result<(), ReviseError> {
     if run.index.complete().is_some() {
         return Ok(());
@@ -431,7 +604,11 @@ pub(super) fn finish(
     let state = State {
         search_status: Some(SearchStatus::Off),
         missing_status: Some(StageStatus::Off),
-        disagree_status: Some(StageStatus::Off),
+        disagree_status: Some(if sources {
+            StageStatus::Ran
+        } else {
+            StageStatus::Off
+        }),
         ..State::default()
     };
     let ledger = run

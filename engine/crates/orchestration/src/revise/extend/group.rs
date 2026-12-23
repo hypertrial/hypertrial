@@ -145,7 +145,7 @@ pub(super) fn diffs(sides: &Sides<'_>) -> Result<(Vec<Included>, Vec<String>), E
 }
 
 /// The paths a change names on the base or the changed side.
-fn paths_of(change: &FileChange) -> Vec<RelPath> {
+pub(super) fn paths_of(change: &FileChange) -> Vec<RelPath> {
     match change {
         FileChange::Added(path) | FileChange::Removed(path) | FileChange::Modified(path) => {
             vec![path.clone()]

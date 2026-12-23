@@ -789,6 +789,7 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -823,6 +824,7 @@ fn behavior_changed_finding_carries_the_stored_sentences_of_its_claim_and_obliga
             sentence,
             checks,
             obligations,
+            ..
         },
     ] = report.findings.as_slice()
     else {
@@ -920,6 +922,7 @@ fn an_orphan_whose_changed_check_fails_is_a_finding_with_its_base_sentences() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -1076,6 +1079,7 @@ fn a_counting_failed_body_is_behavior_changed() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -4815,4 +4819,68 @@ fn an_approved_check_with_a_refused_duplicate_reading_is_kept() {
     assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
     assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
     assert!(ws.store.verify().ok());
+}
+
+/// The inferred claim of `__init__`, which cites one line of the base's `queue.py`.
+fn init_claim(line: u64, quote: &str) -> Value {
+    json!({"claims": [{
+        "subject": "waiting_queue.queue.WaitingQueue.__init__",
+        "condition": "a queue is built",
+        "guarantee": "the capacity is stored",
+        "citations": [{"path": "waiting_queue/queue.py", "start": line, "end": line, "quote": quote}],
+        "assumptions": [],
+    }]})
+}
+
+/// The one obligation of the inferred claim of `__init__`.
+fn init_obligations() -> Value {
+    json!({"obligations": [
+        {"claim": 1, "subject": "waiting_queue.queue.WaitingQueue.__init__", "condition": "the capacity is an int", "guarantee": "the capacity is stored as given"},
+    ]})
+}
+
+/// The fidelity judgement of the one obligation of `__init__`, which covers its claim.
+fn init_fidelity() -> Value {
+    json!({
+        "judgements": [{"obligation": 1, "verdict": "part_of_claim"}],
+        "claim_covered": true,
+        "missing": "",
+    })
+}
+
+/// The stages of the fill for `__init__`, then the group of its one obligation.
+fn script_init_fill(models: &FakeModel, line: u64, quote: &str) {
+    models.script("claims-inferred", model_reply(init_claim(line, quote)));
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+}
+
+#[test]
+fn a_defect_is_a_finding_on_an_added_claim_and_is_marked() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    let [FindingEntry::BehaviorChanged { added_claim, .. }] = report.findings.as_slice() else {
+        panic!("one finding, got {:?}", report.findings);
+    };
+    assert!(*added_claim, "{:?}", report.findings);
+    assert!(!report.identity.carried.contains(&new_checks.added_claims[0]));
 }

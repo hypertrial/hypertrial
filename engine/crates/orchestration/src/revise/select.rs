@@ -3,16 +3,8 @@
 //!
 //! Both steps are pure. The change side is read once into an [`Analysis`] of a change: the two indexes, the changed symbols
 //! folded to their outermost function or method, and the code outside definitions. Each step takes a network, so a second
-//! selection after a fill reads the same [`Analysis`] and only the network differs. Nothing in `revise` calls them yet, so
-//! their outputs are not reported.
+//! selection after a fill reads the same [`Analysis`] and only the network differs. The step calls them in `revise`.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "step 1 and step 2 are not called by revise yet (O95)"
-    )
-)]
 
 use super::error::ReviseError;
 use crate::validate::contract::is_public_name;

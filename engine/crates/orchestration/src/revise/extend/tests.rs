@@ -355,7 +355,7 @@ impl Case {
     fn run_over(&self, asked: &[&Obligation]) -> Result<Extension, Ended> {
         let (mut run, inventory) = self.parts();
         let sides = self.sides(&inventory);
-        super::run(&mut run, &sides, asked)
+        super::run(&mut run, &sides, asked, super::Extension::default())
     }
 
     fn parts(&self) -> (Run<'_>, Inventory<'_>) {

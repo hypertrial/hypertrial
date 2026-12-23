@@ -3,6 +3,7 @@
 
 use super::extend::{Kept, NewChecks, Why};
 use super::select::{Selection, Tier};
+use crate::build::Suspected;
 use crate::report::Environment;
 use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
@@ -53,6 +54,8 @@ pub struct ReviseReport {
     pub changed_faults: Vec<FaultEntry>,
     /// The new checks of the step (O95 to O97). Present only when the step ran, so a revise without it has no such key.
     pub new_checks: Option<NewChecksReport>,
+    /// The pairs of Sources Disagree that disagree (O97). They are questions, not findings. Empty when the step did not judge them.
+    pub suspected: Vec<Suspected>,
 }
 
 /// The step of new checks, as a revise reports it (O95 to O97). Every list is in the order the step made it.
@@ -264,6 +267,9 @@ pub enum FindingEntry {
         /// discharges, read in the base network (O81). A check that discharges several of the claim's obligations gives
         /// the one with the lowest identifier. The rule is in `findings_of` in `revise/mod.rs`.
         obligations: Vec<String>,
+        /// Whether the claim was added by step 2 of the new checks (O97), so the gate can count it apart. Absent when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        added_claim: bool,
     },
 }
 

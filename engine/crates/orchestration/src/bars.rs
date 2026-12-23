@@ -255,6 +255,7 @@ mod tests {
 
     fn revise_report() -> ReviseReport {
         ReviseReport {
+            suspected: Vec::new(),
             base: Revision::new(&"a".repeat(40)).expect("revision"),
             revision: Revision::new(&"b".repeat(40)).expect("revision"),
             network: hypertrial_contracts::Digest::of_bytes(b"network"),
@@ -272,6 +273,7 @@ mod tests {
                 removed: Vec::new(),
             },
             findings: vec![FindingEntry::BehaviorChanged {
+                added_claim: false,
                 claim: id("clm-0002"),
                 sentence: "pkg.f: when the queue is full, enqueue rejects the item.".to_owned(),
                 checks: vec![id("chk-0002")],

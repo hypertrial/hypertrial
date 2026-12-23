@@ -76,7 +76,6 @@ use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
     ChangeSource, FileFault, Language, Origin, RepositoryError, Snapshot, SymbolIndex, apply_change,
 };
-use select::Selection;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -157,7 +156,7 @@ pub fn check(
     let inventory = symbols::inventory(&index);
     let network_records: Vec<Record> = network.records().cloned().collect();
     let missing = missing_sources(&network_records, snapshot);
-    let missing_ids = missing_ids(&missing);
+    let missing_ids = missing_id_set(&missing);
     let mut records = Vec::new();
     for record in &network_records {
         if !is_per_run(record) {
@@ -295,6 +294,7 @@ pub fn revise(
             base_faults,
             changed_faults,
             new_checks: None,
+            suspected: Vec::new(),
         })));
     }
 
@@ -317,7 +317,7 @@ pub fn revise(
         network: base_digest,
     };
     let missing = missing_sources(&base_records, &changed.changed);
-    let missing_ids = missing_ids(&missing);
+    let missing_ids = missing_id_set(&missing);
     let restamped = restamp_base(&base_records, &revision, &changed.changed, &missing_ids)?;
     let step_key = match extend {
         Some(extend) => Some(extend::key(
@@ -361,7 +361,8 @@ pub fn revise(
                         extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
                     let changed_inventory =
                         inventory_of(&revision, &changed.changed, extend.package)?;
-                    extend::finish(&mut open, key, &changed_inventory, &existing)?;
+                    let sources = extend::stored_sources(&open)?;
+                    extend::finish(&mut open, key, &changed_inventory, &existing, sources)?;
                 }
             }
             let unfinished = match ledger.completed_run(&existing)? {
@@ -398,7 +399,13 @@ pub fn revise(
             .filter(|record| is_per_run(record))
             .cloned()
             .collect();
-        let assembled = assemble(&change_view, restamped, per_run, &[])?;
+        let assembled = assemble(
+            &change_view,
+            restamped,
+            per_run,
+            &[],
+            &previous.iter().cloned().collect(),
+        )?;
         if network_of(&assembled.records)? != stored {
             return Err(ReviseError::Internal(format!(
                 "the stored network of revision {revision} is not the one this change makes: the store was changed after it was made, or an engine with other judging rules made it; in the second case, revise into a new store"
@@ -426,6 +433,7 @@ pub fn revise(
             base_faults,
             changed_faults,
             new_checks: None,
+            suspected: Vec::new(),
         })));
     }
 
@@ -444,15 +452,23 @@ pub fn revise(
     // The step's run is opened before any check runs, so a resume that is refused writes nothing.
     let mut step = match (extend, step_key.as_deref()) {
         (Some(extend), Some(key)) => {
-            let run = extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
-            let (selection, not_filled) =
-                extend::select(extend, base, &base_network, &changed, ports.languages)?;
+            let mut run = extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+            let base_inventory = inventory_of(base_revision, base, extend.package)?;
+            let planned = extend::plan(
+                extend,
+                &mut run,
+                &base_inventory,
+                base,
+                &base_records,
+                &base_network,
+                &changed,
+                ports.languages,
+            )?;
             Some(Stepped {
                 run_id: run.dir.id().clone(),
                 run,
                 key,
-                selection,
-                not_filled,
+                planned,
             })
         }
         _ => None,
@@ -469,9 +485,22 @@ pub fn revise(
     let mut per_run = std::mem::take(&mut round.records);
     let mut extension = Extension::default();
     if let Some(stepped) = step.as_mut() {
-        let asked = extend::asked(&base_network, &stepped.selection);
+        let planned = &stepped.planned;
+        let asked = if planned.stopped.is_some() {
+            Vec::new()
+        } else {
+            extend::asked(
+                planned.network.as_ref().unwrap_or(&base_network),
+                &planned.selection,
+            )
+        };
         let base_inventory_build = inventory_of(base_revision, base, extend_package(extend)?)?;
-        let claims = claims_of(&base_records);
+        let fill: Vec<Record> = base_records
+            .iter()
+            .chain(planned.fill.iter())
+            .cloned()
+            .collect();
+        let claims = claims_of(&fill);
         let sides = extend::Sides {
             base,
             inventory: &base_inventory_build,
@@ -481,26 +510,52 @@ pub fn revise(
             claims: &claims,
         };
         let run_id = stepped.run_id.clone();
-        extension = extend::run(&mut stepped.run, &sides, &asked)
+        extension = extend::run(&mut stepped.run, &sides, &asked, extend::begin(planned))
             .map_err(|ended| extend::failed(ended, &run_id))?;
-        extend::record(&mut stepped.run, &extension)?;
-        per_run.extend(extension.changed.iter().cloned());
     }
     // The new checks join the base only for the judgement: their base records are not in the stored network until the
     // commit, and their results at the base are stored by the step's `step` line.
-    let (judged_network, judged_base) = if extension.base.is_empty() {
-        (None, restamped)
+    let (judged_network, judged_base, missing) = if extension.base.is_empty() {
+        (None, restamped, missing)
     } else {
         let joined: Vec<Record> = base_records
             .iter()
             .chain(extension.base.iter())
             .cloned()
             .collect();
-        (
-            Some(network_of(&joined)?),
-            restamp_base(&joined, &revision, &changed.changed, &missing_ids)?,
-        )
+        // The sources of the new records can be missing too (O97).
+        let missing = missing_sources(&joined, &changed.changed);
+        let restamped = restamp_base(&joined, &revision, &changed.changed, &missing_id_set(&missing))?;
+        (Some(network_of(&joined)?), restamped, missing)
     };
+    // Sources Disagree (O97) judges the pairs at the changed revision, so it runs after the join and before the step's line.
+    if let Some(stepped) = step.as_mut() {
+        let changed_inventory = inventory_of(&revision, &changed.changed, extend_package(extend)?)?;
+        let sources = extend::sources(
+            &mut stepped.run,
+            &changed_inventory,
+            &judged_base,
+            &changed.files,
+            &missing_id_set(&missing),
+        )?;
+        if let Some(sources) = sources {
+            if let Some(stopped) = sources.stopped {
+                extension.report.stopped = Some(stopped);
+            } else {
+                extension.sources = true;
+                extension.suspected = sources.suspected;
+            }
+            if sources.malformed {
+                extension
+                    .report
+                    .malformed
+                    .push(crate::prompt::sources_disagree::STAGE.to_owned());
+            }
+        }
+        extend::record(&mut stepped.run, &extension)?;
+        per_run.extend(extension.changed.iter().cloned());
+    }
+    let base_claims: BTreeSet<RecordId> = previous.iter().cloned().collect();
     let change_view = Transition {
         base_network: judged_network.as_ref().unwrap_or(&base_network),
         from: base_revision,
@@ -509,7 +564,13 @@ pub fn revise(
         index: &index,
         inventory: &inventory,
     };
-    let assembled = assemble(&change_view, judged_base, per_run, &round.errors)?;
+    let assembled = assemble(
+        &change_view,
+        judged_base,
+        per_run,
+        &round.errors,
+        &base_claims,
+    )?;
     let origin = origin_of(&changed.changed)?;
     let spent = match &step {
         Some(stepped) => {
@@ -522,14 +583,16 @@ pub fn revise(
         None => Cost::from_micro_dollars(0),
     };
     let new_checks = step.as_ref().map(|stepped| {
-        NewChecksReport::of(
+        let mut report = NewChecksReport::of(
             &stepped.run_id,
-            &stepped.selection,
-            stepped.not_filled,
+            &stepped.planned.selection,
+            stepped.planned.not_filled,
             &extension.report,
             &assembled.downgraded,
             spent,
-        )
+        );
+        report.added_claims = claim_ids(&extension.base);
+        report
     });
     let changed_inventory = match &step {
         Some(_) => Some(inventory_of(
@@ -573,6 +636,7 @@ pub fn revise(
                 base_faults,
                 changed_faults,
                 new_checks,
+                suspected: extension.suspected.clone(),
             };
             let bytes =
                 EngineReport::from_revise(&report).and_then(|engine| engine.canonical_json());
@@ -582,7 +646,13 @@ pub fn revise(
     // The run is completed once its network is committed: its manifest names the network, and the `complete` entry names
     // the manifest. A crash before this line is repaired by a resume that writes only this entry (O96).
     if let (Some(stepped), Some(inventory)) = (step.as_mut(), changed_inventory.as_ref()) {
-        extend::finish(&mut stepped.run, stepped.key, inventory, &made.network)?;
+        extend::finish(
+            &mut stepped.run,
+            stepped.key,
+            inventory,
+            &made.network,
+            extension.sources,
+        )?;
     }
     Ok(Revised::Made(Box::new(made)))
 }
@@ -595,10 +665,8 @@ struct Stepped<'a> {
     run_id: RecordId,
     /// The step's key, which the run's `run` line names.
     key: &'a str,
-    /// What step 1 selected.
-    selection: Selection,
-    /// The symbols step 2 would have filled, which are counted.
-    not_filled: usize,
+    /// What steps 1 and 2 gave: the selection, and the fill.
+    planned: extend::Planned,
 }
 
 /// The run's identifier of a stored report that was made with the new checks, or `None` for a report without them.
@@ -716,6 +784,7 @@ fn assemble(
     mut records: Vec<Record>,
     per_run: Vec<Record>,
     errors: &[CheckError],
+    base_claims: &BTreeSet<RecordId>,
 ) -> Result<Assembled, ReviseError> {
     records.extend(per_run);
     let base_records: Vec<Record> = change.base_network.records().cloned().collect();
@@ -762,13 +831,23 @@ fn assemble(
         change.index,
     )?;
 
-    let findings = findings_of(
+    let mut findings = findings_of(
         carry_findings(change.base_network, &carry)?,
         change.base_network,
     )?;
+    // A claim the step added is not in the base's identity, and its findings are marked (O97).
+    for finding in &mut findings {
+        let FindingEntry::BehaviorChanged {
+            claim, added_claim, ..
+        } = finding;
+        *added_claim = !base_claims.contains(&*claim);
+    }
     let mut orphans = Vec::new();
     let mut removed = Vec::new();
     for claim in carry.claims() {
+        if !base_claims.contains(&claim.claim) {
+            continue;
+        }
         match &claim.class {
             CarryClass::Orphaned(reasons) => orphans.push(OrphanEntry {
                 claim: claim.claim.clone(),
@@ -790,7 +869,11 @@ fn assemble(
     }
     Ok(Assembled {
         records,
-        carried: success.verified,
+        carried: success
+            .verified
+            .into_iter()
+            .filter(|claim| base_claims.contains(claim))
+            .collect(),
         findings,
         orphans,
         removed,
@@ -843,6 +926,7 @@ fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntr
                     sentence: record.sentence().as_str().to_owned(),
                     checks: check_ids,
                     obligations: obligation_sentences,
+                    added_claim: false,
                 })
             }
             _ => Err(ReviseError::Internal(
@@ -1063,7 +1147,7 @@ fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, Mi
     found
 }
 
-fn missing_ids(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
+fn missing_id_set(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
     missing.iter().map(|(id, _)| id.clone()).collect()
 }
 
@@ -1359,6 +1443,7 @@ mod tests {
         assert_eq!(
             findings,
             vec![FindingEntry::BehaviorChanged {
+                added_claim: false,
                 claim: id("clm-a"),
                 sentence: CLAIM_A.to_owned(),
                 checks: vec![id("chk-c"), id("chk-e")],
