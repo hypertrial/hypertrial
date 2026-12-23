@@ -2,11 +2,11 @@
 //! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
 //! with it.
 
-use super::call::{Checked, Gathered, Keyed, Validate};
+use super::call::{Checked, Gathered, Keyed, Validate, ask_group};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{Rejected, StageOut, State};
-use super::{Halt, Run, Step};
+use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::{Prompt, claims_inferred, claims_stated};
 use crate::validate::citations::{self, Cite};
@@ -43,26 +43,36 @@ impl Keyed for Candidate {
     }
 }
 
-/// Stage S1a: the stated claims, from the documents and tests of the target. One call.
+/// Stage S1a: the stated claims, from the documents and tests of the target. One call for all of them, split in halves
+/// when its answer is cut off (O99).
 pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
     let mut out = StageOut::default();
     let files = inventory.document_and_test_files();
     if files.is_empty() {
         return Ok(out);
     }
-    let prompt = claims_stated::prompt(
-        inventory.snapshot,
-        &inventory.index,
-        &inventory.package,
-        &files,
-    )?;
-    let items = gather_claims(
+    let items = ask_group(
         run,
         claims_stated::STAGE,
-        &prompt,
         &mut out,
-        None,
-        &|value, info| validate_reply(inventory, Basis::Stated, None, value, info),
+        &files,
+        &|path: &RelPath| path.as_str().to_owned(),
+        &|run, group, out| {
+            let prompt = claims_stated::prompt(
+                inventory.snapshot,
+                &inventory.index,
+                &inventory.package,
+                group,
+            )?;
+            gather_claims(
+                run,
+                claims_stated::STAGE,
+                &prompt,
+                out,
+                group,
+                &|value, info| validate_reply(inventory, Basis::Stated, None, value, info),
+            )
+        },
     )?;
     write(
         run,
@@ -91,20 +101,29 @@ pub(crate) fn inferred(
         if !sent_for(inventory, only, &file) {
             continue;
         }
-        let prompt = claims_inferred::prompt(
-            inventory.snapshot,
-            &inventory.index,
-            &inventory.package,
-            &file,
-            only,
-        )?;
-        items.extend(gather_claims(
+        items.extend(ask_group(
             run,
             claims_inferred::STAGE,
-            &prompt,
             &mut out,
-            Some(&file),
-            &|value, info| validate_reply(inventory, Basis::Inferred, only, value, info),
+            std::slice::from_ref(&file),
+            &|path: &RelPath| path.as_str().to_owned(),
+            &|run, group, out| {
+                let prompt = claims_inferred::prompt(
+                    inventory.snapshot,
+                    &inventory.index,
+                    &inventory.package,
+                    &file,
+                    only,
+                )?;
+                gather_claims(
+                    run,
+                    claims_inferred::STAGE,
+                    &prompt,
+                    out,
+                    group,
+                    &|value, info| validate_reply(inventory, Basis::Inferred, only, value, info),
+                )
+            },
         )?);
     }
     write(
@@ -119,50 +138,39 @@ pub(crate) fn inferred(
     Ok(out)
 }
 
-/// Gathers the claims of one prompt (S1a, S1b). An answer cut off at the output limit is not split, since its claims are not
-/// items of their own. The request is sent once more with one sentence added, which asks for at most 30 claims, the most
-/// important first, and that answer is kept. Its rejected list entry says that claims may be missing (O87). A second cut-off
-/// stops the stage, and both requests are voided, so a resume asks again.
+/// Gathers the claims of one group of files, with one prompt (S1a, S1b). An answer cut off at the output limit is not split
+/// here: `ask_group` splits a group of several files. A group of one file is sent once more with one sentence added, which
+/// asks for at most 15 claims, the most important first (O99). That answer is kept, and its rejected list entry says that
+/// claims may be missing. A second cut-off gives `Gathered::Cut`, so `ask_group` refuses the file, named by its path.
 fn gather_claims(
     run: &mut Run<'_>,
     stage: &'static str,
     prompt: &Prompt,
     out: &mut StageOut,
-    file: Option<&RelPath>,
+    group: &[RelPath],
     validate: &Validate<'_, Candidate>,
-) -> Step<Vec<Candidate>> {
-    let first = match run.gather(stage, prompt, out, validate)? {
-        Gathered::Items(items) => return Ok(items),
-        Gathered::Cut(keys) => keys,
-        Gathered::Malformed(reason) => return Err(Halt::Malformed { stage, reason }),
+) -> Step<Gathered<Candidate>> {
+    let answer = run.gather(stage, prompt, out, validate)?;
+    let Gathered::Cut = answer else {
+        return Ok(answer);
+    };
+    let [file] = group else {
+        return Ok(Gathered::Cut);
     };
     match run.gather(stage, &prompt.after_cut(), out, validate)? {
-        Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
         Gathered::Items(items) => {
-            // A request about one file names it, so that the entries of several files can be told apart.
-            let reason = match file {
-                Some(file) => format!(
-                    "the answer for {} reached the output limit, so claims may be missing from it",
-                    file.as_str()
-                ),
-                None => "the answer reached the output limit, so claims may be missing".to_owned(),
-            };
             out.rejected.push(Rejected {
                 stage: stage.to_owned(),
                 item: "reply".to_owned(),
-                reason,
+                reason: format!(
+                    "the answer for {} reached the output limit, so claims may be missing from it",
+                    file.as_str()
+                ),
                 record: None,
             });
-            Ok(items)
+            Ok(Gathered::Items(items))
         }
-        Gathered::Cut(second) => {
-            run.void(&first)?;
-            run.void(&second)?;
-            Err(Halt::Stop {
-                stage,
-                reason: "the answer reached the output limit twice".to_owned(),
-            })
-        }
+        answer => Ok(answer),
     }
 }
 
@@ -442,10 +450,9 @@ pub(crate) fn model(info: &CallInfo) -> Provenance {
 #[cfg(test)]
 mod tests {
     use super::{gather_claims, inferred, sent_for, validate_reply};
-    use crate::build::Halt;
     use crate::build::call;
-    use crate::build::call::Checked;
     use crate::build::call::tests::reply;
+    use crate::build::call::{Checked, Gathered};
     use crate::build::claims::Candidate;
     use crate::build::inventory::Inventory;
     use crate::build::journal::CallInfo;
@@ -626,9 +633,9 @@ def fill(values):
         assert!(out.rejected.is_empty(), "and is not refused either");
     }
 
-    /// A reply malformed in the first request and in the repair is a halt of the stage, not an empty answer.
+    /// A reply malformed in the first request and in the repair is a malformed group, not an empty answer.
     #[test]
-    fn gather_claims_gives_a_halt_when_the_reply_stays_malformed() {
+    fn gather_claims_gives_a_malformed_group_when_the_reply_stays_malformed() {
         let (_dir, store) = call::tests::store();
         let model = FakeModel::new();
         model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
@@ -653,18 +660,17 @@ def fill(values):
             claims_inferred::STAGE,
             &prompt,
             &mut StageOut::default(),
-            None,
+            &[],
             &refuse,
         );
-        let Err(Halt::Malformed { stage, .. }) = answer else {
-            panic!("the malformed reply is a halt of the stage");
+        let Ok(Gathered::Malformed(_)) = answer else {
+            panic!("the malformed reply is a malformed group");
         };
-        assert_eq!(stage, claims_inferred::STAGE);
     }
 
-    /// The same halt after a first answer cut off at the output limit: the second request is malformed too.
+    /// The same after a first answer cut off at the output limit: the one-file request once more is malformed too.
     #[test]
-    fn gather_claims_gives_a_halt_when_the_second_request_after_a_cut_is_malformed() {
+    fn gather_claims_gives_a_malformed_group_when_the_request_after_a_cut_is_malformed() {
         let (_dir, store) = call::tests::store();
         let model = FakeModel::new();
         model.script(
@@ -691,17 +697,17 @@ def fill(values):
         let refuse = |_: &Value, _: &CallInfo| -> Checked<Candidate> {
             Err("the reply is not a JSON object".to_owned())
         };
+        let file = [RelPath::new("pkg/other.py").expect("a path")];
         let answer = gather_claims(
             &mut run,
             claims_inferred::STAGE,
             &prompt,
             &mut StageOut::default(),
-            None,
+            &file,
             &refuse,
         );
-        let Err(Halt::Malformed { stage, .. }) = answer else {
-            panic!("the malformed second request is a halt of the stage");
+        let Ok(Gathered::Malformed(_)) = answer else {
+            panic!("the malformed request after the cut is a malformed group");
         };
-        assert_eq!(stage, claims_inferred::STAGE);
     }
 }

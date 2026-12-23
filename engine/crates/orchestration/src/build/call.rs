@@ -33,10 +33,8 @@ pub(crate) type Ask<'a, I, T> = dyn Fn(&mut Run<'_>, &[I], &mut StageOut) -> Ste
 /// The outcome of one request: its reply, or its answer cut off at the output limit in a stage that recovers from it (O87).
 pub(crate) enum Asked {
     Reply(Reply),
-    /// The answer was cut off. Its request is indexed as cut off under `key`.
-    Cut {
-        key: String,
-    },
+    /// The answer was cut off. Its request is indexed as cut off.
+    Cut,
 }
 
 /// What a gather made of its requests.
@@ -44,8 +42,8 @@ pub(crate) enum Gathered<T> {
     /// The accepted items, of the first reply and of its repair.
     Items(Vec<T>),
     /// Nothing of the group is usable: its answer reached the output limit, or so did the repair of a reply refused as a
-    /// whole (O87). Names the requests that were cut off, by key, so a stage that gives up can void them.
-    Cut(Vec<String>),
+    /// whole (O87). The requests stay indexed as cut off; the caller splits the group or refuses its one item.
+    Cut,
     /// The repaired reply is malformed as a whole, in a run that makes such a reply final (`Run::malformed_is_final`). Names
     /// the refusal. No item of the group is kept, and no request is voided, so a resume refuses the same reply without a call.
     Malformed(String),
@@ -56,7 +54,7 @@ impl<T> Gathered<T> {
     pub(crate) fn items(self, stage: &'static str) -> Step<Vec<T>> {
         match self {
             Self::Items(items) => Ok(items),
-            Self::Cut(_) => Err(Halt::Failed(BuildError::Invariant(format!(
+            Self::Cut => Err(Halt::Failed(BuildError::Invariant(format!(
                 "stage {stage} was cut off, and it does not recover from that"
             )))),
             Self::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
@@ -133,7 +131,7 @@ impl Run<'_> {
             if !self.settled(&call)? {
                 self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
             }
-            return Ok(Asked::Cut { key });
+            return Ok(Asked::Cut);
         }
         let call = self.next_call()?;
         if request.call != call {
@@ -259,7 +257,7 @@ impl Run<'_> {
                 self.settle(&call, stage, "unknown", TransferOutcome::Failed, charged)?;
                 check_echo(&call, &echoed)?;
                 if recovering {
-                    return Ok(Asked::Cut { key });
+                    return Ok(Asked::Cut);
                 }
                 Err(Halt::Stop {
                     stage,
@@ -336,8 +334,6 @@ impl Run<'_> {
         let mut deferred: Vec<(String, String, Value)> = Vec::new();
         let mut request = prompt.request(self.next_call()?)?;
         let mut sent: Vec<String> = Vec::new();
-        // The requests of this gather whose answer was cut off, by key.
-        let mut cut: Vec<String> = Vec::new();
         for attempt in 0..2 {
             // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
             // the same repair accepts: the snapshot is taken before this attempt's items are read.
@@ -376,13 +372,12 @@ impl Run<'_> {
                     };
                     (reply.value, checked)
                 }
-                Asked::Cut { key } => {
-                    cut.push(key);
+                Asked::Cut => {
                     // The first request has no reply to repair, so the group is cut. So is the repair of a reply refused as a
                     // whole: nothing was accepted, and that reply's refusal is not recorded (O87). Otherwise a repair that is
                     // cut off yields nothing, and the first reply's refusals are recorded below with their first reasons.
                     if attempt == 0 || deferred.iter().any(|(item, _, _)| item == "reply") {
-                        return Ok(Gathered::Cut(cut));
+                        return Ok(Gathered::Cut);
                     }
                     (Value::Null, Vec::new())
                 }
@@ -526,14 +521,6 @@ impl Run<'_> {
         .map_err(|error| BuildError::Invariant(error.to_string()))?;
         Ok(self.store.put_rejected(&bytes)?)
     }
-
-    /// Voids the replies and the cut-off answers of the requests named by `keys`, so a resume asks them again.
-    pub(crate) fn void(&mut self, keys: &[String]) -> Step<()> {
-        for key in keys {
-            self.index.void(&self.dir, key)?;
-        }
-        Ok(())
-    }
 }
 
 /// Asks one group of a stage that recovers from a cut-off answer (O87). `ask` makes the group's request and gathers its items.
@@ -551,7 +538,7 @@ pub(crate) fn ask_group<I, T>(
     match ask(run, group, out)? {
         Gathered::Items(items) => Ok(items),
         Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
-        Gathered::Cut(_) => {
+        Gathered::Cut => {
             if let [only] = group {
                 refuse_cut(run, stage, out, label(only))?;
                 return Ok(Vec::new());
