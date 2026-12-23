@@ -1,6 +1,6 @@
 # Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
-Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. The owner has not yet approved this brief as a whole or Phase 2A's limit, so no model call is made until they do.
+Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. On 2026-12-23 the owner approved this brief as revised by the 2026-12-22 change block in Phase 2A, and Phase 2A's $60 limit, on both targets. The $20 reserve is not part of that approval. If the gate looks likely to cost more than what is left of the $60, the owner is asked before it runs.
 
 Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).
 
@@ -52,7 +52,7 @@ Phase 2A changes `revise` and adds no record types. Revise has no model call tod
 
 **Diagnosis, 2026-12-22 ($0).** Done from the stored networks of both Phase 1 runs, by an agent that writes no engine code. All five misses are of the third kind, in every network: a claim covers the behaviour, a check is attached, it ran on the changed code, and it passed. Two of the five can be written as a trace today. The other three cannot, whatever the model writes: two need more than the 200 steps a trace may have, and one needs an operation that traces lack.
 
-**Proposed change to this phase, 2026-12-22. Waits for the owner.** The design below stands, with the changes in this block.
+**Change to this phase, proposed on 2026-12-22 and approved by the owner on 2026-12-23.** The design below stands, with the changes in this block.
 
 *Wider traces come first.* Checks stay data, and no model code runs. The trace gains:
 
@@ -234,7 +234,7 @@ One pull request each, on disjoint directories. Contracts items run one at a tim
 | Item | Directory | Live |
 | --- | --- | --- |
 | A1 `make check` green, harness lint, schema minimums, `revise` harness-version refusal, check-to-obligation rule, output-limit recovery | `orchestration`, `decision` | |
-| A1b wider traces: `check` content (contracts lane), harness, validators and prompt. Proposed, waits for the owner | `contracts`, `adapters`, `orchestration` | |
+| A1b wider traces: `check` content (contracts lane), harness, validators and prompt | `contracts`, `adapters`, `orchestration` | |
 | A2 selection and filling on the base (`extend.rs`, model port) | `orchestration` | Model |
 | A3 new checks on both revisions, counting rule | `orchestration`, `decision` | Model |
 | A4 Sources Disagree on touched claims | `orchestration` | Model |
