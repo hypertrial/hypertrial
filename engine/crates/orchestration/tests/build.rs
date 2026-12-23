@@ -3404,8 +3404,9 @@ fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
 fn a_build_passes_purpose_base_on_every_run_it_makes_and_on_a_resume() {
     // O92: a build judges at base, so each run it makes has the purpose base. The kill is made in the second check run, so the
     // resume begins the second check again (`begin`, with its begun entry) and decides the first, which completed, again
-    // (`reuse`). No run reaches a symbol, so at base each of them is refused. A run decided at changed would be accepted, and
-    // the resume would then differ from the check it stored (`reuse`), or its run would not be base (`begin`).
+    // (`reuse`). No run reaches a symbol, so at base each of them is refused. The purposes given to the runs come from
+    // `begin`. `reuse` makes no run, and a build's `mismatch` judges at base whatever purpose `reuse` names, so this test
+    // does not guard the purpose there.
     let fixture = Fixture::new(&[]);
     let nonces = CounterNonce::default();
     let runner = Runner::default();
