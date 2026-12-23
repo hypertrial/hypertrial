@@ -287,6 +287,10 @@ pub(crate) struct Run<'a> {
     pub(crate) replayed: u64,
     /// Whether the search runs, and its cap.
     pub(crate) search: Search,
+    /// Whether a reply still malformed after its repair is final: the gather returns `Gathered::Malformed`, voids nothing and
+    /// keeps the reply in the index, so a resume refuses it again without a call (O96). A build stops its stage on such a reply
+    /// instead (O28), so a build's run has this false.
+    pub(crate) malformed_is_final: bool,
     /// The environment this invocation's runner runs under, when a resumed run was started under another.
     pub(crate) mismatch: Option<Mismatch>,
 }
@@ -534,6 +538,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         replayed: 0,
         search: input.search,
         mismatch,
+        malformed_is_final: false,
     };
     let mut state = State::default();
     for (path, reason) in &inventory.skipped {

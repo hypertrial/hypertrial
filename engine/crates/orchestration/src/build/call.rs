@@ -46,6 +46,9 @@ pub(crate) enum Gathered<T> {
     /// Nothing of the group is usable: its answer reached the output limit, or so did the repair of a reply refused as a
     /// whole (O87). Names the requests that were cut off, by key, so a stage that gives up can void them.
     Cut(Vec<String>),
+    /// The repaired reply is malformed as a whole, in a run that makes such a reply final (`Run::malformed_is_final`). Names
+    /// the refusal. No item of the group is kept, and no request is voided, so a resume refuses the same reply without a call.
+    Malformed(String),
 }
 
 impl<T> Gathered<T> {
@@ -56,8 +59,17 @@ impl<T> Gathered<T> {
             Self::Cut(_) => Err(Halt::Failed(BuildError::Invariant(format!(
                 "stage {stage} was cut off, and it does not recover from that"
             )))),
+            Self::Malformed(reason) => Err(final_malformed(stage, &reason)),
         }
     }
+}
+
+/// The error of a stage that gets a final malformed reply in a build, which makes no such reply: only a run that sets
+/// `Run::malformed_is_final` gets one.
+pub(crate) fn final_malformed(stage: &str, reason: &str) -> Halt {
+    Halt::Failed(BuildError::Invariant(format!(
+        "stage {stage} got a final malformed reply, which only a run that makes it final gets: {reason}"
+    )))
 }
 
 /// The reason an item carries when its answer reached the output limit and nothing of it was kept (O87).
@@ -341,8 +353,12 @@ impl Run<'_> {
                     let checked = match validate(&reply.value, &reply.info) {
                         Ok(checked) => checked,
                         // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused
-                        // call. Its replies are voided, so a resume asks the stage again under new call identifiers.
+                        // call. Its replies are voided, so a resume asks the stage again under new call identifiers. In a run
+                        // where it is final, the group gives `Gathered::Malformed` and nothing is voided.
                         Err(shape) if attempt == 1 => {
+                            if self.malformed_is_final {
+                                return Ok(Gathered::Malformed(shape));
+                            }
                             for key in &sent {
                                 self.index.void(&self.dir, key)?;
                             }
@@ -527,6 +543,7 @@ pub(crate) fn ask_group<I, T>(
 ) -> Step<Vec<T>> {
     match ask(run, group, out)? {
         Gathered::Items(items) => Ok(items),
+        Gathered::Malformed(reason) => Err(final_malformed(stage, &reason)),
         Gathered::Cut(_) => {
             if let [only] = group {
                 refuse_cut(run, stage, out, label(only))?;
@@ -636,5 +653,152 @@ fn part_key(part: &Part) -> Value {
             "sha256": included.digest().to_string(),
         }),
         Part::Record { id, json } => json!({"record": id.as_str(), "json": json}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Checked, Gathered, Halt, Keyed, request_key};
+    use crate::build::journal::{CallInfo, Index};
+    use crate::build::state::StageOut;
+    use crate::build::{Run, Search};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::{CheckRunner, IdKind, ModelCallError, ModelCalls, ModelReply, NonceSource};
+    use crate::prompt::{Prompt, Repair};
+    use crate::store::Store;
+    use hypertrial_contracts::{Cost, RecordId, Revision, Text};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    #[derive(Debug)]
+    struct Item(String);
+
+    impl Keyed for Item {
+        fn key(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    /// Accepts a reply that names its item in `ok`. Any other reply is malformed as a whole.
+    fn validate(value: &Value, _info: &CallInfo) -> Checked<Item> {
+        let name = value
+            .get("ok")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "the reply has no ok text".to_owned())?;
+        Ok(vec![(name.to_owned(), Ok(Item(name.to_owned())))])
+    }
+
+    fn prompt() -> Prompt {
+        Prompt {
+            stage: "test-stage",
+            prompt_version: "test-stage/1",
+            instruction: "Reply with the ok text.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::Complete,
+        }
+    }
+
+    /// A reply that the validator refuses as a whole.
+    fn malformed_reply() -> Result<ModelReply, ModelCallError> {
+        Ok(ModelReply {
+            value: json!({"bad": true}),
+            call: RecordId::new("call-echoed").expect("a call"),
+            model: Text::new("a-model").expect("a model"),
+            cost: Cost::from_micro_dollars(1_000),
+        })
+    }
+
+    fn store() -> (TempDir, Store) {
+        let dir = TempDir::new().expect("a temporary directory");
+        let store = Store::create(&dir.path().join("state"), "test-target").expect("the store");
+        (dir, store)
+    }
+
+    /// The key of the first request of the prompt. The key does not depend on the call identifier.
+    fn first_key() -> String {
+        let call = RecordId::new("call-run-0001-1").expect("a call");
+        request_key(&prompt().request(call).expect("a request")).expect("a key")
+    }
+
+    /// A run over `run`'s directory, read as a build or a resume reads it.
+    fn open<'a>(
+        store: &'a Store,
+        run: &RecordId,
+        models: &'a dyn ModelCalls,
+        checks: &'a dyn CheckRunner,
+        nonces: &'a dyn NonceSource,
+        malformed_is_final: bool,
+    ) -> Run<'a> {
+        let dir = store.run_dir(run).expect("the run directory");
+        let index = Index::open(&dir).expect("the index");
+        Run {
+            store,
+            models,
+            checks,
+            nonces,
+            revision: Revision::new(&"a".repeat(40)).expect("a revision"),
+            dir,
+            index,
+            replayed: 0,
+            search: Search::Off,
+            mismatch: None,
+            malformed_is_final,
+        }
+    }
+
+    #[test]
+    fn a_build_stops_on_a_reply_still_malformed_after_its_repair_and_voids_its_requests() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let stopped = build.gather("test-stage", &prompt(), &mut StageOut::default(), &validate);
+        let Err(Halt::Stop { reason, .. }) = stopped else {
+            panic!("a build stops on a malformed reply");
+        };
+        assert!(reason.contains("still malformed"), "{reason}");
+        assert!(
+            build.index.reply(&first_key()).is_none(),
+            "the requests are voided, so a resume asks them again"
+        );
+    }
+
+    #[test]
+    fn a_step_takes_a_reply_still_malformed_after_its_repair_as_final_and_a_replay_makes_no_call() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut step = open(&store, &run, &model, &checks, &nonces, true);
+        let answer = step
+            .gather("test-stage", &prompt(), &mut StageOut::default(), &validate)
+            .expect("the gather of the step");
+        let Gathered::Malformed(reason) = answer else {
+            panic!("the reply is final in the step");
+        };
+        assert!(reason.contains("the reply has no ok text"), "{reason}");
+        assert!(
+            step.index.reply(&first_key()).is_some(),
+            "the reply stays in the index"
+        );
+        let calls = model.requests().len();
+        assert_eq!(calls, 2, "the first request and its repair");
+
+        // A resume reads the same index, and the model has no reply left to give, so any call would fail the gather.
+        let mut resumed = open(&store, &run, &model, &checks, &nonces, true);
+        let answer = resumed
+            .gather("test-stage", &prompt(), &mut StageOut::default(), &validate)
+            .expect("the replayed gather");
+        let Gathered::Malformed(again) = answer else {
+            panic!("the replayed reply is final too");
+        };
+        assert_eq!(again, reason);
+        assert_eq!(model.requests().len(), calls, "the replay makes no call");
     }
 }

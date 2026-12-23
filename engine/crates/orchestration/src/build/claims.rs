@@ -2,7 +2,7 @@
 //! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
 //! with it.
 
-use super::call::{Checked, Gathered, Keyed, Validate};
+use super::call::{Checked, Gathered, Keyed, Validate, final_malformed};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{Rejected, StageOut, State};
@@ -134,8 +134,10 @@ fn gather_claims(
     let first = match run.gather(stage, prompt, out, validate)? {
         Gathered::Items(items) => return Ok(items),
         Gathered::Cut(keys) => keys,
+        Gathered::Malformed(reason) => return Err(final_malformed(stage, &reason)),
     };
     match run.gather(stage, &prompt.after_cut(), out, validate)? {
+        Gathered::Malformed(reason) => Err(final_malformed(stage, &reason)),
         Gathered::Items(items) => {
             // A request about one file names it, so that the entries of several files can be told apart.
             let reason = match file {
