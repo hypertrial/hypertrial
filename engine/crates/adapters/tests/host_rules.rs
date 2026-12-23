@@ -4,14 +4,17 @@
 
 mod support;
 
-use hypertrial_adapters::Harness;
-use hypertrial_adapters::PythonHarness;
+use hypertrial_adapters::{
+    AdapterError, CheckRun, Harness, Purpose, PythonHarness, Role, RunInputs, run_check,
+};
+use hypertrial_contracts::{Check, Record, RecordId, Revision, RunOutcome, Symbol};
+use hypertrial_runner::{FakeRunner, ImageRef, Outcome};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use support::{NONCE, Scratch};
+use support::{IMAGE, NONCE, Scratch, report, result};
 
 const CORE: &str = r#"import sqlite3
 
@@ -242,7 +245,11 @@ fn run_harness_with(doc: &Value, step_seconds: u64, extra: &[(&str, String)]) ->
     let scratch = Scratch::new("host-rules");
     write_rules(scratch.snapshot());
     for (name, source) in extra {
-        fs::write(scratch.snapshot().join("src").join("rulespkg").join(name), source).expect("extra module");
+        fs::write(
+            scratch.snapshot().join("src").join("rulespkg").join(name),
+            source,
+        )
+        .expect("extra module");
     }
     let trace_path = scratch.work().join("trace.json");
     fs::write(&trace_path, doc.to_string()).expect("trace");
@@ -1056,7 +1063,10 @@ fn a_report_still_over_the_limit_drops_each_steps_reached_list() {
     for index in 0..2500 {
         source.push_str(&format!("def f{index}():\n    return {index}\n\n"));
     }
-    source.push_str(&format!("def touch():\n    [{}]\n    return None\n", calls.join(", ")));
+    source.push_str(&format!(
+        "def touch():\n    [{}]\n    return None\n",
+        calls.join(", ")
+    ));
     let steps: Vec<Value> = (0..40)
         .map(|_| {
             json!({"call": {"operation": "rulespkg.many.touch", "args": []}, "expect": {"returns": null}, "observations": []})
@@ -1064,10 +1074,235 @@ fn a_report_still_over_the_limit_drops_each_steps_reached_list() {
         .collect();
     let (stdout, status) = run_harness_with(&document("base", steps), 30, &[("many.py", source)]);
     assert_eq!(status, 0);
-    assert!(stdout.len() < 1024 * 1024, "the report fits the limit: {} bytes", stdout.len());
+    assert!(
+        stdout.len() < 1024 * 1024,
+        "the report fits the limit: {} bytes",
+        stdout.len()
+    );
     let report: Value = serde_json::from_str(stdout.trim()).expect("a report");
     assert_eq!(outcome_of(&report), "passed", "{report}");
-    assert!(report["steps"][0].get("reached").is_none(), "the step's reached list is dropped");
-    assert!(report["entered"].as_object().expect("entered").len() > 2500, "entered keeps every symbol");
+    assert!(
+        report["steps"][0].get("reached").is_none(),
+        "the step's reached list is dropped"
+    );
+    assert!(
+        report["entered"].as_object().expect("entered").len() > 2500,
+        "entered keeps every symbol"
+    );
 }
 
+const ENTERED: &str = "rulespkg.core.Ledger.feed";
+
+fn check_with(steps: &Value) -> Check {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/full_queue_check.json")).expect("the fixture");
+    fixture["body"] = json!({"steps": steps});
+    match Record::from_json(&fixture.to_string()).expect("the check parses") {
+        Record::Check(check) => check,
+        _ => panic!("the fixture is not a check"),
+    }
+}
+
+/// Runs `run_check` at base over the body and the control, each judged by the real harness, and a witness that reaches
+/// the subject. Each report's isolation is set to its claim, as `host_harness.rs` does.
+fn judged_through_run_check(
+    body: &Value,
+    control: &Value,
+    subject: &str,
+) -> Result<CheckRun, AdapterError> {
+    let scratch = Scratch::new("host-rules-check");
+    write_rules(scratch.snapshot());
+    let mut body_report = judge(body);
+    body_report["isolation"] = json!("non-dumpable");
+    let mut control_report = judge(control);
+    control_report["isolation"] = json!("non-dumpable");
+    let subjects = [Symbol::new(subject).expect("symbol")];
+    let fake = FakeRunner::new().with_image(ImageRef::parse(IMAGE).expect("image"));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        format!("{body_report}\n"),
+    )));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        format!("{control_report}\n"),
+    )));
+    fake.push_result(Ok(result(
+        Outcome::Exited { code: 0 },
+        report("passed", NONCE, &[subject]),
+    )));
+    let result_id = RecordId::new("result-1").expect("id");
+    let revision = Revision::new("246b8b2f94f7004707a42582b1560eba41178ea7").expect("revision");
+    let inputs = RunInputs {
+        purpose: Purpose::Base,
+        result_id: &result_id,
+        revision: &revision,
+        package: "rulespkg",
+        nonce: NONCE,
+        subjects: &subjects,
+    };
+    run_check(
+        &fake,
+        &PythonHarness,
+        IMAGE,
+        scratch.snapshot(),
+        scratch.work(),
+        &check_with(&body["steps"]),
+        &inputs,
+    )
+}
+
+#[test]
+fn a_body_mismatch_in_a_repeat_before_the_first_entry_is_not_counted() {
+    let body = document(
+        "base",
+        vec![
+            repeat(
+                2,
+                vec![call(
+                    "Ledger.__init__",
+                    json!([1]),
+                    returns(json!(5)),
+                    json!([]),
+                )],
+            ),
+            call("Ledger.feed", json!([1]), returns(json!(2)), json!([])),
+        ],
+    );
+    let control = document(
+        "base",
+        vec![call(
+            "Ledger.__init__",
+            json!([1]),
+            returns(Value::Null),
+            json!([]),
+        )],
+    );
+    let error =
+        judged_through_run_check(&body, &control, ENTERED).expect_err("the body is not judged");
+    assert!(
+        matches!(
+            error,
+            AdapterError::Incomplete {
+                role: Role::Body,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_body_mismatch_in_a_repeat_at_the_first_entry_is_counted() {
+    let body = document(
+        "base",
+        vec![
+            call(
+                "Ledger.__init__",
+                json!([1]),
+                returns(Value::Null),
+                json!([]),
+            ),
+            repeat(
+                2,
+                vec![call(
+                    "Ledger.feed",
+                    json!([1]),
+                    returns(json!(99)),
+                    json!([]),
+                )],
+            ),
+        ],
+    );
+    let control = document(
+        "base",
+        vec![call(
+            "Ledger.__init__",
+            json!([1]),
+            returns(Value::Null),
+            json!([]),
+        )],
+    );
+    let run = judged_through_run_check(&body, &control, ENTERED).expect("the body counts");
+    assert_eq!(run.result.outcome, RunOutcome::Failed);
+}
+
+#[test]
+fn a_control_mismatch_in_a_repeat_that_enters_the_subject_is_counted() {
+    let body = document(
+        "base",
+        vec![
+            call(
+                "Ledger.__init__",
+                json!([1]),
+                returns(Value::Null),
+                json!([]),
+            ),
+            call("Ledger.feed", json!([1]), returns(json!(2)), json!([])),
+        ],
+    );
+    let control = document(
+        "base",
+        vec![
+            call(
+                "Ledger.__init__",
+                json!([1]),
+                returns(Value::Null),
+                json!([]),
+            ),
+            repeat(
+                2,
+                vec![call(
+                    "Ledger.feed",
+                    json!([1]),
+                    returns(json!(99)),
+                    json!([]),
+                )],
+            ),
+        ],
+    );
+    let run = judged_through_run_check(&body, &control, ENTERED).expect("the control counts");
+    assert_eq!(run.result.control_outcome, RunOutcome::Failed);
+}
+
+#[test]
+fn a_control_mismatch_in_a_repeat_that_never_enters_the_subject_is_an_error_with_role_control() {
+    let body = document(
+        "base",
+        vec![
+            call(
+                "Ledger.__init__",
+                json!([1]),
+                returns(Value::Null),
+                json!([]),
+            ),
+            call("Ledger.feed", json!([1]), returns(json!(2)), json!([])),
+        ],
+    );
+    let control = document(
+        "base",
+        vec![
+            repeat(
+                2,
+                vec![call(
+                    "Ledger.__init__",
+                    json!([1]),
+                    returns(json!(5)),
+                    json!([]),
+                )],
+            ),
+            call("Ledger.feed", json!([1]), returns(json!(2)), json!([])),
+        ],
+    );
+    let error =
+        judged_through_run_check(&body, &control, ENTERED).expect_err("the control is not judged");
+    assert!(
+        matches!(
+            error,
+            AdapterError::Incomplete {
+                role: Role::Control,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
