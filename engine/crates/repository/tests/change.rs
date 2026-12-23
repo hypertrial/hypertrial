@@ -588,6 +588,15 @@ fn a_changed_constant_outside_every_definition_is_a_code_change() {
 }
 
 #[test]
+fn a_class_held_by_one_side_only_is_not_a_code_change_outside_its_members() {
+    // The change removes `Gone` and adds `Added`: each is a change of the class's symbol, not of the code outside a class.
+    let base = "class Gone:\n    LIMIT = 1\n\n\nclass Kept:\n    LIMIT = 1\n";
+    let changed = "class Kept:\n    LIMIT = 1\n\n\nclass Added:\n    LIMIT = 2\n";
+    let found = outside_of(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
 fn a_changed_import_outside_every_definition_is_a_code_change() {
     let base = "import os\n\n\ndef f():\n    return 1\n";
     let changed = "import sys\n\n\ndef f():\n    return 1\n";
