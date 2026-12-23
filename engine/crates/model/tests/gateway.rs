@@ -542,7 +542,7 @@ impl TransferSink for BrokenSink {
 fn a_failed_intent_write_sends_nothing_and_charges_nothing() {
     // The intent is written before the send. When it cannot be written, the request must not reach the provider, and
     // the reservation must not be charged its worst case.
-    let stub = Stub::start(vec![Reply::json(200, "{}")]);
+    let stub = Stub::start(vec![Reply::stream("")]);
     let cap = Cost::from_micro_dollars(ONE_DOLLAR);
     let provider =
         ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url).expect("loopback");

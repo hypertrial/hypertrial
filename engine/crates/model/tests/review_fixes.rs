@@ -83,7 +83,7 @@ fn one_attempt() -> RetryPolicy {
 #[test]
 fn a_reply_from_another_model_is_charged_the_worst_case_not_its_usage() {
     let body = r#"{"id":"m","type":"message","model":"claude-opus-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}"#;
-    let stub = Stub::start(vec![Reply::json(200, body)]);
+    let stub = Stub::start(vec![Reply::message_with(body, &[])]);
     let sink = Arc::new(MemorySink::new());
     let (gateway, budget) = gateway_for(
         &stub.base_url,
@@ -135,7 +135,7 @@ fn a_prompt_above_its_bound_exhausts_the_budget_and_is_charged_its_actual_cost()
 #[test]
 fn cache_usage_with_unconfirmed_prices_is_charged_the_worst_case() {
     let body = r#"{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":7}}"#;
-    let stub = Stub::start(vec![Reply::json(200, body)]);
+    let stub = Stub::start(vec![Reply::message_with(body, &[])]);
     let (gateway, _) = gateway_for(
         &stub.base_url,
         one_attempt(),
@@ -183,7 +183,7 @@ fn a_429_with_a_cut_body_keeps_its_status_and_is_charged_the_worst_case() {
 #[test]
 fn a_failed_tls_handshake_is_charged_the_worst_case() {
     // A plain HTTP stub answers a TLS client with bytes that are not a TLS handshake.
-    let stub = Stub::start(vec![Reply::json(200, "{}")]);
+    let stub = Stub::start(vec![Reply::stream("")]);
     let https = stub.base_url.replace("http://", "https://");
     let (gateway, _) = gateway_for(
         &https,
@@ -242,7 +242,7 @@ fn a_reply_that_does_not_match_the_schema_is_malformed_and_billed() {
 #[test]
 fn a_truncated_answer_is_a_typed_error_and_is_never_parsed() {
     let body = r#"{"id":"m","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": tr"}],"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":256}}"#;
-    let stub = Stub::start(vec![Reply::json(200, body)]);
+    let stub = Stub::start(vec![Reply::message_with(body, &[])]);
     let (gateway, _) = gateway_for(
         &stub.base_url,
         one_attempt(),
@@ -452,8 +452,7 @@ fn a_structured_request_with_no_json_reply_is_malformed_and_charged_its_usage() 
 
 #[test]
 fn a_request_id_holding_the_key_is_recorded_as_invalid_and_the_key_stays_out_of_the_log() {
-    let stub = Stub::start(vec![Reply::status_with(
-        200,
+    let stub = Stub::start(vec![Reply::message_with(
         &haiku_answer_body(),
         &[("request-id", FAKE_KEY)],
     )]);
@@ -630,7 +629,7 @@ fn a_dated_echo_is_accepted_only_when_the_price_table_lists_it() {
         "\"model\":\"claude-haiku-5-5-20260101\"",
     );
     for (text, expect_ok) in [(listed, true), (table_text, false)] {
-        let stub = Stub::start(vec![Reply::json(200, &body)]);
+        let stub = Stub::start(vec![Reply::message_with(&body, &[])]);
         let gateway = Gateway::new(
             Box::new(
                 ClaudeProvider::with_loopback_base_url_for_tests(key(), &stub.base_url)

@@ -18,7 +18,10 @@ mod lines;
 mod python;
 mod snapshot;
 
-pub use change::{Change, ChangeSource, FileChange, SymbolChange, SymbolChangeKind, apply_change};
+pub use change::{
+    Change, ChangeSource, FileChange, OutsideChange, SymbolChange, SymbolChangeKind, apply_change,
+    code_changed_outside_definitions,
+};
 pub use error::{PathRefusal, RepositoryError};
 pub use git::Repository;
 pub use index::{AmbiguityReason, Resolution, SymbolIndex, Unresolved};

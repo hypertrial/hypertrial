@@ -494,8 +494,8 @@ fn the_probe_request_names_no_source_and_its_schema_is_supported() {
 fn probe_reply(request_id: Option<&str>) -> Reply {
     let body = r#"{"id":"msg_probe","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\":\"yes\",\"n\":7}"}],"stop_reason":"end_turn","usage":{"input_tokens":120,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
     match request_id {
-        Some(id) => Reply::status_with(200, body, &[("request-id", id)]),
-        None => Reply::status_with(200, body, &[]),
+        Some(id) => Reply::message_with(body, &[("request-id", id)]),
+        None => Reply::message_with(body, &[]),
     }
 }
 

@@ -2,11 +2,11 @@
 //! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
 //! with it.
 
-use super::call::{Checked, Gathered, Keyed, Validate};
+use super::call::{Checked, Gathered, Keyed, Validate, ask_group};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{Rejected, StageOut, State};
-use super::{Halt, Run, Step};
+use super::{Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::{Prompt, claims_inferred, claims_stated};
 use crate::validate::citations::{self, Cite};
@@ -43,26 +43,36 @@ impl Keyed for Candidate {
     }
 }
 
-/// Stage S1a: the stated claims, from the documents and tests of the target. One call.
+/// Stage S1a: the stated claims, from the documents and tests of the target. One call for all of them, split in halves
+/// when its answer is cut off (O99).
 pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
     let mut out = StageOut::default();
     let files = inventory.document_and_test_files();
     if files.is_empty() {
         return Ok(out);
     }
-    let prompt = claims_stated::prompt(
-        &inventory.snapshot,
-        &inventory.index,
-        &inventory.package,
-        &files,
-    )?;
-    let items = gather_claims(
+    let items = ask_group(
         run,
         claims_stated::STAGE,
-        &prompt,
         &mut out,
-        None,
-        &|value, info| validate_reply(inventory, Basis::Stated, value, info),
+        &files,
+        &|path: &RelPath| path.as_str().to_owned(),
+        &|run, group, out| {
+            let prompt = claims_stated::prompt(
+                inventory.snapshot,
+                &inventory.index,
+                &inventory.package,
+                group,
+            )?;
+            gather_claims(
+                run,
+                claims_stated::STAGE,
+                &prompt,
+                out,
+                group,
+                &|value, info| validate_reply(inventory, Basis::Stated, None, value, info),
+            )
+        },
     )?;
     write(
         run,
@@ -76,24 +86,44 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
     Ok(out)
 }
 
-/// Stage S1b: the inferred claims, one call per code file of the package. A file with no code is not sent.
-pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+/// Stage S1b: the inferred claims, one call per code file of the package. A file with no code is not sent. With `only`, the
+/// claims are about those symbols alone: only the files that define one of them are sent, and a claim about another symbol
+/// is left out of the reply without a refusal.
+pub(crate) fn inferred(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    only: Option<&BTreeSet<Symbol>>,
+) -> Step<StageOut> {
     let mut out = StageOut::default();
     let mut items = Vec::new();
     for file in inventory.code_files() {
-        let prompt = claims_inferred::prompt(
-            &inventory.snapshot,
-            &inventory.index,
-            &inventory.package,
-            &file,
-        )?;
-        items.extend(gather_claims(
+        if !sent_for(inventory, only, &file) {
+            continue;
+        }
+        items.extend(ask_group(
             run,
             claims_inferred::STAGE,
-            &prompt,
             &mut out,
-            Some(&file),
-            &|value, info| validate_reply(inventory, Basis::Inferred, value, info),
+            std::slice::from_ref(&file),
+            &|path: &RelPath| path.as_str().to_owned(),
+            &|run, group, out| {
+                let prompt = claims_inferred::prompt(
+                    inventory.snapshot,
+                    &inventory.index,
+                    &inventory.package,
+                    &file,
+                    only,
+                )?;
+                gather_claims(
+                    run,
+                    claims_inferred::STAGE,
+                    &prompt,
+                    out,
+                    group,
+                    &|value, info| validate_reply(inventory, Basis::Inferred, only, value, info),
+                )
+            },
         )?);
     }
     write(
@@ -108,55 +138,57 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
     Ok(out)
 }
 
-/// Gathers the claims of one prompt (S1a, S1b). An answer cut off at the output limit is not split, since its claims are not
-/// items of their own. The request is sent once more with one sentence added, which asks for at most 30 claims, the most
-/// important first, and that answer is kept. Its rejected list entry says that claims may be missing (O87). A second cut-off
-/// stops the stage, and both requests are voided, so a resume asks again.
+/// Gathers the claims of one group of files, with one prompt (S1a, S1b). An answer cut off at the output limit is not split
+/// here: `ask_group` splits a group of several files. A group of one file is sent once more with one sentence added, which
+/// asks for at most 15 claims, the most important first (O99). That answer is kept, and its rejected list entry says that
+/// claims may be missing. A second cut-off gives `Gathered::Cut`, so `ask_group` refuses the file, named by its path.
 fn gather_claims(
     run: &mut Run<'_>,
     stage: &'static str,
     prompt: &Prompt,
     out: &mut StageOut,
-    file: Option<&RelPath>,
+    group: &[RelPath],
     validate: &Validate<'_, Candidate>,
-) -> Step<Vec<Candidate>> {
-    let first = match run.gather(stage, prompt, out, validate)? {
-        Gathered::Items(items) => return Ok(items),
-        Gathered::Cut(keys) => keys,
+) -> Step<Gathered<Candidate>> {
+    let answer = run.gather(stage, prompt, out, validate)?;
+    let Gathered::Cut = answer else {
+        return Ok(answer);
+    };
+    let [file] = group else {
+        return Ok(Gathered::Cut);
     };
     match run.gather(stage, &prompt.after_cut(), out, validate)? {
         Gathered::Items(items) => {
-            // A request about one file names it, so that the entries of several files can be told apart.
-            let reason = match file {
-                Some(file) => format!(
-                    "the answer for {} reached the output limit, so claims may be missing from it",
-                    file.as_str()
-                ),
-                None => "the answer reached the output limit, so claims may be missing".to_owned(),
-            };
             out.rejected.push(Rejected {
                 stage: stage.to_owned(),
                 item: "reply".to_owned(),
-                reason,
+                reason: format!(
+                    "the answer for {} reached the output limit, so claims may be missing from it",
+                    file.as_str()
+                ),
                 record: None,
             });
-            Ok(items)
+            Ok(Gathered::Items(items))
         }
-        Gathered::Cut(second) => {
-            run.void(&first)?;
-            run.void(&second)?;
-            Err(Halt::Stop {
-                stage,
-                reason: "the answer reached the output limit twice".to_owned(),
-            })
-        }
+        answer => Ok(answer),
     }
 }
 
-/// The shape of a reply: a list of claims.
+/// Whether a code file is sent to the inferred stage: every code file is, and with `only`, a file that defines one of its
+/// symbols is.
+fn sent_for(inventory: &Inventory, only: Option<&BTreeSet<Symbol>>, file: &RelPath) -> bool {
+    only.is_none_or(|symbols| {
+        symbols
+            .iter()
+            .any(|symbol| inventory.file_of(symbol).as_ref() == Some(file))
+    })
+}
+
+/// The shape of a reply: a list of claims. With `only`, a claim about a symbol outside it is left out.
 pub(crate) fn validate_reply(
     inventory: &Inventory,
     basis: Basis,
+    only: Option<&BTreeSet<Symbol>>,
     value: &Value,
     info: &CallInfo,
 ) -> Checked<Candidate> {
@@ -171,6 +203,10 @@ pub(crate) fn validate_reply(
                 claim_label(item, index),
                 check_item(inventory, basis, item, info),
             )
+        })
+        .filter(|(_, reading)| match (only, reading) {
+            (Some(symbols), Ok(candidate)) => symbols.contains(&candidate.subject),
+            _ => true,
         })
         .collect())
 }
@@ -222,7 +258,7 @@ fn check_item(
     }
     let cites = citations
         .iter()
-        .map(|cite| citations::check(&inventory.snapshot, &inventory.roles, cite))
+        .map(|cite| citations::check(inventory.snapshot, &inventory.roles, cite))
         .collect::<Result<Vec<Cite>, String>>()?;
     citations::check_basis(basis, &cites)?;
     let assumptions = array(object, "assumptions")?
@@ -408,5 +444,270 @@ pub(crate) fn model(info: &CallInfo) -> Provenance {
         prompt_version: info.prompt_version.clone(),
         call: info.call.clone(),
         cost: info.cost,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{gather_claims, inferred, sent_for, validate_reply};
+    use crate::build::call;
+    use crate::build::call::tests::reply;
+    use crate::build::call::{Checked, Gathered};
+    use crate::build::claims::Candidate;
+    use crate::build::inventory::Inventory;
+    use crate::build::journal::CallInfo;
+    use crate::build::state::{StageOut, State};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::{IdKind, ModelCallError, ModelReply, ModelRequest, Part};
+    use crate::prompt::{Prompt, Repair, claims_inferred};
+    use hypertrial_contracts::{Basis, Cost, RecordId, RelPath, Revision, Symbol, Text};
+    use hypertrial_repository::Snapshot;
+    use serde_json::{Value, json};
+    use std::collections::BTreeSet;
+
+    const QUEUE: &str = "\
+class WaitingQueue:
+    def enqueue(self, item):
+        self.items = item
+";
+    const OTHER: &str = "\
+def fill(values):
+    return list(values)
+";
+
+    /// An inventory of a package of two code files, read as the build reads it.
+    fn inventory(snapshot: &Snapshot) -> Inventory<'_> {
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        Inventory::of(revision, snapshot, &Symbol::new("pkg").expect("a package"))
+            .expect("the inventory")
+    }
+
+    fn snapshot() -> (tempfile::TempDir, Snapshot) {
+        snapshot_of(OTHER)
+    }
+
+    /// A snapshot of the package with `other` as its second file.
+    fn snapshot_of(other: &str) -> (tempfile::TempDir, Snapshot) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in [("pkg/queue.py", QUEUE), ("pkg/other.py", other)] {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        (dir, snapshot)
+    }
+
+    fn info() -> CallInfo {
+        CallInfo {
+            call: RecordId::new("call-claims").expect("a call identifier"),
+            model: Text::new("a-model").expect("a model"),
+            cost: Cost::from_micro_dollars(5_000),
+            prompt_version: Text::new("claims-inferred/2").expect("a prompt version"),
+        }
+    }
+
+    /// A claim about `subject`, cited by one line of the file it is in.
+    fn claim(subject: &str, path: &str, line: u32, quote: &str) -> Value {
+        json!({
+            "subject": subject,
+            "condition": "the input is given",
+            "guarantee": "the value is returned",
+            "citations": [{"path": path, "start": line, "end": line, "quote": quote}],
+            "assumptions": [],
+        })
+    }
+
+    #[test]
+    fn with_only_a_claim_about_another_symbol_is_left_out_without_a_refusal() {
+        let (_dir, snapshot) = snapshot();
+        let inventory = inventory(&snapshot);
+        let value = json!({"claims": [
+            claim("pkg.other.fill", "pkg/other.py", 2, "return list(values)"),
+            claim("pkg.queue.WaitingQueue.enqueue", "pkg/queue.py", 3, "self.items = item"),
+        ]});
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let kept = validate_reply(&inventory, Basis::Inferred, Some(&only), &value, &info())
+            .expect("a reply that is an object");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].1.is_ok(), "{kept:?}");
+        let every = validate_reply(&inventory, Basis::Inferred, None, &value, &info())
+            .expect("a reply that is an object");
+        assert_eq!(every.len(), 2, "{every:?}");
+    }
+
+    #[test]
+    fn with_only_a_file_is_sent_when_it_defines_one_of_the_symbols() {
+        let (_dir, snapshot) = snapshot();
+        let inventory = inventory(&snapshot);
+        let queue = RelPath::new("pkg/queue.py").expect("a path");
+        let other = RelPath::new("pkg/other.py").expect("a path");
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        assert!(sent_for(&inventory, None, &queue));
+        assert!(sent_for(&inventory, Some(&only), &other));
+        assert!(!sent_for(&inventory, Some(&only), &queue));
+    }
+
+    /// Runs `inferred` with `only` over the two-file package, with the replies the model gives in order. The store and the run
+    /// are the test's own.
+    fn run_inferred(
+        replies: Vec<Result<ModelReply, ModelCallError>>,
+        only: Option<&BTreeSet<Symbol>>,
+        other: &str,
+    ) -> (StageOut, Vec<ModelRequest>) {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        for reply in replies {
+            model.script(claims_inferred::STAGE, reply);
+        }
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, false);
+        let (_snapshot_dir, snapshot) = snapshot_of(other);
+        let inventory = inventory(&snapshot);
+        let out = inferred(&mut run, &inventory, &State::default(), only).expect("the stage");
+        (out, model.requests())
+    }
+
+    /// The instruction text of a request: the instruction part, and the symbol list in it.
+    fn request_text(request: &ModelRequest) -> String {
+        request
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Instruction(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// With `only`, the stage sends only the file that defines one of the symbols, and lists only those symbols in its prompt (O96).
+    #[test]
+    fn inferred_with_only_sends_the_file_of_its_symbols_and_lists_only_them() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let (_out, requests) = run_inferred(vec![reply(json!({"claims": []}))], Some(&only), OTHER);
+        assert_eq!(
+            requests.len(),
+            1,
+            "only other.py defines a symbol of the set"
+        );
+        let text = request_text(&requests[0]);
+        assert!(text.contains("pkg.other.fill"), "{text}");
+        assert!(!text.contains("WaitingQueue"), "{text}");
+    }
+
+    /// With `only`, the file's prompt lists the symbols of the set and no other symbol of the same file (O96).
+    #[test]
+    fn inferred_with_only_lists_no_other_symbol_of_the_same_file() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let other =
+            "def fill(values):\n    return list(values)\n\ndef drain(values):\n    return []\n";
+        let (_out, requests) = run_inferred(vec![reply(json!({"claims": []}))], Some(&only), other);
+        let text = request_text(&requests[0]);
+        assert!(text.contains("pkg.other.fill"), "{text}");
+        assert!(!text.contains("pkg.other.drain"), "{text}");
+    }
+
+    /// With `only`, a valid claim about another symbol is left out of the reply without a refusal (O96).
+    #[test]
+    fn inferred_with_only_leaves_out_a_valid_claim_about_another_symbol() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let claim_about_queue = claim(
+            "pkg.queue.WaitingQueue",
+            "pkg/other.py",
+            1,
+            "def fill(values):",
+        );
+        let (out, _requests) = run_inferred(
+            vec![reply(json!({"claims": [claim_about_queue]}))],
+            Some(&only),
+            OTHER,
+        );
+        assert!(
+            out.written.is_empty(),
+            "the claim about another symbol is not written"
+        );
+        assert!(out.rejected.is_empty(), "and is not refused either");
+    }
+
+    /// A reply malformed in the first request and in the repair is a malformed group, not an empty answer.
+    #[test]
+    fn gather_claims_gives_a_malformed_group_when_the_reply_stays_malformed() {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, true);
+        let prompt = Prompt {
+            stage: claims_inferred::STAGE,
+            prompt_version: "claims-inferred/2",
+            instruction: "List the claims.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::RefusedClaims,
+        };
+        let refuse = |_: &Value, _: &CallInfo| -> Checked<Candidate> {
+            Err("the reply is not a JSON object".to_owned())
+        };
+        let answer = gather_claims(
+            &mut run,
+            claims_inferred::STAGE,
+            &prompt,
+            &mut StageOut::default(),
+            &[],
+            &refuse,
+        );
+        let Ok(Gathered::Malformed(_)) = answer else {
+            panic!("the malformed reply is a malformed group");
+        };
+    }
+
+    /// The same after a first answer cut off at the output limit: the one-file request once more is malformed too.
+    #[test]
+    fn gather_claims_gives_a_malformed_group_when_the_request_after_a_cut_is_malformed() {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        model.script(
+            claims_inferred::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, true);
+        let prompt = Prompt {
+            stage: claims_inferred::STAGE,
+            prompt_version: "claims-inferred/2",
+            instruction: "List the claims.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::RefusedClaims,
+        };
+        let refuse = |_: &Value, _: &CallInfo| -> Checked<Candidate> {
+            Err("the reply is not a JSON object".to_owned())
+        };
+        let file = [RelPath::new("pkg/other.py").expect("a path")];
+        let answer = gather_claims(
+            &mut run,
+            claims_inferred::STAGE,
+            &prompt,
+            &mut StageOut::default(),
+            &file,
+            &refuse,
+        );
+        let Ok(Gathered::Malformed(_)) = answer else {
+            panic!("the malformed request after the cut is a malformed group");
+        };
     }
 }

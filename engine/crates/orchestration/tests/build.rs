@@ -5,8 +5,8 @@ mod common;
 
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
-    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
-    Text,
+    CoverageDegree, Digest, Method, Provenance, Purpose, Record, RecordId, Revision, RunOutcome,
+    Symbol, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
@@ -595,6 +595,52 @@ impl CheckRunner for Killer<'_> {
             panic!("the build was killed during check run {number}");
         }
         self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, and keeps the purpose each run was given, in the order the runs were asked (O92).
+struct PurposeRecording<'r> {
+    inner: &'r dyn CheckRunner,
+    purposes: RefCell<Vec<Purpose>>,
+}
+
+impl CheckRunner for PurposeRecording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.purposes.borrow_mut().push(inputs.purpose);
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, with no symbol reached, so that no run enters a subject. At `base` such a run is refused
+/// (O92).
+struct ReachingNothing<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for ReachingNothing<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
     }
 }
 
@@ -3056,10 +3102,11 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/15: checks/7 came from PR #281, when the
+    // digest, so the version and the digest must change together. The version is checks/16: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
     // it stated the control's disagreement rule and the property read (O78, O79), checks/10 when the schema lost its
-    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94). The digest is re-pinned whenever they change.
+    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94), and checks/16 when it
+    // said which returned values a check expects (O96). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3150,8 +3197,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/15",
-            "6b80133365963ecf909b865d5bc82cc1d63374569ad13a1a29c70e23dc1b34ee",
+            "checks/16",
+            "edd9c81b44aca4ea76d2d8fa9d921d59aa1d6c9cceeebaf654953754d9b52f5e",
         ),
     ),
     (
@@ -3352,6 +3399,50 @@ fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
         "the killed check and the checks after it run again, and the nine before it do not"
     );
     assert_eq!(resumed.network, clean.network);
+}
+
+#[test]
+fn a_build_passes_purpose_base_on_every_run_it_makes_and_on_a_resume() {
+    // O92: a build judges at base, so each run it makes has the purpose base. The kill is made in the second check run, so the
+    // resume begins the second check again (`begin`, with its begun entry) and decides the first, which completed, again
+    // (`reuse`). No run reaches a symbol, so at base each of them is refused. A run decided at changed would be accepted, and
+    // the resume would then differ from the check it stored (`reuse`), or its run would not be base (`begin`).
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let runner = Runner::default();
+    let killer = Killer {
+        inner: &runner,
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let reaching = ReachingNothing { inner: &killer };
+    let recorder = PurposeRecording {
+        inner: &reaching,
+        purposes: RefCell::new(Vec::new()),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(
+            &fixture,
+            &Reading::new(&thirty_five_model()),
+            &recorder,
+            &nonces,
+            None,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+
+    let run = only_run(&fixture);
+    run_on(
+        &fixture,
+        &Reading::new(&thirty_five_model()),
+        &recorder,
+        &nonces,
+        Some(&run),
+    )
+    .expect("the resume decides the completed check as the base does");
+    let purposes = recorder.purposes.borrow().clone();
+    assert!(purposes.len() > 2, "{purposes:?}");
+    assert_eq!(purposes, vec![Purpose::Base; purposes.len()]);
 }
 
 #[test]
@@ -6018,6 +6109,69 @@ fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
         ),
         "a head whose network is not stored is a store fault, not a report that is not yet there"
     );
+}
+
+/// Appends one line to a run's index, in canonical JSON, after the lines it has.
+fn append_index_line(fixture: &Fixture, run: &RecordId, line: &Value) {
+    let path = index_path(fixture, run);
+    let mut text = fs::read_to_string(&path).expect("index");
+    text.push_str(&serde_json_canonicalizer::to_string(line).expect("canonical line"));
+    text.push('\n');
+    fs::write(&path, text).expect("rewrite the index");
+}
+
+#[test]
+fn a_stage_line_that_names_its_records_makes_them_referenced_and_a_missing_one_is_a_fault() {
+    // A stage line may name the records it wrote, as a check line does. A record that a line names is not a notice, and a
+    // record that no line names is one. A line that names a record the store does not hold is a fault.
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let run_id = only_run(&fixture);
+    let id = fixture.store.allocate_id(IdKind::Claim).expect("an id");
+    let object = fixture
+        .store
+        .put_record(&common::claim(
+            id.as_str(),
+            "a stage named this object",
+            Basis::Stated,
+            1,
+        ))
+        .expect("object");
+    let log = fixture.store.put_log(b"the log of a stage\n").expect("log");
+    let is_notice = |report: &hypertrial_orchestration::store::StoreReport| {
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.path.as_str().ends_with(&format!("{object}.json")))
+    };
+    assert!(is_notice(&fixture.store.verify()), "no line names it yet");
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-records",
+            "log": log.to_string(),
+            "records": [object.to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(!is_notice(&report), "{:?}", report.notices);
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-a-missing-record",
+            "log": log.to_string(),
+            "records": [Digest::of_bytes(b"a record the store does not hold").to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(!report.ok(), "{report:?}");
 }
 
 #[test]
@@ -8719,68 +8873,611 @@ fn a_cut_off_repair_keeps_the_accepted_items_of_its_first_reply_and_records_thei
     assert_eq!(report.checks.accepted, 19);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// O99: a claims answer cut off at the output limit is asked again over fewer files.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The fixture of five documents and tests, which the stated stage sends in path order: the README, three more documents
+/// and the test file.
+fn five_file_fixture() -> Fixture {
+    Fixture::new(&[
+        ("docs/one.md", "# One\n\nThe first note.\n"),
+        ("docs/three.md", "# Three\n\nThe third note.\n"),
+        ("docs/two.md", "# Two\n\nThe second note.\n"),
+    ])
+}
+
+/// A reply of one stated claim, as `cited_claim` gives it.
+fn cited_reply(condition: &str) -> Value {
+    json!({"claims": [cited_claim(condition)]})
+}
+
+/// Paths as a request names them, in order.
+fn paths(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// The requests of the `claims-stated` stage the model received, in order.
+fn stated_requests(model: &FakeModel) -> Vec<ModelRequest> {
+    model
+        .requests()
+        .into_iter()
+        .filter(|request| request.stage.as_str() == "claims-stated")
+        .collect()
+}
+
+/// The files a request sends, by path, in order.
+fn sent_paths(request: &ModelRequest) -> Vec<String> {
+    request
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Included(included) => Some(included.path().as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The files each `claims-stated` request sent, in the order the requests were made.
+fn stated_groups(model: &FakeModel) -> Vec<Vec<String>> {
+    stated_requests(model).iter().map(sent_paths).collect()
+}
+
+/// A model that crashes when it prices the `nth` new request of `stage`, before that request's intent is journaled. A process
+/// killed between two requests of a stage stops there, so the resumed build numbers its calls as an uninterrupted one does.
+struct CrashBefore<'m> {
+    inner: &'m FakeModel,
+    stage: &'static str,
+    nth: usize,
+    seen: Cell<usize>,
+}
+
+impl ModelCalls for CrashBefore<'_> {
+    fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
+        if request.stage.as_str() == self.stage {
+            let seen = self.seen.get() + 1;
+            self.seen.set(seen);
+            assert!(
+                seen != self.nth,
+                "crash before request {seen} of {}",
+                self.stage
+            );
+        }
+        self.inner.worst_case(request)
+    }
+
+    fn call(&self, request: &ModelRequest) -> Result<ModelReply, ModelCallError> {
+        self.inner.call(request)
+    }
+}
+
+/// A budget stop at a model call, as the port reports one.
+fn budget_stop() -> Result<ModelReply, ModelCallError> {
+    Err(ModelCallError::BudgetStop {
+        spent: Cost::from_micro_dollars(0),
+    })
+}
+
+/// The refusal of a claims-stated item whose answer was cut off down to it, with its null reply, read from the store.
+fn cut_refusal_record(fixture: &Fixture, report: &BuildReport, item: &str) -> Value {
+    let refusal = report
+        .rejected
+        .iter()
+        .find(|rejected| rejected.item == item)
+        .expect("the refusal");
+    assert_eq!(refusal.reason, "the answer reached the output limit");
+    let digest = Digest::from_hex(refusal.record.as_deref().expect("a record")).expect("digest");
+    serde_json::from_slice(&fixture.store.get_rejected(&digest).expect("the record")).expect("JSON")
+}
+
 #[test]
-fn a_claims_answer_cut_off_once_is_asked_again_with_one_more_sentence_and_the_rejected_list_says_so()
- {
+fn a_claims_answer_over_five_files_cut_off_once_is_asked_in_halves_of_three_and_two() {
+    // The first request sends all five files and is cut off. Its halves are the first three files and the last two, each with
+    // the whole symbol list and the same instruction. Both answers are kept, and no item is refused.
+    let fixture = five_file_fixture();
+    let model = FakeModel::new();
+    model.script("claims-stated", truncated("call-stated"));
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-first",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-second",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    let five = paths(&[
+        "README.md",
+        "docs/one.md",
+        "docs/three.md",
+        "docs/two.md",
+        "tests/test_queue.py",
+    ]);
+    assert_eq!(
+        stated_groups(&model),
+        [
+            five,
+            paths(&["README.md", "docs/one.md", "docs/three.md"]),
+            paths(&["docs/two.md", "tests/test_queue.py"]),
+        ]
+    );
+    let stated = stated_requests(&model);
+    let symbols = instruction_text(&stated[0]);
+    assert!(
+        symbols.contains("waiting_queue.WaitingQueue.enqueue"),
+        "{symbols}"
+    );
+    assert!(
+        stated
+            .iter()
+            .all(|request| instruction_text(request) == symbols)
+    );
+    assert_eq!(report.claims.stated, 2, "the claims of both halves");
+    assert!(rejected_in(&report, "claims-stated").is_empty());
+    assert_eq!(index_entries(&fixture, &report.run, "truncated").len(), 1);
+    assert_eq!(
+        report.calls.failed, 1,
+        "the cut answer is a failed transfer"
+    );
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_half_of_a_claims_answer_cut_off_again_is_split_again() {
+    // The five files are cut off, and so is their first half of three. That half is split into two and one, and the last two
+    // files are answered whole.
+    let fixture = five_file_fixture();
+    let model = FakeModel::new();
+    model.script("claims-stated", truncated("call-stated"));
+    model.script("claims-stated", truncated("call-stated-first"));
+    model.script(
+        "claims-stated",
+        ok("call-stated-a", 10_000, cited_reply("the queue is full 1")),
+    );
+    model.script(
+        "claims-stated",
+        ok("call-stated-b", 10_000, cited_reply("the queue is full 2")),
+    );
+    model.script(
+        "claims-stated",
+        ok("call-stated-c", 10_000, cited_reply("the queue is full 3")),
+    );
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(
+        stated_groups(&model),
+        [
+            paths(&[
+                "README.md",
+                "docs/one.md",
+                "docs/three.md",
+                "docs/two.md",
+                "tests/test_queue.py",
+            ]),
+            paths(&["README.md", "docs/one.md", "docs/three.md"]),
+            paths(&["README.md", "docs/one.md"]),
+            paths(&["docs/three.md"]),
+            paths(&["docs/two.md", "tests/test_queue.py"]),
+        ]
+    );
+    assert_eq!(report.claims.stated, 3);
+    assert!(rejected_in(&report, "claims-stated").is_empty());
+    assert_eq!(index_entries(&fixture, &report.run, "truncated").len(), 2);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_claims_answer_over_one_file_cut_off_once_keeps_the_second_answer_and_names_the_file() {
+    // The two files are split. The README alone is cut off, so it is asked once more with the added sentence, which asks for at
+    // most 15 claims. Its second answer is kept, and the rejected list says that claims may be missing for the README.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", truncated("call-stated"));
+    model.script("claims-stated", truncated("call-stated-readme"));
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-again",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(
+        rejected_in(&report, "claims-stated"),
+        ["reply: the answer for README.md reached the output limit, so claims may be missing from it".to_owned()]
+    );
+    assert_eq!(report.claims.stated, 2);
+    let stated = stated_requests(&model);
+    assert_eq!(
+        stated.len(),
+        4,
+        "the pair, the README cut off, its retry and the test file"
+    );
+    assert!(!instruction_text(&stated[1]).contains("at most 15 claims"));
+    assert!(instruction_text(&stated[2]).contains("at most 15 claims"));
+    assert!(!instruction_text(&stated[2]).contains("at most 30 claims"));
+    assert_eq!(report.calls.failed, 2);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_claims_file_cut_off_twice_is_refused_by_its_path_and_the_build_goes_on() {
+    // The README is cut off, and its retry is cut off too. It is refused by its path, with the reason and a null reply, and the
+    // test file's claims are kept.
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", truncated("call-stated"));
+    model.script("claims-stated", truncated("call-stated-readme"));
+    model.script("claims-stated", truncated("call-stated-again"));
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(
+        stated_groups(&model),
+        [
+            paths(&["README.md", "tests/test_queue.py"]),
+            paths(&["README.md"]),
+            paths(&["README.md"]),
+            paths(&["tests/test_queue.py"]),
+        ]
+    );
+    assert_eq!(
+        rejected_in(&report, "claims-stated"),
+        ["README.md: the answer reached the output limit".to_owned()]
+    );
+    let record = cut_refusal_record(&fixture, &report, "README.md");
+    assert!(record["reply"].is_null(), "{record}");
+    assert_eq!(record["item"], "README.md");
+    assert_eq!(report.claims.stated, 1);
+    assert_eq!(report.calls.failed, 3);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_claims_inferred_answer_cut_off_twice_is_refused_by_its_path_and_the_build_goes_on() {
+    let fixture = Fixture::new(&[]);
+    let model = FakeModel::new();
+    model.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    model.script("claims-inferred", truncated("call-inferred-cut"));
+    model.script("claims-inferred", truncated("call-inferred-again"));
+    no_checks_rest(&model);
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(
+        rejected_in(&report, "claims-inferred"),
+        ["waiting_queue/__init__.py: the answer reached the output limit".to_owned()]
+    );
+    let record = cut_refusal_record(&fixture, &report, "waiting_queue/__init__.py");
+    assert!(record["reply"].is_null(), "{record}");
+    assert_eq!(report.claims.inferred, 0);
+    assert_eq!(report.claims.stated, 1, "the stated claim is kept");
+    let inferred = model
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == "claims-inferred")
+        .count();
+    assert_eq!(inferred, 2, "the cut answer and its retry");
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_resume_after_a_budget_stop_between_the_halves_asks_only_the_half_not_answered() {
+    // The README half is answered, and the build stops at the test file's request, before its reply. The resume replays the
+    // answered half and the cut answer, and asks only the test file. Its stated claims and rejected list are those of a build
+    // that did not stop; the call identifiers may differ, as O28 records, so the network is not compared.
+    let clean_fixture = Fixture::new(&[]);
+    let clean_model = FakeModel::new();
+    clean_model.script("claims-stated", truncated("call-stated"));
+    clean_model.script(
+        "claims-stated",
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    clean_model.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&clean_model);
+    let clean = run(&clean_fixture, &clean_model, &Runner::default()).expect("build");
+
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script("claims-stated", truncated("call-stated"));
+    first.script(
+        "claims-stated",
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    first.script("claims-stated", budget_stop());
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    assert_eq!(
+        stopped.stopped.clone().expect("stopped").stage,
+        "claims-stated"
+    );
+    assert_eq!(
+        stated_groups(&first).len(),
+        3,
+        "the cut request, the README and the stopped test file"
+    );
+
+    let second = FakeModel::new();
+    second.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None, "{:?}", resumed.stopped);
+    assert_eq!(
+        stated_groups(&second),
+        [paths(&["tests/test_queue.py"])],
+        "the cut request and the README are not sent again"
+    );
+    assert_eq!(resumed.calls.replayed, 1, "the README's answer is replayed");
+    assert_eq!(resumed.claims.stated, clean.claims.stated);
+    assert_eq!(
+        rejected_in(&resumed, "claims-stated"),
+        rejected_in(&clean, "claims-stated")
+    );
+    assert_verifies(fixture);
+    assert_verifies(clean_fixture);
+}
+
+#[test]
+fn a_crash_between_the_halves_of_a_cut_claims_answer_resumes_to_the_same_network() {
+    // The process is killed after the README's half is answered, before the test file's request is priced or journaled. The
+    // resume replays the cut answer and the README's answer, asks only the test file, and writes the network of a build that
+    // was not killed.
+    let scripted = || {
+        let model = FakeModel::new();
+        model.script("claims-stated", truncated("call-stated"));
+        model.script(
+            "claims-stated",
+            ok(
+                "call-stated-readme",
+                10_000,
+                cited_reply("the queue is full 1"),
+            ),
+        );
+        model.script(
+            "claims-stated",
+            ok(
+                "call-stated-tests",
+                10_000,
+                cited_reply("the queue is full 2"),
+            ),
+        );
+        no_checks_rest(&model);
+        model
+    };
+    let clean_fixture = Fixture::new(&[]);
+    let clean = run(&clean_fixture, &scripted(), &Runner::default()).expect("build");
+    assert_eq!(clean.stopped, None);
+
+    let fixture = Fixture::new(&[]);
+    let model = scripted();
+    let nonces = CounterNonce::default();
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(
+            &fixture,
+            &CrashBefore {
+                inner: &model,
+                stage: "claims-stated",
+                nth: 3,
+                seen: Cell::new(0),
+            },
+            &Runner::default(),
+            &nonces,
+            None,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+    let run_id = only_run(&fixture);
+    let resumed = run_on(&fixture, &model, &Runner::default(), &nonces, Some(&run_id))
+        .expect("resumed build");
+    assert_eq!(resumed.stopped, None, "{:?}", resumed.stopped);
+    assert_eq!(
+        stated_groups(&model),
+        [
+            paths(&["README.md", "tests/test_queue.py"]),
+            paths(&["README.md"]),
+            paths(&["tests/test_queue.py"]),
+        ],
+        "each request is sent once"
+    );
+    assert_eq!(resumed.network, clean.network, "the same network");
+    assert_eq!(resumed.claims.stated, 2);
+    assert_verifies(fixture);
+    assert_verifies(clean_fixture);
+}
+
+#[test]
+fn a_stop_in_a_later_stage_does_not_ask_a_cut_claims_answer_again() {
+    // The stated stage completes with its cut answer's halves. The build stops at the inferred claims, a later stage, so the
+    // resume asks no stated request and writes both halves' claims.
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script("claims-stated", truncated("call-stated"));
+    first.script(
+        "claims-stated",
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    first.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    first.script("claims-inferred", budget_stop());
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    assert_eq!(
+        stopped.stopped.clone().expect("stopped").stage,
+        "claims-inferred"
+    );
+
+    let second = FakeModel::new();
+    no_checks_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None, "{:?}", resumed.stopped);
+    assert!(
+        stated_requests(&second).is_empty(),
+        "the stated stage is not asked again"
+    );
+    assert_eq!(resumed.claims.stated, 2);
+    assert!(rejected_in(&resumed, "claims-stated").is_empty());
+    assert_eq!(index_entries(&fixture, &stopped.run, "truncated").len(), 1);
+    assert_verifies(fixture);
+}
+
+#[test]
+fn a_claims_request_voided_by_the_older_engine_is_asked_whole_once_more_and_then_split() {
+    // The older engine stopped a claims stage on a second cut-off and wrote a `void` line for each of its two requests, after
+    // their `truncated` lines. This emulates its index for one of them: the whole request is cut off, the build stops at the
+    // test file's request, and a `void` line follows the `truncated` line of the whole request, as the older engine wrote it.
+    // The resume asks the whole request once more. That answer is cut off, so it is split, and the README's answer is replayed.
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.script("claims-stated", truncated("call-stated"));
+    first.script(
+        "claims-stated",
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
+    );
+    first.script("claims-stated", budget_stop());
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    let cut_key = index_entries(&fixture, &stopped.run, "truncated")[0]["key"]
+        .as_str()
+        .expect("a key")
+        .to_owned();
+    let index = index_path(&fixture, &stopped.run);
+    let mut lines = fs::read_to_string(&index).expect("index");
+    lines.push_str(&format!("{{\"key\":\"{cut_key}\",\"kind\":\"void\"}}\n"));
+    fs::write(&index, lines).expect("write the void line");
+    assert_eq!(index_entries(&fixture, &stopped.run, "void").len(), 1);
+
+    let second = FakeModel::new();
+    second.script("claims-stated", truncated("call-stated-whole"));
+    second.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&second);
+    let resumed =
+        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
+    assert_eq!(resumed.stopped, None, "{:?}", resumed.stopped);
+    assert_eq!(
+        stated_groups(&second),
+        [
+            paths(&["README.md", "tests/test_queue.py"]),
+            paths(&["tests/test_queue.py"]),
+        ],
+        "the whole request is asked once more, and the README's answer is not"
+    );
+    assert_eq!(resumed.claims.stated, 2);
+    assert!(rejected_in(&resumed, "claims-stated").is_empty());
+    assert_verifies(fixture);
+}
+
+#[test]
+fn the_same_claim_in_the_same_words_from_both_halves_is_written_once() {
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script("claims-stated", truncated("call-stated"));
     model.script(
         "claims-stated",
-        ok("call-stated-again", 10_000, stated_reply()),
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full"),
+        ),
     );
-    happy_rest(&model);
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full"),
+        ),
+    );
+    no_checks_rest(&model);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
-    assert_eq!(report.stopped, None);
-    assert_eq!(
-        rejected_in(&report, "claims-stated"),
-        ["reply: the answer reached the output limit, so claims may be missing".to_owned()]
-    );
-    let stated: Vec<ModelRequest> = model
-        .requests()
-        .into_iter()
-        .filter(|request| request.stage.as_str() == "claims-stated")
-        .collect();
-    assert_eq!(stated.len(), 2, "the cut answer and the one retry");
-    assert!(!instruction_text(&stated[0]).contains("at most 30 claims"));
-    assert!(instruction_text(&stated[1]).contains("at most 30 claims"));
-    assert_eq!(report.calls.failed, 1);
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert_eq!(report.claims.stated, 1, "one claim, written once");
+    assert!(rejected_in(&report, "claims-stated").is_empty());
+    assert_verifies(fixture);
 }
 
 #[test]
-fn a_claims_answer_cut_off_twice_stops_the_stage_and_a_resume_asks_again() {
+fn a_stated_answer_that_fits_is_asked_once_over_every_file() {
     let fixture = Fixture::new(&[]);
-    let first = FakeModel::new();
-    first.script("claims-stated", truncated("call-stated"));
-    first.script("claims-stated", truncated("call-stated-again"));
-    let stopped = run(&fixture, &first, &Runner::default()).expect("a stop is a report");
+    let model = happy_model();
+    let report = run(&fixture, &model, &Runner::default()).expect("build");
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
     assert_eq!(
-        stopped.stopped.clone().expect("stopped").stage,
-        "claims-stated"
+        stated_groups(&model),
+        [paths(&["README.md", "tests/test_queue.py"])]
     );
-    assert_eq!(stopped.network, None);
-    assert_eq!(index_entries(&fixture, &stopped.run, "truncated").len(), 2);
-    assert_eq!(
-        index_entries(&fixture, &stopped.run, "void").len(),
-        2,
-        "both requests are voided"
-    );
-
-    let second = FakeModel::new();
-    second.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
-    happy_rest(&second);
-    let resumed =
-        run_with(&fixture, &second, &Runner::default(), Some(&stopped.run)).expect("resumed");
-    assert_eq!(resumed.stopped, None);
-    let asked_again = second
-        .requests()
-        .iter()
-        .filter(|request| request.stage.as_str() == "claims-stated")
-        .count();
-    assert_eq!(
-        asked_again, 1,
-        "the first request is asked again, and its answer is accepted"
-    );
+    assert!(index_entries(&fixture, &report.run, "truncated").is_empty());
+    assert_verifies(fixture);
 }
 
 #[test]
@@ -8990,8 +9687,9 @@ fn a_one_item_group_refused_as_a_whole_whose_repair_is_cut_off_is_refused_once_w
 }
 
 #[test]
-fn a_claims_reply_refused_as_a_whole_whose_repair_is_cut_off_has_no_reply_refusal_and_one_missing_claims_entry()
- {
+fn a_claims_reply_refused_as_a_whole_whose_repair_is_cut_off_is_split_with_no_reply_refusal() {
+    // The first reply is refused as a whole and its repair is cut off, so the group is cut and split. The whole-reply refusal
+    // is not recorded: nothing of the group was accepted, and its halves answer it (O87, O99).
     let fixture = Fixture::new(&[]);
     let model = FakeModel::new();
     model.script(
@@ -9005,15 +9703,35 @@ fn a_claims_reply_refused_as_a_whole_whose_repair_is_cut_off_has_no_reply_refusa
     model.script("claims-stated", truncated("call-stated-repair"));
     model.script(
         "claims-stated",
-        ok("call-stated-again", 10_000, stated_reply()),
+        ok(
+            "call-stated-readme",
+            10_000,
+            cited_reply("the queue is full 1"),
+        ),
     );
-    happy_rest(&model);
+    model.script(
+        "claims-stated",
+        ok(
+            "call-stated-tests",
+            10_000,
+            cited_reply("the queue is full 2"),
+        ),
+    );
+    no_checks_rest(&model);
     let report = run(&fixture, &model, &Runner::default()).expect("build");
-    assert_eq!(report.stopped, None);
+    assert_eq!(report.stopped, None, "{:?}", report.stopped);
+    assert!(rejected_in(&report, "claims-stated").is_empty());
+    assert_eq!(report.claims.stated, 2);
     assert_eq!(
-        rejected_in(&report, "claims-stated"),
-        ["reply: the answer reached the output limit, so claims may be missing".to_owned()]
+        stated_groups(&model),
+        [
+            paths(&["README.md", "tests/test_queue.py"]),
+            paths(&["README.md", "tests/test_queue.py"]),
+            paths(&["README.md"]),
+            paths(&["tests/test_queue.py"]),
+        ]
     );
+    assert_verifies(fixture);
 }
 
 #[test]

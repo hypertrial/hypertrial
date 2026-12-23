@@ -6,9 +6,12 @@
 //! sentence: the engine sets those. Items the model refers to are numbered in the prompt, and the reply refers to them
 //! by number.
 
+pub mod check_review;
 pub mod checks;
+pub mod checks_change;
 pub mod claims_inferred;
 pub mod claims_stated;
+pub mod diff;
 pub mod edges;
 pub mod fidelity;
 pub mod missing_claim;
@@ -16,12 +19,14 @@ pub mod obligations;
 pub mod sources_disagree;
 
 use crate::ports::{Included, ModelRequest, Part};
-use hypertrial_contracts::{Record, RecordId, RelPath, Text};
+use hypertrial_contracts::{Record, RecordId, RelPath, Symbol, Text};
 use hypertrial_repository::{RepositoryError, Snapshot, SymbolIndex, SymbolKind};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// The most output tokens one stage call may produce.
+/// The most output tokens one stage call may produce. The model's thinking, which is not returned, counts toward this limit
+/// (O99).
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
 
 /// How a repair request asks for corrections.
@@ -33,6 +38,9 @@ pub enum Repair {
     /// rest. The prompt asks it to send no other claim, which the engine does not enforce. The claims stages use it, so the
     /// claims of the first reply that the repair does not mention are kept.
     RefusedClaims,
+    /// The whole reply is asked again, as for `Complete`. A refusal in the repair of an item the first reply accepted drops
+    /// that item, so a refusal in either reply counts. The reviews of checks use it: an approval the repair refuses is not kept.
+    RefusalWins,
 }
 
 /// The longest reason a repair request carries, in characters. A reason may hold the model's own text, so a longer one is
@@ -80,7 +88,7 @@ impl Prompt {
             self.repair
         };
         let mut text = String::from(match mode {
-            Repair::Complete => {
+            Repair::Complete | Repair::RefusalWins => {
                 "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
             }
             Repair::RefusedClaims => {
@@ -97,8 +105,8 @@ impl Prompt {
         self.request_with(&[Part::Instruction(text)], call)
     }
 
-    /// The prompt sent once more after its answer reached the output limit (O87): the same prompt, with one sentence added to
-    /// its instruction. The claims stages use it. Its request has a key of its own, so the first request's answer is not
+    /// The prompt sent once more after its answer reached the output limit (O87, O99): the same prompt, with one sentence added to
+    /// its instruction. The claims stages use it, for a request over one file. Its request has a key of its own, so the first request's answer is not
     /// replayed for it.
     pub fn after_cut(&self) -> Prompt {
         let mut prompt = self.clone();
@@ -125,8 +133,8 @@ impl Prompt {
     }
 }
 
-/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87).
-const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 30 claims, the most important first.\n";
+/// The sentence added to a claims prompt that is asked again after its answer reached the output limit (O87, O99).
+const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with at most 15 claims, the most important first.\n";
 
 /// Text as one line of a repair request: newlines escaped.
 fn one_line(text: &str) -> String {
@@ -187,15 +195,21 @@ pub fn record_part(record: &Record) -> Result<Part, PromptError> {
 }
 
 /// The symbols a claim may be about, one per line: the qualified name, its kind, and the file and lines that define it.
-/// Only classes, functions and methods of `package` are listed, and only those defined in `scope` when it is given. A
-/// module is not a subject, so it is not listed.
-pub fn symbol_list(index: &SymbolIndex, package: &str, scope: Option<&RelPath>) -> String {
+/// Only classes, functions and methods of `package` are listed, and only those defined in `scope` when it is given, and only
+/// those in `only` when it is given. A module is not a subject, so it is not listed.
+pub fn symbol_list(
+    index: &SymbolIndex,
+    package: &str,
+    scope: Option<&RelPath>,
+    only: Option<&BTreeSet<Symbol>>,
+) -> String {
     let mut out = String::new();
     let inside = format!("{package}.");
     for definition in index.definitions() {
         if definition.kind == SymbolKind::Module
             || !definition.symbol.as_str().starts_with(&inside)
             || scope.is_some_and(|file| &definition.path != file)
+            || only.is_some_and(|symbols| !symbols.contains(&definition.symbol))
         {
             continue;
         }
@@ -235,8 +249,9 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_REASON_CHARS, checks, claims_inferred, claims_stated, edges, fidelity, missing_claim,
-        obligations, one_line, reason_line, sources_disagree,
+        MAX_REASON_CHARS, check_review, checks, checks_change, claims_inferred, claims_stated,
+        edges, fidelity, missing_claim, obligations, one_line, reason_line, sources_disagree,
+        symbol_list,
     };
     use serde_json::Value;
 
@@ -270,6 +285,8 @@ mod tests {
     fn no_stage_schema_holds_a_bound_that_would_refuse_a_whole_reply() {
         let schemas = [
             ("checks", checks::schema()),
+            ("checks-change", checks_change::schema()),
+            ("check-review", check_review::schema()),
             ("obligations", obligations::schema()),
             ("edges", edges::schema()),
             ("fidelity", fidelity::schema()),
@@ -283,6 +300,40 @@ mod tests {
             bounds_in(&schema, &mut found);
             assert!(found.is_empty(), "the {stage} schema holds {found:?}");
         }
+    }
+
+    #[test]
+    fn symbol_list_names_only_the_symbols_given() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in [
+            (
+                "pkg/queue.py",
+                "class WaitingQueue:\n    def enqueue(self, item):\n        self.items = item\n",
+            ),
+            (
+                "pkg/other.py",
+                "def fill(values):\n    return list(values)\n",
+            ),
+        ] {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            hypertrial_repository::Snapshot::copy_directory(&source, &dir.path().join("snapshot"))
+                .expect("the snapshot");
+        let index =
+            hypertrial_repository::SymbolIndex::build(&snapshot, &[&hypertrial_repository::Python])
+                .expect("the index");
+        let only =
+            std::collections::BTreeSet::from([
+                hypertrial_contracts::Symbol::new("pkg.other.fill").expect("a symbol")
+            ]);
+        let listed = symbol_list(&index, "pkg", None, Some(&only));
+        assert!(listed.contains("pkg.other.fill"), "{listed}");
+        assert!(!listed.contains("WaitingQueue"), "{listed}");
+        assert_eq!(symbol_list(&index, "pkg", None, None).lines().count(), 3);
     }
 
     #[test]

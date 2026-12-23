@@ -11,8 +11,9 @@ use std::time::Duration;
 const MESSAGE: &str = "message";
 const TEXT_LIMIT: usize = 500;
 
-/// Parses a 200 reply. `structured` says whether the request asked for JSON, which the answer must then parse as. The
-/// model the reply names is returned as an identifier; the gateway decides whether it is the model requested.
+/// Judges the message of a 200 reply: the whole message as JSON, which a streamed reply is assembled into (`stream`) before
+/// it gets here. `structured` says whether the request asked for JSON, which the answer must then parse as. The model the
+/// reply names is returned as an identifier; the gateway decides whether it is the model requested.
 pub(super) fn success(
     body: &[u8],
     structured: bool,
@@ -146,13 +147,13 @@ pub(super) fn failure(
 }
 
 /// Whether `text` contains the key. An empty key matches nothing.
-fn leaks(text: &str, key: &str) -> bool {
+pub(super) fn leaks(text: &str, key: &str) -> bool {
     !key.is_empty() && text.contains(key)
 }
 
 /// Whether any string in the value, or any object key, contains the key. Checks the decoded strings, so an escaped key
 /// is found as well as a literal one.
-fn value_has_key(value: &Value, key: &str) -> bool {
+pub(super) fn value_has_key(value: &Value, key: &str) -> bool {
     match value {
         Value::String(text) => leaks(text, key),
         Value::Array(items) => items.iter().any(|item| value_has_key(item, key)),
@@ -163,14 +164,17 @@ fn value_has_key(value: &Value, key: &str) -> bool {
     }
 }
 
+/// The phrase of a reply that contains the configured key.
+pub(super) const KEY_REASON: &str = "the reply contains the configured key";
+
 /// A reply that contains the configured key is refused, and its content is dropped. Its usage is still read, so the
 /// attempt is charged as an answered reply.
-fn unsafe_reply(body: &[u8]) -> ProviderError {
+pub(super) fn unsafe_reply(body: &[u8]) -> ProviderError {
     let usage = strict::parse(body)
         .ok()
         .and_then(|root| usage(root.get("usage")).ok());
     ProviderError::Malformed {
-        reason: "the reply contains the configured key",
+        reason: KEY_REASON,
         usage,
         model: None,
     }

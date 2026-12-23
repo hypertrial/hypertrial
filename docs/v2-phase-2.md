@@ -111,6 +111,7 @@ Paths are under `engine/crates/`.
 - An answer that reaches the output limit (`MAX_OUTPUT_TOKENS`, 8,192, in `orchestration/src/prompt/mod.rs`) comes back as a truncated reply, which stops the build at the checks stage. The checks stage must recover, for example by splitting the batch, and not stop the build. This is separate from the owner's stop of the rerun. Specified by O87.
 - Refusing `revise` across harness versions. Specified by O88.
 - Moving the check-to-obligation rule into `decision`. Specified by O89.
+- Streamed model replies, moved from Phase 3 on 2026-12-23 after the first ledger call was cut at about a minute. Specified by O98.
 
 ### Evaluation
 

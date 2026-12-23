@@ -2068,7 +2068,8 @@ fn stand_in_token(dir: &Path, token: &str) -> PathBuf {
 }
 
 /// A loopback stand-in for the Messages API. The first requests get the statuses in `first`, in order: a 429 gets a rate-limit
-/// body and a zero `retry-after`. Every later request gets `reply` in the Messages shape, with 200. The stub records the
+/// body and a zero `retry-after`. Every later request gets `reply` in the Messages shape, streamed as an event stream, with
+/// 200. The stub records the
 /// `authorization` header of each request it answers. It binds 127.0.0.1 only.
 struct StubAnthropic {
     url: String,
@@ -2082,15 +2083,14 @@ impl StubAnthropic {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("non-blocking");
         let url = format!("http://{}", listener.local_addr().expect("address"));
-        let body = json!({
+        let body = event_stream(&json!({
             "id": "msg_stub",
             "type": "message",
             "model": MODEL,
             "content": [{"type": "text", "text": reply.to_string()}],
             "stop_reason": "end_turn",
             "usage": {"input_tokens": 3, "output_tokens": 1},
-        })
-        .to_string();
+        }));
         let mut plan: Vec<(u16, String)> = first
             .iter()
             .map(|&status| (status, RATE_LIMITED.to_owned()))
@@ -2142,11 +2142,47 @@ impl Drop for StubAnthropic {
     }
 }
 
+/// The event stream a streamed Messages reply to `message` has, for a message with one text block: the text comes in one
+/// delta, and `message_delta` carries the usage. Only the events the model crate reads are written.
+fn event_stream(message: &Value) -> String {
+    let mut start = message.clone();
+    start["content"] = json!([]);
+    start["stop_reason"] = Value::Null;
+    let events = [
+        (
+            "message_start",
+            json!({"type": "message_start", "message": start}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": message["content"][0]["text"]}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": message["stop_reason"]}, "usage": message["usage"]}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    events
+        .iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect()
+}
+
 /// The body of a rate-limit reply: the provider's error shape.
 const RATE_LIMITED: &str =
     r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
 
-/// Answers one request on `stream` with `status` and `body`, after recording its `authorization` header.
+/// Answers one request on `stream` with `status` and `body`, after recording its `authorization` header. A 200 is an
+/// event stream, as a streamed reply is, and every other status is JSON.
 fn serve(mut stream: TcpStream, status: u16, body: &str, seen: &Mutex<Vec<String>>) {
     stream.set_nonblocking(false).expect("blocking");
     stream
@@ -2180,8 +2216,13 @@ fn serve(mut stream: TcpStream, status: u16, body: &str, seen: &Mutex<Vec<String
         429 => ("Too Many Requests", "retry-after: 0\r\n"),
         _ => ("OK", ""),
     };
+    let content_type = if status == 200 {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(response.as_bytes());
@@ -2447,7 +2488,8 @@ fn a_sign_in_that_fails_on_a_retry_gives_the_hint_and_only_the_first_attempt_is_
     // a status costs nothing. The sign-in failure that followed was not sent and adds nothing to that charge. The worst case
     // is priced on the request's bytes, so the sentences that claims-stated/2 and claims-stated/3 added to its instruction
     // (30 bytes for 4 micro-dollars, then 232 bytes for 29, at the cache-write rate) are the whole change from 0.005508.
-    assert_eq!(report["error"]["spent"], "0.005541", "{report}");
+    // The request's `"stream": true` field (14 bytes) adds the last 2 micro-dollars, from 0.005541 to 0.005543.
+    assert_eq!(report["error"]["spent"], "0.005543", "{report}");
     assert_eq!(
         stub.authorizations(),
         [format!("Bearer {TOKEN}")],
