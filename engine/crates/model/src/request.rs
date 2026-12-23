@@ -109,8 +109,8 @@ pub struct Request {
     pub recorded_at: String,
 }
 
-/// The largest output limit for a non-streaming request. The API refuses longer non-streaming calls, and a call this
-/// long could run past the per-attempt limit. The value is a cap this crate sets, not a figure the API documents.
+/// The largest output limit for a request. A call this long could run past the per-attempt limit. The value is a cap
+/// this crate sets, not a figure the API documents.
 pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 /// Prints lengths and digests for the system text and the schema, never their contents.
@@ -192,7 +192,7 @@ impl Request {
             return fail("the output limit must be at least 1 token");
         }
         if self.max_output_tokens > MAX_OUTPUT_TOKENS {
-            return fail("the output limit is above the cap for non-streaming calls");
+            return fail("the output limit is above the cap");
         }
         if let Some(schema) = &self.schema {
             if !schema.is_object() {
