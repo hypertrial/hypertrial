@@ -1089,6 +1089,8 @@ fn a_report_still_over_the_limit_drops_each_steps_reached_list() {
         report["entered"].as_object().expect("entered").len() > 2500,
         "entered keeps every symbol"
     );
+    // A value whose digest would be as long as it is stays as it is, even when the report is forced to shrink.
+    assert!(report["steps"][0]["call"]["value"].is_null(), "{report}");
 }
 
 const ENTERED: &str = "rulespkg.core.Ledger.feed";
@@ -1304,5 +1306,165 @@ fn a_control_mismatch_in_a_repeat_that_never_enters_the_subject_is_an_error_with
             }
         ),
         "{error:?}"
+    );
+}
+
+#[test]
+fn a_saved_field_missing_when_observed_is_a_mismatch_at_changed_and_unattempted_at_base() {
+    let steps = vec![
+        saving(
+            "Holder.__init__",
+            json!([]),
+            returns(Value::Null),
+            json!([]),
+            "h",
+        ),
+        call(
+            "Ledger.__init__",
+            json!([1]),
+            returns(Value::Null),
+            json!([observe_saved("h.nothing", json!(1))]),
+        ),
+    ];
+    let changed = judged_at(steps.clone(), "changed");
+    assert_eq!(outcome_of(&changed), "failed", "{changed}");
+    let base = judged_at(steps, "base");
+    assert_eq!(outcome_of(&base), "error", "{base}");
+}
+
+#[test]
+fn an_expected_value_composed_deeper_than_sixteen_levels_has_no_form() {
+    let steps = vec![
+        call(
+            "Ledger.__init__",
+            json!([1]),
+            returns(Value::Null),
+            json!([]),
+        ),
+        saving(
+            "rulespkg.core.nested",
+            json!([16]),
+            json!({"completes": true}),
+            json!([]),
+            "h",
+        ),
+        call(
+            "Ledger.feed",
+            json!([1]),
+            returns(json!([saved("h")])),
+            json!([]),
+        ),
+    ];
+    let changed = judged_at(steps.clone(), "changed");
+    assert_eq!(outcome_of(&changed), "failed", "{changed}");
+    assert_eq!(status_of(&changed, 2), "mismatched", "{changed}");
+    let base = judged_at(steps, "base");
+    assert_eq!(outcome_of(&base), "error", "{base}");
+}
+
+#[test]
+fn a_repeat_shows_its_first_mismatched_round_not_its_last() {
+    let steps = vec![
+        call(
+            "Ledger.__init__",
+            json!([0]),
+            returns(Value::Null),
+            json!([]),
+        ),
+        repeat(
+            3,
+            vec![call(
+                "Ledger.feed",
+                json!([0]),
+                returns(round(0, 1)),
+                json!([]),
+            )],
+        ),
+    ];
+    let report = judged_at(steps, "base");
+    assert_eq!(report["steps"][1]["rounds"], 3, "{report}");
+    assert_eq!(report["steps"][1]["round"], 1, "{report}");
+    assert_eq!(status_of(&report, 1), "mismatched", "{report}");
+}
+
+#[test]
+fn a_facts_file_of_several_mebibytes_is_judged() {
+    let text = "x".repeat(8000);
+    let steps = vec![repeat(
+        1000,
+        vec![call(
+            "rulespkg.core.blob",
+            json!([]),
+            returns(json!(text)),
+            json!([]),
+        )],
+    )];
+    let report = judged_at(steps, "base");
+    assert_eq!(outcome_of(&report), "passed", "{report}");
+}
+
+/// Runs `code` with the harness loaded as `h` from its embedded source, and returns its standard output, trimmed.
+fn with_harness(code: &str) -> String {
+    let scratch = Scratch::new("host-rules-judge");
+    let path = scratch.work().join("harness.py");
+    fs::write(&path, PythonHarness.source()).expect("harness");
+    let prelude = "import importlib.util, json, sys\nspec = importlib.util.spec_from_file_location('h', sys.argv[1])\nh = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(h)\n";
+    let output = Command::new("python3")
+        .args(["-I", "-B", "-c", &format!("{prelude}{code}")])
+        .arg(&path)
+        .output()
+        .expect("python3 starts");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn the_judge_refuses_facts_whose_rounds_do_not_follow_the_trace() {
+    let said = with_harness(
+        r#"
+doc = {"format": "hypertrial-trace/2", "package": "p", "purpose": "base", "steps": [
+    {"repeat": {"times": 2, "steps": [{"call": {"operation": "A.f", "args": []}, "expect": {"returns": None}, "observations": []}]}}]}
+def item(written, rnd):
+    return {"written": written, "round": rnd, "call": {"status": "returned", "form": True, "value": None},
+            "expect_forms": [], "observations": [], "observation_forms": [], "reached": []}
+facts = {"import": "ok", "complete": True, "unresolved": [], "items": [item(0, 0), item(0, 0)]}
+print(h.facts_problem(facts, doc))
+facts["items"] = [item(0, 0), item(0, 1)]
+print(h.facts_problem(facts, doc))
+"#,
+    );
+    assert_eq!(
+        said, "the executor's steps do not follow the trace\nNone",
+        "{said}"
+    );
+}
+
+#[test]
+fn the_judge_refuses_observation_forms_that_do_not_fit_the_value_read() {
+    let said = with_harness(
+        r#"
+doc = {"format": "hypertrial-trace/2", "package": "p", "purpose": "base", "steps": [
+    {"call": {"operation": "A.f", "args": []}, "expect": {"returns": None},
+     "observations": [{"name": "A.b", "value": {"$saved": "x"}}]}]}
+def item(forms):
+    return {"written": 0, "round": None, "call": {"status": "returned", "form": True, "value": None},
+            "expect_forms": [], "observations": [{"status": "returned", "form": True, "value": 1}],
+            "observation_forms": [forms], "reached": []}
+facts = {"import": "ok", "complete": True, "unresolved": [], "items": [item([])]}
+print(h.facts_problem(facts, doc))
+facts["items"] = [item([{"form": True, "value": 1}])]
+print(h.facts_problem(facts, doc))
+"#,
+    );
+    assert_eq!(
+        said, "a step's expected forms are malformed\nNone",
+        "{said}"
     );
 }
