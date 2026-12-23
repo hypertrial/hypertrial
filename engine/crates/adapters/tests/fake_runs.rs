@@ -466,7 +466,7 @@ fn each_run_stages_the_pinned_harness_and_its_trace_and_takes_the_nonce_on_stdin
         let trace: Value =
             serde_json::from_slice(&fs::read(inputs.join("trace.json")).expect("trace staged"))
                 .expect("trace is json");
-        assert_eq!(trace["format"], "hypertrial-trace/1");
+        assert_eq!(trace["format"], "hypertrial-trace/2");
         assert_eq!(trace["package"], "waiting_queue");
     }
     assert!(

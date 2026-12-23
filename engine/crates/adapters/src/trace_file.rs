@@ -7,7 +7,7 @@ use hypertrial_contracts::Trace;
 use serde_json::{Value, json};
 
 /// The format name every trace document carries. A harness refuses any other.
-pub const TRACE_FORMAT: &str = "hypertrial-trace/1";
+pub const TRACE_FORMAT: &str = "hypertrial-trace/2";
 
 /// Whether `name` is a package name the harness will import: an ASCII identifier that does not start with `_`.
 pub fn is_package_name(name: &str) -> bool {

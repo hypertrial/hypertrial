@@ -105,11 +105,15 @@ says the trace does not discriminate, so it is not evidence.
 A trace is a list of steps (`contracts::Trace`). The crate writes it as a document, serialized with sorted keys:
 
 ```json
-{"format": "hypertrial-trace/1", "package": "waiting_queue", "steps": [ ... ]}
+{"format": "hypertrial-trace/2", "package": "waiting_queue", "steps": [ ... ]}
 ```
 
-Each step is a `call` (an `operation` and `args`), an `expect` of either `{"returns": X}` or `{"raises": "name"}`, and
-`observations` as a list of `{"name", "value"}`. Steps run in order, in one process, against one import of the package.
+The forms are those `contracts` checks (O90). A step is a `call` (an `operation` and `args`) with an optional `save`, an
+`assign` of a public attribute of a bound instance, or a `repeat` of calls and assignments. Its `expect` is `{"returns": V}`,
+`{"raises": "name"}` or, for a call with a `save`, `{"completes": true}`. Its `observations` read `{"name", "value"}` (an
+attribute of the bound instance), `{"saved", "value"}` (a kept result, or one public field of it) or `{"length", "value"}`
+(the `len()` of the bound instance). The harness checks the document's shape and its limits (1 to 200 written steps, at
+most 10,000 steps run). Steps run in order, in one process, against one import of the package.
 
 **Names and calls.**
 
@@ -140,12 +144,33 @@ it, and it is never `failed`. Only an exception raised by a target callable whil
 **not attempted**, not a raise. A target method that itself reads the unset attribute raises `AttributeError` from target
 code, and that is a raise by the target like any other.
 
-**Arguments and results.** Arguments and expected values are JSON scalars: null, booleans, strings and integers with
-absolute value below 2^53. Floats and containers are not scalars. A returned list, tuple or object cannot match an
-expected scalar, so the step is not attempted, and so the run is an error.
+**Values.** An argument, an assigned value and an expected value are null, booleans, strings, integers with absolute
+value below 2^53, lists, maps with text keys that do not start with `$`, bytes (`{"$bytes": text}`, each character one
+byte from U+0000 to U+00FF), a kept result or one public field of it (`{"$saved": "name"}` or `"name.field"`), or a
+number that depends on the round (`{"$round": {"plus", "times"}}`, inside a repeat). Floats and other objects have no
+form. A value nests at most 16 levels deep.
+
+Each call gets fresh copies of the lists and maps written in the trace, so a target that changes its argument does not
+change a later round. A kept result is the object itself, read when it is used.
+
+**Results with no form.** A returned value that is not built from the forms above (a named tuple, a subclass of a
+container, a map with a key that is not text, a cyclic value, a float or another object) has no form. A returned value
+with no form is **not attempted**, so the run is an error.
+
+**Saves.** A call's `save` keeps its result when the call ended the expected way: it returned, for `returns` or
+`completes`, or it raised the expected exception. It keeps the result even when the value mismatched. For `Class.__init__`
+the result is the instance. The save name is cleared before the call is made, after its arguments are resolved, so a
+step can pass the value it replaces. A name that a later step needs and that no step kept is not attempted.
+
+**Refused values.** A kept result, or a field read from one, that is a function, a method, a builtin, a module or a
+class refuses the run. A callable instance, such as a connection, is kept and passed back; the harness never calls it.
+
+**Skipped steps.** A step that needs an instance or a kept result left absent by an earlier step that mismatched or was
+skipped is `skipped`. A skipped step is neither a mismatch nor not attempted, so a run whose only failure is a skip is
+`failed`, not `error`.
 
 **Equality.** A return matches when its canonical JSON equals the expected value's. Booleans and integers differ:
-`true` is not `1`. Nothing is coerced.
+`true` is not `1`. Nothing is coerced. The order of a map is not compared.
 
 **Raises.** `{"raises": name}` matches a raised exception when the exception is an instance of the class the name stands
 for. That is the class itself or a subclass. A bare name stands for a builtin (`ValueError`). A dotted name is resolved
@@ -155,10 +180,15 @@ that stands for no exception class is not attempted, so the run is an error. A r
 
 **Observations.** `Class.attribute` reads an attribute of the bound instance and compares it with `value` exactly as a
 return. An attribute that is missing, unset or a callable is not attempted. An attribute whose read raises an exception
-from target code is a mismatch.
+from target code is a mismatch. `saved` reads a kept result, or one public field of it, and may name the step's own
+`save`. `length` runs the class's `__len__`, which must be the package's.
 
-**What a step entered.** Each step records the package functions entered while the step ran: the call and its
-observations. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
+**Assignments.** `Class.attribute` set to a value on the bound instance of a class the package owns. The attribute must
+exist; an assignment to one that does not is refused. It enters `module.Class.attribute`, where `Class` is the class that
+defines the attribute.
+
+**What a step entered.** Each step records the package functions entered while it ran, in each of its rounds: the call and
+its observations. Import-time work does not count, whether it runs when the package is first imported or when a submodule is
 imported lazily during a step. A step that only imports a module enters nothing.
 
 ## Verdicts
@@ -170,7 +200,10 @@ Each run's report has one outcome. Every step and observation is judged, then:
 - `failed` when every step and observation was attempted and at least one expectation mismatched.
 - `passed` when every step and observation was attempted and matched.
 
-Each step is also reported with its own status (`matched`, `mismatched` or `unattempted`) and the symbols it entered.
+Each step is also reported with its own status over its rounds: the first that any round had of `unattempted`,
+`mismatched`, `skipped` and `matched`. Its report entry gives the call and observation facts of the first round that
+mismatched, or of the last round, the symbols it entered, and the position of its last mismatch. The top-level
+`entered` gives the position, in the order the steps ran, at which each reached symbol was first entered.
 
 ## The control rule
 
@@ -335,7 +368,7 @@ is not a dotted name of at least two parts beginning with the package; and a stu
 
 ## Report and nonce
 
-The harness prints one JSON report on standard output, with an optional trailing newline. The crate accepts a report
+The harness prints one JSON report (`report` `hypertrial-trace-report`, `version` 2) on standard output, with an optional trailing newline. The crate accepts a report
 only when its `nonce` is the nonce sent, its `harness_sha256` is the pinned digest and its `isolation` is
 `"non-dumpable"`. Anything else is an error. The verified `nonce` field is then dropped before the report is stored, so
 the log does not contain the nonce. A stubbed run's report must also carry its stub's echo (see "Stubbed checks"), and a
@@ -426,7 +459,11 @@ adding it here would need an edit outside this crate.
 |-------------------------------------|-----------------------------|-------------|
 | Time per step                       | 10 s                        | harness     |
 | Time for all steps                  | 60 s                        | harness     |
-| Steps per trace                     | 1 to 200                    | harness     |
+| Written steps per trace             | 1 to 200 (repeats count once) | contracts, harness |
+| Steps run per trace                 | at most 10,000              | contracts, harness |
+| Nesting of a value                  | at most 16 levels           | contracts, harness |
+| Value in a report                   | above 1 KiB replaced by its length and digest; all of them when the report would pass 1 MiB | harness |
+| Facts from the executor             | 32 MiB                      | harness     |
 | Report text (messages, reprs)       | truncated to 256 characters | harness     |
 | Trace file size                     | 4 MiB                       | harness     |
 | Wall clock per run                  | 120 s                       | runner      |

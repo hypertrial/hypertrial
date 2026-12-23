@@ -469,29 +469,35 @@ fn stub_log_bytes(
     })
 }
 
-/// The control's rule (O76): whether a step whose call or observation mismatched entered one of the subjects. A control
-/// that fails anywhere else, such as in setup, does not count: its failure must be at the claim's own step.
+/// The control's rule (O76): whether a step whose call or observation mismatched entered one of the subjects, in one of
+/// the rounds that mismatched. A control that fails anywhere else, such as in setup, does not count: its failure must be
+/// at the claim's own step.
 fn mismatch_entered_subject(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
     verdict.steps.iter().any(|step| {
         step.mismatched
             && subjects
                 .iter()
-                .any(|subject| step.reached.contains(subject))
+                .any(|subject| step.mismatch_reached.contains(subject))
     })
 }
 
-/// The body's rule (O76): whether a mismatch is at or after the first step that entered a subject. The steps run in order in
-/// one process, so a subject whose state a step left bad can show as a mismatch at a later step that enters no subject. That
-/// mismatch is kept. A mismatch before any subject step (setup, or an expectation wrong before the subject runs) says nothing
-/// about the subject, and a body with no subject step has no such mismatch to keep. The harness report cannot tell a later
-/// mismatch caused by other code after the subject ran from one caused by the subject, so the rule attributes it to the
-/// subject.
+/// The body's rule (O76): whether a mismatch is at or after the first position at which a subject was entered. The items
+/// run in order in one process, so a subject whose state a step left bad can show as a mismatch at a later step that
+/// enters no subject. That mismatch is kept. A mismatch before any subject was entered (setup, or an expectation wrong
+/// before the subject runs) says nothing about the subject, and a body that enters no subject has no such mismatch to
+/// keep. The harness report cannot tell a later mismatch caused by other code after the subject ran from one caused by
+/// the subject, so the rule attributes it to the subject.
 fn body_mismatch_counts(verdict: &RunVerdict, subjects: &[Symbol]) -> bool {
-    let first_entered = verdict
+    let first_entered = subjects
+        .iter()
+        .filter_map(|subject| verdict.entered.get(subject))
+        .min();
+    let last_mismatch = verdict
         .steps
         .iter()
-        .position(|step| step.reached.iter().any(|symbol| subjects.contains(symbol)));
-    first_entered.is_some_and(|first| verdict.steps[first..].iter().any(|step| step.mismatched))
+        .filter_map(|step| step.last_mismatch)
+        .max();
+    matches!((first_entered, last_mismatch), (Some(first), Some(last)) if last >= *first)
 }
 
 fn validate_nonce(nonce: &str) -> Result<(), AdapterError> {
