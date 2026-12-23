@@ -89,7 +89,7 @@ impl Keyed for Review {
 /// The items of a reply that reviews `count` traces, each labelled as `gather` labels a refusal. A reply that is not an
 /// object holding `reviews` alone is refused as a whole. Inside it, a review is refused when its number is not one the
 /// request numbers, and when a field has the wrong type. A false answer is a review like another, also without a reason:
-/// it refuses its check in `settle` (S1, SF1). A trace with no review, or with more than one, is refused by its label, so
+/// it refuses its check in `settle`. A trace with no review, or with more than one, is refused by its label, so
 /// the repair names it, and each review that reads well among those more than one stands.
 pub fn read_reviews(value: &Value, count: usize) -> Checked<Review> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
@@ -159,7 +159,7 @@ pub struct Refusal {
     pub reason: String,
 }
 
-/// The reviews that stand (S1): a check that some review refuses, that is, gives a false answer, is dropped and listed, whichever
+/// The reviews that stand: a check that some review refuses, that is, gives a false answer, is dropped and listed, whichever
 /// reply gave the review, and with or without a reason. So a repair cannot undo a refusal, and an approval cannot hide one. A
 /// check that no review refuses keeps its first review. The kept reviews and the refusals each come in the order of the
 /// check numbers.
@@ -323,7 +323,7 @@ pub(crate) mod tests {
         .expect("the shape is right");
         let labelled = |label: &str| items.iter().find(|(name, _)| name == label).expect(label);
         assert!(labelled("check 1").1.is_ok());
-        // A false answer without a reason is a review (SF1): it stands, and `settle` refuses its check.
+        // A false answer without a reason is a review: it stands, and `settle` refuses its check.
         let false_without_reason = labelled("check 2").1.as_ref().expect("a review");
         assert!(!false_without_reason.tests_obligation && false_without_reason.reason.is_empty());
         assert_eq!(
@@ -352,7 +352,7 @@ pub(crate) mod tests {
             refused("reviews[0]"),
             [Some("check 9 is not in the request".to_owned())]
         );
-        // One refusal for the count, and each reading that reads well stands as a review (SF1).
+        // One refusal for the count, and each reading that reads well stands as a review.
         assert_eq!(
             refused("check 1"),
             [Some("check 1 is reviewed 2 times".to_owned()), None, None]
@@ -407,7 +407,7 @@ pub(crate) mod tests {
     }
 
     /// A review that is not an object with four fields of the right types is refused (mutants of the shape rule). Its answer
-    /// `only_required` is answered on its own: a false one needs a reason even when the trace sets up its obligation (O96).
+    /// `only_required` is answered on its own: a false one is a review with or without a reason (O96).
     #[test]
     fn a_review_has_exactly_its_four_fields_and_a_false_only_required_without_a_reason_is_a_refusal()
      {
@@ -444,7 +444,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The reviews that stand: a refusal of a check in either reply drops it, an approval alone keeps the check once (S1).
+    /// The reviews that stand: a refusal of a check in either reply drops it, an approval alone keeps the check once.
     #[test]
     fn settle_drops_a_check_with_a_refusal_and_keeps_one_approval_of_the_others() {
         use super::Review;
@@ -476,7 +476,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A false `only_required` is a refusal as much as a false `tests_obligation`, and the reason it gives is listed (SF3, N2).
+    /// A false `only_required` is a refusal as much as a false `tests_obligation`, and the reason it gives is listed.
     #[test]
     fn settle_refuses_a_check_whose_only_required_is_false_and_lists_its_reason() {
         let review = super::Review {
@@ -496,7 +496,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The repair of the review is answered by `Repair::RefusalWins`, so a refusal in it drops the check (S1, SF3).
+    /// The repair of the review is answered by `Repair::RefusalWins`, so a refusal in it drops the check.
     #[test]
     fn the_review_prompt_repairs_by_refusal_wins() {
         let (_dir, snapshot) = snapshot();
@@ -506,7 +506,7 @@ pub(crate) mod tests {
     }
 
     /// A check reviewed twice in one reply: its refusal counts, and each reading that is a review stands, so a false one
-    /// among them refuses the check (S1, SF1).
+    /// among them refuses the check.
     #[test]
     fn a_check_reviewed_twice_keeps_each_reading_that_is_a_review() {
         use super::read_reviews;

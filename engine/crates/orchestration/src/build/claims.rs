@@ -626,7 +626,7 @@ def fill(values):
         assert!(out.rejected.is_empty(), "and is not refused either");
     }
 
-    /// A reply malformed in the first request and in the repair is a halt of the stage, not an empty answer (S2).
+    /// A reply malformed in the first request and in the repair is a halt of the stage, not an empty answer.
     #[test]
     fn gather_claims_gives_a_halt_when_the_reply_stays_malformed() {
         let (_dir, store) = call::tests::store();
@@ -662,7 +662,7 @@ def fill(values):
         assert_eq!(stage, claims_inferred::STAGE);
     }
 
-    /// The same halt after a first answer cut off at the output limit: the second request is malformed too (S2).
+    /// The same halt after a first answer cut off at the output limit: the second request is malformed too.
     #[test]
     fn gather_claims_gives_a_halt_when_the_second_request_after_a_cut_is_malformed() {
         let (_dir, store) = call::tests::store();

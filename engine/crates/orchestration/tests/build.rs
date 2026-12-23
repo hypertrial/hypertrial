@@ -3102,10 +3102,11 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/15: checks/7 came from PR #281, when the
+    // digest, so the version and the digest must change together. The version is checks/16: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
     // it stated the control's disagreement rule and the property read (O78, O79), checks/10 when the schema lost its
-    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94). The digest is re-pinned whenever they change.
+    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94), and checks/16 when it
+    // said which returned values a check expects (O96). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
