@@ -163,6 +163,10 @@ pub struct Refusal {
 /// reply gave the review, and with or without a reason. So a repair cannot undo a refusal, and an approval cannot hide one. A
 /// check that no review refuses keeps its first review. The kept reviews and the refusals each come in the order of the
 /// check numbers.
+///
+/// The caller gives the reviews of one request at a time: one call and its repair, for one group's checks. The numbers are
+/// that request's, so two requests' reviews must not be passed together, since a number they share would be settled
+/// against the other request's answer.
 pub fn settle(reviews: &[Review]) -> (Vec<Review>, Vec<Refusal>) {
     let mut numbers: Vec<usize> = reviews.iter().map(|review| review.check).collect();
     numbers.sort_unstable();

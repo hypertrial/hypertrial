@@ -27,6 +27,9 @@ pub(super) const NOT_REVIEWED: &str = "the review gave no accepted answer for th
 const CUT: &str = "the answer reached the output limit";
 /// The stage's suffix for a check with no accepted review, which tells it from a refused one.
 const MISSING: &str = "not-reviewed";
+/// The stage's suffix for a check that `settle` refuses. Only `settle`'s refusals carry it, so a reading that is refused as a
+/// label (a duplicate, say) never drops a check that was approved.
+const REFUSED: &str = "refused";
 /// The text the second request adds, before the obligations it names (O96, step 4).
 const SECOND_REQUEST: &str = "A check was written for each of these obligations before, and it was run on version A. None of them qualified. A check qualifies when version A passes its body, fails its failing control, and passes its witness. The list gives, for each obligation, why its check did not qualify, and the trace that was at fault. The reason does not give the value the code returned: work it out again from the code of version A. Write a new check for each obligation, by the same rules.\n";
 
@@ -261,8 +264,8 @@ pub(super) fn finish(
                         out,
                         id,
                         Some(failure.check.common.id.clone()),
-                        Why::Base,
-                        failure.reason.clone(),
+                        Why::Malformed,
+                        "the second request of the group is malformed".to_owned(),
                     );
                 }
             }
@@ -307,12 +310,16 @@ pub(super) fn finish(
     };
     let mut approved: Vec<Approved> = Vec::new();
     for (id, (check, info)) in ordered {
-        let refusal = review
-            .rejected
-            .iter()
-            .find(|r| r.item == format!("obligation {id}"));
-        match refusal {
-            Some(r) if r.stage == name => dropped(
+        // Only `settle`'s refusals and the checks it left without an answer drop a check here. A reading that is refused as a
+        // label is reported and never drops its check, since `settle` decides from the readings that stand.
+        let refused_stage = format!("{name}/{REFUSED}");
+        let missing_stage = format!("{name}/{MISSING}");
+        let verdict = review.rejected.iter().find(|r| {
+            r.item == format!("obligation {id}")
+                && (r.stage == refused_stage || r.stage == missing_stage)
+        });
+        match verdict {
+            Some(r) if r.stage == refused_stage => dropped(
                 out,
                 &id,
                 Some(check.common.id.clone()),
@@ -739,7 +746,7 @@ fn review_stage(
                 let refused = refusals.iter().find(|refusal| refusal.check == number);
                 match refused {
                     Some(refusal) => out.rejected.push(Rejected {
-                        stage: name.to_owned(),
+                        stage: format!("{name}/{REFUSED}"),
                         item: format!("obligation {}", obligation.common.id),
                         reason: refusal.reason.clone(),
                         record: None,

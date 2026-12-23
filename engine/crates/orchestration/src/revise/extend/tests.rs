@@ -706,7 +706,8 @@ fn a_malformed_second_request_leaves_the_checks_that_already_count() {
         "{:?}",
         extension.report.dropped
     );
-    assert_eq!(extension.report.dropped[0].why, Why::Base);
+    // The check the second request was for is dropped as malformed, as decision 7.2 lists a malformed reply's drops.
+    assert_eq!(extension.report.dropped[0].why, Why::Malformed);
 }
 
 #[test]

@@ -4658,3 +4658,161 @@ fn a_changed_file_that_is_not_utf8_is_listed_with_no_diff() {
     );
     assert!(ws.store.verify().ok());
 }
+
+#[test]
+fn a_malformed_second_request_drops_its_checks_and_names_its_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    // The first check fails on the base, so the second request is asked; its reply and its repair are malformed.
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script(
+        "checks-change",
+        model_reply(json!({"checks": "none", "inexpressible": []})),
+    );
+    models.script(
+        "checks-change",
+        model_reply(json!({"checks": "none", "inexpressible": []})),
+    );
+    let runner = Stepping::new(&[FAIL, FAIL], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["checks-change/1/2".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "malformed");
+    assert_eq!(
+        models.requests().len(),
+        3,
+        "the first request, the second and its repair; no review"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_malformed_review_drops_its_group_and_names_its_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["check-review/1".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "malformed");
+    assert_eq!(
+        models.requests().len(),
+        3,
+        "the check, the review and its repair"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_after_a_malformed_reply_makes_no_call() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    drop_last_index_line(&ws, &run);
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let Revised::Stored(resumed) = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume") else {
+        panic!("a resume of a head is stored");
+    };
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "a final malformed reply is not asked again"
+    );
+    assert_eq!(resumed.report, engine_bytes(&first));
+    assert_eq!(resumed.unfinished, None);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_approved_check_with_a_refused_duplicate_reading_is_kept() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    // Two approvals of check 1: the label refuses the duplicate, so the reply is repaired, and both readings stand, so the
+    // check is kept. The repair gives the same two approvals.
+    let twice = json!({"reviews": [
+        {"check": 1, "tests_obligation": true, "only_required": true, "reason": ""},
+        {"check": 1, "tests_obligation": true, "only_required": true, "reason": ""},
+    ]});
+    models.script("check-review", model_reply(twice.clone()));
+    models.script("check-review", model_reply(twice));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
