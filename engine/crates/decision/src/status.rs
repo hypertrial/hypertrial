@@ -2,11 +2,12 @@
 //! chain of evidence at that revision, and no check that discharges one of its obligations has failed there. The rules are
 //! in the crate's README.
 //!
-//! Two entry points share one rule. [`corroborate_built`] judges a fresh build of one revision, with no carry-over.
+//! Two entry points share one rule. [`corroborate_built`] judges one revision, from a build or a check, with no carry-over.
 //! [`corroborate_all`] judges a change from a previous revision, and takes its orphans from carry-over.
 
 use crate::carry::{
-    Ambiguity, CheckRun, OrphanReason, RevisionFacts, check_run_results, judge_identity, run_of,
+    Ambiguity, CheckRun, OrphanReason, RevisionFacts, changed_run_of, check_run_results,
+    judge_identity,
 };
 use crate::error::DecisionError;
 use crate::index::Chains;
@@ -72,8 +73,9 @@ pub enum Hold {
         /// Why it is not supported.
         block: ObligationBlock,
     },
-    /// A check that discharges an obligation of the claim failed at the judged revision, by a counting run or a fresh
-    /// counting result. A passing chain for another check does not outweigh it.
+    /// A check that discharges an obligation of the claim failed at the judged revision: by a run in the facts, whether or
+    /// not it counts (O93), or by a fresh result that counts, or any fresh failed result at a revision with a base (O93). A
+    /// passing chain for another check does not outweigh it.
     CheckFailed {
         /// The check that failed.
         check: RecordId,
@@ -129,8 +131,9 @@ pub enum Corroboration {
 /// results are at the judged revision. A run in `facts` must agree with the result `recorded` holds for its check at the
 /// judged revision, and a disagreement is refused.
 ///
-/// A claim is held when any check that discharges one of its obligations failed at the judged revision, whether by a
-/// counting run in `facts` or by a fresh counting result. A claim that was `corroborated` and is held is `Lapsed`.
+/// A claim is held when any check that discharges one of its obligations failed at the judged revision: by a run in `facts`,
+/// whether or not it counts (O93), or by a fresh failed result, which must count unless the revision has a base. A claim that
+/// was `corroborated` and is held is `Lapsed`.
 ///
 /// Fails when `current` has no revision, when `previous` is at the same revision as `current` (use [`corroborate_built`]
 /// for a fresh build), when `facts` does not name the revisions of `previous` and `current`, when a run is not a check of
@@ -161,9 +164,11 @@ pub fn corroborate_all(
             .cloned()
             .unwrap_or_default();
         let outcome = if reasons.is_empty() {
-            let mut failed = failed_checks(claim_evidence);
+            // `corroborate_all` judges a change, which always has a base (`previous` is at another revision).
+            let mut failed = failed_checks(claim_evidence, true);
             for check in previous_chains.checks_of_claim(&claim_evidence.claim) {
-                if run_of(facts.runs(), check) == CheckRun::Failed {
+                // A failed run holds the claim whether or not it counts (O93); a passed run that does not count holds nothing.
+                if changed_run_of(facts.runs(), check) == CheckRun::Failed {
                     failed.insert(check.clone());
                 }
             }
@@ -198,11 +203,16 @@ pub fn corroborate_all(
 /// A fresh build has no change, so the symbol changes are derived here: every symbol the two networks name (a claim's
 /// subject, or a symbol a result reached) is `Same`. A symbol that is not named is not read by freshness.
 ///
+/// `has_base` says whether the revision has a base: a network at another revision that it was revised from. At a revision
+/// with a base, a failed result holds its check whether or not it counts (O93); otherwise only a counting failure holds
+/// (O76). A build has no base, so it passes `false`.
+///
 /// Fails when `current` has no revision, when `recorded` is at another revision, or when the evidence view refuses its input.
 pub fn corroborate_built(
     recorded: &Network,
     current: &Network,
     resolving: &BTreeSet<Symbol>,
+    has_base: bool,
 ) -> Result<Vec<(RecordId, Corroboration)>, DecisionError> {
     let revision = current.revision().ok_or(DecisionError::NoRevision)?;
     if recorded.revision() != Some(revision) {
@@ -221,7 +231,7 @@ pub fn corroborate_built(
         let outcome = corroborate_claim(
             claim,
             claim_evidence.obligations.as_slice(),
-            &failed_checks(claim_evidence),
+            &failed_checks(claim_evidence, has_base),
             resolving.contains(claim.subject()),
             None,
             revision,
@@ -265,15 +275,16 @@ fn judged_claim<'a>(
     Ok(matches!(current.get(id), Some(Record::Claim(_))).then_some(claim))
 }
 
-/// The checks that discharge an obligation of the claim and have a counting, fresh, failed result.
-fn failed_checks(claim: &ClaimEvidence) -> BTreeSet<RecordId> {
+/// The checks that discharge an obligation of the claim and have a fresh failed result. The result must count, unless the
+/// revision has a base (O93): then a failed result holds whether or not it counts.
+fn failed_checks(claim: &ClaimEvidence, has_base: bool) -> BTreeSet<RecordId> {
     claim
         .obligations
         .iter()
         .flat_map(|obligation| &obligation.checks)
         .filter(|check| {
             check.results.iter().any(|result| {
-                result.counts_as_evidence
+                (has_base || result.counts_as_evidence)
                     && result.outcome == RunOutcome::Failed
                     && matches!(result.freshness, Freshness::Current)
             })
