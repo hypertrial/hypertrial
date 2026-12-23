@@ -75,9 +75,11 @@ because it is pure Rust. `ruff_python_parser` was not used: crates.io marks it a
 its latest release there is 0.0.25. `rustpython-parser` 0.4.0 was the latest version on crates.io when this crate was
 written, so its maintenance is a risk to watch.
 
-- **Syntax.** It accepts PEP 695 generics (`class C[T]`) and `type` statements. It rejects newer syntax with a
-  syntax-error fault: PEP 696 type-parameter defaults, PEP 758 unparenthesized `except A, B:`, and PEP 750 template
-  strings. Such a file is reported, not skipped silently.
+- **Syntax.** It accepts PEP 695 generics (`class C[T]`) and `type` statements. It accepts PEP 758 `except A, B:` and
+  `except* A, B:` without parentheses when there is no `as`: the types of such a clause are wrapped in zero-width
+  parentheses before parsing, so every range stays the file's own. A clause with `as` is still refused, as CPython
+  refuses it. It rejects other newer syntax with a syntax-error fault: PEP 696 type-parameter defaults, PEP 758 with
+  `as`, and PEP 750 template strings. Such a file is reported, not skipped silently.
 - **Parser limits.** A file is refused as a fault, before it is parsed, when it has more than 100,000 tokens
   (`MAX_TOKENS`), brackets nest deeper than 200, or indentation is deeper than 100. The walker that reads the parsed
   tree stops at 1,000 levels of statement nesting, which includes each `elif`, and reports one fault. Parsing runs on

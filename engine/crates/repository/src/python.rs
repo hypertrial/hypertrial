@@ -19,9 +19,9 @@ use hypertrial_contracts::{LineRange, RelPath, Symbol};
 use rustpython_ast::Visitor;
 use rustpython_parser::Tok;
 use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
-use rustpython_parser::lexer::lex;
+use rustpython_parser::lexer::{LexResult, lex};
 use rustpython_parser::text_size::TextRange;
-use rustpython_parser::{Mode, parse};
+use rustpython_parser::{Mode, parse_tokens};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most tokens a Python file may have. A file over this is reported as a fault, not parsed.
@@ -85,7 +85,7 @@ impl Language for Python {
         let lines = LineIndex::new(text);
         let mut depth = 0_u32;
         let mut tokens = Vec::new();
-        for (token, range) in lex(text, Mode::Module).map_while(Result::ok) {
+        for (token, range) in file_tokens(text).into_iter().map_while(Result::ok) {
             match token {
                 // Indentation is carried by the depth of each token, not by Indent and Dedent tokens. A block that
                 // moves keeps its shape, and a line that starts a block does not take the block's closing token.
@@ -142,7 +142,7 @@ fn scan_module(path: &RelPath, module: &Symbol, is_package: bool, text: &str) ->
         return faulted(path, Some(module), None, &reason);
     }
     let lines = LineIndex::new(text);
-    let body = match parse(text, Mode::Module, path.as_str()) {
+    let body = match parse_tokens(file_tokens(text), Mode::Module, path.as_str()) {
         Ok(ast::Mod::Module(module_ast)) => module_ast.body,
         Ok(_) => {
             return faulted(
@@ -182,8 +182,89 @@ fn scan_module(path: &RelPath, module: &Symbol, is_package: bool, text: &str) ->
     scanner.finish()
 }
 
+/// The file's tokens as the parser reads them. Python 3.14 allows `except A, B:` and `except* A, B:` without parentheses
+/// when there is no `as` (PEP 758), and the parser does not. So the types of each such clause are wrapped in two
+/// zero-width parenthesis tokens, which the parser reads as the tuple CPython reads. Every other token keeps the range it
+/// has in the file. The stream ends at its first lexical error, which the parser then reports: the lexer may go on
+/// yielding errors after one, so it is never read to its end.
+fn file_tokens(text: &str) -> Vec<LexResult> {
+    let mut items: Vec<LexResult> = Vec::new();
+    for item in lex(text, Mode::Module) {
+        let failed = item.is_err();
+        items.push(item);
+        if failed {
+            break;
+        }
+    }
+    let mut opens = BTreeSet::new();
+    let mut closes = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Ok((Tok::Except, _)) = item
+            && let Some((first, last)) = bare_types(&items, index)
+        {
+            opens.insert(first);
+            closes.insert(last);
+        }
+    }
+    if opens.is_empty() {
+        return items;
+    }
+    let mut tokens = Vec::with_capacity(items.len() + 2 * opens.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let range = item.as_ref().ok().map(|(_, range)| *range);
+        if let Some(range) = range.filter(|_| opens.contains(&index)) {
+            tokens.push(Ok((Tok::Lpar, TextRange::empty(range.start()))));
+        }
+        tokens.push(item);
+        if let Some(range) = range.filter(|_| closes.contains(&index)) {
+            tokens.push(Ok((Tok::Rpar, TextRange::empty(range.end()))));
+        }
+    }
+    tokens
+}
+
+/// The indices of the first and last tokens of the types of the `except` clause whose keyword is at `except`, when the
+/// clause names several types without parentheses and has no `as`. Brackets and a lambda's parameters keep their commas
+/// to themselves, and the clause's colon is the first colon at bracket depth zero that no lambda claims. `None` for any
+/// other clause, and for one the parser must refuse, so the parser reports it as it would without this rule.
+fn bare_types(items: &[LexResult], except: usize) -> Option<(usize, usize)> {
+    let mut index = except + 1;
+    if let Some(Ok((Tok::Star, _))) = items.get(index) {
+        index += 1;
+    }
+    let first = index;
+    let mut depth = 0_usize;
+    let mut lambdas = 0_usize;
+    let mut comma = false;
+    loop {
+        let Some(Ok((token, _))) = items.get(index) else {
+            return None;
+        };
+        match token {
+            Tok::Lpar | Tok::Lsqb | Tok::Lbrace => depth += 1,
+            Tok::Rpar | Tok::Rsqb | Tok::Rbrace => depth = depth.checked_sub(1)?,
+            // Another `except` ends this scan, so a run of them is read in linear time, one clause per token.
+            Tok::Except => return None,
+            _ if depth > 0 => {}
+            Tok::Lambda => lambdas += 1,
+            Tok::Colon if lambdas > 0 => lambdas -= 1,
+            Tok::Comma if lambdas == 0 => comma = true,
+            // A starred type after a comma, or a walrus, is refused without parentheses but not within them.
+            Tok::Star if lambdas == 0 && matches!(items[index - 1], Ok((Tok::Comma, _))) => {
+                return None;
+            }
+            Tok::ColonEqual | Tok::As | Tok::Newline | Tok::Semi => return None,
+            Tok::Colon => return comma.then_some((first, index - 1)),
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
 /// Checks the file's size and nesting from its tokens, before any parser recursion. Returns the reason to refuse.
-/// Stops at the first lexical error, which the parser then reports.
+/// Stops at the first lexical error, which the parser then reports. It reads the lexer's tokens, not
+/// [`file_tokens`], so that it streams without holding the whole file. The limits therefore count the file's own
+/// tokens and brackets; inside a bare `except` clause the parser nests one level deeper than they count.
 fn precheck(text: &str) -> Option<String> {
     let mut tokens = 0_usize;
     let mut brackets = 0_usize;
@@ -1144,4 +1225,230 @@ fn try_bodies<'a>(
         bodies.push(&handler.body);
     }
     bodies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustpython_parser::ast::Mod;
+    use rustpython_parser::text_size::TextSize;
+    use std::fs;
+    use std::path::Path;
+
+    /// The source text of the type of the first `except` clause of `text`, as the parser reads it, or `None` when the
+    /// parser refuses the file or the clause has no type.
+    fn clause_type(text: &str) -> Option<String> {
+        let Ok(Mod::Module(module)) = parse_tokens(file_tokens(text), Mode::Module, "t.py") else {
+            return None;
+        };
+        let handlers = match module.body.first()? {
+            Stmt::Try(statement) => &statement.handlers,
+            Stmt::TryStar(statement) => &statement.handlers,
+            _ => return None,
+        };
+        let ast::ExceptHandler::ExceptHandler(handler) = handlers.first()?;
+        let range = handler.type_.as_ref()?.range();
+        text.get(usize::from(range.start())..usize::from(range.end()))
+            .map(str::to_owned)
+    }
+
+    /// Whether the parser accepts `text`, as its tokens are read by [`file_tokens`].
+    fn accepted(text: &str) -> bool {
+        parse_tokens(file_tokens(text), Mode::Module, "t.py").is_ok()
+    }
+
+    /// The file's tokens as the parser would read them without the rule, which is the lexer's own stream.
+    fn lexed(text: &str) -> String {
+        format!("{:?}", lex(text, Mode::Module).collect::<Vec<LexResult>>())
+    }
+
+    fn with_clause(clause: &str) -> String {
+        format!("try:\n    pass\n{clause}\n    pass\n")
+    }
+
+    #[test]
+    fn the_types_of_a_bare_clause_are_exactly_the_file_text() {
+        // Each expected text is the range CPython 3.14 gives the clause's type (`ast.get_source_segment`).
+        let cases = [
+            ("except A, B:", "A, B"),
+            ("except* A, B:", "A, B"),
+            ("except A, B, C:", "A, B, C"),
+            ("except A,:", "A,"),
+            ("except A, B,:", "A, B,"),
+            ("except A, B :", "A, B"),
+            ("except A, \\\n  B:", "A, \\\n  B"),
+            ("except A, B\\\n:", "A, B"),
+            ("except A, B:  # a comment", "A, B"),
+            ("except (A), B:", "(A), B"),
+            ("except f(a, b), C:", "f(a, b), C"),
+            ("except d[a, b], C:", "d[a, b], C"),
+            ("except A, {1: 2}:", "A, {1: 2}"),
+            ("except lambda: x, B:", "lambda: x, B"),
+            ("except A, lambda: x:", "A, lambda: x"),
+            ("except lambda x, y: x, B:", "lambda x, y: x, B"),
+            ("except A, lambda a=1: a:", "A, lambda a=1: a"),
+            ("except A, B if C else D:", "A, B if C else D"),
+            ("except lambda a, *b: 1, C:", "lambda a, *b: 1, C"),
+        ];
+        for (clause, expected) in cases {
+            let text = with_clause(clause);
+            assert_eq!(clause_type(&text).as_deref(), Some(expected), "{clause:?}");
+        }
+    }
+
+    #[test]
+    fn byte_ranges_stay_right_with_a_bom_crlf_and_non_ascii_text() {
+        let text = "\u{feff}# caf\u{e9}\r\ntry:\r\n    pass\r\nexcept \u{c4}, B:\r\n    pass\r\n";
+        assert_eq!(clause_type(text).as_deref(), Some("\u{c4}, B"));
+        let text =
+            "\u{feff}# caf\u{e9}\r\ntry:\r\n    pass\r\nexcept* \u{c4}, \u{e9}:\r\n    pass\r\n";
+        assert_eq!(clause_type(text).as_deref(), Some("\u{c4}, \u{e9}"));
+    }
+
+    #[test]
+    fn the_inserted_parentheses_are_zero_width_and_sit_at_the_types_edges() {
+        let text = "try:\n    pass\nexcept A, B  :\n    pass\n";
+        let inserted: Vec<(Tok, TextRange)> = file_tokens(text)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|(token, _)| matches!(token, Tok::Lpar | Tok::Rpar))
+            .collect();
+        let at = |needle: &str| text.find(needle).expect("in the test text");
+        let start = at("A, B");
+        let end = start + "A, B".len();
+        assert_eq!(
+            inserted,
+            vec![
+                (Tok::Lpar, TextRange::empty(TextSize::from(start as u32))),
+                (Tok::Rpar, TextRange::empty(TextSize::from(end as u32))),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clause_the_parser_must_refuse_is_still_refused() {
+        let refused = [
+            "except A, B as e:",
+            "except* A, B as e:",
+            "except A, B, as e:",
+            "except A, *B:",
+            "except A, x:=1:",
+            "except A, B;:",
+            "except , B:",
+            "except A B:",
+            "except A, B",
+            "except A, (*B):",
+            "except A, yield x:",
+        ];
+        for clause in refused {
+            assert!(
+                !accepted(&with_clause(clause)),
+                "{clause:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clause_with_one_type_or_brackets_is_read_as_before() {
+        let plain = [
+            "except A:",
+            "except:",
+            "except (A, B):",
+            "except f(a, b):",
+            "except d[a, b]:",
+            "except (A, B) as e:",
+            "except lambda x, y: x:",
+            "except lambda x, *y: x:",
+        ];
+        for clause in plain {
+            let text = with_clause(clause);
+            assert_eq!(
+                file_tokens(&text).len(),
+                lex(&text, Mode::Module).count(),
+                "{clause:?}"
+            );
+            assert_eq!(
+                lexed(&text),
+                format!("{:?}", file_tokens(&text)),
+                "{clause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_as_clause_gets_the_parsers_own_error() {
+        for clause in [
+            "except A, B as e:",
+            "except* A, B as e:",
+            "except A, B, as e:",
+        ] {
+            let text = with_clause(clause);
+            let before = rustpython_parser::parse(&text, Mode::Module, "t.py").err();
+            let after = parse_tokens(file_tokens(&text), Mode::Module, "t.py").err();
+            assert!(before.is_some(), "{clause:?}");
+            assert_eq!(format!("{before:?}"), format!("{after:?}"), "{clause:?}");
+        }
+    }
+
+    #[test]
+    fn the_token_stream_ends_at_the_first_lexical_error() {
+        // A definition cut off at the end of the file: the lexer goes on yielding errors after the first one, so a
+        // stream read to its end would never finish.
+        let text = "def broken(:\n    ";
+        let items = file_tokens(text);
+        assert!(items.last().is_some_and(Result::is_err), "{items:?}");
+        assert!(
+            items.iter().filter(|item| item.is_err()).count() == 1,
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn names_strings_and_comments_are_not_clauses() {
+        let text = "exception, except_ = 1, 2\n\
+                    x.except_, y = 1, 2\n\
+                    match, case, type = 1, 2, 3\n\
+                    s = \"except A, B:\"\n\
+                    # except A, B:\n\
+                    def f():\n    return 1\n";
+        assert_eq!(lexed(text), format!("{:?}", file_tokens(text)));
+    }
+
+    #[test]
+    fn the_parser_reads_the_same_tree_for_every_fixture_that_parsed_before() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut checked = 0_usize;
+        for dir in ["src", "tests"] {
+            let mut pending = vec![root.join(dir)];
+            while let Some(path) = pending.pop() {
+                let Ok(entries) = fs::read_dir(&path) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        pending.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "py") {
+                        let Ok(text) = fs::read_to_string(&path) else {
+                            continue;
+                        };
+                        let Ok(before) = rustpython_parser::parse(&text, Mode::Module, "t.py")
+                        else {
+                            continue;
+                        };
+                        let after = parse_tokens(file_tokens(&text), Mode::Module, "t.py")
+                            .expect("a file that parsed before parses now");
+                        assert_eq!(
+                            format!("{before:?}"),
+                            format!("{after:?}"),
+                            "{}",
+                            path.display()
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 50, "the fixtures were found: {checked}");
+    }
 }
