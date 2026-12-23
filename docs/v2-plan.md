@@ -221,7 +221,7 @@ Follow the records and rules of [`docs/v2-phase-2.md`](v2-phase-2.md), limited t
 2. `repository`: tree-sitter Go behind the `Language` trait, multi-file packages, directory-based symbols, one pinned build configuration. The owner chose tree-sitter on 2026-12-22. The pure-Rust reasoning in `repository/README.md` is updated in the same change.
 3. `runner` and `adapters`: a multi-step harness (generate, build, run) with engine-written test files, a pinned Go image with dependencies baked in, one compiled binary reused across checks, and configurable limits. Settle output size and multi-step runs with Lean in mind.
 4. `orchestration` and `cli`: remove Python assumptions in `build/inventory.rs`, `prompt/`, `validate/contract.rs`, `validate/traces.rs`, `cli/src/checks.rs` and `cli/src/commands.rs`. Python results must not change.
-5. `model`: streaming, needed before any call can run past about 55 seconds.
+5. `model`: streaming, needed before any call can run past about 55 seconds. Moved to Phase 2A on 2026-12-23 (O98), because a ledger build needs it.
 6. `decision` and `revise`: connect the existing rename matching (`judge_proposals`), since real changes move code.
 
 **Gate 3**
