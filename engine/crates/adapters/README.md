@@ -124,8 +124,9 @@ most 10,000 steps run). Steps run in order, in one process, against one import o
 - `Class.method` calls a method on that bound instance. A module-level function is called directly.
 - Only public names are allowed, except `__init__` as the last part of a constructor. Dunder names such as `__len__` are
   refused and the whole run is an error.
-- A name that does not exist in the package is **not attempted**, not a raise. A method or attribute that the instance
-  lacks is also not attempted. The harness never turns a missing member into an `AttributeError` for the target.
+- A name that does not exist in the package, or a method that the instance lacks, is **not attempted** at either purpose, so
+  the run is an error. An attribute that the instance lacks, read as an observation or a saved field, is a mismatch at
+  `changed` and **not attempted** at `base`. The harness never turns a missing member into an `AttributeError` for the target.
 - A method called on an instance of a different class with the same name is not attempted. Instances are keyed by the
   class object, not its name.
 
@@ -189,7 +190,8 @@ a mismatch at `changed` and not attempted at `base`. `saved` reads a kept result
 `save`. `length` runs the class's `__len__`, which must be the package's.
 
 **Assignments.** `Class.attribute` set to a value on the bound instance of a class the package owns. The attribute must
-exist; an assignment to one that does not is refused. It enters `module.Class.attribute`, where `Class` is the class that
+exist at `base`: an assignment to one that does not is refused there and is a mismatch at `changed`. An attribute that a
+class serves dynamically is unattempted at both purposes. It enters `module.Class.attribute`, where `Class` is the class that
 defines the attribute.
 
 **What a step entered.** Each step records the package functions entered while it ran, in each of its rounds: the call,
@@ -560,7 +562,7 @@ above is one the target can run.
 target code and receives only the returned values over a pipe would keep the judging out of the target's reach. It still
 trusts the values it receives, because the target produces them. That design is not implemented here.
 
-**What the target can read.** The target runs in the executor's process, and the trace file is in its work directory, so
+**What the target can read.** The target runs in the executor's process, and the trace file is under `/inputs`, not in its work directory, so
 the target can read the expectations and the purpose of the run. The expectations come from the parent's own copy of the trace.
 
 **What the isolation guarantees.** The non-dumpable step is the only defence that keeps the parent's standard output and
@@ -610,6 +612,7 @@ and assign to a public attribute of a bound instance. Known limits:
   with no form (see Results with no form above) is a mismatch at `changed` and not attempted at `base`.
 - An attribute served by `__getattr__` or an overridden `__getattribute__` is not read: it is unattempted at both purposes.
 - An operation's parts are public identifiers. `__init__` is the one dunder allowed, as the last part of a constructor.
+- Target code that catches the step timeout and raises something else turns a timeout into a raise.
 - Concurrency is not modelled.
 
 ## Verification
