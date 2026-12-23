@@ -1595,7 +1595,7 @@ mod tests {
     fn a_changed_symbol_bound_twice_or_deleted_still_falls_back_to_its_files_claims_in_tier_three()
     {
         // The classifier's listing names the file, so a name that the file binds twice or deletes still falls back. Step 2
-        // fills none of them, since no claim could name one. The listing is added by hand: these layouts are not listed.
+        // fills none of them, since no claim could name one. The listing is added by hand, since this test does not run the classifier.
         let other = "\n\nclass Other:\n    def go(self):\n        return 1\n";
         let layouts: [(&str, &str); 7] = [
             (
