@@ -2,7 +2,7 @@
 //! carries its basis from the stage that made it, never from the model. Its sources, assumptions and edges are written
 //! with it.
 
-use super::call::{Checked, Gathered, Keyed, Validate, final_malformed};
+use super::call::{Checked, Gathered, Keyed, Validate};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{Rejected, StageOut, State};
@@ -134,10 +134,10 @@ fn gather_claims(
     let first = match run.gather(stage, prompt, out, validate)? {
         Gathered::Items(items) => return Ok(items),
         Gathered::Cut(keys) => keys,
-        Gathered::Malformed(reason) => return Err(final_malformed(stage, &reason)),
+        Gathered::Malformed(reason) => return Err(Halt::Malformed { stage, reason }),
     };
     match run.gather(stage, &prompt.after_cut(), out, validate)? {
-        Gathered::Malformed(reason) => Err(final_malformed(stage, &reason)),
+        Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
         Gathered::Items(items) => {
             // A request about one file names it, so that the entries of several files can be told apart.
             let reason = match file {
@@ -441,9 +441,18 @@ pub(crate) fn model(info: &CallInfo) -> Provenance {
 
 #[cfg(test)]
 mod tests {
-    use super::{sent_for, validate_reply};
+    use super::{gather_claims, inferred, sent_for, validate_reply};
+    use crate::build::Halt;
+    use crate::build::call;
+    use crate::build::call::Checked;
+    use crate::build::call::tests::reply;
+    use crate::build::claims::Candidate;
     use crate::build::inventory::Inventory;
     use crate::build::journal::CallInfo;
+    use crate::build::state::{StageOut, State};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::{IdKind, ModelCallError, ModelReply, ModelRequest, Part};
+    use crate::prompt::{Prompt, Repair, claims_inferred};
     use hypertrial_contracts::{Basis, Cost, RecordId, RelPath, Revision, Symbol, Text};
     use hypertrial_repository::Snapshot;
     use serde_json::{Value, json};
@@ -467,9 +476,14 @@ def fill(values):
     }
 
     fn snapshot() -> (tempfile::TempDir, Snapshot) {
+        snapshot_of(OTHER)
+    }
+
+    /// A snapshot of the package with `other` as its second file.
+    fn snapshot_of(other: &str) -> (tempfile::TempDir, Snapshot) {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let source = dir.path().join("source");
-        for (path, text) in [("pkg/queue.py", QUEUE), ("pkg/other.py", OTHER)] {
+        for (path, text) in [("pkg/queue.py", QUEUE), ("pkg/other.py", other)] {
             let path = source.join(path);
             std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
             std::fs::write(path, text).expect("the file");
@@ -527,5 +541,167 @@ def fill(values):
         assert!(sent_for(&inventory, None, &queue));
         assert!(sent_for(&inventory, Some(&only), &other));
         assert!(!sent_for(&inventory, Some(&only), &queue));
+    }
+
+    /// Runs `inferred` with `only` over the two-file package, with the replies the model gives in order. The store and the run
+    /// are the test's own.
+    fn run_inferred(
+        replies: Vec<Result<ModelReply, ModelCallError>>,
+        only: Option<&BTreeSet<Symbol>>,
+        other: &str,
+    ) -> (StageOut, Vec<ModelRequest>) {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        for reply in replies {
+            model.script(claims_inferred::STAGE, reply);
+        }
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, false);
+        let (_snapshot_dir, snapshot) = snapshot_of(other);
+        let inventory = inventory(&snapshot);
+        let out = inferred(&mut run, &inventory, &State::default(), only).expect("the stage");
+        (out, model.requests())
+    }
+
+    /// The instruction text of a request: the instruction part, and the symbol list in it.
+    fn request_text(request: &ModelRequest) -> String {
+        request
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Instruction(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// With `only`, the stage sends only the file that defines one of the symbols, and lists only those symbols in its prompt (O96).
+    #[test]
+    fn inferred_with_only_sends_the_file_of_its_symbols_and_lists_only_them() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let (_out, requests) = run_inferred(vec![reply(json!({"claims": []}))], Some(&only), OTHER);
+        assert_eq!(
+            requests.len(),
+            1,
+            "only other.py defines a symbol of the set"
+        );
+        let text = request_text(&requests[0]);
+        assert!(text.contains("pkg.other.fill"), "{text}");
+        assert!(!text.contains("WaitingQueue"), "{text}");
+    }
+
+    /// With `only`, the file's prompt lists the symbols of the set and no other symbol of the same file (O96).
+    #[test]
+    fn inferred_with_only_lists_no_other_symbol_of_the_same_file() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let other =
+            "def fill(values):\n    return list(values)\n\ndef drain(values):\n    return []\n";
+        let (_out, requests) = run_inferred(vec![reply(json!({"claims": []}))], Some(&only), other);
+        let text = request_text(&requests[0]);
+        assert!(text.contains("pkg.other.fill"), "{text}");
+        assert!(!text.contains("pkg.other.drain"), "{text}");
+    }
+
+    /// With `only`, a valid claim about another symbol is left out of the reply without a refusal (O96).
+    #[test]
+    fn inferred_with_only_leaves_out_a_valid_claim_about_another_symbol() {
+        let only = BTreeSet::from([Symbol::new("pkg.other.fill").expect("a symbol")]);
+        let claim_about_queue = claim(
+            "pkg.queue.WaitingQueue",
+            "pkg/other.py",
+            1,
+            "def fill(values):",
+        );
+        let (out, _requests) = run_inferred(
+            vec![reply(json!({"claims": [claim_about_queue]}))],
+            Some(&only),
+            OTHER,
+        );
+        assert!(
+            out.written.is_empty(),
+            "the claim about another symbol is not written"
+        );
+        assert!(out.rejected.is_empty(), "and is not refused either");
+    }
+
+    /// A reply malformed in the first request and in the repair is a halt of the stage, not an empty answer (S2).
+    #[test]
+    fn gather_claims_gives_a_halt_when_the_reply_stays_malformed() {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, true);
+        let prompt = Prompt {
+            stage: claims_inferred::STAGE,
+            prompt_version: "claims-inferred/2",
+            instruction: "List the claims.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::RefusedClaims,
+        };
+        let refuse = |_: &Value, _: &CallInfo| -> Checked<Candidate> {
+            Err("the reply is not a JSON object".to_owned())
+        };
+        let answer = gather_claims(
+            &mut run,
+            claims_inferred::STAGE,
+            &prompt,
+            &mut StageOut::default(),
+            None,
+            &refuse,
+        );
+        let Err(Halt::Malformed { stage, .. }) = answer else {
+            panic!("the malformed reply is a halt of the stage");
+        };
+        assert_eq!(stage, claims_inferred::STAGE);
+    }
+
+    /// The same halt after a first answer cut off at the output limit: the second request is malformed too (S2).
+    #[test]
+    fn gather_claims_gives_a_halt_when_the_second_request_after_a_cut_is_malformed() {
+        let (_dir, store) = call::tests::store();
+        let model = FakeModel::new();
+        model.script(
+            claims_inferred::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        model.script(claims_inferred::STAGE, reply(json!({"bad": true})));
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = call::tests::open(&store, &run_id, &model, &checks, &nonces, true);
+        let prompt = Prompt {
+            stage: claims_inferred::STAGE,
+            prompt_version: "claims-inferred/2",
+            instruction: "List the claims.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::RefusedClaims,
+        };
+        let refuse = |_: &Value, _: &CallInfo| -> Checked<Candidate> {
+            Err("the reply is not a JSON object".to_owned())
+        };
+        let answer = gather_claims(
+            &mut run,
+            claims_inferred::STAGE,
+            &prompt,
+            &mut StageOut::default(),
+            None,
+            &refuse,
+        );
+        let Err(Halt::Malformed { stage, .. }) = answer else {
+            panic!("the malformed second request is a halt of the stage");
+        };
+        assert_eq!(stage, claims_inferred::STAGE);
     }
 }

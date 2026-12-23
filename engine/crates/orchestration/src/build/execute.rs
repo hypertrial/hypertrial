@@ -613,4 +613,65 @@ mod tests {
         assert_eq!(decide(RunOutcome::Error, Basis::Stated), Decision::Error);
         assert_eq!(decide(RunOutcome::Error, Basis::Inferred), Decision::Error);
     }
+
+    /// A passing body that reaches none of the subjects is judged by its run's purpose: a changed run need not reach one, and a
+    /// base run must (O92). The purpose is the run's own, not base's.
+    #[test]
+    fn a_changed_run_judges_a_passing_body_that_reaches_no_subject_and_a_base_run_does_not() {
+        use hypertrial_contracts::{
+            Artifact, Call, CallStep, CheckResult, Common, Correspondence, Coverage,
+            CoverageDegree, Expectation, Method, RunOutcome, Scalar, Step, Trace, Value as Sample,
+        };
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let trace = Trace::new(vec![Step::Call(CallStep {
+            call: Call {
+                operation: Symbol::new("pkg.Queue.put").expect("a symbol"),
+                args: vec![Sample::Scalar(Scalar::Null)],
+            },
+            save: None,
+            expect: Expectation::Returns(Sample::Scalar(Scalar::Null)),
+            observations: Vec::new(),
+        })])
+        .expect("a trace");
+        let check = Check {
+            common: Common {
+                id: id("chk-0001"),
+                revision: revision.clone(),
+                provenance: Provenance::Engine,
+            },
+            method: Method::Trace,
+            body: trace.clone(),
+            failing_control: trace.clone(),
+            witness: trace,
+        };
+        let log = b"the log";
+        let outcome = CheckOutcome {
+            result: CheckResult {
+                common: Common {
+                    id: id("res-0001"),
+                    revision: revision.clone(),
+                    provenance: Provenance::Engine,
+                },
+                outcome: RunOutcome::Passed,
+                control_outcome: RunOutcome::Failed,
+                witness_reached: true,
+                artifact: Artifact::Source,
+                method: Method::Trace,
+                coverage: Coverage::new(CoverageDegree::None, Vec::new(), Vec::new())
+                    .expect("a coverage"),
+                correspondence: Correspondence::Unknown,
+                log_digest: Digest::of_bytes(log),
+            },
+            log: log.to_vec(),
+        };
+        let inputs = |purpose| CheckInputs {
+            result_id: id("res-0001"),
+            revision: revision.clone(),
+            nonce: "nonce-000000".to_owned(),
+            subjects: vec![Symbol::new("pkg.Queue.put").expect("a symbol")],
+            purpose,
+        };
+        assert_eq!(mismatch(&outcome, &check, &inputs(Purpose::Changed)), None);
+        assert!(mismatch(&outcome, &check, &inputs(Purpose::Base)).is_some());
+    }
 }

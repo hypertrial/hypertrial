@@ -478,9 +478,16 @@ fn inexpressible_item(numbered: &[(RecordId, Symbol)], value: &Value) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::validate_reply;
+    use super::{Answer, Asking, ask_once, settle, validate_reply};
+    use crate::build::call::tests::{open, store};
     use crate::build::journal::CallInfo;
+    use crate::build::state::StageOut;
+    use crate::build::{Halt, Run};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::IdKind;
+    use crate::prompt::{Prompt, Repair, check_review, checks as prompt_checks};
     use crate::validate::traces::StubSearch;
+    use hypertrial_contracts::Record;
     use hypertrial_contracts::{Cost, RecordId, Revision, Symbol, Text};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
@@ -592,5 +599,96 @@ class WaitingQueue:
             Err(refusal) => assert!(refusal.contains("is not checkable"), "{refusal}"),
             Ok(_) => panic!("a class subject is refused under the build's stub switch"),
         }
+    }
+
+    /// A snapshot of the package the checks prompt names, for the index of the asking.
+    fn index_of(files: &[(&str, &str)]) -> (tempfile::TempDir, SymbolIndex) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in files {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
+        (dir, index)
+    }
+
+    /// The reasons of a settle name the stage they are given, so a stage that settles another stage's answers names its own
+    /// (O94).
+    #[test]
+    fn settle_names_the_stage_it_is_given_in_each_refusal() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run: Run<'_> = open(&store, &run_id, &model, &checks, &nonces, false);
+        let obligation = RecordId::new("obl-0001").expect("an identifier");
+        let answers = vec![
+            Answer::Inexpressible {
+                obligation: obligation.clone(),
+                reason: "the condition cannot be set up".to_owned(),
+            },
+            Answer::Inexpressible {
+                obligation: obligation.clone(),
+                reason: "another reason".to_owned(),
+            },
+        ];
+        let mut out = StageOut::default();
+        settle(&mut run, "checks-change", answers, &mut out).expect("the settle");
+        assert!(!out.rejected.is_empty(), "the second answer is refused");
+        assert!(
+            out.rejected
+                .iter()
+                .all(|entry| entry.stage == "checks-change"),
+            "{:?}",
+            out.rejected
+        );
+    }
+
+    /// The asking gathers under the prompt's own stage, so a reply that stays malformed stops the stage under that name (O94).
+    #[test]
+    fn ask_once_asks_under_the_prompt_stage_and_a_malformed_reply_stops_that_stage() {
+        let (_index_dir, index) = index_of(&[("pkg/queue.py", "class Queue:\n    pass\n")]);
+        let asking = Asking {
+            index: &index,
+            package: "pkg",
+            stubs: StubSearch::Required,
+        };
+        let prompt = Prompt {
+            stage: "checks-change",
+            prompt_version: "checks-change/1",
+            instruction: "Write the checks.".to_owned(),
+            parts: Vec::new(),
+            schema: prompt_checks::schema(),
+            repair: Repair::Complete,
+        };
+        let model = FakeModel::new();
+        model.script(
+            "checks-change",
+            crate::build::call::tests::reply(json!({"bad": true})),
+        );
+        model.script(
+            "checks-change",
+            crate::build::call::tests::reply(json!({"bad": true})),
+        );
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let (_dir, store) = store();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = open(&store, &run_id, &model, &checks, &nonces, false);
+        let obligation = match check_review::tests::obligation(1) {
+            Record::Obligation(obligation) => obligation,
+            _ => panic!("an obligation"),
+        };
+        let group = [&obligation];
+        let answer = ask_once(&mut run, &asking, &prompt, &group, &mut StageOut::default());
+        let Err(Halt::Stop { stage, .. }) = answer else {
+            panic!("the malformed reply stops the stage");
+        };
+        assert_eq!(stage, "checks-change");
     }
 }

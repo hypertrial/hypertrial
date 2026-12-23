@@ -63,7 +63,7 @@ pub fn prompt(
         instruction: INSTRUCTION.replace("{package}", package),
         parts,
         schema: schema(),
-        repair: Repair::Complete,
+        repair: Repair::RefusalWins,
     })
 }
 
@@ -143,6 +143,32 @@ pub fn read_reviews(value: &Value, count: usize) -> Checked<Review> {
     Ok(out)
 }
 
+/// The reviews that stand (S1): a check that some accepted review refuses, that is, gives a false answer, is dropped, whichever
+/// reply gave the review. So a repair cannot undo a refusal, and an approval cannot hide one. A check that no review refuses
+/// keeps its first review. The checks come out in the order of their numbers.
+pub fn settle(reviews: &[Review]) -> Vec<Review> {
+    let mut numbers: Vec<usize> = reviews.iter().map(|review| review.check).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+        .into_iter()
+        .filter_map(|number| {
+            let mine: Vec<&Review> = reviews
+                .iter()
+                .filter(|review| review.check == number)
+                .collect();
+            let refused = mine
+                .iter()
+                .any(|review| !(review.tests_obligation && review.only_required));
+            if refused {
+                None
+            } else {
+                mine.first().map(|review| (*review).clone())
+            }
+        })
+        .collect()
+}
+
 /// An entry of the reply as it was read: its number if it has one, its label and its reading.
 struct Entry {
     number: Option<i64>,
@@ -195,7 +221,7 @@ How to read a trace:
 
 Answer two questions about each trace.
 1. tests_obligation: does the trace set up the condition of its obligation, and then observe its guarantee? Answer false when the condition is never set up, when no expectation reads what the guarantee says, or when the trace is about something else.
-2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that it does not mention. Each call and assignment states how it ends. An expectation of a setup step is required when a later step needs the setup to end that way.
+2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. Each call and assignment states how it ends. A setup step's return value is required only when the obligation or a later step needs that value: a setup step that only has to return expects `completes` with a `save`.
 
 Answer from the obligation's sentence and the trace. Use the code only to see what the names mean. Do not judge whether the code meets an expectation, and do not judge whether the obligation is a good one or whether another check would be better.
 
@@ -205,10 +231,13 @@ Reply with JSON only, matching the schema: `{"reviews": [{"check": n, "tests_obl
 "#;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{PROMPT_VERSION, STAGE, prompt};
     use crate::ports::Part;
-    use hypertrial_contracts::{RecordId, RelPath};
+    use hypertrial_contracts::{
+        Common, Obligation, Provenance, Record, RecordId, RelPath, Revision, Statement, Symbol,
+        Text,
+    };
     use hypertrial_repository::Snapshot;
     use tempfile::TempDir;
 
@@ -307,6 +336,120 @@ mod tests {
                 Some("check 1 is reviewed 2 times".to_owned()),
                 Some("check 1 is reviewed 2 times".to_owned())
             ]
+        );
+    }
+
+    /// An obligation record about a method of the fixture's queue, numbered in the test's request.
+    pub(crate) fn obligation(number: u32) -> Record {
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        Record::Obligation(Obligation::new(
+            Common {
+                id: RecordId::new(&format!("obl-{number:04}")).expect("an identifier"),
+                revision,
+                provenance: Provenance::Engine,
+            },
+            Statement {
+                subject: Symbol::new("pkg.queue.Queue.put").expect("a symbol"),
+                condition: Text::new("the queue has room").expect("a condition"),
+                guarantee: Text::new("the item is stored").expect("a guarantee"),
+            },
+        ))
+    }
+
+    /// The parts of the review request: the file, one record for each obligation, and the numbered traces (O96).
+    #[test]
+    fn the_review_request_sends_the_file_the_obligations_and_the_numbered_traces() {
+        let (_dir, snapshot) = snapshot();
+        let file = RelPath::new("pkg/queue.py").expect("a path");
+        let traces = vec![r#"{"steps": []}"#.to_owned(), r#"{"steps": []}"#.to_owned()];
+        let records = [obligation(1), obligation(2)];
+        let built = prompt(&snapshot, &file, &records, &traces, "pkg").expect("the prompt");
+        let request = built
+            .request(RecordId::new("call-review-2").expect("a call"))
+            .expect("the request");
+        let Part::Included(included) = &request.parts[1] else {
+            panic!("the file follows the instruction");
+        };
+        assert_eq!(included.path().as_str(), "pkg/queue.py");
+        let records_sent = request
+            .parts
+            .iter()
+            .filter(|part| matches!(part, Part::Record { .. }))
+            .count();
+        assert_eq!(records_sent, 2, "one record for each obligation");
+        let Some(Part::Instruction(numbered)) = request.parts.last() else {
+            panic!("the traces are the last part");
+        };
+        assert!(
+            numbered.contains("1. {\"steps\": []}\n2. {\"steps\": []}\n"),
+            "{numbered}"
+        );
+    }
+
+    /// A review that is not an object with four fields of the right types is refused (mutants of the shape rule). Its answer
+    /// `only_required` is answered on its own: a false one needs a reason even when the trace sets up its obligation (O96).
+    #[test]
+    fn a_review_has_exactly_its_four_fields_and_a_false_only_required_needs_a_reason() {
+        use super::read_reviews;
+        use serde_json::json;
+        let extra = read_reviews(
+            &json!({"reviews": [
+                {"check": 1, "tests_obligation": true, "only_required": true, "reason": "", "extra": 1}
+            ]}),
+            1,
+        )
+        .expect("the shape is right");
+        assert!(
+            extra[0].1.is_err(),
+            "a review with an extra field is refused"
+        );
+        let only = read_reviews(
+            &json!({"reviews": [
+                {"check": 1, "tests_obligation": true, "only_required": false, "reason": ""}
+            ]}),
+            1,
+        )
+        .expect("the shape is right");
+        assert_eq!(
+            only[0].1.as_ref().err().map(String::as_str),
+            Some("check 1 has a false answer, so it needs a reason")
+        );
+    }
+
+    /// The reviews that stand: a refusal of a check in either reply drops it, an approval alone keeps the check once (S1).
+    #[test]
+    fn settle_drops_a_check_with_a_refusal_and_keeps_one_approval_of_the_others() {
+        use super::{Review, settle};
+        let review = |check: usize, tests_obligation: bool| Review {
+            check,
+            tests_obligation,
+            only_required: true,
+            reason: String::new(),
+        };
+        let kept = settle(&[
+            review(2, true),
+            review(1, true),
+            review(1, false),
+            review(2, true),
+        ]);
+        let numbers: Vec<usize> = kept.iter().map(|review| review.check).collect();
+        assert_eq!(
+            numbers,
+            [2],
+            "check 1 has a refusal, and check 2 is kept once"
+        );
+    }
+
+    /// The instruction of the review prompt, byte for byte, for the package `pkg`. Any change to its text moves the pin.
+    #[test]
+    fn the_review_instruction_is_pinned_to_its_text() {
+        let (_dir, snapshot) = snapshot();
+        let file = RelPath::new("pkg/queue.py").expect("a path");
+        let built = prompt(&snapshot, &file, &[], &[], "pkg").expect("the prompt");
+        let digest = hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes());
+        assert_eq!(
+            digest.to_string(),
+            "1e06ea8667441920ec8df46a814654ede2d25d838d08645e95f43e0cffc6a81c"
         );
     }
 }

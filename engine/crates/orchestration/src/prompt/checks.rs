@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/15";
+pub const PROMPT_VERSION: &str = "checks/16";
 
 /// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
 /// model says cannot be expressed. The engine refuses an obligation that is in both lists.
@@ -137,6 +137,8 @@ Rules:
 - An observation with `name` reads a property or an instance attribute, never a method.
 - Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
 - A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
+- A `length` observation of a class reaches its `__len__`, so a check of `Class.__len__` can be written with one.
+- A kept list or map is the object itself, not a copy: a later step that changes it changes the kept value too, so a comparison with a value kept before that step shows nothing.
 - A trace runs at most 10,000 steps.
 
 Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
@@ -312,16 +314,17 @@ mod tests {
         assert!(text.contains("pkg"));
     }
 
-    /// The build's instruction, byte for byte as checks/15 renders it (O94). Its digest and length were taken before the
-    /// instruction was split into its intro and its shared trace forms, so a change to either part moves this pin.
+    /// The build's instruction, byte for byte as checks/16 renders it (O94, O96). The digest moved from checks/15's
+    /// (`b0e1bf…`, 5913 bytes) when the shared trace forms gained the `length` and the kept-object sentences, and nothing else
+    /// moved it. Any other change to the text moves this pin.
     #[test]
     fn the_build_prompt_keeps_its_bytes() {
         let text = instruction("pkg");
         let digest = hypertrial_contracts::Digest::of_bytes(text.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "b0e1bfd1864862e7327c22f25f68559d3ee001d74d630754be62034751c65948"
+            "f563656ac85fd0b9404be0aa575a31581cd290fb7ca70c20a068880361f61acb"
         );
-        assert_eq!(text.len(), 5913);
+        assert_eq!(text.len(), 6205);
     }
 }

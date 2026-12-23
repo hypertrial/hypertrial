@@ -243,6 +243,15 @@ pub(crate) enum Halt {
         /// Why: the budget, or a call that did not reply.
         reason: String,
     },
+    /// A reply still refused as a whole after its repair, in a run that makes such a reply final (`Run::malformed_is_final`).
+    /// No request of it is voided. The reused stages pass it up, so the step that called them decides what it drops or ends.
+    /// A build never gets it, since its run does not make such a reply final.
+    Malformed {
+        /// The stage that got the reply.
+        stage: &'static str,
+        /// The refusal of the reply.
+        reason: String,
+    },
     /// The build failed.
     Failed(BuildError),
 }
@@ -582,6 +591,9 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             };
             report::assemble(&run, &state, &ledger, None, Some(stopped))
         }
+        Err(Halt::Malformed { stage, reason }) => Err(BuildError::Invariant(format!(
+            "stage {stage} got a final malformed reply, which a build never makes final: {reason}"
+        ))),
         Err(Halt::Failed(error)) => Err(error),
     }
 }
@@ -713,6 +725,9 @@ fn build_key(revision: &Revision, package: &Symbol) -> Result<String, BuildError
 fn into_error(halt: Halt) -> BuildError {
     match halt {
         Halt::Failed(error) => error,
+        Halt::Malformed { stage, reason } => BuildError::Invariant(format!(
+            "stage {stage} got a final malformed reply, which a build never makes final: {reason}"
+        )),
         Halt::Stop { stage, reason } => {
             BuildError::Invariant(format!("{stage} stopped before the build began: {reason}"))
         }

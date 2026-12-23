@@ -37,6 +37,9 @@ pub enum Repair {
     /// rest. The prompt asks it to send no other claim, which the engine does not enforce. The claims stages use it, so the
     /// claims of the first reply that the repair does not mention are kept.
     RefusedClaims,
+    /// The whole reply is asked again, as for `Complete`. A refusal in the repair of an item the first reply accepted drops
+    /// that item, so a refusal in either reply counts. The reviews of checks use it: an approval the repair refuses is not kept.
+    RefusalWins,
 }
 
 /// The longest reason a repair request carries, in characters. A reason may hold the model's own text, so a longer one is
@@ -84,7 +87,7 @@ impl Prompt {
             self.repair
         };
         let mut text = String::from(match mode {
-            Repair::Complete => {
+            Repair::Complete | Repair::RefusalWins => {
                 "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
             }
             Repair::RefusedClaims => {

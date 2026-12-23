@@ -186,3 +186,86 @@ fn suspected(judgement: &Judgement) -> Suspected {
         )],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::build::call::tests::{open, store};
+    use crate::build::inventory::Inventory;
+    use crate::build::state::State;
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::IdKind;
+    use hypertrial_contracts::{Record, Revision, Symbol};
+    use hypertrial_repository::Snapshot;
+    use serde_json::{Value, json};
+
+    /// The waiting-queue fixture, with a second claim that cites a second spec and a decision in another file. The first claim and
+    /// its spec give a candidate of two sources in different files, so the candidates are not empty without a `keep`.
+    fn fixture_with_a_second_pair() -> Vec<Value> {
+        let mut values: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../contracts/tests/fixtures/waiting_queue.json"
+        ))
+        .expect("the fixture is a JSON array");
+        let find = |values: &[Value], id: &str| -> Value {
+            values
+                .iter()
+                .find(|value| value["id"] == id)
+                .expect("a fixture record")
+                .clone()
+        };
+        let mut spec = find(&values, "source-spec-capacity");
+        spec["id"] = json!("source-spec-capacity-b");
+        spec["path"] = json!("docs/spec-b.md");
+        values.push(spec);
+        let mut decision = find(&values, "source-spec-capacity");
+        decision["id"] = json!("source-zz-decision");
+        decision["path"] = json!("docs/decision.md");
+        values.push(decision);
+        let mut claim = find(&values, "claim-full-rejects");
+        claim["id"] = json!("claim-full-rejects-b");
+        values.push(claim);
+        for (id, to) in [
+            ("edge-full-b-cites-spec-b", "source-spec-capacity-b"),
+            ("edge-full-b-cites-decision", "source-zz-decision"),
+        ] {
+            values.push(json!({
+                "type": "cites",
+                "id": id,
+                "revision": "246b8b2f94f7004707a42582b1560eba41178ea7",
+                "provenance": "engine",
+                "from": "claim-full-rejects-b",
+                "to": to
+            }));
+        }
+        values
+    }
+
+    /// A `keep` that refuses every pair gives no candidate, so the stage asks no question and writes nothing (O94). A `keep` that
+    /// is ignored would send the pair of sources to the model.
+    #[test]
+    fn a_keep_that_refuses_every_pair_asks_nothing_and_writes_nothing() {
+        let mut state = State::default();
+        for value in fixture_with_a_second_pair() {
+            let record = Record::from_value(&value).expect("a valid record");
+            state.records.insert(record.common().id.clone(), record);
+        }
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("pkg")).expect("the directory");
+        std::fs::write(source.join("pkg/queue.py"), "class Queue:\n    pass\n").expect("the file");
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let inventory = Inventory::of(revision, &snapshot, &Symbol::new("pkg").expect("a package"))
+            .expect("the inventory");
+        let (_store_dir, store) = store();
+        let model = FakeModel::new();
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut ctx = open(&store, &run_id, &model, &checks, &nonces, false);
+        let out = run(&mut ctx, &inventory, &state, &|_, _| false).expect("the stage");
+        assert!(out.written.is_empty() && out.held.is_empty() && out.suspected.is_empty());
+        assert!(model.requests().is_empty(), "no pair is asked about");
+    }
+}
