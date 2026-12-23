@@ -5,19 +5,19 @@
 //! output is journaled when the stage completes, so a build that stops at a budget can be resumed by naming its run:
 //! completed calls are replayed from the index without a charge, and completed stages are restored without being run again.
 
-mod call;
-mod checks;
-mod claims;
-mod disagree;
+pub(crate) mod call;
+pub(crate) mod checks;
+pub(crate) mod claims;
+pub(crate) mod disagree;
 mod edges;
-mod execute;
-mod inventory;
-mod journal;
+pub(crate) mod execute;
+pub(crate) mod inventory;
+pub(crate) mod journal;
 mod missing;
-mod obligations;
+pub(crate) mod obligations;
 mod report;
 mod search;
-mod state;
+pub(crate) mod state;
 mod status;
 pub(crate) mod stored;
 
@@ -326,7 +326,6 @@ fn search_setting(search: Search) -> String {
 fn manifest_of(
     run: &Run<'_>,
     key: &str,
-    package: &Symbol,
     inventory: &Inventory,
     state: &State,
     ledger: &Ledger,
@@ -366,8 +365,8 @@ fn manifest_of(
     });
     Ok(RunManifest {
         run: run.dir.id().clone(),
-        revision: run.revision.clone(),
-        package: Text::new(package.as_str())
+        revision: inventory.revision.clone(),
+        package: Text::new(&inventory.package)
             .map_err(|error| BuildError::Invariant(error.to_string()))?,
         build: Digest::from_hex(key).map_err(|error| BuildError::Invariant(error.to_string()))?,
         snapshot: inventory.snapshot.digest(),
@@ -552,8 +551,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
             // The manifest is stored before the entry that names it, so a completed run always has one.
             if let (None, Some(digest)) = (run.index.complete(), network) {
-                let manifest =
-                    manifest_of(&run, &key, &package, &inventory, &state, &ledger, digest)?;
+                let manifest = manifest_of(&run, &key, &inventory, &state, &ledger, digest)?;
                 let stored = input
                     .store
                     .put_run_manifest(&manifest)

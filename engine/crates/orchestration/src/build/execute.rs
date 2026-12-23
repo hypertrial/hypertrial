@@ -17,7 +17,7 @@ use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
     Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Purpose, Record,
-    RecordId, ResultRef, RunOutcome, Source, Symbol,
+    RecordId, ResultRef, Revision, RunOutcome, Source, Symbol,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -88,7 +88,12 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             continue;
         }
         run.environment_ready()?;
-        let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
+        let inputs = begin(
+            run,
+            &inventory.revision,
+            &key,
+            vec![claim.subject().clone()],
+        )?;
         let delta = match run.checks.run_check(inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
             // An unavailable runner stops the stage. The begun entry stays, so a resumed build runs this check again under
@@ -111,16 +116,16 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
 
 /// The inputs of a check's run. A check that began and did not complete keeps the identifiers it began with. Otherwise
 /// they are new, and they are recorded in the index before the run starts.
-fn begin(
+pub(crate) fn begin(
     run: &mut Run<'_>,
-    inventory: &Inventory,
+    revision: &Revision,
     key: &str,
     subjects: Vec<Symbol>,
 ) -> Step<CheckInputs> {
     if let Some((result_id, nonce)) = run.index.begun(key) {
         return Ok(CheckInputs {
             result_id,
-            revision: inventory.revision.clone(),
+            revision: revision.clone(),
             nonce,
             subjects,
             purpose: Purpose::Base,
@@ -137,7 +142,7 @@ fn begin(
     )?;
     Ok(CheckInputs {
         result_id,
-        revision: inventory.revision.clone(),
+        revision: revision.clone(),
         nonce,
         subjects,
         purpose: Purpose::Base,
@@ -285,13 +290,14 @@ fn refusal(decision: Decision) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Why a run's outcome does not match what it was given, or `None` when it matches.
+/// Why a run's outcome does not match what it was given, or `None` when it matches. The reach rule is the one of the purpose the
+/// run was given (O92).
 pub(super) fn mismatch(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,
 ) -> Option<String> {
-    if let Err(OutcomeMismatch { reason }) = outcome.validate_against(inputs) {
+    if let Err(OutcomeMismatch { reason }) = outcome.validate_against_for(inputs, inputs.purpose) {
         return Some(reason);
     }
     let result = &outcome.result;
