@@ -244,6 +244,21 @@ pub(super) fn run(
     // is not resumed (O96).
     let limit = match logged {
         Some(logged) => {
+            // A complete run finished every group. A stopped one finished fewer than the groups it selected, since the stop is
+            // in one of them. Any other count is not this run, so nothing is replayed or asked (O96).
+            // A stop in the fill leaves no group selected for the run, and then none is finished.
+            let fits = match &logged.stopped {
+                None => logged.groups == groups.len(),
+                Some(_) if groups.is_empty() => logged.groups == 0,
+                Some(_) => logged.groups < groups.len(),
+            };
+            if !fits {
+                return Err(Ended::Failed(BuildError::Input(format!(
+                    "the step line counts {} finished groups, which does not fit the {} selected groups of the run",
+                    logged.groups,
+                    groups.len()
+                ))));
+            }
             extension.report.stopped = logged.stopped.clone();
             logged.groups
         }
@@ -273,6 +288,10 @@ pub(super) fn run(
             Err(error) => return Err(error),
         }
     }
+    // The check runs of the groups a replay does not make include those of a stopped group, which the line counts (O96).
+    if let Some(logged) = logged {
+        extension.check_runs = logged.check_runs;
+    }
     Ok(extension)
 }
 
@@ -300,6 +319,8 @@ pub(super) struct Logged {
     pub(super) sources: bool,
     /// The stop, when a budget stop or a failed call ended the step.
     pub(super) stopped: Option<Stopped>,
+    /// The check runs of the step, including those of a stopped group.
+    pub(super) check_runs: usize,
 }
 
 /// The `step` line of `run`, when it has one. A line is written after the groups, so a run that has one has made its calls.
@@ -310,7 +331,12 @@ pub(super) fn logged(run: &Run<'_>) -> Result<Option<Logged>, ReviseError> {
     let bytes = run.store.get_log(&digest).map_err(ReviseError::Store)?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
-    let missing = |name: &str| ReviseError::Internal(format!("the step log has no {name}"));
+    // A line without a field is one this build does not write: it cannot be resumed, and a reason is given.
+    let missing = |name: &str| ReviseError::Resume {
+        reason: format!(
+            "the step line has no {name}; it was written by another build of the step and cannot be resumed"
+        ),
+    };
     let count = |name: &str| -> Result<usize, ReviseError> {
         value
             .get(name)
@@ -344,6 +370,7 @@ pub(super) fn logged(run: &Run<'_>) -> Result<Option<Logged>, ReviseError> {
             .and_then(Value::as_bool)
             .ok_or_else(|| missing("fill flag"))?,
         groups: count("groups")?,
+        check_runs: count("check_runs")?,
         sources: value
             .get("sources")
             .and_then(Value::as_bool)
@@ -416,6 +443,8 @@ pub(super) fn failed(ended: Ended, run: &RecordId) -> ReviseError {
             reason,
             run: Some(run.clone()),
         },
+        // A step line that does not fit the run is a resume that cannot go on, and nothing was asked for it.
+        Ended::Failed(BuildError::Input(reason)) => ReviseError::Resume { reason },
         Ended::Failed(error) => ReviseError::Step {
             run: run.clone(),
             source: Box::new(error),
@@ -582,8 +611,10 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
     let payload = json!({
         "filled": extension.filled,
         "groups": extension.groups,
+        "check_runs": extension.check_runs,
         "sources": extension.sources,
         "stopped": stopped,
+        "records": digests,
     });
     let bytes = serde_json_canonicalizer::to_vec(&payload)
         .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
@@ -597,7 +628,7 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
             .index
             .append(
                 &run.dir,
-                &json!({"kind": "stage", "stage": STEP, "log": log.to_string(), "records": digests}),
+                &json!({"kind": "stage", "stage": STEP, "log": log.to_string()}),
             )
             .map_err(|halt| ReviseError::Internal(describe(halt))),
     }
@@ -613,6 +644,17 @@ pub(super) struct Sources {
     pub(super) stopped: Option<Stopped>,
 }
 
+/// Whether the change asks for Sources Disagree: a document or a test of it changed (O97).
+pub(super) fn sources_wanted(changed: &Inventory<'_>, files: &[FileChange]) -> bool {
+    let package = changed.package.as_str();
+    files.iter().flat_map(group::paths_of).any(|path| {
+        matches!(
+            role_of(package, &path),
+            Some(SourceRole::Doc | SourceRole::Test)
+        )
+    })
+}
+
 /// Step 7 (O97): when a document or a test of the change changed, each pair of stated claims on one subject that cites a changed
 /// file is judged again by the build's stage, over `records` at the changed revision. A pair whose source is missing (`missing`) is
 /// skipped. Returns `None` when no document or test changed, so the stage does not run.
@@ -623,17 +665,10 @@ pub(super) fn sources(
     files: &[FileChange],
     missing: &BTreeSet<RecordId>,
 ) -> Result<Option<Sources>, ReviseError> {
-    let paths: BTreeSet<RelPath> = files.iter().flat_map(group::paths_of).collect();
-    let package = changed.package.as_str();
-    let documents = paths.iter().any(|path| {
-        matches!(
-            role_of(package, path),
-            Some(SourceRole::Doc | SourceRole::Test)
-        )
-    });
-    if !documents {
+    if !sources_wanted(changed, files) {
         return Ok(None);
     }
+    let paths: BTreeSet<RelPath> = files.iter().flat_map(group::paths_of).collect();
     let keep = |one: &Source, two: &Source| {
         (paths.contains(&one.path) || paths.contains(&two.path))
             && !missing.contains(&one.common.id)

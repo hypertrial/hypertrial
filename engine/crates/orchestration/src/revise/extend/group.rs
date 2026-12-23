@@ -183,15 +183,12 @@ pub(super) fn finish(
 
     // Step 3, first request: the checks that the group's obligations get.
     let name = format!("checks-change/{number}/1");
-    let Some(first) = staged(run, &name, out, |run, _| {
+    let first = staged(run, &name, out, |run, _| {
         checks_stage(run, sides, diffs, file, &group.obligations, None)
     })?
-    else {
-        malformed(group, out, "the first request of the group is malformed");
-        return Ok(());
-    };
+    .ok_or_else(|| invariant("the first request of a group came back malformed as a whole"))?;
     let (checks, mut discharges) = checks_of(&first);
-    refusals(group, &first, out);
+    refusals(group, &first, out)?;
 
     // Step 4: each check runs on the base. A check that does not qualify is asked for once more, with its reason.
     let mut qualifying: BTreeMap<RecordId, (Check, CheckRunInfo)> = BTreeMap::new();
@@ -249,7 +246,9 @@ pub(super) fn finish(
                                 dropped(out, id, first_fault, Why::Malformed, reason.clone());
                             }
                             Some(Unanswered::NoAnswer) | None => {
-                                dropped(out, id, first_fault, Why::Base, failure.reason.clone())
+                                return Err(invariant(
+                                    "the second request gave no answer for an obligation whose first check failed",
+                                ));
                             }
                         }
                         continue;
@@ -271,19 +270,10 @@ pub(super) fn finish(
                     }
                 }
             }
-            // A malformed second request leaves the checks that already count, and drops the others (O96).
             None => {
-                for obligation in &again {
-                    let id = &obligation.common.id;
-                    let failure = &failing[id];
-                    dropped(
-                        out,
-                        id,
-                        Some(failure.check.common.id.clone()),
-                        Why::Malformed,
-                        "the second request of the group is malformed".to_owned(),
-                    );
-                }
+                return Err(invariant(
+                    "the second request of a group came back malformed as a whole",
+                ));
             }
         }
     }
@@ -529,17 +519,9 @@ fn dropped(
     });
 }
 
-/// Every obligation of a group whose reply is malformed is dropped, with the stage's reason.
-fn malformed(group: &Group<'_>, out: &mut GroupOut, reason: &str) {
-    for obligation in &group.obligations {
-        dropped(
-            out,
-            &obligation.common.id,
-            None,
-            Why::Malformed,
-            reason.to_owned(),
-        );
-    }
+/// An error for a state the build cannot reach: a bug in the step, not a fault of the run.
+fn invariant(reason: &str) -> Ended {
+    Ended::Failed(crate::build::BuildError::Invariant(reason.to_owned()))
 }
 
 /// Runs one stage of the group and returns its state, or `None` when the reply is malformed after its repair. A malformed
@@ -660,22 +642,22 @@ fn unanswered(obligations: &[&Obligation], state: &State) -> BTreeMap<RecordId, 
 }
 
 /// Lists the obligations of the first request that gave no check: an inexpressible one with its reason, and any other as
-/// dropped with the reason its refusal gives, or that the reply gave no answer for it.
-fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) {
+/// dropped with the reason its refusal gives. An obligation that no answer named is an invariant error: the parser gives a
+/// rejection for each one, so none can be left silent.
+fn refusals(group: &Group<'_>, state: &State, out: &mut GroupOut) -> Result<(), Ended> {
     for (id, why) in unanswered(&group.obligations, state) {
         match why {
             Unanswered::Inexpressible(reason) => out.inexpressible.push((id, reason)),
             Unanswered::Refused(reason) => dropped(out, &id, None, Why::Refused, reason),
             Unanswered::Malformed(reason) => dropped(out, &id, None, Why::Malformed, reason),
-            Unanswered::NoAnswer => dropped(
-                out,
-                &id,
-                None,
-                Why::Refused,
-                "the reply gave no answer for it".to_owned(),
-            ),
+            Unanswered::NoAnswer => {
+                return Err(invariant(&format!(
+                    "the first request gave no answer for obligation {id}"
+                )));
+            }
         }
     }
+    Ok(())
 }
 
 /// One request for the group's obligations, with the second request's text when `again` is given (O96, step 4).

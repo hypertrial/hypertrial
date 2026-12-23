@@ -545,18 +545,38 @@ pub fn revise(
     // Sources Disagree (O97) judges the pairs at the changed revision, so it runs after the join and before the step's line.
     if let Some(stepped) = step.as_mut() {
         // A stopped step skips Sources Disagree (O97).
-        let sources = if extension.report.stopped.is_none() {
-            let changed_inventory =
-                inventory_of(&revision, &changed.changed, extend_package(extend)?)?;
-            extend::sources(
+        let changed_inventory = if extension.report.stopped.is_none() {
+            Some(inventory_of(
+                &revision,
+                &changed.changed,
+                extend_package(extend)?,
+            )?)
+        } else {
+            None
+        };
+        let wanted = changed_inventory
+            .as_ref()
+            .is_some_and(|inventory| extend::sources_wanted(inventory, &changed.files));
+        // A line that says whether Sources Disagree ran must say what this change does, before anything is asked (O97).
+        if let Some(logged) = &stepped.logged
+            && logged.sources != wanted
+        {
+            return Err(ReviseError::Resume {
+                reason: format!(
+                    "the step line says Sources Disagree {}, which this change does not match; it was written by another build of the step",
+                    if logged.sources { "ran" } else { "did not run" }
+                ),
+            });
+        }
+        let sources = match &changed_inventory {
+            Some(inventory) => extend::sources(
                 &mut stepped.run,
-                &changed_inventory,
+                inventory,
                 &judged_base,
                 &changed.files,
                 &missing_id_set(&missing),
-            )?
-        } else {
-            None
+            )?,
+            None => None,
         };
         if let Some(sources) = sources {
             if let Some(stopped) = sources.stopped {

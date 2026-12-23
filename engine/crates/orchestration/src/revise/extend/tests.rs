@@ -1286,7 +1286,7 @@ fn the_step_line_of_a_replay_must_match_the_line_its_run_recorded() {
 }
 
 #[test]
-fn the_step_line_names_the_records_it_wrote() {
+fn the_step_log_names_the_records_it_wrote() {
     let case = kept_case();
     let (mut run, _inventory) = case.parts();
     let mut extension = Extension::default();
@@ -1294,18 +1294,14 @@ fn the_step_line_names_the_records_it_wrote() {
         .base
         .push(Record::Obligation(case.obligations[0].clone()));
     super::record(&mut run, &extension).expect("the record");
-    let step_line = run
-        .dir
-        .index_lines()
-        .expect("the index")
-        .into_iter()
-        .map(|line| serde_json::from_str::<Value>(&line).expect("a json line"))
-        .find(|entry| entry["stage"] == super::STEP)
-        .expect("the step line");
+    // The records are in the log, which the index names and `verify` checks, so an altered list is not this log.
+    let digest = run.index.stage(super::STEP).expect("the step line");
+    let bytes = run.store.get_log(&digest).expect("the step log");
+    let payload: Value = serde_json::from_slice(&bytes).expect("a json log");
     assert_eq!(
-        step_line["records"].as_array().map(Vec::len),
+        payload["records"].as_array().map(Vec::len),
         Some(1),
-        "{step_line}"
+        "{payload}"
     );
 }
 
