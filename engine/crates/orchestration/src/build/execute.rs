@@ -17,7 +17,7 @@ use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
     Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Purpose, Record,
-    RecordId, ResultRef, RunOutcome, Source, Symbol,
+    RecordId, ResultRef, Revision, RunOutcome, Source, Symbol,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -88,8 +88,13 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             continue;
         }
         run.environment_ready()?;
-        let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
-        let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
+        let inputs = begin(
+            run,
+            &inventory.revision,
+            &key,
+            vec![claim.subject().clone()],
+        )?;
+        let delta = match run.checks.run_check(inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
             // An unavailable runner stops the stage. The begun entry stays, so a resumed build runs this check again under
             // the same identifiers, and nothing is recorded for it.
@@ -111,16 +116,16 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
 
 /// The inputs of a check's run. A check that began and did not complete keeps the identifiers it began with. Otherwise
 /// they are new, and they are recorded in the index before the run starts.
-fn begin(
+pub(crate) fn begin(
     run: &mut Run<'_>,
-    inventory: &Inventory,
+    revision: &Revision,
     key: &str,
     subjects: Vec<Symbol>,
 ) -> Step<CheckInputs> {
     if let Some((result_id, nonce)) = run.index.begun(key) {
         return Ok(CheckInputs {
             result_id,
-            revision: inventory.revision.clone(),
+            revision: revision.clone(),
             nonce,
             subjects,
             purpose: Purpose::Base,
@@ -137,7 +142,7 @@ fn begin(
     )?;
     Ok(CheckInputs {
         result_id,
-        revision: inventory.revision.clone(),
+        revision: revision.clone(),
         nonce,
         subjects,
         purpose: Purpose::Base,
@@ -285,13 +290,14 @@ fn refusal(decision: Decision) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Why a run's outcome does not match what it was given, or `None` when it matches.
+/// Why a run's outcome does not match what it was given, or `None` when it matches. The reach rule is the one of the purpose the
+/// run was given (O92).
 pub(super) fn mismatch(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,
 ) -> Option<String> {
-    if let Err(OutcomeMismatch { reason }) = outcome.validate_against(inputs) {
+    if let Err(OutcomeMismatch { reason }) = outcome.validate_against_for(inputs, inputs.purpose) {
         return Some(reason);
     }
     let result = &outcome.result;
@@ -606,5 +612,66 @@ mod tests {
     fn an_errored_body_is_not_decided() {
         assert_eq!(decide(RunOutcome::Error, Basis::Stated), Decision::Error);
         assert_eq!(decide(RunOutcome::Error, Basis::Inferred), Decision::Error);
+    }
+
+    /// A passing body that reaches none of the subjects is judged by its run's purpose: a changed run need not reach one, and a
+    /// base run must (O92). The purpose is the run's own, not base's.
+    #[test]
+    fn a_changed_run_judges_a_passing_body_that_reaches_no_subject_and_a_base_run_does_not() {
+        use hypertrial_contracts::{
+            Artifact, Call, CallStep, CheckResult, Common, Correspondence, Coverage,
+            CoverageDegree, Expectation, Method, RunOutcome, Scalar, Step, Trace, Value as Sample,
+        };
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let trace = Trace::new(vec![Step::Call(CallStep {
+            call: Call {
+                operation: Symbol::new("pkg.Queue.put").expect("a symbol"),
+                args: vec![Sample::Scalar(Scalar::Null)],
+            },
+            save: None,
+            expect: Expectation::Returns(Sample::Scalar(Scalar::Null)),
+            observations: Vec::new(),
+        })])
+        .expect("a trace");
+        let check = Check {
+            common: Common {
+                id: id("chk-0001"),
+                revision: revision.clone(),
+                provenance: Provenance::Engine,
+            },
+            method: Method::Trace,
+            body: trace.clone(),
+            failing_control: trace.clone(),
+            witness: trace,
+        };
+        let log = b"the log";
+        let outcome = CheckOutcome {
+            result: CheckResult {
+                common: Common {
+                    id: id("res-0001"),
+                    revision: revision.clone(),
+                    provenance: Provenance::Engine,
+                },
+                outcome: RunOutcome::Passed,
+                control_outcome: RunOutcome::Failed,
+                witness_reached: true,
+                artifact: Artifact::Source,
+                method: Method::Trace,
+                coverage: Coverage::new(CoverageDegree::None, Vec::new(), Vec::new())
+                    .expect("a coverage"),
+                correspondence: Correspondence::Unknown,
+                log_digest: Digest::of_bytes(log),
+            },
+            log: log.to_vec(),
+        };
+        let inputs = |purpose| CheckInputs {
+            result_id: id("res-0001"),
+            revision: revision.clone(),
+            nonce: "nonce-000000".to_owned(),
+            subjects: vec![Symbol::new("pkg.Queue.put").expect("a symbol")],
+            purpose,
+        };
+        assert_eq!(mismatch(&outcome, &check, &inputs(Purpose::Changed)), None);
+        assert!(mismatch(&outcome, &check, &inputs(Purpose::Base)).is_some());
     }
 }

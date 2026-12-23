@@ -9,7 +9,7 @@ use crate::error::DecisionError;
 use crate::index::Chains;
 use crate::search::{SearchOutcome, SearchVerdict};
 use hypertrial_contracts::{
-    Basis, Cites, Network, Record, RecordId, RelPath, Revision, SourceRole, Symbol,
+    Basis, Cites, Network, Record, RecordId, RelPath, Revision, Source, SourceRole, Symbol,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -151,15 +151,30 @@ pub fn survivor_findings(
 /// The Sources Disagree candidates of `current`: pairs of stated claims on one subject that cite documents or tests in
 /// different files. Sorted.
 pub fn source_candidates(current: &Network) -> Vec<Candidate> {
+    source_candidates_where(current, &|_, _| true)
+}
+
+/// The candidates of [`source_candidates`], where a pair of sources is taken only when `keep` holds for it. A claim pair
+/// takes the first of its source pairs, in order, that is in different files and that `keep` holds for. Sorted.
+pub fn source_candidates_where(
+    current: &Network,
+    keep: &dyn Fn(&Source, &Source) -> bool,
+) -> Vec<Candidate> {
     let mut roles: BTreeMap<&RecordId, SourceRole> = BTreeMap::new();
     let mut paths: BTreeMap<&RecordId, &RelPath> = BTreeMap::new();
+    let mut sources: BTreeMap<&RecordId, &Source> = BTreeMap::new();
     let mut cites: BTreeMap<&RecordId, BTreeSet<&RecordId>> = BTreeMap::new();
     for record in current.records() {
         if let Record::Source(source) = record {
             roles.insert(record.id(), source.role);
             paths.insert(record.id(), &source.path);
+            sources.insert(record.id(), source);
         }
     }
+    let kept = |a: &RecordId, b: &RecordId| match (sources.get(a), sources.get(b)) {
+        (Some(first), Some(second)) => keep(first, second),
+        _ => false,
+    };
     for record in current.records() {
         if let Record::Cites(Cites { from, to, .. }) = record {
             let source = to.id();
@@ -184,12 +199,12 @@ pub fn source_candidates(current: &Network) -> Vec<Candidate> {
     for (subject, claims) in groups {
         for (i, (first, first_sources)) in claims.iter().enumerate() {
             for (second, second_sources) in &claims[i + 1..] {
-                // The first pair whose sources are two different files. Two passages of one file are not a disagreement
-                // between sources, so a claim pair whose sources are one file has no candidate pair.
+                // The first pair whose sources are two different files, and that `keep` holds for. Two passages of one file are
+                // not a disagreement between sources, so a claim pair whose sources are one file has no candidate pair.
                 let pair = first_sources
                     .iter()
                     .flat_map(|a| second_sources.iter().map(move |b| (*a, *b)))
-                    .find(|(a, b)| paths.get(a) != paths.get(b));
+                    .find(|(a, b)| paths.get(a) != paths.get(b) && kept(a, b));
                 if let Some((a, b)) = pair {
                     candidates.push(Candidate::SourcesDisagree {
                         subject: subject.clone(),

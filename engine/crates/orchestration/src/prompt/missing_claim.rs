@@ -64,6 +64,6 @@ fn instruction(index: &SymbolIndex, package: &str, implementation: &str) -> Stri
          Symbols of the package:\n\
          {}\n\
          The files follow.\n",
-        symbol_list(index, package, None)
+        symbol_list(index, package, None, None)
     )
 }

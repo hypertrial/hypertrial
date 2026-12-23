@@ -950,8 +950,8 @@ mod tests {
     #[test]
     fn every_stage_schema_is_accepted_before_the_send() {
         use hypertrial_orchestration::prompt::{
-            checks, claims_inferred, claims_stated, edges, fidelity, missing_claim, obligations,
-            sources_disagree,
+            check_review, checks, checks_change, claims_inferred, claims_stated, edges, fidelity,
+            missing_claim, obligations, sources_disagree,
         };
         let stages = [
             (claims_stated::STAGE, claims_stated::schema()),
@@ -960,6 +960,8 @@ mod tests {
             (fidelity::STAGE, fidelity::schema()),
             (obligations::STAGE, obligations::schema()),
             (checks::STAGE, checks::schema()),
+            (checks_change::STAGE, checks_change::schema()),
+            (check_review::STAGE, check_review::schema()),
             (sources_disagree::STAGE, sources_disagree::schema()),
             (missing_claim::STAGE, missing_claim::schema()),
         ];

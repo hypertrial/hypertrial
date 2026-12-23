@@ -476,8 +476,8 @@ impl Store {
 
     /// Reads the lines of an index that the store interprets. Each line must be a JSON object that [`IndexRules`] admits,
     /// in order: that is what `build --resume` reads, so a store `verify` passes is one a resume reads. Each log a line
-    /// names (a reply's, a stage's, a check's and a check's outcome) and each record a check line names must be stored and
-    /// hold up, and is referenced, so it is not a notice. The first `complete` entry names the network, which must be
+    /// names (a reply's, a stage's, a check's and a check's outcome) and each record a check or a stage line names must be
+    /// stored and hold up, and is referenced, so it is not a notice. The first `complete` entry names the network, which must be
     /// stored, and its run manifest, which must be stored, be a manifest of this run and of that network's revision, and
     /// agree with the journal's spend. Other lines are left alone.
     fn verify_references(
@@ -522,10 +522,13 @@ impl Store {
             }
             let mut logs = Vec::new();
             match entry.get("kind").and_then(Value::as_str) {
-                Some("reply" | "stage") => logs.extend(digest_entry(&entry, "log")),
-                Some("check") => {
+                Some("reply") => logs.extend(digest_entry(&entry, "log")),
+                // A stage line names the records it wrote, when it wrote any, as a check line does.
+                Some(kind @ ("check" | "stage")) => {
                     logs.extend(digest_entry(&entry, "log"));
-                    logs.extend(digest_entry(&entry, "outcome"));
+                    if kind == "check" {
+                        logs.extend(digest_entry(&entry, "outcome"));
+                    }
                     for record in digests_entry(&entry, "records") {
                         if let Err(error) = self.get_record(&record) {
                             report.push_error(&self.root, &error);

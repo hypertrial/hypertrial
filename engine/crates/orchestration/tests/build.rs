@@ -3102,10 +3102,11 @@ fn a_file_that_is_not_utf_8_is_skipped_and_listed() {
 #[test]
 fn each_prompt_is_pinned_to_its_version() {
     // The digest is of the instruction and the schema of the first request of each stage. A change to either changes the
-    // digest, so the version and the digest must change together. The version is checks/15: checks/7 came from PR #281, when the
+    // digest, so the version and the digest must change together. The version is checks/16: checks/7 came from PR #281, when the
     // repair request's labels changed, checks/8 when the instruction gained the dotted `raises` names (O77), checks/9 when
     // it stated the control's disagreement rule and the property read (O78, O79), checks/10 when the schema lost its
-    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94). The digest is re-pinned whenever they change.
+    // step bounds (O86), and checks/11 to checks/15 as the wider traces and the reasons came in (O94), and checks/16 when it
+    // said which returned values a check expects (O96). The digest is re-pinned whenever they change.
     // The exception: a version's digest may be re-pinned without a version bump while that version is unmerged to main, since
     // no stored run holds its text. checks/9's wording changed under O79 for that reason, and it was not released. Once a
     // version is merged, any change to its text bumps the version.
@@ -3196,8 +3197,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/15",
-            "6b80133365963ecf909b865d5bc82cc1d63374569ad13a1a29c70e23dc1b34ee",
+            "checks/16",
+            "edd9c81b44aca4ea76d2d8fa9d921d59aa1d6c9cceeebaf654953754d9b52f5e",
         ),
     ),
     (
@@ -3404,9 +3405,8 @@ fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
 fn a_build_passes_purpose_base_on_every_run_it_makes_and_on_a_resume() {
     // O92: a build judges at base, so each run it makes has the purpose base. The kill is made in the second check run, so the
     // resume begins the second check again (`begin`, with its begun entry) and decides the first, which completed, again
-    // (`reuse`). No run reaches a symbol, so at base each of them is refused. The purposes given to the runs come from
-    // `begin`. `reuse` makes no run, and a build's `mismatch` judges at base whatever purpose `reuse` names, so this test
-    // does not guard the purpose there.
+    // (`reuse`). No run reaches a symbol, so at base each of them is refused. A run decided at changed would be accepted, and
+    // the resume would then differ from the check it stored (`reuse`), or its run would not be base (`begin`).
     let fixture = Fixture::new(&[]);
     let nonces = CounterNonce::default();
     let runner = Runner::default();
@@ -6109,6 +6109,69 @@ fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
         ),
         "a head whose network is not stored is a store fault, not a report that is not yet there"
     );
+}
+
+/// Appends one line to a run's index, in canonical JSON, after the lines it has.
+fn append_index_line(fixture: &Fixture, run: &RecordId, line: &Value) {
+    let path = index_path(fixture, run);
+    let mut text = fs::read_to_string(&path).expect("index");
+    text.push_str(&serde_json_canonicalizer::to_string(line).expect("canonical line"));
+    text.push('\n');
+    fs::write(&path, text).expect("rewrite the index");
+}
+
+#[test]
+fn a_stage_line_that_names_its_records_makes_them_referenced_and_a_missing_one_is_a_fault() {
+    // A stage line may name the records it wrote, as a check line does. A record that a line names is not a notice, and a
+    // record that no line names is one. A line that names a record the store does not hold is a fault.
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let run_id = only_run(&fixture);
+    let id = fixture.store.allocate_id(IdKind::Claim).expect("an id");
+    let object = fixture
+        .store
+        .put_record(&common::claim(
+            id.as_str(),
+            "a stage named this object",
+            Basis::Stated,
+            1,
+        ))
+        .expect("object");
+    let log = fixture.store.put_log(b"the log of a stage\n").expect("log");
+    let is_notice = |report: &hypertrial_orchestration::store::StoreReport| {
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.path.as_str().ends_with(&format!("{object}.json")))
+    };
+    assert!(is_notice(&fixture.store.verify()), "no line names it yet");
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-records",
+            "log": log.to_string(),
+            "records": [object.to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(!is_notice(&report), "{:?}", report.notices);
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-a-missing-record",
+            "log": log.to_string(),
+            "records": [Digest::of_bytes(b"a record the store does not hold").to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(!report.ok(), "{report:?}");
 }
 
 #[test]
