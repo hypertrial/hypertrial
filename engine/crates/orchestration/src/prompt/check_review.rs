@@ -162,7 +162,9 @@ pub struct Refusal {
 /// The reviews that stand: a check that some review refuses, that is, gives a false answer, is dropped and listed, whichever
 /// reply gave the review, and with or without a reason. So a repair cannot undo a refusal, and an approval cannot hide one. A
 /// check that no review refuses keeps its first review. The kept reviews and the refusals each come in the order of the
-/// check numbers.
+/// check numbers. The reviews are those of ONE request, its first reply and its repair, because the numbers are those of that
+/// request. A caller must not pass the reviews of two requests, such as two halves of a group, each numbered from 1: `settle`
+/// would then merge two different checks.
 pub fn settle(reviews: &[Review]) -> (Vec<Review>, Vec<Refusal>) {
     let mut numbers: Vec<usize> = reviews.iter().map(|review| review.check).collect();
     numbers.sort_unstable();
@@ -474,6 +476,22 @@ pub(crate) mod tests {
             }],
             "the refusal of check 1 is listed"
         );
+    }
+
+    /// Two approvals of one check keep the first of them, whatever reason each gives: the reviews are those of one request, and
+    /// the first reply's approval stands (S1, `settle`'s order).
+    #[test]
+    fn settle_keeps_the_first_approval_of_a_check_with_two_reasons() {
+        let approval = |reason: &str| super::Review {
+            check: 1,
+            tests_obligation: true,
+            only_required: true,
+            reason: reason.to_owned(),
+        };
+        let (kept, refused) = settle(&[approval("first"), approval("second")]);
+        assert!(refused.is_empty(), "two approvals refuse nothing");
+        assert_eq!(kept.len(), 1, "the check is kept once");
+        assert_eq!(kept[0].reason, "first", "the first approval is kept");
     }
 
     /// A false `only_required` is a refusal as much as a false `tests_obligation`, and the reason it gives is listed.
