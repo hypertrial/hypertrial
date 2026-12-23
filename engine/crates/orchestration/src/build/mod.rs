@@ -245,7 +245,9 @@ pub(crate) enum Halt {
     },
     /// A reply still refused as a whole after its repair, in a run that makes such a reply final (`Run::malformed_is_final`).
     /// No request of it is voided. The reused stages pass it up, so the step that called them decides what it drops or ends.
-    /// A build never gets it, since its run does not make such a reply final.
+    /// A build never gets it, since its run does not make such a reply final. Items the stage gathered earlier in the same call
+    /// are not kept with it. A step that needs them calls the stage per group or per file, and turns this halt into no items
+    /// inside the closure it gives `ask_group`.
     Malformed {
         /// The stage that got the reply.
         stage: &'static str,

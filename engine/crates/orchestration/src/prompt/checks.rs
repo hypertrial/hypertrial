@@ -138,7 +138,7 @@ Rules:
 - Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
 - A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
 - A `length` observation of a class reaches its `__len__`, so a check of `Class.__len__` can be written with one.
-- A kept list or map is the object itself, not a copy: a later step that changes it changes the kept value too, so a comparison with a value kept before that step shows nothing.
+- A kept list or map is the object itself, not a copy: a later step that changes it changes the kept value too, so a comparison with that list or map, taken after that step, shows nothing.
 - A trace runs at most 10,000 steps.
 
 Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
@@ -323,8 +323,8 @@ mod tests {
         let digest = hypertrial_contracts::Digest::of_bytes(text.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "f563656ac85fd0b9404be0aa575a31581cd290fb7ca70c20a068880361f61acb"
+            "3135ff5d1e1fbdebefb7cf4ebabc9f865b72f9343ff9be5768dbbedbe0396bda"
         );
-        assert_eq!(text.len(), 6205);
+        assert_eq!(text.len(), 6216);
     }
 }

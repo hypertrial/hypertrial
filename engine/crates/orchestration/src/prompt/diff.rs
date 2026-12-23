@@ -153,6 +153,22 @@ mod tests {
 
     /// A file whose bytes are the same on both sides has no diff, so a mode change alone and a rename are not sent. The bytes
     /// are the same whatever the mode, since the diff reads only bytes.
+    /// The hunk of a change in the middle of a longer file has three lines of context before and after it, and no more (N5).
+    #[test]
+    fn a_hunk_has_exactly_three_lines_of_context_on_each_side() {
+        let base = b"a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\n";
+        let changed = b"a = 1\nb = 2\nc = 3\nd = 4\ne = 50\nf = 6\ng = 7\nh = 8\n";
+        let (_dir, base, changed) = snapshots(&[("pkg/m.py", base)], &[("pkg/m.py", changed)]);
+        let text = diff_text(
+            unified(&base, &changed, &FileChange::Modified(path("pkg/m.py"))).expect("the diff"),
+        );
+        assert!(
+            text.ends_with("\n b = 2\n c = 3\n d = 4\n-e = 5\n+e = 50\n f = 6\n g = 7\n h = 8\n"),
+            "{text}"
+        );
+        assert!(!text.contains(" a = 1\n"), "{text}");
+    }
+
     #[test]
     fn a_change_of_mode_only_is_not_sent() {
         let (_dir, base, changed) = snapshots(

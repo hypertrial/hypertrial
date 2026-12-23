@@ -64,7 +64,7 @@ Choose the inputs of the body so that it would tell the two versions apart if th
 - other types that the obligation allows;
 - the constants and conditions in the lines that differ: values just below, at and just above each of them.
 
-Work out from the code of version A what each step gives, and expect that where the obligation or a later step needs it. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it; such a read is then required. A setup step whose return value the obligation does not fix expects {"completes": true} with a `save` instead of a value: the step must return, and no value is written.
+Work out from the code of version A what each step gives, and expect that where the obligation or a later step needs it. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it. A call whose return value neither the obligation nor a later step needs expects `completes` with a `save`. This holds for the call under test too. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
 
 If you see no input within the obligation on which the versions could differ, write the check that goes furthest from the usual case. That is not a reason to list the obligation under `inexpressible`.
 
@@ -133,7 +133,7 @@ mod tests {
         let digest = Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "cea837d1ec02dd20249e3aa2ad7ed5d55c93a97d0de4eb26503e36b0ac7403f8"
+            "2d725c76141b92bea378a20398d28b88bdc68c2cb4222fd121c4413b03f6b024"
         );
     }
 }
