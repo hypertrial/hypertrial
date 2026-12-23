@@ -9,7 +9,7 @@
 use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
 use hypertrial_orchestration::report::EngineReport;
-use hypertrial_orchestration::revise::{CheckReport, FaultEntry, ReviseReport};
+use hypertrial_orchestration::revise::{CheckReport, FaultEntry, ReviseReport, StoredRevise};
 use hypertrial_orchestration::store::{Notice, StoreReport};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -177,6 +177,30 @@ pub fn detail(path: &str, reason: &str) -> String {
     } else {
         format!("{path}: {reason}")
     }
+}
+
+/// The stdout object of a revision whose stored report was returned as it was made (O96). Nothing was run or written, so the
+/// report is the stored one, and `check_runs` is zero.
+pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serde_json::Error> {
+    let report: Value = serde_json::from_slice(&stored.report)?;
+    let mut faults = repository_faults("base", &stored.base_faults);
+    faults.extend(repository_faults("changed", &stored.changed_faults));
+    let lines = fault_lines(&faults, "revise");
+    let downgraded = report
+        .get("new_checks")
+        .and_then(|checks| checks.get("downgraded"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let object = json!({
+        "format": FORMAT,
+        "command": "revise",
+        "report": report,
+        "already_applied": true,
+        "check_runs": 0,
+        "downgraded": downgraded,
+        "faults": faults,
+    });
+    Ok((object, lines))
 }
 
 /// The faults of a revision as stdout objects: the base and changed trees' faults, then the checks that did not run.

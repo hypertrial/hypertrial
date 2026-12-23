@@ -1,6 +1,8 @@
 //! The reports of the loops. Every list is sorted, and the types serialise to a fixed field order, so two runs over the
 //! same inputs give the same bytes.
 
+use super::extend::{Kept, NewChecks, Why};
+use super::select::{Selection, Tier};
 use crate::report::Environment;
 use hypertrial_contracts::{Cost, Digest, RecordId, RelPath, Revision, Symbol};
 use serde::Serialize;
@@ -49,6 +51,98 @@ pub struct ReviseReport {
     pub base_faults: Vec<FaultEntry>,
     /// Places in the changed tree that the repository could not read, in path order.
     pub changed_faults: Vec<FaultEntry>,
+    /// The new checks of the step (O95 to O97). Present only when the step ran, so a revise without it has no such key.
+    pub new_checks: Option<NewChecksReport>,
+}
+
+/// The step of new checks, as a revise reports it (O95 to O97). Every list is in the order the step made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NewChecksReport {
+    /// The step's run. A `check` of the revision is refused until its `complete` entry is written.
+    pub run: RecordId,
+    /// The claims the change selects, by tier, then stated before inferred, then identifier.
+    pub selected: Vec<SelectedEntry>,
+    /// The obligations of the selected claims that the cap left out.
+    pub not_asked: usize,
+    /// The symbols that step 2 would have filled. This build does not fill them, so each is counted and none is claimed.
+    pub not_filled: usize,
+    /// The claims that step 2 added. None are added by this build.
+    pub added_claims: Vec<RecordId>,
+    /// The checks kept, each with its result at the base and at the changed revision.
+    pub checks: Vec<KeptEntry>,
+    /// The obligations that gave no kept check, with the reason.
+    pub dropped: Vec<DroppedEntry>,
+    /// The obligations whose check the model said cannot be expressed, with its reason.
+    pub inexpressible: Vec<InexpressibleEntry>,
+    /// The stages whose reply was malformed after its repair, in the order they happened.
+    pub malformed: Vec<String>,
+    /// The changed files with no diff, because one side is not UTF-8 text.
+    pub no_diff: Vec<String>,
+    /// The claims the status rule lapsed in this revise, so a repeat can print them.
+    pub downgraded: Vec<RecordId>,
+    /// What the model calls of the step cost, in dollars.
+    pub cost_usd: Cost,
+    /// Set when a budget stop or a failed call ended the step.
+    pub stopped: Option<StoppedEntry>,
+}
+
+/// A claim the change selects, with its tier (1, 2 or 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectedEntry {
+    /// The claim.
+    pub claim: RecordId,
+    /// Its tier.
+    pub tier: u8,
+}
+
+/// A check the step kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeptEntry {
+    /// The check.
+    pub check: RecordId,
+    /// The obligation it discharges.
+    pub obligation: RecordId,
+    /// The claim the obligation derives from.
+    pub claim: RecordId,
+    /// Its result at the base.
+    pub base_result: RecordId,
+    /// Its result at the changed revision.
+    pub result: RecordId,
+    /// Whether its claim was added by step 2. Always false until step 2 is built.
+    pub added_claim: bool,
+}
+
+/// An obligation that gave no kept check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedEntry {
+    /// The obligation.
+    pub obligation: RecordId,
+    /// The check written for it, when one was.
+    pub check: Option<RecordId>,
+    /// Why: `refused`, `base`, `review`, `not_reviewed`, `malformed`, `no_result`, `unstable` or `no_code_file`.
+    pub why: &'static str,
+    /// The reason, in words.
+    pub reason: String,
+}
+
+/// An obligation whose check the model said cannot be expressed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InexpressibleEntry {
+    /// The obligation.
+    pub obligation: RecordId,
+    /// The model's reason.
+    pub reason: String,
+}
+
+/// Where the step stopped early.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoppedEntry {
+    /// The stage that was running.
+    pub stage: String,
+    /// Why.
+    pub reason: String,
+    /// The asked obligations of the groups that did not finish.
+    pub unfinished: usize,
 }
 
 /// A place the repository could not read.
@@ -232,6 +326,91 @@ pub struct CheckReport {
     /// Source records whose file is gone, or whose cited lines are not in it. The status rule decides their claims; decision
     /// has no hold for a missing source (open decision O24).
     pub missing_sources: Vec<MissingSourceEntry>,
+}
+
+impl NewChecksReport {
+    /// The report of a step: `selection` is what step 1 chose, `not_filled` the symbols step 2 would have filled, `step` what
+    /// the groups made, `downgraded` the claims the revise lapsed, and `cost` what the step's model calls cost.
+    pub(super) fn of(
+        run: &RecordId,
+        selection: &Selection,
+        not_filled: usize,
+        step: &NewChecks,
+        downgraded: &[RecordId],
+        cost: Cost,
+    ) -> Self {
+        Self {
+            run: run.clone(),
+            selected: selection
+                .claims
+                .iter()
+                .map(|selected| SelectedEntry {
+                    claim: selected.claim.clone(),
+                    tier: match selected.tier {
+                        Tier::One => 1,
+                        Tier::Two => 2,
+                        Tier::Three => 3,
+                    },
+                })
+                .collect(),
+            not_asked: selection.not_asked,
+            not_filled,
+            added_claims: Vec::new(),
+            checks: step.checks.iter().map(kept_entry).collect(),
+            dropped: step
+                .dropped
+                .iter()
+                .map(|dropped| DroppedEntry {
+                    obligation: dropped.obligation.clone(),
+                    check: dropped.check.clone(),
+                    why: why_name(dropped.why),
+                    reason: dropped.reason.clone(),
+                })
+                .collect(),
+            inexpressible: step
+                .inexpressible
+                .iter()
+                .map(|(obligation, reason)| InexpressibleEntry {
+                    obligation: obligation.clone(),
+                    reason: reason.clone(),
+                })
+                .collect(),
+            malformed: step.malformed.clone(),
+            no_diff: step.no_diff.clone(),
+            downgraded: downgraded.to_vec(),
+            cost_usd: cost,
+            stopped: step.stopped.as_ref().map(|stopped| StoppedEntry {
+                stage: stopped.stage.clone(),
+                reason: stopped.reason.clone(),
+                unfinished: stopped.unfinished,
+            }),
+        }
+    }
+}
+
+fn kept_entry(kept: &Kept) -> KeptEntry {
+    KeptEntry {
+        check: kept.check.clone(),
+        obligation: kept.obligation.clone(),
+        claim: kept.claim.clone(),
+        base_result: kept.base_result.clone(),
+        result: kept.result.clone(),
+        added_claim: false,
+    }
+}
+
+/// The name of a reason in `dropped`, as the report writes it.
+fn why_name(why: Why) -> &'static str {
+    match why {
+        Why::Refused => "refused",
+        Why::Base => "base",
+        Why::Review => "review",
+        Why::NotReviewed => "not_reviewed",
+        Why::Malformed => "malformed",
+        Why::NoResult => "no_result",
+        Why::Unstable => "unstable",
+        Why::NoCodeFile => "no_code_file",
+    }
 }
 
 #[cfg(test)]

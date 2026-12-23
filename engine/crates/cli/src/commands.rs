@@ -19,7 +19,7 @@ use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
 use hypertrial_orchestration::ports::ModelCalls;
 use hypertrial_orchestration::report::stored_report;
-use hypertrial_orchestration::revise::{self, Ports, ReviseError};
+use hypertrial_orchestration::revise::{self, Ports, ReviseError, Revised};
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
@@ -407,9 +407,14 @@ fn build_failure(error: BuildError) -> Failure {
 /// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed.
 fn revise_failure(error: ReviseError, stage: &str) -> Failure {
     match error {
-        ReviseError::Unavailable { reason, .. } => Failure {
+        ReviseError::Unavailable { reason, run, .. } => Failure {
             code: UNAVAILABLE,
-            message: format!("runner unavailable: {reason}; nothing was committed"),
+            message: match run {
+                Some(run) => format!(
+                    "runner unavailable: {reason}; nothing was committed; resume with --resume {run}"
+                ),
+                None => format!("runner unavailable: {reason}; nothing was committed"),
+            },
             notices: Vec::new(),
         },
         ReviseError::Store(error) => store_failure(error),
@@ -610,10 +615,21 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         nonces: &nonces,
         languages: &languages,
     };
-    let report = revise::revise(&store, &base_revision, &base, change, &changed, &ports)
-        .map_err(|error| revise_failure(error, "revise"))?;
-    let (stdout, stderr) = output::revise(&report)
-        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let revised = revise::revise(
+        &store,
+        &base_revision,
+        &base,
+        change,
+        &changed,
+        &ports,
+        None,
+    )
+    .map_err(|error| revise_failure(error, "revise"))?;
+    let (stdout, stderr) = match &revised {
+        Revised::Made(report) => output::revise(report),
+        Revised::Stored(stored) => output::stored_revise(stored),
+    }
+    .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
         code: 0,
         stdout: Some(stdout),

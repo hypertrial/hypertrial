@@ -289,6 +289,7 @@ mod tests {
             downgraded: Vec::new(),
             base_faults: Vec::new(),
             changed_faults: Vec::new(),
+            new_checks: None,
         }
     }
 
@@ -327,6 +328,7 @@ mod tests {
             gaps: Vec::new(),
             error: None,
             limits: LIMITS,
+            new_checks: None,
         }
     }
 
