@@ -76,7 +76,7 @@ pub(crate) fn derive(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
             &|claim: &Record| format!("claim {}", claim.id()),
             &|run, group, out| {
                 let numbered = numbered_claims(group);
-                let prompt = prompt_obligations::prompt(&inventory.snapshot, &file, group, None)?;
+                let prompt = prompt_obligations::prompt(inventory.snapshot, &file, group, None)?;
                 run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
                     validate_derivations(&numbered, value, info)
                 })
@@ -390,7 +390,7 @@ fn rederive(
         &|run, group, out| {
             let numbered = numbered_claims(group);
             let prompt =
-                prompt_obligations::prompt(&inventory.snapshot, &file, group, Some(missing))?;
+                prompt_obligations::prompt(inventory.snapshot, &file, group, Some(missing))?;
             run.gather(prompt_obligations::STAGE, &prompt, out, &|value, info| {
                 validate_derivations(&numbered, value, info)
             })

@@ -166,7 +166,7 @@ fn unreadable(store: &Store, log: &Digest, halt: &Halt) -> Error {
     let reason = match halt {
         Halt::Failed(BuildError::Record(reason)) => reason.clone(),
         Halt::Failed(error) => error.to_string(),
-        Halt::Stop { reason, .. } => reason.clone(),
+        Halt::Stop { reason, .. } | Halt::Malformed { reason, .. } => reason.clone(),
     };
     Error::Corrupt {
         path: store.log_path(log),

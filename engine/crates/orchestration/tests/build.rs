@@ -5,8 +5,8 @@ mod common;
 
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
-    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
-    Text,
+    CoverageDegree, Digest, Method, Provenance, Purpose, Record, RecordId, Revision, RunOutcome,
+    Symbol, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
@@ -595,6 +595,52 @@ impl CheckRunner for Killer<'_> {
             panic!("the build was killed during check run {number}");
         }
         self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, and keeps the purpose each run was given, in the order the runs were asked (O92).
+struct PurposeRecording<'r> {
+    inner: &'r dyn CheckRunner,
+    purposes: RefCell<Vec<Purpose>>,
+}
+
+impl CheckRunner for PurposeRecording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.purposes.borrow_mut().push(inputs.purpose);
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, with no symbol reached, so that no run enters a subject. At `base` such a run is refused
+/// (O92).
+struct ReachingNothing<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for ReachingNothing<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
     }
 }
 
@@ -3150,8 +3196,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/15",
-            "6b80133365963ecf909b865d5bc82cc1d63374569ad13a1a29c70e23dc1b34ee",
+            "checks/16",
+            "012159bd165e5ce1cd9cef84f3cfbed729dc04f991968ad9d83817ff3766e93a",
         ),
     ),
     (
@@ -3352,6 +3398,50 @@ fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
         "the killed check and the checks after it run again, and the nine before it do not"
     );
     assert_eq!(resumed.network, clean.network);
+}
+
+#[test]
+fn a_build_passes_purpose_base_on_every_run_it_makes_and_on_a_resume() {
+    // O92: a build judges at base, so each run it makes has the purpose base. The kill is made in the second check run, so the
+    // resume begins the second check again (`begin`, with its begun entry) and decides the first, which completed, again
+    // (`reuse`). No run reaches a symbol, so at base each of them is refused. A run decided at changed would be accepted, and
+    // the resume would then differ from the check it stored (`reuse`), or its run would not be base (`begin`).
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let runner = Runner::default();
+    let killer = Killer {
+        inner: &runner,
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let reaching = ReachingNothing { inner: &killer };
+    let recorder = PurposeRecording {
+        inner: &reaching,
+        purposes: RefCell::new(Vec::new()),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(
+            &fixture,
+            &Reading::new(&thirty_five_model()),
+            &recorder,
+            &nonces,
+            None,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+
+    let run = only_run(&fixture);
+    run_on(
+        &fixture,
+        &Reading::new(&thirty_five_model()),
+        &recorder,
+        &nonces,
+        Some(&run),
+    )
+    .expect("the resume decides the completed check as the base does");
+    let purposes = recorder.purposes.borrow().clone();
+    assert!(purposes.len() > 2, "{purposes:?}");
+    assert_eq!(purposes, vec![Purpose::Base; purposes.len()]);
 }
 
 #[test]
@@ -6018,6 +6108,69 @@ fn a_build_head_whose_network_is_not_stored_is_a_fault_not_a_missing_report() {
         ),
         "a head whose network is not stored is a store fault, not a report that is not yet there"
     );
+}
+
+/// Appends one line to a run's index, in canonical JSON, after the lines it has.
+fn append_index_line(fixture: &Fixture, run: &RecordId, line: &Value) {
+    let path = index_path(fixture, run);
+    let mut text = fs::read_to_string(&path).expect("index");
+    text.push_str(&serde_json_canonicalizer::to_string(line).expect("canonical line"));
+    text.push('\n');
+    fs::write(&path, text).expect("rewrite the index");
+}
+
+#[test]
+fn a_stage_line_that_names_its_records_makes_them_referenced_and_a_missing_one_is_a_fault() {
+    // A stage line may name the records it wrote, as a check line does. A record that a line names is not a notice, and a
+    // record that no line names is one. A line that names a record the store does not hold is a fault.
+    let fixture = Fixture::new(&[]);
+    run(&fixture, &happy_model(), &Runner::default()).expect("build");
+    let run_id = only_run(&fixture);
+    let id = fixture.store.allocate_id(IdKind::Claim).expect("an id");
+    let object = fixture
+        .store
+        .put_record(&common::claim(
+            id.as_str(),
+            "a stage named this object",
+            Basis::Stated,
+            1,
+        ))
+        .expect("object");
+    let log = fixture.store.put_log(b"the log of a stage\n").expect("log");
+    let is_notice = |report: &hypertrial_orchestration::store::StoreReport| {
+        report
+            .notices
+            .iter()
+            .any(|notice| notice.path.as_str().ends_with(&format!("{object}.json")))
+    };
+    assert!(is_notice(&fixture.store.verify()), "no line names it yet");
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-records",
+            "log": log.to_string(),
+            "records": [object.to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(report.ok(), "{report:?}");
+    assert!(!is_notice(&report), "{:?}", report.notices);
+
+    append_index_line(
+        &fixture,
+        &run_id,
+        &json!({
+            "kind": "stage",
+            "stage": "stage-that-names-a-missing-record",
+            "log": log.to_string(),
+            "records": [Digest::of_bytes(b"a record the store does not hold").to_string()],
+        }),
+    );
+    let report = fixture.store.verify();
+    assert!(!report.ok(), "{report:?}");
 }
 
 #[test]

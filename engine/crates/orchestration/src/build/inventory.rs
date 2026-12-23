@@ -10,13 +10,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The revision exported and indexed, with the files of the target by role.
+/// The revision exported and indexed, with the files of the target by role. The exported tree is borrowed: its owner keeps
+/// it, so the build holds it while the inventory is in use.
 #[derive(Debug)]
-pub struct Inventory {
+pub struct Inventory<'a> {
     /// The pinned revision.
     pub revision: Revision,
     /// The exported tree.
-    pub snapshot: Snapshot,
+    pub snapshot: &'a Snapshot,
     /// The symbols of the snapshot.
     pub index: SymbolIndex,
     /// The role of each file the build sends to the model. Files of other kinds are absent.
@@ -27,7 +28,37 @@ pub struct Inventory {
     pub skipped: Vec<(RelPath, String)>,
 }
 
-impl Inventory {
+impl<'a> Inventory<'a> {
+    /// Indexes `snapshot` of `revision` and classifies its files for `package`.
+    pub fn of(
+        revision: Revision,
+        snapshot: &'a Snapshot,
+        package: &Symbol,
+    ) -> Result<Self, BuildError> {
+        let index = SymbolIndex::build(snapshot, &[&Python]).map_err(repository_error)?;
+        let mut roles = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for (path, _) in snapshot.files() {
+            if let Some(role) = role_of(package.as_str(), path) {
+                // A file that is not UTF-8 text cannot be sent or cited. It is skipped and listed, and the build goes on.
+                match snapshot.read_source(path.as_str(), None) {
+                    Ok(_) => {
+                        roles.insert(path.clone(), role);
+                    }
+                    Err(error) => skipped.push((path.clone(), error.to_string())),
+                }
+            }
+        }
+        Ok(Self {
+            revision,
+            snapshot,
+            index,
+            roles,
+            skipped,
+            package: package.as_str().to_owned(),
+        })
+    }
+
     /// The code files of the package, in path order.
     pub fn code_files(&self) -> Vec<RelPath> {
         self.files_with(SourceRole::Code)
@@ -56,14 +87,13 @@ impl Inventory {
     }
 }
 
-/// Pins `requested`, exports it to `<scratch>/<revision>` and indexes it. An existing directory there is removed first,
-/// since it is this build's own export from an earlier run.
-pub fn take(
+/// Pins `requested` and exports it to `<scratch>/<revision>`. An existing directory there is removed first, since it is this
+/// build's own export from an earlier run. Returns the pinned revision and its snapshot.
+pub fn export(
     repo: &Path,
     requested: &str,
-    package: &Symbol,
     scratch: &Path,
-) -> Result<Inventory, BuildError> {
+) -> Result<(Revision, Snapshot), BuildError> {
     let repository = Repository::open(repo).map_err(repository_error)?;
     let revision = repository.pin(requested).map_err(repository_error)?;
     let out: PathBuf = scratch.join(revision.as_str());
@@ -87,28 +117,7 @@ pub fn take(
     let snapshot = repository
         .export(&revision, &out)
         .map_err(repository_error)?;
-    let index = SymbolIndex::build(&snapshot, &[&Python]).map_err(repository_error)?;
-    let mut roles = BTreeMap::new();
-    let mut skipped = Vec::new();
-    for (path, _) in snapshot.files() {
-        if let Some(role) = role_of(package.as_str(), path) {
-            // A file that is not UTF-8 text cannot be sent or cited. It is skipped and listed, and the build goes on.
-            match snapshot.read_source(path.as_str(), None) {
-                Ok(_) => {
-                    roles.insert(path.clone(), role);
-                }
-                Err(error) => skipped.push((path.clone(), error.to_string())),
-            }
-        }
-    }
-    Ok(Inventory {
-        revision,
-        snapshot,
-        index,
-        roles,
-        skipped,
-        package: package.as_str().to_owned(),
-    })
+    Ok((revision, snapshot))
 }
 
 /// The role of a file, from its path: a document, a test, or code of the package.

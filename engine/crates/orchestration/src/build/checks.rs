@@ -2,13 +2,14 @@
 //! a witness, each a trace. A check is parsed by the contracts crate and checked against the symbol index. Checks are held,
 //! not written, until the execute stage (S5) runs them.
 
-use super::call::{Checked, Keyed, ask_group};
+use super::call::{Checked, Gathered, Keyed, ask_group};
 use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{Rejected, StageOut, State};
 use super::{Run, Step};
 use crate::ports::IdKind;
+use crate::prompt::Prompt;
 use crate::prompt::checks as prompt_checks;
 use crate::validate::contract::{Hierarchy, Unsearchable, echo};
 use crate::validate::traces::{StubSearch, check_rules, parse_check};
@@ -96,6 +97,11 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
     let mut answers = Vec::new();
     // One hierarchy for the stage, so each class's order is computed once (O75).
     let mut hierarchy = Hierarchy::new(&inventory.index, &inventory.package);
+    let asking = Asking {
+        index: &inventory.index,
+        package: &inventory.package,
+        stubs: StubSearch::Required,
+    };
     for file in inventory.code_files() {
         let candidates: Vec<&Obligation> = state
             .records
@@ -152,35 +158,70 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                         .iter()
                         .map(|obligation| Record::Obligation((*obligation).clone()))
                         .collect();
-                    let numbered: Vec<(RecordId, Symbol)> = group
-                        .iter()
-                        .map(|obligation| {
-                            (
-                                obligation.common.id.clone(),
-                                obligation.statement().subject.clone(),
-                            )
-                        })
-                        .collect();
                     let prompt = prompt_checks::prompt(
-                        &inventory.snapshot,
+                        inventory.snapshot,
                         &file,
                         &records,
                         &inventory.package,
                     )?;
-                    run.gather(prompt_checks::STAGE, &prompt, out, &|value, info| {
-                        validate_reply(
-                            &inventory.index,
-                            &inventory.package,
-                            &inventory.revision,
-                            &numbered,
-                            value,
-                            info,
-                        )
-                    })
+                    ask_once(run, &asking, &prompt, group, out)
                 },
             )?);
         }
     }
+    settle(run, prompt_checks::STAGE, answers, &mut out)?;
+    Ok(out)
+}
+
+/// What a `checks` request is asked with (O75 and O94): the index the check is read against, the package, and whether the
+/// stub search is required. The build requires it; the `checks-change` step does not.
+pub(crate) struct Asking<'a> {
+    pub index: &'a SymbolIndex,
+    pub package: &'a str,
+    pub stubs: StubSearch,
+}
+
+/// One request for a group of obligations, with its repair: its answers, parsed and checked (O94). Its refusals go to `out`.
+/// The revision is `run.revision`.
+pub(crate) fn ask_once(
+    run: &mut Run<'_>,
+    asking: &Asking<'_>,
+    prompt: &Prompt,
+    group: &[&Obligation],
+    out: &mut StageOut,
+) -> Step<Gathered<Answer>> {
+    let revision = run.revision.clone();
+    let numbered: Vec<(RecordId, Symbol)> = group
+        .iter()
+        .map(|obligation| {
+            (
+                obligation.common.id.clone(),
+                obligation.statement().subject.clone(),
+            )
+        })
+        .collect();
+    run.gather(prompt.stage, prompt, out, &|value, info| {
+        validate_reply(
+            asking.index,
+            asking.package,
+            &revision,
+            &numbered,
+            value,
+            info,
+            asking.stubs,
+        )
+    })
+}
+
+/// Keeps one answer per obligation, and writes each kept check as held, with its discharge (O94). The first answer given
+/// for an obligation is kept, and each other is refused and listed. A reason is listed and counted, and no check is written
+/// for its obligation.
+pub(crate) fn settle(
+    run: &mut Run<'_>,
+    stage: &str,
+    mut answers: Vec<Answer>,
+    out: &mut StageOut,
+) -> Step<()> {
     // Identical checks are one answer already: gather keeps one item per key. Reasons with different text are not merged,
     // so each one is a second answer.
     answers.sort_by_key(Answer::order);
@@ -199,7 +240,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                 }
             };
             out.rejected.push(Rejected {
-                stage: prompt_checks::STAGE.to_owned(),
+                stage: stage.to_owned(),
                 item: format!("obligation {}", answer.obligation()),
                 reason: reason.to_owned(),
                 record: None,
@@ -215,7 +256,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
             Answer::Inexpressible { obligation, reason } => {
                 out.count("checks.inexpressible", 1);
                 out.rejected.push(Rejected {
-                    stage: prompt_checks::STAGE.to_owned(),
+                    stage: stage.to_owned(),
                     item: format!("obligation {obligation}"),
                     reason: format!("cannot be expressed: {}", echo(&reason)),
                     record: None,
@@ -239,7 +280,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
         out.held.push(Record::Check(check));
         out.held.push(Record::Discharges(edge));
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The obligations of one file, in the order they are asked: grouped by subject, subjects in order, and each subject's
@@ -274,10 +315,6 @@ fn subjects_of_obligations(state: &State) -> BTreeMap<RecordId, Symbol> {
         .collect()
 }
 
-/// The stub switch of a checks reply (O75). The build refuses a check on a subject the search cannot stub, and it reads a
-/// strict subject's unsettled steps as the strict rule does. Only the build's own calls use this constant.
-const REPLY_STUBS: StubSearch = StubSearch::Required;
-
 /// Which list of the reply an entry is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -304,6 +341,7 @@ fn validate_reply(
     numbered: &[(RecordId, Symbol)],
     value: &Value,
     info: &CallInfo,
+    stubs: StubSearch,
 ) -> Checked<Answer> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     exact_keys(object, &["checks", "inexpressible"], "the reply")?;
@@ -317,7 +355,7 @@ fn validate_reply(
             },
         };
         let reading = match kind {
-            Kind::Check => check_item(index, package, revision, numbered, item, info),
+            Kind::Check => check_item(index, package, revision, numbered, item, info, stubs),
             Kind::Inexpressible => inexpressible_item(numbered, item),
         };
         Entry {
@@ -399,6 +437,7 @@ fn check_item(
     numbered: &[(RecordId, Symbol)],
     value: &Value,
     info: &CallInfo,
+    stubs: StubSearch,
 ) -> Result<Answer, String> {
     let object = value.as_object().ok_or("the check is not an object")?;
     exact_keys(
@@ -414,7 +453,7 @@ fn check_item(
         string(object, "failing_control")?,
         string(object, "witness")?,
     )?;
-    check_rules(index, package, subject, &check, REPLY_STUBS)?;
+    check_rules(index, package, subject, &check, stubs)?;
     Ok(Answer::Check(Box::new(Proposal {
         obligation: obligation.clone(),
         check,
@@ -439,8 +478,16 @@ fn inexpressible_item(numbered: &[(RecordId, Symbol)], value: &Value) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::validate_reply;
+    use super::{Answer, Asking, ask_once, settle, validate_reply};
+    use crate::build::call::tests::{open, store};
     use crate::build::journal::CallInfo;
+    use crate::build::state::StageOut;
+    use crate::build::{Halt, Run};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::IdKind;
+    use crate::prompt::{Prompt, Repair, check_review, checks as prompt_checks};
+    use crate::validate::traces::StubSearch;
+    use hypertrial_contracts::Record;
     use hypertrial_contracts::{Cost, RecordId, Revision, Symbol, Text};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
@@ -503,6 +550,30 @@ class WaitingQueue:
     }
 
     #[test]
+    fn a_reply_on_a_class_is_accepted_when_the_stub_search_is_not_required() {
+        // The `checks-change` step runs without the stub search, so the same reply, which the build refuses (above), is accepted.
+        let index = index();
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let numbered = vec![(
+            RecordId::new("o1").expect("an identifier"),
+            Symbol::new("pkg.queue.WaitingQueue").expect("a subject"),
+        )];
+        let items = validate_reply(
+            &index,
+            "pkg",
+            &revision,
+            &numbered,
+            &class_reply(),
+            &info(),
+            StubSearch::NotRequired,
+        )
+        .expect("a reply that is an object");
+        let (label, reading) = items.into_iter().next().expect("one item");
+        assert_eq!(label, "check 1");
+        assert!(reading.is_ok(), "{reading:?}");
+    }
+
+    #[test]
     fn a_reply_on_a_class_the_search_cannot_stub_is_refused_as_not_checkable() {
         // The build passes the stub switch Required (O75): a class is unstubbable, so its check is refused whatever the traces
         // do. The stage never asks a class, so this reply is the only path that reaches the rule.
@@ -512,13 +583,112 @@ class WaitingQueue:
             RecordId::new("o1").expect("an identifier"),
             Symbol::new("pkg.queue.WaitingQueue").expect("a subject"),
         )];
-        let items = validate_reply(&index, "pkg", &revision, &numbered, &class_reply(), &info())
-            .expect("a reply that is an object");
+        let items = validate_reply(
+            &index,
+            "pkg",
+            &revision,
+            &numbered,
+            &class_reply(),
+            &info(),
+            StubSearch::Required,
+        )
+        .expect("a reply that is an object");
         let (label, reading) = items.into_iter().next().expect("one item");
         assert_eq!(label, "check 1");
         match reading {
             Err(refusal) => assert!(refusal.contains("is not checkable"), "{refusal}"),
             Ok(_) => panic!("a class subject is refused under the build's stub switch"),
         }
+    }
+
+    /// A snapshot of the package the checks prompt names, for the index of the asking.
+    fn index_of(files: &[(&str, &str)]) -> (tempfile::TempDir, SymbolIndex) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        for (path, text) in files {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("the directory");
+            std::fs::write(path, text).expect("the file");
+        }
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
+        (dir, index)
+    }
+
+    /// The reasons of a settle name the stage they are given, so a stage that settles another stage's answers names its own
+    /// (O94).
+    #[test]
+    fn settle_names_the_stage_it_is_given_in_each_refusal() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run: Run<'_> = open(&store, &run_id, &model, &checks, &nonces, false);
+        let obligation = RecordId::new("obl-0001").expect("an identifier");
+        let answers = vec![
+            Answer::Inexpressible {
+                obligation: obligation.clone(),
+                reason: "the condition cannot be set up".to_owned(),
+            },
+            Answer::Inexpressible {
+                obligation: obligation.clone(),
+                reason: "another reason".to_owned(),
+            },
+        ];
+        let mut out = StageOut::default();
+        settle(&mut run, "checks-change", answers, &mut out).expect("the settle");
+        assert!(!out.rejected.is_empty(), "the second answer is refused");
+        assert!(
+            out.rejected
+                .iter()
+                .all(|entry| entry.stage == "checks-change"),
+            "{:?}",
+            out.rejected
+        );
+    }
+
+    /// The asking gathers under the prompt's own stage, so a reply that stays malformed stops the stage under that name (O94).
+    #[test]
+    fn ask_once_asks_under_the_prompt_stage_and_a_malformed_reply_stops_that_stage() {
+        let (_index_dir, index) = index_of(&[("pkg/queue.py", "class Queue:\n    pass\n")]);
+        let asking = Asking {
+            index: &index,
+            package: "pkg",
+            stubs: StubSearch::Required,
+        };
+        let prompt = Prompt {
+            stage: "checks-change",
+            prompt_version: "checks-change/1",
+            instruction: "Write the checks.".to_owned(),
+            parts: Vec::new(),
+            schema: prompt_checks::schema(),
+            repair: Repair::Complete,
+        };
+        let model = FakeModel::new();
+        model.script(
+            "checks-change",
+            crate::build::call::tests::reply(json!({"bad": true})),
+        );
+        model.script(
+            "checks-change",
+            crate::build::call::tests::reply(json!({"bad": true})),
+        );
+        let checks = FakeStubs::new();
+        let nonces = CounterNonce::default();
+        let (_dir, store) = store();
+        let run_id = store.allocate_id(IdKind::Run).expect("a run");
+        let mut run = open(&store, &run_id, &model, &checks, &nonces, false);
+        let obligation = match check_review::tests::obligation(1) {
+            Record::Obligation(obligation) => obligation,
+            _ => panic!("an obligation"),
+        };
+        let group = [&obligation];
+        let answer = ask_once(&mut run, &asking, &prompt, &group, &mut StageOut::default());
+        let Err(Halt::Stop { stage, .. }) = answer else {
+            panic!("the malformed reply stops the stage");
+        };
+        assert_eq!(stage, "checks-change");
     }
 }

@@ -46,6 +46,9 @@ pub(crate) enum Gathered<T> {
     /// Nothing of the group is usable: its answer reached the output limit, or so did the repair of a reply refused as a
     /// whole (O87). Names the requests that were cut off, by key, so a stage that gives up can void them.
     Cut(Vec<String>),
+    /// The repaired reply is malformed as a whole, in a run that makes such a reply final (`Run::malformed_is_final`). Names
+    /// the refusal. No item of the group is kept, and no request is voided, so a resume refuses the same reply without a call.
+    Malformed(String),
 }
 
 impl<T> Gathered<T> {
@@ -56,6 +59,7 @@ impl<T> Gathered<T> {
             Self::Cut(_) => Err(Halt::Failed(BuildError::Invariant(format!(
                 "stage {stage} was cut off, and it does not recover from that"
             )))),
+            Self::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
         }
     }
 }
@@ -72,6 +76,8 @@ fn recovers(stage: &str) -> bool {
             | prompt::obligations::STAGE
             | prompt::claims_stated::STAGE
             | prompt::claims_inferred::STAGE
+            | prompt::checks_change::STAGE
+            | prompt::check_review::STAGE
     )
 }
 
@@ -341,15 +347,27 @@ impl Run<'_> {
                     let checked = match validate(&reply.value, &reply.info) {
                         Ok(checked) => checked,
                         // A reply refused as a whole, after the repair, is a failed call: the stage stops, as for a refused
-                        // call. Its replies are voided, so a resume asks the stage again under new call identifiers.
+                        // call. Its replies are voided, so a resume asks the stage again under new call identifiers. In a run
+                        // where it is final, the group gives `Gathered::Malformed` and nothing is voided.
                         Err(shape) if attempt == 1 => {
-                            for key in &sent {
-                                self.index.void(&self.dir, key)?;
+                            if !self.malformed_is_final {
+                                for key in &sent {
+                                    self.index.void(&self.dir, key)?;
+                                }
+                                return Err(Halt::Stop {
+                                    stage,
+                                    reason: format!(
+                                        "the repaired reply is still malformed: {shape}"
+                                    ),
+                                });
                             }
-                            return Err(Halt::Stop {
-                                stage,
-                                reason: format!("the repaired reply is still malformed: {shape}"),
-                            });
+                            // The first reply was malformed too: nothing of the group was accepted, so the group is malformed.
+                            if deferred.iter().any(|(item, _, _)| item == "reply") {
+                                return Ok(Gathered::Malformed(shape));
+                            }
+                            // Only the repair is malformed. The first reply's accepted items are kept, and its refusals are
+                            // listed with their first reasons, as after a repair that is cut off.
+                            Vec::new()
                         }
                         Err(shape) => vec![("reply".to_owned(), Err(shape))],
                     };
@@ -373,7 +391,10 @@ impl Run<'_> {
             for (item, result) in checked {
                 match result {
                     Ok(value) => {
-                        if keys.insert(value.key()) {
+                        // With `Repair::RefusalWins` every accepted item is kept, so that its caller sees a later item that
+                        // disagrees with an earlier one and settles them (see `check_review::settle`).
+                        let fresh = keys.insert(value.key());
+                        if fresh || prompt.repair == Repair::RefusalWins {
                             items.push(value);
                         }
                         accepted_now.insert(item.clone());
@@ -457,7 +478,6 @@ impl Run<'_> {
                 if attempt == 1
                     && (names_group(&item) || names_claim(&item))
                     && earlier.contains(&item)
-                    && earlier.contains(&item)
                     && !deferred_labels.contains(&item)
                 {
                     continue;
@@ -527,6 +547,7 @@ pub(crate) fn ask_group<I, T>(
 ) -> Step<Vec<T>> {
     match ask(run, group, out)? {
         Gathered::Items(items) => Ok(items),
+        Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
         Gathered::Cut(_) => {
             if let [only] = group {
                 refuse_cut(run, stage, out, label(only))?;
@@ -636,5 +657,421 @@ fn part_key(part: &Part) -> Value {
             "sha256": included.digest().to_string(),
         }),
         Part::Record { id, json } => json!({"record": id.as_str(), "json": json}),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{Checked, Gathered, Halt, Keyed, ask_group, recovers, request_key};
+    use crate::build::journal::{CallInfo, Index};
+    use crate::build::state::StageOut;
+    use crate::build::{Run, Search};
+    use crate::fake::{CounterNonce, FakeModel, FakeStubs};
+    use crate::ports::{
+        CheckRunner, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, NonceSource,
+        Part,
+    };
+    use crate::prompt::check_review::{self, Review};
+    use crate::prompt::checks_change;
+    use crate::prompt::{Prompt, Repair};
+    use crate::store::Store;
+    use hypertrial_contracts::{Cost, RecordId, Revision, Text};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    #[derive(Debug)]
+    struct Item(String);
+
+    impl Keyed for Item {
+        fn key(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    /// Accepts a reply that names its item in `ok`. Any other reply is malformed as a whole.
+    fn validate(value: &Value, _info: &CallInfo) -> Checked<Item> {
+        let name = value
+            .get("ok")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "the reply has no ok text".to_owned())?;
+        Ok(vec![(name.to_owned(), Ok(Item(name.to_owned())))])
+    }
+
+    fn prompt() -> Prompt {
+        Prompt {
+            stage: "test-stage",
+            prompt_version: "test-stage/1",
+            instruction: "Reply with the ok text.".to_owned(),
+            parts: Vec::new(),
+            schema: json!({"type": "object"}),
+            repair: Repair::Complete,
+        }
+    }
+
+    /// A reply that the validator refuses as a whole.
+    fn malformed_reply() -> Result<ModelReply, ModelCallError> {
+        reply(json!({"bad": true}))
+    }
+
+    /// A reply with the given value.
+    pub(crate) fn reply(value: Value) -> Result<ModelReply, ModelCallError> {
+        Ok(ModelReply {
+            value,
+            call: RecordId::new("call-echoed").expect("a call"),
+            model: Text::new("a-model").expect("a model"),
+            cost: Cost::from_micro_dollars(1_000),
+        })
+    }
+
+    pub(crate) fn store() -> (TempDir, Store) {
+        let dir = TempDir::new().expect("a temporary directory");
+        let store = Store::create(&dir.path().join("state"), "test-target").expect("the store");
+        (dir, store)
+    }
+
+    /// The key of the first request of the prompt. The key does not depend on the call identifier.
+    fn first_key() -> String {
+        let call = RecordId::new("call-run-0001-1").expect("a call");
+        request_key(&prompt().request(call).expect("a request")).expect("a key")
+    }
+
+    /// A run over `run`'s directory, read as a build or a resume reads it.
+    pub(crate) fn open<'a>(
+        store: &'a Store,
+        run: &RecordId,
+        models: &'a dyn ModelCalls,
+        checks: &'a dyn CheckRunner,
+        nonces: &'a dyn NonceSource,
+        malformed_is_final: bool,
+    ) -> Run<'a> {
+        let dir = store.run_dir(run).expect("the run directory");
+        let index = Index::open(&dir).expect("the index");
+        Run {
+            store,
+            models,
+            checks,
+            nonces,
+            revision: Revision::new(&"a".repeat(40)).expect("a revision"),
+            dir,
+            index,
+            replayed: 0,
+            search: Search::Off,
+            mismatch: None,
+            malformed_is_final,
+        }
+    }
+
+    #[test]
+    fn a_build_stops_on_a_reply_still_malformed_after_its_repair_and_voids_its_requests() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let stopped = build.gather("test-stage", &prompt(), &mut StageOut::default(), &validate);
+        let Err(Halt::Stop { reason, .. }) = stopped else {
+            panic!("a build stops on a malformed reply");
+        };
+        assert!(reason.contains("still malformed"), "{reason}");
+        assert!(
+            build.index.reply(&first_key()).is_none(),
+            "the requests are voided, so a resume asks them again"
+        );
+    }
+
+    #[test]
+    fn a_step_takes_a_reply_still_malformed_after_its_repair_as_final_and_a_replay_makes_no_call() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut step = open(&store, &run, &model, &checks, &nonces, true);
+        let answer = step
+            .gather("test-stage", &prompt(), &mut StageOut::default(), &validate)
+            .expect("the gather of the step");
+        let Gathered::Malformed(reason) = answer else {
+            panic!("the reply is final in the step");
+        };
+        assert!(reason.contains("the reply has no ok text"), "{reason}");
+        assert!(
+            step.index.reply(&first_key()).is_some(),
+            "the reply stays in the index"
+        );
+        let calls = model.requests().len();
+        assert_eq!(calls, 2, "the first request and its repair");
+
+        // A resume reads the same index, and the model has no reply left to give, so any call would fail the gather.
+        let mut resumed = open(&store, &run, &model, &checks, &nonces, true);
+        let answer = resumed
+            .gather("test-stage", &prompt(), &mut StageOut::default(), &validate)
+            .expect("the replayed gather");
+        let Gathered::Malformed(again) = answer else {
+            panic!("the replayed reply is final too");
+        };
+        assert_eq!(again, reason);
+        assert_eq!(model.requests().len(), calls, "the replay makes no call");
+    }
+
+    /// One review of a check, as the review reply holds it.
+    fn review(check: i64, tests: bool, only: bool, reason: &str) -> Value {
+        json!({"check": check, "tests_obligation": tests, "only_required": only, "reason": reason})
+    }
+
+    /// A prompt of the review stage, whose instruction the tests do not read.
+    fn review_prompt() -> Prompt {
+        review_prompt_with(Repair::RefusalWins)
+    }
+
+    /// The review prompt with the given repair, so a test can compare the review policy with the build's.
+    fn review_prompt_with(repair: Repair) -> Prompt {
+        Prompt {
+            stage: check_review::STAGE,
+            prompt_version: check_review::PROMPT_VERSION,
+            instruction: "Review the traces.".to_owned(),
+            parts: Vec::new(),
+            schema: check_review::schema(),
+            repair,
+        }
+    }
+
+    /// The instruction parts of a request, joined: a repair names each refused item in one of them.
+    fn instructions(request: &ModelRequest) -> String {
+        request
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Instruction(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A review that skips a trace is refused by its label, and the repair names it and is accepted (O96).
+    #[test]
+    fn a_review_that_skips_a_check_is_repaired() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, "")]})),
+        );
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, ""), review(2, true, true, "")]})),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the repaired review is accepted");
+        };
+        let keys: Vec<String> = check_review::settle(&items)
+            .iter()
+            .map(|review| format!("check {}", review.check))
+            .collect();
+        assert_eq!(keys, ["check 1", "check 2"]);
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "the review and its repair");
+        assert!(instructions(&requests[1]).contains("- check 2: no review for check 2"));
+    }
+
+    /// The stages that review and change the checks recover from a cut-off answer, as the build's checks do (O87).
+    #[test]
+    fn the_change_and_review_stages_recover_from_a_cut_off_answer() {
+        assert!(recovers(checks_change::STAGE));
+        assert!(recovers(check_review::STAGE));
+    }
+
+    /// A false answer with no reason is refused, and the repair asks for one (O96).
+    #[test]
+    fn a_false_answer_needs_a_reason() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, false, true, ""), review(2, true, true, "")]})),
+        );
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [
+                review(1, false, true, "the trace never sets up the queue"),
+                review(2, true, true, ""),
+            ]})),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the repaired review is accepted");
+        };
+        let first: &Review = items
+            .iter()
+            .find(|review| review.check == 1)
+            .expect("check 1 is accepted on the repair");
+        assert_eq!(first.reason, "the trace never sets up the queue");
+        let requests = model.requests();
+        assert!(
+            instructions(&requests[1])
+                .contains("- check 1: check 1 has a false answer, so it needs a reason")
+        );
+    }
+
+    /// The items of a review gathered with the given repair, in a store of its own. The first reply approves check 1 and
+    /// refuses check 2 with no reason, so it is repaired; the repair refuses check 1 with a reason and approves check 2.
+    fn gathered_reviews(repair: Repair) -> Vec<check_review::Review> {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, ""), review(2, false, true, "")]})),
+        );
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, false, true, "the trace never sets up the queue"), review(2, true, true, "")]})),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt_with(repair),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the repaired reviews are accepted");
+        };
+        items
+    }
+
+    /// A repair that refuses a check the first reply approved: the gather keeps both reviews, and `check_review::settle` drops
+    /// the check, so the refusal stands (S1). With the build's policy the first reply's approval is kept, as before.
+    #[test]
+    fn a_refusal_in_the_repair_is_settled_against_the_approval_of_the_first_reply() {
+        let items = gathered_reviews(Repair::RefusalWins);
+        assert_eq!(items.len(), 3, "both replies' accepted reviews are kept");
+        let kept: Vec<usize> = check_review::settle(&items)
+            .iter()
+            .map(|review| review.check)
+            .collect();
+        assert_eq!(
+            kept,
+            [2],
+            "check 1 has a refusal in the repair, so it is dropped"
+        );
+
+        let build_items = gathered_reviews(Repair::Complete);
+        let approved = build_items
+            .iter()
+            .filter(|review| review.check == 1 && review.tests_obligation)
+            .count();
+        assert_eq!(
+            approved, 1,
+            "the build's rule keeps the first reply's approval"
+        );
+        assert_eq!(
+            build_items.len(),
+            2,
+            "the build's rule keeps one item for each check"
+        );
+    }
+
+    /// A malformed repair of a well-formed reply keeps what the reply accepted, and lists its refusals with their first reasons
+    /// (S3). The first reply has a check that is missing, and the repair is malformed as a whole.
+    #[test]
+    fn a_malformed_repair_keeps_what_the_first_reply_accepted_and_lists_its_refusals() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            reply(json!({"reviews": [review(1, true, true, "")]})),
+        );
+        model.script(check_review::STAGE, malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, true);
+        let mut out = StageOut::default();
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut out,
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Items(items)) = answer else {
+            panic!("the first reply's accepted review is kept");
+        };
+        let keys: Vec<String> = items.iter().map(Keyed::key).collect();
+        assert_eq!(keys, ["check 1"]);
+        assert!(
+            out.rejected
+                .iter()
+                .any(|entry| entry.reason == "no review for check 2"),
+            "check 2's refusal is listed with its first reason"
+        );
+        assert_eq!(model.requests().len(), 2, "the review and its repair");
+    }
+
+    /// A reply malformed in the first request and in the repair is a `Halt::Malformed` of its stage, so the step can tell it
+    /// apart from a failure (S2). A build's `items` does not give it.
+    #[test]
+    fn a_final_malformed_reply_is_a_halt_that_names_its_stage() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, true);
+        let gathered = build
+            .gather("test-stage", &prompt(), &mut StageOut::default(), &validate)
+            .expect("the gather");
+        let Err(Halt::Malformed { stage, reason }) = gathered.items("test-stage") else {
+            panic!("the malformed reply is a halt of its stage");
+        };
+        assert_eq!(stage, "test-stage");
+        assert!(reason.contains("the reply has no ok text"), "{reason}");
+    }
+
+    /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group
+    /// (S2). In a build, the same reply stops the stage.
+    #[test]
+    fn a_group_with_a_final_malformed_reply_is_a_halt_that_names_its_stage() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script("test-stage", malformed_reply());
+        model.script("test-stage", malformed_reply());
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, true);
+        let answer = ask_group(
+            &mut build,
+            "test-stage",
+            &mut StageOut::default(),
+            &[1_u32],
+            &|item: &u32| item.to_string(),
+            &|run: &mut Run<'_>, _group: &[u32], out: &mut StageOut| {
+                run.gather("test-stage", &prompt(), out, &validate)
+            },
+        );
+        let Err(Halt::Malformed { stage, .. }) = answer else {
+            panic!("the group gives a halt of its stage");
+        };
+        assert_eq!(stage, "test-stage");
     }
 }

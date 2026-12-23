@@ -5,19 +5,19 @@
 //! output is journaled when the stage completes, so a build that stops at a budget can be resumed by naming its run:
 //! completed calls are replayed from the index without a charge, and completed stages are restored without being run again.
 
-mod call;
-mod checks;
-mod claims;
-mod disagree;
+pub(crate) mod call;
+pub(crate) mod checks;
+pub(crate) mod claims;
+pub(crate) mod disagree;
 mod edges;
-mod execute;
-mod inventory;
-mod journal;
+pub(crate) mod execute;
+pub(crate) mod inventory;
+pub(crate) mod journal;
 mod missing;
-mod obligations;
+pub(crate) mod obligations;
 mod report;
 mod search;
-mod state;
+pub(crate) mod state;
 mod status;
 pub(crate) mod stored;
 
@@ -243,6 +243,15 @@ pub(crate) enum Halt {
         /// Why: the budget, or a call that did not reply.
         reason: String,
     },
+    /// A reply still refused as a whole after its repair, in a run that makes such a reply final (`Run::malformed_is_final`).
+    /// No request of it is voided. The reused stages pass it up, so the step that called them decides what it drops or ends.
+    /// A build never gets it, since its run does not make such a reply final.
+    Malformed {
+        /// The stage that got the reply.
+        stage: &'static str,
+        /// The refusal of the reply.
+        reason: String,
+    },
     /// The build failed.
     Failed(BuildError),
 }
@@ -287,6 +296,10 @@ pub(crate) struct Run<'a> {
     pub(crate) replayed: u64,
     /// Whether the search runs, and its cap.
     pub(crate) search: Search,
+    /// Whether a reply still malformed after its repair is final: the gather returns `Gathered::Malformed`, voids nothing and
+    /// keeps the reply in the index, so a resume refuses it again without a call (O96). A build stops its stage on such a reply
+    /// instead (O28), so a build's run has this false.
+    pub(crate) malformed_is_final: bool,
     /// The environment this invocation's runner runs under, when a resumed run was started under another.
     pub(crate) mismatch: Option<Mismatch>,
 }
@@ -326,7 +339,6 @@ fn search_setting(search: Search) -> String {
 fn manifest_of(
     run: &Run<'_>,
     key: &str,
-    package: &Symbol,
     inventory: &Inventory,
     state: &State,
     ledger: &Ledger,
@@ -366,8 +378,8 @@ fn manifest_of(
     });
     Ok(RunManifest {
         run: run.dir.id().clone(),
-        revision: run.revision.clone(),
-        package: Text::new(package.as_str())
+        revision: inventory.revision.clone(),
+        package: Text::new(&inventory.package)
             .map_err(|error| BuildError::Invariant(error.to_string()))?,
         build: Digest::from_hex(key).map_err(|error| BuildError::Invariant(error.to_string()))?,
         snapshot: inventory.snapshot.digest(),
@@ -463,7 +475,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             return Err(BuildError::LegacyRun { run: run.clone() });
         }
     }
-    let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
+    let (revision, snapshot) = inventory::export(input.repo, input.revision, input.scratch)?;
+    let inventory = Inventory::of(revision, &snapshot, &package)?;
     let key = build_key(&inventory.revision, &package)?;
     refuse_over_head(input, &inventory.revision, &key)?;
     let run_id = match input.resume {
@@ -534,6 +547,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
         replayed: 0,
         search: input.search,
         mismatch,
+        malformed_is_final: false,
     };
     let mut state = State::default();
     for (path, reason) in &inventory.skipped {
@@ -551,8 +565,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             // The run is complete once its network is written: a resume of it writes nothing, and it is not run again.
             // The manifest is stored before the entry that names it, so a completed run always has one.
             if let (None, Some(digest)) = (run.index.complete(), network) {
-                let manifest =
-                    manifest_of(&run, &key, &package, &inventory, &state, &ledger, digest)?;
+                let manifest = manifest_of(&run, &key, &inventory, &state, &ledger, digest)?;
                 let stored = input
                     .store
                     .put_run_manifest(&manifest)
@@ -578,6 +591,9 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             };
             report::assemble(&run, &state, &ledger, None, Some(stopped))
         }
+        Err(Halt::Malformed { stage, reason }) => Err(BuildError::Invariant(format!(
+            "stage {stage} got a final malformed reply, which a build never makes final: {reason}"
+        ))),
         Err(Halt::Failed(error)) => Err(error),
     }
 }
@@ -589,7 +605,7 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         claims::stated(run, inventory, state)
     })?;
     run.stage(prompt::claims_inferred::STAGE, state, |run, state| {
-        claims::inferred(run, inventory, state)
+        claims::inferred(run, inventory, state, None)
     })?;
     run.stage(prompt::edges::STAGE, state, |run, state| {
         edges::derive(run, state)
@@ -632,7 +648,7 @@ fn pipeline(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -> Step
         })?;
     }
     run.stage(prompt::sources_disagree::STAGE, state, |run, state| {
-        disagree::run(run, inventory, state)
+        disagree::run(run, inventory, state, &|_, _| true)
     })?;
     state.disagree_status = Some(StageStatus::Ran);
     status::commit(run, inventory, state).map(Some)
@@ -709,6 +725,9 @@ fn build_key(revision: &Revision, package: &Symbol) -> Result<String, BuildError
 fn into_error(halt: Halt) -> BuildError {
     match halt {
         Halt::Failed(error) => error,
+        Halt::Malformed { stage, reason } => BuildError::Invariant(format!(
+            "stage {stage} got a final malformed reply, which a build never makes final: {reason}"
+        )),
         Halt::Stop { stage, reason } => {
             BuildError::Invariant(format!("{stage} stopped before the build began: {reason}"))
         }

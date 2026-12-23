@@ -4,7 +4,7 @@ mod support;
 
 use hypertrial_decision::{
     Candidate, DecisionError, Finding, ImplementationRuns, SearchVerdict, judge_search,
-    source_candidates, survivor_findings,
+    source_candidates, source_candidates_where, survivor_findings,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -250,6 +250,59 @@ fn two_stated_claims_prefer_the_pair_of_two_files_over_a_pair_of_one_file() {
     // When the second claim cites only the spec, every pair of sources is one file, so there is no candidate.
     values.retain(|value| value["id"] != "edge-full-b-cites-decision");
     assert!(source_candidates(&network_of(&values)).is_empty());
+}
+
+#[test]
+fn source_candidates_where_takes_the_later_pair_of_sources_that_is_kept() {
+    // The first pair of the two claims' sources is the spec and the second spec. `keep` refuses that pair, so the pair with the
+    // decision, which is in another file, is taken. A `keep` that refuses every pair gives no candidate.
+    let mut values = fixture_values();
+    let mut doc = value_of(&values, "source-spec-capacity");
+    doc["id"] = json!("source-spec-capacity-b");
+    doc["path"] = json!("docs/spec-b.md");
+    values.push(doc);
+    let mut decision = value_of(&values, "source-spec-capacity");
+    decision["id"] = json!("source-zz-decision");
+    decision["path"] = json!("docs/decision.md");
+    values.push(decision);
+    let mut claim = value_of(&values, FULL);
+    claim["id"] = json!("claim-full-rejects-b");
+    values.push(claim);
+    values.push(json!({
+        "type": "cites",
+        "id": "edge-full-b-cites-spec-b",
+        "revision": REV,
+        "provenance": "engine",
+        "from": "claim-full-rejects-b",
+        "to": "source-spec-capacity-b"
+    }));
+    values.push(json!({
+        "type": "cites",
+        "id": "edge-full-b-cites-decision",
+        "revision": REV,
+        "provenance": "engine",
+        "from": "claim-full-rejects-b",
+        "to": "source-zz-decision"
+    }));
+    let network = network_of(&values);
+    let first = Candidate::SourcesDisagree {
+        subject: symbol(ENQUEUE),
+        claims: (id(FULL), id("claim-full-rejects-b")),
+        sources: (id("source-spec-capacity"), id("source-spec-capacity-b")),
+    };
+    assert_eq!(source_candidates(&network), vec![first]);
+    let kept = source_candidates_where(&network, &|_, second| {
+        second.common.id != id("source-spec-capacity-b")
+    });
+    assert_eq!(
+        kept,
+        vec![Candidate::SourcesDisagree {
+            subject: symbol(ENQUEUE),
+            claims: (id(FULL), id("claim-full-rejects-b")),
+            sources: (id("source-spec-capacity"), id("source-zz-decision")),
+        }]
+    );
+    assert!(source_candidates_where(&network, &|_, _| false).is_empty());
 }
 
 #[test]
