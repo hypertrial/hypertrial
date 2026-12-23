@@ -73,7 +73,7 @@ Carried over from the first session's handoff of 2026-12-20, and not looked at a
 
 ## Waiting for the owner
 
-- Approval of [the Phase 2 brief](v2-phase-2.md) and of Phase 2A's limit. No model call before that.
+- The gate decision after Gate 2A, and a yes before that gate runs if it looks likely to cost more than what is left of the $60. ([The Phase 2 brief](v2-phase-2.md) and up to $60 for Phase 2A were approved on 2026-12-23.)
 - Two readings of the bars. Phase 1 counts a `suspected[]` item for Sources Disagree, and the owner may read that bar more strictly. A search verdict that was not evaluated fails the Gaps bar.
 - Installing and signing in to the `claude` CLI, before Gate 2A. The pre-G3 probe and both model baselines need it.
 - The items marked "For the owner" that are still open in [the orchestration design](v2-orchestration.md).
