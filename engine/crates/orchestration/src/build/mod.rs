@@ -659,7 +659,7 @@ impl<'a> Run<'a> {
     /// logged and indexed before its records are stored.
     pub(crate) fn stage(
         &mut self,
-        name: &'static str,
+        name: &str,
         state: &mut State,
         work: impl FnOnce(&mut Run<'a>, &State) -> Step<StageOut>,
     ) -> Step<()> {

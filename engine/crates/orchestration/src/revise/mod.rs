@@ -42,6 +42,7 @@
 
 mod checks;
 mod error;
+mod extend;
 mod ledger;
 mod report;
 mod restamp;
