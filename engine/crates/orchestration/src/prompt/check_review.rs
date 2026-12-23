@@ -88,8 +88,9 @@ impl Keyed for Review {
 
 /// The items of a reply that reviews `count` traces, each labelled as `gather` labels a refusal. A reply that is not an
 /// object holding `reviews` alone is refused as a whole. Inside it, a review is refused when its number is not one the
-/// request numbers, when a trace has no review or more than one, when a field has the wrong type, and when an answer is
-/// false and the reason is empty. A trace with no accepted review is refused by its label, so the repair names it.
+/// request numbers, and when a field has the wrong type. A false answer is a review like another, also without a reason:
+/// it refuses its check in `settle` (S1, SF1). A trace with no review, or with more than one, is refused by its label, so
+/// the repair names it, and each review that reads well among those more than one stands.
 pub fn read_reviews(value: &Value, count: usize) -> Checked<Review> {
     let object = value.as_object().ok_or("the reply is not a JSON object")?;
     if object.len() != 1 || !object.contains_key("reviews") {
@@ -126,12 +127,17 @@ pub fn read_reviews(value: &Value, count: usize) -> Checked<Review> {
         match mine.as_slice() {
             [] => out.push((label, Err(format!("no review for check {number}")))),
             [only] => out.push((label, only.reading.clone())),
-            many => out.extend(many.iter().map(|_| {
-                (
+            many => {
+                out.push((
                     label.clone(),
                     Err(format!("check {number} is reviewed {} times", many.len())),
-                )
-            })),
+                ));
+                out.extend(
+                    many.iter()
+                        .filter(|entry| entry.reading.is_ok())
+                        .map(|entry| (label.clone(), entry.reading.clone())),
+                );
+            }
         }
     }
     out.extend(
@@ -143,30 +149,51 @@ pub fn read_reviews(value: &Value, count: usize) -> Checked<Review> {
     Ok(out)
 }
 
-/// The reviews that stand (S1): a check that some accepted review refuses, that is, gives a false answer, is dropped, whichever
-/// reply gave the review. So a repair cannot undo a refusal, and an approval cannot hide one. A check that no review refuses
-/// keeps its first review. The checks come out in the order of their numbers.
-pub fn settle(reviews: &[Review]) -> Vec<Review> {
+/// A check that the reviews refuse, with the reason listed for it: the first reason a refusing review gives, or `no reason
+/// given`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The number of the check, as the request numbers it.
+    pub check: usize,
+    /// The reason listed for the check.
+    pub reason: String,
+}
+
+/// The reviews that stand (S1): a check that some review refuses, that is, gives a false answer, is dropped and listed, whichever
+/// reply gave the review, and with or without a reason. So a repair cannot undo a refusal, and an approval cannot hide one. A
+/// check that no review refuses keeps its first review. The kept reviews and the refusals each come in the order of the
+/// check numbers.
+pub fn settle(reviews: &[Review]) -> (Vec<Review>, Vec<Refusal>) {
     let mut numbers: Vec<usize> = reviews.iter().map(|review| review.check).collect();
     numbers.sort_unstable();
     numbers.dedup();
-    numbers
-        .into_iter()
-        .filter_map(|number| {
-            let mine: Vec<&Review> = reviews
+    let mut kept = Vec::new();
+    let mut refused = Vec::new();
+    for number in numbers {
+        let mine: Vec<&Review> = reviews
+            .iter()
+            .filter(|review| review.check == number)
+            .collect();
+        let refusing: Vec<&Review> = mine
+            .iter()
+            .copied()
+            .filter(|review| !(review.tests_obligation && review.only_required))
+            .collect();
+        if refusing.is_empty() {
+            kept.extend(mine.first().map(|review| (*review).clone()));
+        } else {
+            let reason = refusing
                 .iter()
-                .filter(|review| review.check == number)
-                .collect();
-            let refused = mine
-                .iter()
-                .any(|review| !(review.tests_obligation && review.only_required));
-            if refused {
-                None
-            } else {
-                mine.first().map(|review| (*review).clone())
-            }
-        })
-        .collect()
+                .map(|review| review.reason.trim())
+                .find(|reason| !reason.is_empty())
+                .unwrap_or("no reason given");
+            refused.push(Refusal {
+                check: number,
+                reason: reason.to_owned(),
+            });
+        }
+    }
+    (kept, refused)
 }
 
 /// An entry of the reply as it was read: its number if it has one, its label and its reading.
@@ -193,11 +220,6 @@ fn read_review(item: &Value, in_request: impl Fn(i64) -> bool) -> Result<Review,
     if !in_request(check) {
         return Err(format!("check {check} is not in the request"));
     }
-    if !(tests_obligation && only_required) && reason.trim().is_empty() {
-        return Err(format!(
-            "check {check} has a false answer, so it needs a reason"
-        ));
-    }
     Ok(Review {
         check: usize::try_from(check).unwrap_or(0),
         tests_obligation,
@@ -221,7 +243,7 @@ How to read a trace:
 
 Answer two questions about each trace.
 1. tests_obligation: does the trace set up the condition of its obligation, and then observe its guarantee? Answer false when the condition is never set up, when no expectation reads what the guarantee says, or when the trace is about something else.
-2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. Each call and assignment states how it ends. A setup step's return value is required only when the obligation or a later step needs that value: a setup step that only has to return expects `completes` with a `save`.
+2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. Each call and assignment states how it ends. A call whose return value neither the obligation nor a later step needs expects `completes` with a `save`. This holds for the call under test too. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
 
 Answer from the obligation's sentence and the trace. Use the code only to see what the names mean. Do not judge whether the code meets an expectation, and do not judge whether the obligation is a good one or whether another check would be better.
 
@@ -232,7 +254,7 @@ Reply with JSON only, matching the schema: `{"reviews": [{"check": n, "tests_obl
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{PROMPT_VERSION, STAGE, prompt};
+    use super::{PROMPT_VERSION, STAGE, prompt, settle};
     use crate::ports::Part;
     use hypertrial_contracts::{
         Common, Obligation, Provenance, Record, RecordId, RelPath, Revision, Statement, Symbol,
@@ -287,7 +309,8 @@ pub(crate) mod tests {
 
     /// The reply reads each review, and a trace with no review is refused by its label (O96).
     #[test]
-    fn a_reply_refuses_a_trace_with_no_review_and_a_false_answer_with_no_reason() {
+    fn a_reply_refuses_a_trace_with_no_review_and_reads_a_false_answer_without_a_reason_as_a_review()
+     {
         use super::read_reviews;
         use serde_json::json;
         let items = read_reviews(
@@ -300,10 +323,9 @@ pub(crate) mod tests {
         .expect("the shape is right");
         let labelled = |label: &str| items.iter().find(|(name, _)| name == label).expect(label);
         assert!(labelled("check 1").1.is_ok());
-        assert_eq!(
-            labelled("check 2").1.as_ref().err().map(String::as_str),
-            Some("check 2 has a false answer, so it needs a reason")
-        );
+        // A false answer without a reason is a review (SF1): it stands, and `settle` refuses its check.
+        let false_without_reason = labelled("check 2").1.as_ref().expect("a review");
+        assert!(!false_without_reason.tests_obligation && false_without_reason.reason.is_empty());
         assert_eq!(
             labelled("check 3").1.as_ref().err().map(String::as_str),
             Some("no review for check 3")
@@ -330,12 +352,10 @@ pub(crate) mod tests {
             refused("reviews[0]"),
             [Some("check 9 is not in the request".to_owned())]
         );
+        // One refusal for the count, and each reading that reads well stands as a review (SF1).
         assert_eq!(
             refused("check 1"),
-            [
-                Some("check 1 is reviewed 2 times".to_owned()),
-                Some("check 1 is reviewed 2 times".to_owned())
-            ]
+            [Some("check 1 is reviewed 2 times".to_owned()), None, None]
         );
     }
 
@@ -389,7 +409,8 @@ pub(crate) mod tests {
     /// A review that is not an object with four fields of the right types is refused (mutants of the shape rule). Its answer
     /// `only_required` is answered on its own: a false one needs a reason even when the trace sets up its obligation (O96).
     #[test]
-    fn a_review_has_exactly_its_four_fields_and_a_false_only_required_needs_a_reason() {
+    fn a_review_has_exactly_its_four_fields_and_a_false_only_required_without_a_reason_is_a_refusal()
+     {
         use super::read_reviews;
         use serde_json::json;
         let extra = read_reviews(
@@ -410,23 +431,30 @@ pub(crate) mod tests {
             1,
         )
         .expect("the shape is right");
+        let review = only[0].1.as_ref().expect("a review");
+        assert!(review.reason.is_empty(), "the reason is empty, as given");
+        let (kept, refused) = settle(std::slice::from_ref(review));
+        assert!(kept.is_empty(), "a false answer drops its check");
         assert_eq!(
-            only[0].1.as_ref().err().map(String::as_str),
-            Some("check 1 has a false answer, so it needs a reason")
+            refused,
+            vec![super::Refusal {
+                check: 1,
+                reason: "no reason given".to_owned()
+            }]
         );
     }
 
     /// The reviews that stand: a refusal of a check in either reply drops it, an approval alone keeps the check once (S1).
     #[test]
     fn settle_drops_a_check_with_a_refusal_and_keeps_one_approval_of_the_others() {
-        use super::{Review, settle};
+        use super::Review;
         let review = |check: usize, tests_obligation: bool| Review {
             check,
             tests_obligation,
             only_required: true,
             reason: String::new(),
         };
-        let kept = settle(&[
+        let (kept, refused) = settle(&[
             review(2, true),
             review(1, true),
             review(1, false),
@@ -438,6 +466,67 @@ pub(crate) mod tests {
             [2],
             "check 1 has a refusal, and check 2 is kept once"
         );
+        assert_eq!(
+            refused,
+            vec![super::Refusal {
+                check: 1,
+                reason: "no reason given".to_owned()
+            }],
+            "the refusal of check 1 is listed"
+        );
+    }
+
+    /// A false `only_required` is a refusal as much as a false `tests_obligation`, and the reason it gives is listed (SF3, N2).
+    #[test]
+    fn settle_refuses_a_check_whose_only_required_is_false_and_lists_its_reason() {
+        let review = super::Review {
+            check: 3,
+            tests_obligation: true,
+            only_required: false,
+            reason: "  it also asserts the message  ".to_owned(),
+        };
+        let (kept, refused) = settle(&[review]);
+        assert!(kept.is_empty());
+        assert_eq!(
+            refused,
+            vec![super::Refusal {
+                check: 3,
+                reason: "it also asserts the message".to_owned()
+            }]
+        );
+    }
+
+    /// The repair of the review is answered by `Repair::RefusalWins`, so a refusal in it drops the check (S1, SF3).
+    #[test]
+    fn the_review_prompt_repairs_by_refusal_wins() {
+        let (_dir, snapshot) = snapshot();
+        let file = RelPath::new("pkg/queue.py").expect("a path");
+        let built = prompt(&snapshot, &file, &[], &[], "pkg").expect("the prompt");
+        assert_eq!(built.repair, crate::prompt::Repair::RefusalWins);
+    }
+
+    /// A check reviewed twice in one reply: its refusal counts, and each reading that is a review stands, so a false one
+    /// among them refuses the check (S1, SF1).
+    #[test]
+    fn a_check_reviewed_twice_keeps_each_reading_that_is_a_review() {
+        use super::read_reviews;
+        use serde_json::json;
+        let items = read_reviews(
+            &json!({"reviews": [
+                {"check": 1, "tests_obligation": true, "only_required": true, "reason": ""},
+                {"check": 1, "tests_obligation": false, "only_required": true, "reason": ""},
+            ]}),
+            1,
+        )
+        .expect("the shape is right");
+        let reviews: Vec<super::Review> = items
+            .iter()
+            .filter_map(|(_, reading)| reading.as_ref().ok().cloned())
+            .collect();
+        assert_eq!(reviews.len(), 2, "both readings are reviews");
+        let (kept, refused) = settle(&reviews);
+        assert!(kept.is_empty(), "the false one drops the check");
+        assert_eq!(refused.len(), 1);
     }
 
     /// The instruction of the review prompt, byte for byte, for the package `pkg`. Any change to its text moves the pin.
@@ -449,7 +538,7 @@ pub(crate) mod tests {
         let digest = hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "1e06ea8667441920ec8df46a814654ede2d25d838d08645e95f43e0cffc6a81c"
+            "5bac61a10dc87d4a8fc9e919f7f03f57b48d6b949cd058141756ccda0dd5c70f"
         );
     }
 }

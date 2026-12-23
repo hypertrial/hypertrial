@@ -317,7 +317,8 @@ impl Run<'_> {
     /// Runs a prompt through the model and returns the accepted items. Refused items are listed in `out`. When some were
     /// refused, the prompt is sent once more with the refusal reasons, and the items of both replies are kept. Items refused
     /// inside a well-formed reply are listed and the rest proceeds. A reply refused as a whole after the repair, or a call
-    /// that does not reply, stops the stage.
+    /// that does not reply, stops the stage. In a run that makes a reply refused as a whole final, a malformed repair is counted
+    /// under `{stage}.repair_malformed` in `out`, and the first reply's accepted items are returned.
     pub(crate) fn gather<T: Keyed>(
         &mut self,
         stage: &'static str,
@@ -366,7 +367,9 @@ impl Run<'_> {
                                 return Ok(Gathered::Malformed(shape));
                             }
                             // Only the repair is malformed. The first reply's accepted items are kept, and its refusals are
-                            // listed with their first reasons, as after a repair that is cut off.
+                            // listed with their first reasons, as after a repair that is cut off. The count tells the caller
+                            // that the repair was malformed, so the step can name the stage (SF2). A build never reaches it.
+                            out.count(&format!("{stage}.repair_malformed"), 1);
                             Vec::new()
                         }
                         Err(shape) => vec![("reply".to_owned(), Err(shape))],
@@ -671,7 +674,7 @@ pub(crate) mod tests {
         CheckRunner, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, NonceSource,
         Part,
     };
-    use crate::prompt::check_review::{self, Review};
+    use crate::prompt::check_review;
     use crate::prompt::checks_change;
     use crate::prompt::{Prompt, Repair};
     use crate::store::Store;
@@ -875,7 +878,8 @@ pub(crate) mod tests {
         let Ok(Gathered::Items(items)) = answer else {
             panic!("the repaired review is accepted");
         };
-        let keys: Vec<String> = check_review::settle(&items)
+        let (kept, _) = check_review::settle(&items);
+        let keys: Vec<String> = kept
             .iter()
             .map(|review| format!("check {}", review.check))
             .collect();
@@ -894,19 +898,12 @@ pub(crate) mod tests {
 
     /// A false answer with no reason is refused, and the repair asks for one (O96).
     #[test]
-    fn a_false_answer_needs_a_reason() {
+    fn a_false_answer_without_a_reason_is_a_review_and_needs_no_repair() {
         let (_dir, store) = store();
         let model = FakeModel::new();
         model.script(
             check_review::STAGE,
             reply(json!({"reviews": [review(1, false, true, ""), review(2, true, true, "")]})),
-        );
-        model.script(
-            check_review::STAGE,
-            reply(json!({"reviews": [
-                review(1, false, true, "the trace never sets up the queue"),
-                review(2, true, true, ""),
-            ]})),
         );
         let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
         let run = store.allocate_id(IdKind::Run).expect("a run");
@@ -918,28 +915,28 @@ pub(crate) mod tests {
             &|value, _| check_review::read_reviews(value, 2),
         );
         let Ok(Gathered::Items(items)) = answer else {
-            panic!("the repaired review is accepted");
+            panic!("the review is accepted");
         };
-        let first: &Review = items
-            .iter()
-            .find(|review| review.check == 1)
-            .expect("check 1 is accepted on the repair");
-        assert_eq!(first.reason, "the trace never sets up the queue");
-        let requests = model.requests();
-        assert!(
-            instructions(&requests[1])
-                .contains("- check 1: check 1 has a false answer, so it needs a reason")
+        assert_eq!(items.len(), 2, "the false answer is an accepted review");
+        assert_eq!(model.requests().len(), 1, "a false answer is not repaired");
+        let (kept, refused) = check_review::settle(&items);
+        assert_eq!(
+            kept.iter().map(|review| review.check).collect::<Vec<_>>(),
+            [2]
         );
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].check, 1);
+        assert_eq!(refused[0].reason, "no reason given");
     }
 
-    /// The items of a review gathered with the given repair, in a store of its own. The first reply approves check 1 and
-    /// refuses check 2 with no reason, so it is repaired; the repair refuses check 1 with a reason and approves check 2.
+    /// The items of a review gathered with the given repair, in a store of its own. The first reply approves check 1 and gives
+    /// no review for check 2, so it is repaired; the repair refuses check 1 with a reason and approves check 2.
     fn gathered_reviews(repair: Repair) -> Vec<check_review::Review> {
         let (_dir, store) = store();
         let model = FakeModel::new();
         model.script(
             check_review::STAGE,
-            reply(json!({"reviews": [review(1, true, true, ""), review(2, false, true, "")]})),
+            reply(json!({"reviews": [review(1, true, true, "")]})),
         );
         model.script(
             check_review::STAGE,
@@ -966,10 +963,8 @@ pub(crate) mod tests {
     fn a_refusal_in_the_repair_is_settled_against_the_approval_of_the_first_reply() {
         let items = gathered_reviews(Repair::RefusalWins);
         assert_eq!(items.len(), 3, "both replies' accepted reviews are kept");
-        let kept: Vec<usize> = check_review::settle(&items)
-            .iter()
-            .map(|review| review.check)
-            .collect();
+        let (reviews, _) = check_review::settle(&items);
+        let kept: Vec<usize> = reviews.iter().map(|review| review.check).collect();
         assert_eq!(
             kept,
             [2],
@@ -1018,6 +1013,11 @@ pub(crate) mod tests {
         };
         let keys: Vec<String> = items.iter().map(Keyed::key).collect();
         assert_eq!(keys, ["check 1"]);
+        assert_eq!(
+            out.counts.get("check-review.repair_malformed"),
+            Some(&1),
+            "the caller is told that the repair was malformed (SF2)"
+        );
         assert!(
             out.rejected
                 .iter()
