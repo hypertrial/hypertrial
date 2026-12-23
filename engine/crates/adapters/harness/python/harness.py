@@ -118,8 +118,8 @@ class Missing(Exception):
 
 
 class Unresolved(Exception):
-    """A value that cannot be resolved for another reason: a name no earlier step keeps, or a field that raised. The step
-    is unattempted."""
+    """A value that cannot be resolved for another reason: a name no earlier step keeps, or a field served by a dynamic
+    lookup. The step is unattempted."""
 
 
 class NoForm(Exception):
