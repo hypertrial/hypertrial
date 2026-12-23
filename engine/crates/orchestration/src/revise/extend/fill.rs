@@ -21,6 +21,8 @@ pub(super) struct Filled {
     pub(super) filled: BTreeSet<Symbol>,
     /// Set when a budget stop ended the fill. Nothing of the fill is kept then, and the step asks no stored claim.
     pub(super) stopped: Option<Stopped>,
+    /// The stage whose reply was malformed after its repair, when one ended the fill.
+    pub(super) malformed: Vec<String>,
 }
 
 /// Whether a stage of the fill went through, or its reply was malformed, which ends the fill.
@@ -40,6 +42,7 @@ pub(super) fn run(
     unfinished: usize,
 ) -> Result<Filled, Ended> {
     let mut state = State::default();
+    let mut malformed = Vec::new();
     // The base's sources, so that `known_sources` reuses them; `derive` and `judge` read only the new claims.
     for record in base_records {
         if let Record::Source(_) = record {
@@ -50,22 +53,34 @@ pub(super) fn run(
     let claims = stage(
         run,
         &mut state,
+        &mut malformed,
         prompt::claims_inferred::STAGE,
         |run, state| claims::inferred(run, inventory, state, Some(symbols)),
     );
     let mut next = claims;
     if let Ok(Next::Go) = next {
-        next = stage(run, &mut state, prompt::obligations::STAGE, |run, state| {
-            obligations::derive(run, inventory, state)
-        });
+        next = stage(
+            run,
+            &mut state,
+            &mut malformed,
+            prompt::obligations::STAGE,
+            |run, state| obligations::derive(run, inventory, state),
+        );
     }
     if let Ok(Next::Go) = next {
-        next = stage(run, &mut state, prompt::fidelity::STAGE, |run, state| {
-            obligations::judge(run, inventory, state)
-        });
+        next = stage(
+            run,
+            &mut state,
+            &mut malformed,
+            prompt::fidelity::STAGE,
+            |run, state| obligations::judge(run, inventory, state),
+        );
     }
     match next {
-        Ok(_) => Ok(kept(&state, &base)),
+        Ok(_) => Ok(Filled {
+            malformed,
+            ..kept(&state, &base)
+        }),
         // A budget stop ends the step, and nothing of the fill is kept.
         Err(Ended::Stop { stage, reason }) => Ok(Filled {
             stopped: Some(Stopped {
@@ -79,16 +94,21 @@ pub(super) fn run(
     }
 }
 
-/// Runs one stage of the fill. A malformed reply is reported as [`Next::Malformed`]; the other halts become [`Ended`].
+/// Runs one stage of the fill. A malformed reply is named in `malformed` and reported as [`Next::Malformed`]; the other halts
+/// become [`Ended`].
 fn stage(
     run: &mut Run<'_>,
     state: &mut State,
+    malformed: &mut Vec<String>,
     name: &str,
     work: impl FnOnce(&mut Run<'_>, &State) -> crate::build::Step<StageOut>,
 ) -> Result<Next, Ended> {
     match run.stage(name, state, work) {
         Ok(()) => Ok(Next::Go),
-        Err(Halt::Malformed { .. }) => Ok(Next::Malformed),
+        Err(Halt::Malformed { .. }) => {
+            malformed.push(name.to_owned());
+            Ok(Next::Malformed)
+        }
         Err(halt) => Err(halt.into()),
     }
 }
@@ -103,6 +123,17 @@ fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
             _ => None,
         })
         .collect();
+    // A claim without an obligation is not kept, so an edge that names it is not kept either.
+    let dropped: BTreeSet<&RecordId> = state
+        .records
+        .iter()
+        .filter(|(id, record)| {
+            matches!(record, Record::Claim(_))
+                && !base.contains(*id)
+                && !with_obligation.contains(*id)
+        })
+        .map(|(id, _)| id)
+        .collect();
     let mut records = Vec::new();
     let mut filled = BTreeSet::new();
     for (id, record) in &state.records {
@@ -116,6 +147,7 @@ fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
                     records.push(record.clone());
                 }
             }
+            _ if names_any(record, &dropped) => {}
             _ => records.push(record.clone()),
         }
     }
@@ -123,5 +155,18 @@ fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
         records,
         filled,
         stopped: None,
+        malformed: Vec::new(),
     }
+}
+
+/// Whether an edge of the fill names one of the claims in `claims` as its `from`, or as the `to` of a `DependsOn`.
+fn names_any(record: &Record, claims: &BTreeSet<&RecordId>) -> bool {
+    let (from, to) = match record {
+        Record::Cites(edge) => (Some(edge.from.id()), None),
+        Record::RestsOn(edge) => (Some(edge.from.id()), None),
+        Record::Derives(edge) => (Some(edge.from.id()), None),
+        Record::DependsOn(edge) => (Some(edge.from.id()), Some(edge.to.id())),
+        _ => return false,
+    };
+    from.into_iter().chain(to).any(|id| claims.contains(id))
 }

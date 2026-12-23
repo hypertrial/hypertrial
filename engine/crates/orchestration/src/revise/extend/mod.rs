@@ -441,6 +441,8 @@ pub(super) struct Planned {
     pub(super) filled: bool,
     /// Set when a budget stop ended the fill. The step then asks no stored claim.
     pub(super) stopped: Option<Stopped>,
+    /// The fill's stage whose reply was malformed, which ended the fill.
+    pub(super) malformed: Vec<String>,
 }
 
 /// Steps 1 and 2 (O95): selects from the base, fills the symbols with no claim, and selects again with the fill's claims.
@@ -480,6 +482,7 @@ pub(super) fn plan(
             fill: Vec::new(),
             filled: false,
             stopped: None,
+            malformed: Vec::new(),
         });
     }
     // A run whose `step` line says that the fill did not run stopped in it: a resume keeps that stop and asks nothing more (O96).
@@ -493,6 +496,7 @@ pub(super) fn plan(
             fill: Vec::new(),
             filled: false,
             stopped: logged.stopped.clone(),
+            malformed: Vec::new(),
         });
     }
     let wanted: BTreeSet<Symbol> = symbols.into_iter().collect();
@@ -508,6 +512,7 @@ pub(super) fn plan(
             fill: Vec::new(),
             filled: false,
             stopped: made.stopped,
+            malformed: Vec::new(),
         });
     }
     let joined: Vec<Record> = base_records
@@ -525,6 +530,7 @@ pub(super) fn plan(
         fill: made.records,
         filled: true,
         stopped: None,
+        malformed: made.malformed,
     })
 }
 
@@ -535,6 +541,7 @@ pub(super) fn begin(planned: &Planned) -> Extension {
         filled: planned.filled,
         report: NewChecks {
             stopped: planned.stopped.clone(),
+            malformed: planned.malformed.clone(),
             ..NewChecks::default()
         },
         ..Extension::default()

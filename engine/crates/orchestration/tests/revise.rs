@@ -12,7 +12,7 @@ use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, ModelCallError,
-    ModelReply, RunEnvironment,
+    ModelReply, Part, RunEnvironment,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::revise::{
@@ -5231,4 +5231,613 @@ fn a_stop_at_the_review_counts_the_runs_the_group_made() {
     assert!(stopped.stage.starts_with("check-review"), "{stopped:?}");
     // Every run the revise made is counted, including the base run of the group the stop ended.
     assert_eq!(report.check_runs, runner.total(), "{report:?}");
+}
+
+/// The inferred claim of `__init__` as one item of a reply.
+fn init_claim_item(line: u64, quote: &str) -> Value {
+    json!({
+        "subject": "waiting_queue.queue.WaitingQueue.__init__",
+        "condition": "a queue is built",
+        "guarantee": "the capacity is stored",
+        "citations": [{"path": "waiting_queue/queue.py", "start": line, "end": line, "quote": quote}],
+        "assumptions": [],
+    })
+}
+
+/// The inferred claim of `size` as one item of a reply: a claim about another symbol of the same file.
+fn size_claim_item() -> Value {
+    json!({
+        "subject": "waiting_queue.queue.WaitingQueue.size",
+        "condition": "the queue holds items",
+        "guarantee": "size reports the number of items held",
+        "citations": [{"path": "waiting_queue/queue.py", "start": 18, "end": 18, "quote": "def size(self):"}],
+        "assumptions": [],
+    })
+}
+
+/// The answer of `claims-inferred` that is cut off at the output limit.
+fn truncated_reply() -> Result<ModelReply, ModelCallError> {
+    Err(ModelCallError::Truncated {
+        call: RecordId::new("call-echo").expect("a call"),
+        charged: Cost::from_micro_dollars(1_000),
+    })
+}
+
+/// A change that rewrites the queue file as `queue`, and nothing else of the base.
+fn change_queue(root: &Path, queue: &str) -> PathBuf {
+    copy_tree(&fixture("base"), root);
+    fs::write(root.join("waiting_queue/queue.py"), queue).expect("write the queue");
+    root.to_path_buf()
+}
+
+/// A queue file that has four lines: `__init__` changed, and no line that a claim of the base cites after its fourth.
+const SHORT_QUEUE: &str = "class WaitingQueue:\n    def __init__(self, capacity):\n        self.capacity = int(capacity)\n        self.items = []\n";
+
+/// The one line of the base spec that the tests of Sources Disagree change.
+const ORIGINAL_SPEC_LINE: &str =
+    "- Enqueueing into a full queue is rejected and leaves the size unchanged.";
+const CHANGED_SPEC_LINE: &str = "- Enqueueing into a full queue is accepted and grows the queue.";
+const QUEUE_TEST: &str = "tests/test_queue.py";
+const SIZE_TEST: &str = "tests/test_size.py";
+
+/// The base tree with the two test files, and the spec with `spec_line` in place of the original line. `queue_test` keeps
+/// `tests/test_queue.py`, which a test may remove.
+fn pair_tree(root: &Path, spec_line: &str, queue_test: bool) -> PathBuf {
+    copy_tree(&fixture("base"), root);
+    let spec = fs::read_to_string(root.join("docs/spec.md")).expect("the spec");
+    fs::write(
+        root.join("docs/spec.md"),
+        spec.replace(ORIGINAL_SPEC_LINE, spec_line),
+    )
+    .expect("write the spec");
+    fs::create_dir_all(root.join("tests")).expect("the tests directory");
+    if queue_test {
+        fs::write(
+            root.join(QUEUE_TEST),
+            "def test_enqueue_rejects_when_full():\n    assert True\n",
+        )
+        .expect("write the queue test");
+    }
+    fs::write(
+        root.join(SIZE_TEST),
+        "def test_size_counts_items():\n    assert True\n",
+    )
+    .expect("write the size test");
+    root.to_path_buf()
+}
+
+/// The records a pair test adds to the base: two stated claims on `enqueue`, one citing the spec and one the queue test, and
+/// two stated claims on `size`, one citing each test file. So the `enqueue` pair cites the spec and the `size` pair cites no
+/// document that changes in the tests.
+fn pair_records(revision: &Revision, base: &Snapshot) -> Vec<Record> {
+    let digest = |path: &str| {
+        base.file(&RelPath::new(path).expect("path"))
+            .expect("file")
+            .digest()
+    };
+    let source = |id: &str, path: &str| {
+        Record::Source(Source {
+            common: engine(id, revision),
+            path: RelPath::new(path).expect("path"),
+            lines: LineRange::new(1, 1).expect("lines"),
+            role: SourceRole::Test,
+            content_digest: digest(path),
+        })
+    };
+    let claim = |id: &str, subject: &str, guarantee: &str| {
+        Record::Claim(
+            Claim::new(
+                model(id, revision),
+                Symbol::new(subject).expect("symbol"),
+                Basis::Stated,
+                ClaimStatus::Observed,
+                statement(subject, "the queue is in use", guarantee),
+            )
+            .expect("claim"),
+        )
+    };
+    let cites = |id: &str, from: &str, to: &str| {
+        Record::Cites(Cites {
+            common: engine(id, revision),
+            from: ClaimRef::new(id_of(from)),
+            to: SourceRef::new(id_of(to)),
+        })
+    };
+    vec![
+        source("src-test-queue", QUEUE_TEST),
+        source("src-test-size", SIZE_TEST),
+        claim(
+            "clm-queue-test",
+            ENQUEUE,
+            "enqueue rejects the new item when the queue is full",
+        ),
+        claim("clm-size-queue", SIZE, "size counts the items it holds"),
+        claim("clm-size-size", SIZE, "size counts the items it holds"),
+        cites("cites-queue-test", "clm-queue-test", "src-test-queue"),
+        cites("cites-size-queue", "clm-size-queue", "src-test-queue"),
+        cites("cites-size-size", "clm-size-size", "src-test-size"),
+    ]
+}
+
+fn id_of(value: &str) -> RecordId {
+    RecordId::new(value).expect("an id")
+}
+
+/// The base of the pair tests: the fixture with the pair records, checked as the bootstrap checks it.
+fn pair_bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
+    let root = pair_tree(&ws.scratch("pair-tree"), ORIGINAL_SPEC_LINE, true);
+    let base = Snapshot::copy_directory(&root, &ws.scratch("pair-base")).expect("the pair base");
+    let revision = directory_revision(&base);
+    let mut records = base_records(&revision, &base);
+    records.extend(pair_records(&revision, &base));
+    commit(&ws.store, &revision, &base, &records);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &revision, &base, &ports).expect("the pair check");
+    (revision, base)
+}
+
+/// The text of each request of one stage: its instructions, the included file text and the records, in order.
+fn requests_of(models: &FakeModel, stage: &str) -> Vec<String> {
+    models
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == stage)
+        .map(|request| {
+            request
+                .parts
+                .iter()
+                .map(|part| match part {
+                    Part::Instruction(text) => text.clone(),
+                    Part::Included(included) => {
+                        String::from_utf8_lossy(included.bytes()).into_owned()
+                    }
+                    Part::Record { json, .. } => json.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
+}
+
+#[test]
+fn the_fill_reads_the_base_so_its_claims_are_about_the_base_code() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let asked = requests_of(&models, "claims-inferred");
+    assert_eq!(asked.len(), 1, "one request for the one file");
+    assert!(
+        asked[0].contains("self.capacity = capacity"),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("int(capacity)"), "{}", asked[0]);
+}
+
+#[test]
+fn a_claim_about_another_symbol_is_dropped_from_the_fill() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):"), size_claim_item()]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    // The size claim names another symbol, so it is left out without a refusal, and only the `__init__` claim is added.
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+    assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
+}
+
+#[test]
+fn fill_is_skipped_when_tier_1_reaches_the_cap() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // `enqueue` changed and has its stored claim, whose one obligation is the cap: the fill of `__init__` is skipped.
+    let change = change_tree(&ws.scratch("change"), "init_enqueue");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    assert!(
+        requests_of(&models, "claims-inferred").is_empty(),
+        "the fill makes no request"
+    );
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.not_filled, 1, "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+}
+
+#[test]
+fn a_missing_source_of_an_added_claim_is_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // The claim cites line 9 of the base, and the change rewrites the file in four lines, so the citation is past its end.
+    let change = change_queue(&ws.scratch("change"), SHORT_QUEUE);
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let added = report
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .added_claims
+        .first()
+        .expect("the added claim")
+        .clone();
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == "waiting_queue/queue.py" && entry.claims.contains(&added)),
+        "{:?}",
+        report.missing_sources
+    );
+    // Its lines are not in the changed file, so its source keeps the digest of the base file it was read from.
+    let base_digest = base
+        .file(&RelPath::new("waiting_queue/queue.py").expect("path"))
+        .expect("the base file")
+        .digest();
+    let network = load(&ws, &report.revision);
+    let sources: Vec<&Source> = network
+        .records()
+        .filter_map(|record| match record {
+            Record::Source(source) if source.path.as_str() == "waiting_queue/queue.py" => {
+                Some(source)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!sources.is_empty(), "the queue file is cited");
+    for source in sources {
+        assert_eq!(source.content_digest, base_digest, "{source:?}");
+    }
+    assert!(ws.store.verify().ok());
+}
+#[test]
+fn a_cut_off_claims_answer_in_the_step_is_asked_again_over_its_file() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script("claims-inferred", truncated_reply());
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):")]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    assert_eq!(
+        requests_of(&models, "claims-inferred").len(),
+        2,
+        "cut off, then once more"
+    );
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+}
+
+#[test]
+fn a_malformed_claims_answer_ends_the_fill_and_counts_its_symbol() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    // The reply and its repair are both malformed, so the fill ends with no claim and its symbol is not filled.
+    models.script("claims-inferred", model_reply(json!({"bad": true})));
+    models.script("claims-inferred", model_reply(json!({"bad": true})));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.not_filled, 1, "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        ["claims-inferred".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(requests_of(&models, "obligations").is_empty());
+}
+
+#[test]
+fn a_malformed_fidelity_reply_drops_its_claim_and_its_edges() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):")]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(json!({"bad": true})));
+    models.script("fidelity", model_reply(json!({"bad": true})));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    // The claim has no obligation kept, so it is not added, and no edge of it is kept: the network verifies.
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_added_claim_has_a_succeeds_edge_to_its_base_copy_and_is_not_in_identity() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let added = report
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .added_claims
+        .first()
+        .expect("the added claim")
+        .clone();
+    let network = load(&ws, &report.revision);
+    let edges: Vec<&Record> = network
+        .records()
+        .filter(|record| match record {
+            Record::Succeeds(edge) => edge.from.id() == &added,
+            _ => false,
+        })
+        .collect();
+    let [Record::Succeeds(edge)] = edges.as_slice() else {
+        panic!("one succeeds edge from the added claim: {edges:?}");
+    };
+    assert_eq!(edge.to.id(), &added);
+    assert_eq!(edge.to_revision, base_revision);
+    assert!(
+        !report.identity.previous.contains(&added),
+        "{:?}",
+        report.identity
+    );
+    assert!(
+        !report.identity.carried.contains(&added),
+        "{:?}",
+        report.identity
+    );
+}
+
+#[test]
+fn a_changed_document_rejudges_only_the_pairs_that_cite_it() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let runner = Stepping::new(&[], &[]);
+    committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    // Three pairs of stated claims exist, but only the one that cites the changed spec is judged again.
+    assert_eq!(requests_of(&models, "sources-disagree").len(), 1);
+}
+
+#[test]
+fn an_unchanged_document_makes_no_call() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    // Only the queue changes, so no document or test does.
+    let root = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, true);
+    fs::write(
+        root.join("waiting_queue/queue.py"),
+        fs::read_to_string(fixture("changes/init.py")).expect("the variant"),
+    )
+    .expect("write the queue");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &root,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    // The step reaches Sources Disagree only when it is not stopped, so the empty count below means it made no call.
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+}
+
+#[test]
+fn a_pair_whose_cited_file_is_gone_is_skipped() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    // The queue test is removed: the document changed, but the pairs that cite that file have no source to judge.
+    let change = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, false);
+    let models = FakeModel::new();
+    let runner = Stepping::new(&[], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+    assert!(report.suspected.is_empty(), "{:?}", report.suspected);
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == QUEUE_TEST),
+        "{:?}",
+        report.missing_sources
+    );
+}
+
+#[test]
+fn a_disagreeing_pair_is_suspected_and_not_a_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let runner = Stepping::new(&[], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(
+        report
+            .new_checks
+            .as_ref()
+            .expect("the new checks")
+            .checks
+            .is_empty()
+    );
+}
+
+/// A reply of `sources-disagree` that finds the pair in agreement, with a passage in each file.
+fn agreement(spec: &str, test: &str) -> Value {
+    json!({
+        "disagree": false,
+        "statement": "",
+        "first": {"path": "docs/spec.md", "start": 4, "end": 4, "quote": spec},
+        "second": {"path": QUEUE_TEST, "start": 1, "end": 1, "quote": test},
+    })
+}
+
+/// A reply of `sources-disagree` that finds the pair in disagreement, with a passage in each file.
+fn disagreement(spec: &str, test: &str) -> Value {
+    json!({
+        "disagree": true,
+        "statement": "the spec says the enqueue is accepted, and the test says it is rejected",
+        "first": {"path": "docs/spec.md", "start": 4, "end": 4, "quote": spec},
+        "second": {"path": QUEUE_TEST, "start": 1, "end": 1, "quote": test},
+    })
 }

@@ -67,9 +67,9 @@ pub struct NewChecksReport {
     pub selected: Vec<SelectedEntry>,
     /// The obligations of the selected claims that the cap left out.
     pub not_asked: usize,
-    /// The symbols that step 2 would have filled. This build does not fill them, so each is counted and none is claimed.
+    /// The symbols that step 2 was asked to fill and did not. Each is counted, and no claim is made for it.
     pub not_filled: usize,
-    /// The claims that step 2 added. None are added by this build.
+    /// The claims that step 2 added, sorted by identifier.
     pub added_claims: Vec<RecordId>,
     /// The checks kept, each with its result at the base and at the changed revision.
     pub checks: Vec<KeptEntry>,
@@ -111,7 +111,7 @@ pub struct KeptEntry {
     pub base_result: RecordId,
     /// Its result at the changed revision.
     pub result: RecordId,
-    /// Whether its claim was added by step 2. Always false until step 2 is built.
+    /// Whether its claim was added by step 2.
     pub added_claim: bool,
 }
 
