@@ -368,7 +368,7 @@ impl Run<'_> {
                             }
                             // Only the repair is malformed. The first reply's accepted items are kept, and its refusals are
                             // listed with their first reasons, as after a repair that is cut off. The count tells the caller
-                            // that the repair was malformed, so the step can name the stage (SF2). A build never reaches it.
+                            // that the repair was malformed, so the step can name the stage. A build never reaches it.
                             out.count(&format!("{stage}.repair_malformed"), 1);
                             Vec::new()
                         }
@@ -896,7 +896,7 @@ pub(crate) mod tests {
         assert!(recovers(check_review::STAGE));
     }
 
-    /// A false answer with no reason is refused, and the repair asks for one (O96).
+    /// A false answer with no reason is a review, which refuses its check, and no repair is asked for (O96).
     #[test]
     fn a_false_answer_without_a_reason_is_a_review_and_needs_no_repair() {
         let (_dir, store) = store();
@@ -958,7 +958,7 @@ pub(crate) mod tests {
     }
 
     /// A repair that refuses a check the first reply approved: the gather keeps both reviews, and `check_review::settle` drops
-    /// the check, so the refusal stands (S1). With the build's policy the first reply's approval is kept, as before.
+    /// the check, so the refusal stands. With the build's policy the first reply's approval is kept, as before.
     #[test]
     fn a_refusal_in_the_repair_is_settled_against_the_approval_of_the_first_reply() {
         let items = gathered_reviews(Repair::RefusalWins);
@@ -987,8 +987,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A malformed repair of a well-formed reply keeps what the reply accepted, and lists its refusals with their first reasons
-    /// (S3). The first reply has a check that is missing, and the repair is malformed as a whole.
+    /// A malformed repair of a well-formed reply keeps what the reply accepted, and lists its refusals with their first reasons.
+    /// The first reply has a check that is missing, and the repair is malformed as a whole.
     #[test]
     fn a_malformed_repair_keeps_what_the_first_reply_accepted_and_lists_its_refusals() {
         let (_dir, store) = store();
@@ -1028,7 +1028,7 @@ pub(crate) mod tests {
     }
 
     /// A reply malformed in the first request and in the repair is a `Halt::Malformed` of its stage, so the step can tell it
-    /// apart from a failure (S2). A build's `items` does not give it.
+    /// apart from a failure. A build's `items` does not give it.
     #[test]
     fn a_final_malformed_reply_is_a_halt_that_names_its_stage() {
         let (_dir, store) = store();
@@ -1048,8 +1048,8 @@ pub(crate) mod tests {
         assert!(reason.contains("the reply has no ok text"), "{reason}");
     }
 
-    /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group
-    /// (S2). In a build, the same reply stops the stage.
+    /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group.
+    /// In a build, the same reply stops the stage.
     #[test]
     fn a_group_with_a_final_malformed_reply_is_a_halt_that_names_its_stage() {
         let (_dir, store) = store();

@@ -151,9 +151,7 @@ mod tests {
         assert!(text.contains("\n a = 1\n"), "{text}");
     }
 
-    /// A file whose bytes are the same on both sides has no diff, so a mode change alone and a rename are not sent. The bytes
-    /// are the same whatever the mode, since the diff reads only bytes.
-    /// The hunk of a change in the middle of a longer file has three lines of context before and after it, and no more (N5).
+    /// The hunk of a change in the middle of a longer file has three lines of context before and after it, and no more.
     #[test]
     fn a_hunk_has_exactly_three_lines_of_context_on_each_side() {
         let base = b"a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\n";
@@ -169,6 +167,8 @@ mod tests {
         assert!(!text.contains(" a = 1\n"), "{text}");
     }
 
+    /// A file whose bytes are the same on both sides has no diff, so a mode change alone and a rename are not sent. The bytes
+    /// are the same whatever the mode, since the diff reads only bytes.
     #[test]
     fn a_change_of_mode_only_is_not_sent() {
         let (_dir, base, changed) = snapshots(
@@ -190,7 +190,7 @@ mod tests {
         ));
     }
 
-    /// A file that is not UTF-8 has no diff and is reported, for the added and the modified case (S4).
+    /// A file that is not UTF-8 has no diff and is reported, for the added and the modified case.
     #[test]
     fn a_file_that_is_not_utf8_is_reported_and_has_no_diff() {
         let latin = b"# caf\xe9\nx = 1\n";
