@@ -1,6 +1,6 @@
 # Hypertrial v2 Phase 2 brief: detection on changed code (2A) and the slim lifecycle (2B)
 
-Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. On 2026-12-23 the owner approved this brief as revised by the 2026-12-22 change block in Phase 2A, and Phase 2A's $60 limit, on both targets. Spending starts with one unscored ledger trial build, capped at $10 of the $60. Phase 2B's limit and the $20 reserve are not part of that approval. If the gate looks likely to cost more than what is left of the $60, the owner is asked before it runs.
+Status: scope and decisions 1-9 accepted by the owner on 2026-12-22. Rules marked **Assumed** are the orchestrator's, and the owner can change them at any time. The dated revision covers the thresholds in decision 1. Phase 2 started on 2026-12-22, after the owner closed Phase 1. On 2026-12-23 the owner approved this brief as revised by the 2026-12-22 change block in Phase 2A, and up to $60 for Phase 2A, on both targets. Spending starts with one unscored ledger trial build, capped at $10 of the $60. Anything beyond the $60, the $20 reserve and Phase 2B's limit are not covered. If the gate looks likely to cost more than what is left of the $60, the owner is asked before it runs.
 
 Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end of 2B. Phase 2A has no tag. [The prototype brief](v2-prototype.md)'s records and rules stand unless changed here. The records are unstable until the schema freeze after the Iceberg-Go replay (Phase 5 of the plan).
 
@@ -79,7 +79,7 @@ The last two are needed because ledger's public functions take a database connec
 
 *Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. No ledger build has been made. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out), so a build may cost several times more. The unscored ledger build comes first, with its own $10 cap, and the gate's expected cost is then recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change, so the Recheck cost bar will probably be missed. It is recorded, and triggers no fix round.
 
-**Design.** `revise` gains a model step after the stored checks run. Where a step below differs from the change block above (selection, the O75 skips in the reused stage, and the counting rule), the block holds:
+**Design.** `revise` gains a model step after the stored checks run. The change block above amends these steps:
 
 1. **Select.** Take the changed symbols from `apply_change` (`repository/src/change.rs`), and the claims whose subject or `reached` code they touch, including obligations listed as gaps.
 2. **Fill missing claims.** For a changed symbol with no claim, run the claim stages on the **base** revision, so an inferred claim never judges the code it came from (V2-004).
