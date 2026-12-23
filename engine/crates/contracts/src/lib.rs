@@ -35,7 +35,7 @@ pub use nodes::{
     Assumption, AssumptionRef, AssumptionStatement, Check, CheckRef, Claim, ClaimRef, LineRange,
     Obligation, ObligationRef, Source, SourceRef, Statement,
 };
-pub use primitives::{Cost, InvalidValue, RecordId, RelPath, Revision, Symbol, Text};
+pub use primitives::{Cost, InvalidValue, Purpose, RecordId, RelPath, Revision, Symbol, Text};
 pub use record::{Endpoints, Record};
 pub use result::{CheckResult, Coverage, ResultRef};
 pub use sentence::Sentence;

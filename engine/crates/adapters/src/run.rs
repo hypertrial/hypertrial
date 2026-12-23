@@ -33,27 +33,9 @@ const OUTPUT_BYTES: u64 = 1024 * 1024;
 /// The format of the log's document.
 pub const LOG_FORMAT: &str = "hypertrial-adapter-log/2";
 
-/// Why a normal run is made. A build, and a check of a revision with no base, are `Base`. A revise at the changed
-/// revision, and a check of a revision that has a base, are `Changed`, where the rules of O92 apply: the control and the
-/// witness never withhold the result, a failing body counts wherever its mismatch is, and a value with no form, or an
-/// attribute or field missing from an object that exists, is a mismatch rather than a gap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose {
-    /// A run at a revision the claim is judged against as it stands: a build, or a check with no base.
-    Base,
-    /// A run at a revision with a base, judged as a change (O92).
-    Changed,
-}
-
-impl Purpose {
-    /// The name the trace document, the log and the report carry: `base` or `changed`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Base => "base",
-            Self::Changed => "changed",
-        }
-    }
-}
+/// Why a normal run is made: see [`Purpose`]. A revise at the changed revision and a check of a revision that has a base are
+/// `Changed`, where the rules of O92 apply.
+pub use hypertrial_contracts::Purpose;
 
 /// What the caller supplies besides the check: the identity of the result record, the target package, the nonce, the
 /// purpose of the runs and the subject symbols the claim is about.

@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use hypertrial_contracts::Purpose;
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, RecordId, RelPath, RunOutcome, Text, Trace,
@@ -460,5 +461,35 @@ fn a_passing_outcome_that_reached_none_of_the_subjects_is_refused() {
             .validate_against(&inputs_for("res-chk-0001"))
             .is_ok(),
         "an errored run is refused by its outcome, not by its coverage"
+    );
+}
+
+#[test]
+fn at_changed_a_verdict_need_not_reach_a_subject_but_at_base_it_must_and_a_member_counts() {
+    let log = b"canonical log bytes";
+    let inputs = inputs_for("res-chk-0001");
+    let mut missed = outcome("chk-0001", log, Digest::of_bytes(log));
+    missed.result.coverage =
+        Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+    assert!(
+        missed
+            .validate_against_for(&inputs, Purpose::Changed)
+            .is_ok(),
+        "at changed a run need not enter a subject (O92)"
+    );
+    assert!(
+        missed
+            .validate_against_for(&inputs, Purpose::Base)
+            .is_err_and(|mismatch| mismatch.reason.contains("none of the check's subjects")),
+        "at base the verdict must reach a subject"
+    );
+
+    let member = Symbol::new(&format!("{}.member", inputs.subjects[0].as_str())).expect("symbol");
+    let mut inside = outcome("chk-0001", log, Digest::of_bytes(log));
+    inside.result.coverage =
+        Coverage::new(CoverageDegree::Sampled, vec![member], Vec::new()).expect("coverage");
+    assert!(
+        inside.validate_against(&inputs).is_ok(),
+        "a member of a subject enters it"
     );
 }
