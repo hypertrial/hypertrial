@@ -479,7 +479,7 @@ pub(crate) mod tests {
     }
 
     /// Two approvals of one check keep the first of them, whatever reason each gives: the reviews are those of one request, and
-    /// the first reply's approval stands (S1, `settle`'s order).
+    /// the first reply's approval stands (O96).
     #[test]
     fn settle_keeps_the_first_approval_of_a_check_with_two_reasons() {
         let approval = |reason: &str| super::Review {
