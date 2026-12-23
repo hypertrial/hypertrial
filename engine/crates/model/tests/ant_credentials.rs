@@ -71,7 +71,7 @@ fn ant_provider(stub: &Stub, program: &Path) -> ClaudeProvider {
 /// A 200 reply whose answer is `{"answer": true}`, with `request_id` as its `request-id` header.
 fn answer_with_request_id(request_id: &str) -> Reply {
     let body = r#"{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{"type":"text","text":"{\"answer\": true}"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
-    Reply::status_with(200, body, &[("request-id", request_id)])
+    Reply::message_with(body, &[("request-id", request_id)])
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn a_reply_that_echoes_the_token_is_refused_and_the_token_is_not_shown() {
     let body = format!(
         r#"{{"id":"msg_1","type":"message","model":"claude-haiku-5-5","content":[{{"type":"text","text":"{TOKEN}"}}],"stop_reason":"end_turn","usage":{{"input_tokens":3,"output_tokens":1}}}}"#
     );
-    let stub = Stub::start(vec![Reply::status_with(200, &body, &[])]);
+    let stub = Stub::start(vec![Reply::message_with(&body, &[])]);
     let (gateway, _, sink) = gateway(ant_provider(&stub, &printing_token("echo-reply")));
     let error = match gateway.call(&request()) {
         Err(CallError::Provider { error, .. }) => error,

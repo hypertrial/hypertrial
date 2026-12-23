@@ -1,11 +1,13 @@
-//! The Claude provider: the Anthropic Messages API over HTTPS. One request per attempt, no tools, no streaming.
+//! The Claude provider: the Anthropic Messages API over HTTPS. One streamed request per attempt, no tools.
 //!
 //! The request shape follows v1's `agent_claude.py`: a `system` string, a user message, and `output_config.format` for
 //! a JSON Schema. Unlike v1, extended thinking and effort are not sent, and the transport is `ureq` rather than the
-//! Python SDK.
+//! Python SDK. The request sets `"stream": true`, and the whole event stream is read before it is assembled into one
+//! message (`stream`), which `reply` then judges.
 
 mod endpoint;
 mod reply;
+mod stream;
 
 use crate::credentials::{ApiKey, Credential};
 use crate::provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts};
@@ -184,6 +186,7 @@ impl Provider for ClaudeProvider {
             "model": request.model.as_str(),
             "max_tokens": request.max_output_tokens,
             "messages": messages,
+            "stream": true,
         });
         if !request.system.is_empty() {
             body["system"] = Value::from(request.system.as_str());
@@ -243,6 +246,12 @@ impl ClaudeProvider {
             .headers()
             .get("request-id")
             .map(|value| value.to_str().unwrap_or("").to_owned());
+        let event_stream = stream::is_event_stream(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+        );
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -261,7 +270,28 @@ impl ClaudeProvider {
         let facts = ReplyFacts::new(request_id.as_deref(), &body, secret);
         *reply = Some(facts.clone());
         match (status, read) {
-            (200, Ok(_)) => reply::success(&body, request.schema.is_some(), &facts, secret),
+            (200, Ok(_)) if event_stream => stream::assemble(&body, secret).and_then(|message| {
+                reply::success(&message, request.schema.is_some(), &facts, secret)
+            }),
+            (200, Ok(_)) => Err(ProviderError::Malformed {
+                reason: stream::NOT_EVENT_STREAM,
+                usage: None,
+                model: None,
+            }),
+            // A read that failed or timed out leaves the bytes it got, which are judged as a stream. A stream that stopped is
+            // judged, and a reason the bytes hold is reported. A stream that had not stopped keeps the read's own error. A
+            // body over the limit is refused.
+            (200, Err(error))
+                if event_stream && !matches!(error, ureq::Error::BodyExceedsLimit(_)) =>
+            {
+                match stream::assemble(stream::read_prefix(&body), secret) {
+                    Ok(message) => {
+                        reply::success(&message, request.schema.is_some(), &facts, secret)
+                    }
+                    Err(reason) if stream::merely_unstopped(&reason) => Err(body_error(error)),
+                    Err(reason) => Err(reason),
+                }
+            }
             (200, Err(error)) => Err(body_error(error)),
             (_, _) => Err(reply::failure(status, &body, retry_after, secret)),
         }
