@@ -5,8 +5,8 @@ mod common;
 
 use hypertrial_contracts::{
     Artifact, Basis, CheckResult, ClaimStatus, Common, Correspondence, Cost, Coverage,
-    CoverageDegree, Digest, Method, Provenance, Record, RecordId, Revision, RunOutcome, Symbol,
-    Text,
+    CoverageDegree, Digest, Method, Provenance, Purpose, Record, RecordId, Revision, RunOutcome,
+    Symbol, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{
@@ -595,6 +595,52 @@ impl CheckRunner for Killer<'_> {
             panic!("the build was killed during check run {number}");
         }
         self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, and keeps the purpose each run was given, in the order the runs were asked (O92).
+struct PurposeRecording<'r> {
+    inner: &'r dyn CheckRunner,
+    purposes: RefCell<Vec<Purpose>>,
+}
+
+impl CheckRunner for PurposeRecording<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        self.purposes.borrow_mut().push(inputs.purpose);
+        self.inner.run_check(snapshot, check, inputs)
+    }
+}
+
+/// Forwards every run to `inner`, with no symbol reached, so that no run enters a subject. At `base` such a run is refused
+/// (O92).
+struct ReachingNothing<'r> {
+    inner: &'r dyn CheckRunner,
+}
+
+impl CheckRunner for ReachingNothing<'_> {
+    fn environment(&self) -> RunEnvironment {
+        self.inner.environment()
+    }
+
+    fn run_check(
+        &self,
+        snapshot: &Snapshot,
+        check: &hypertrial_contracts::Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let mut outcome = self.inner.run_check(snapshot, check, inputs)?;
+        outcome.result.coverage =
+            Coverage::new(CoverageDegree::Sampled, Vec::new(), Vec::new()).expect("coverage");
+        Ok(outcome)
     }
 }
 
@@ -3352,6 +3398,51 @@ fn a_build_killed_during_its_checks_resumes_the_rest_to_the_same_network() {
         "the killed check and the checks after it run again, and the nine before it do not"
     );
     assert_eq!(resumed.network, clean.network);
+}
+
+#[test]
+fn a_build_passes_purpose_base_on_every_run_it_makes_and_on_a_resume() {
+    // O92: a build judges at base, so each run it makes has the purpose base. The kill is made in the second check run, so the
+    // resume begins the second check again (`begin`, with its begun entry) and decides the first, which completed, again
+    // (`reuse`). No run reaches a symbol, so at base each of them is refused. The purposes given to the runs come from
+    // `begin`. `reuse` makes no run, and a build's `mismatch` judges at base whatever purpose `reuse` names, so this test
+    // does not guard the purpose there.
+    let fixture = Fixture::new(&[]);
+    let nonces = CounterNonce::default();
+    let runner = Runner::default();
+    let killer = Killer {
+        inner: &runner,
+        runs: Cell::new(0),
+        kill_at: Some(2),
+    };
+    let reaching = ReachingNothing { inner: &killer };
+    let recorder = PurposeRecording {
+        inner: &reaching,
+        purposes: RefCell::new(Vec::new()),
+    };
+    let crashed = panic::catch_unwind(AssertUnwindSafe(|| {
+        run_on(
+            &fixture,
+            &Reading::new(&thirty_five_model()),
+            &recorder,
+            &nonces,
+            None,
+        )
+    }));
+    assert!(crashed.is_err(), "the build was killed");
+
+    let run = only_run(&fixture);
+    run_on(
+        &fixture,
+        &Reading::new(&thirty_five_model()),
+        &recorder,
+        &nonces,
+        Some(&run),
+    )
+    .expect("the resume decides the completed check as the base does");
+    let purposes = recorder.purposes.borrow().clone();
+    assert!(purposes.len() > 2, "{purposes:?}");
+    assert_eq!(purposes, vec![Purpose::Base; purposes.len()]);
 }
 
 #[test]
