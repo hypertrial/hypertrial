@@ -112,6 +112,16 @@ impl Symbol {
             ))
         }
     }
+
+    /// Whether this symbol is `subject` or a member of it: a symbol that `subject` followed by a dot begins. A subject is
+    /// entered when it, or a member of it, is entered (O92), so a class is entered when one of its members is.
+    pub fn is_within(&self, subject: &Symbol) -> bool {
+        self.as_str() == subject.as_str()
+            || self
+                .as_str()
+                .strip_prefix(subject.as_str())
+                .is_some_and(|rest| rest.starts_with('.'))
+    }
 }
 
 string_newtype!(
@@ -260,6 +270,22 @@ mod tests {
             "",
         ] {
             assert!(Cost::parse(text).is_err(), "{text:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_symbol_is_within_itself_and_its_members_and_not_its_prefixes() {
+        let class = Symbol::new("pkg.Queue").expect("a symbol");
+        for inside in ["pkg.Queue", "pkg.Queue.enqueue", "pkg.Queue.Inner.run"] {
+            let symbol = Symbol::new(inside).expect("a symbol");
+            assert!(symbol.is_within(&class), "{inside} is within pkg.Queue");
+        }
+        for outside in ["pkg.Queued", "pkg.Queu", "pkg", "pkg.Other.Queue"] {
+            let symbol = Symbol::new(outside).expect("a symbol");
+            assert!(
+                !symbol.is_within(&class),
+                "{outside} is not within pkg.Queue"
+            );
         }
     }
 }

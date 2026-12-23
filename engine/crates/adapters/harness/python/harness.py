@@ -44,6 +44,7 @@ import types
 REPORT_KIND = "hypertrial-trace-report"
 REPORT_VERSION = 2
 TRACE_FORMAT = "hypertrial-trace/2"
+PURPOSES = ("base", "changed")
 MAX_WRITTEN_STEPS = 200
 MAX_RUN_STEPS = 10000
 MAX_VALUE_DEPTH = 16
@@ -321,10 +322,13 @@ def check_assign(step, rounds, kept):
 def validate_trace(doc):
     """The trace document, checked for shape, names, forms and limits. Raises Refusal. Target code is not run to check it."""
     keys = set(doc) if isinstance(doc, dict) else None
-    if keys not in ({"format", "package", "steps"}, {"format", "package", "steps", "replace"}):
-        raise Refusal("the trace must hold format, package and steps, and may hold replace")
+    required = {"format", "package", "purpose", "steps"}
+    if keys not in (required, required | {"replace"}):
+        raise Refusal("the trace must hold format, package, purpose and steps, and may hold replace")
     if doc["format"] != TRACE_FORMAT:
         raise Refusal(f"the trace format is not {TRACE_FORMAT}")
+    if doc["purpose"] not in PURPOSES:
+        raise Refusal("the purpose is base or changed")
     package = doc["package"]
     if not isinstance(package, str) or not IDENTIFIER.match(package) or package.startswith("_"):
         raise Refusal("the package is not a public identifier")
@@ -762,8 +766,9 @@ class Run:
     """What one executor keeps across the steps of a trace: the bound instances, the kept results, what a mismatch or a
     skip left absent, and the facts of every step that ran, in the order they ran."""
 
-    def __init__(self, package, roots, classes, step_seconds):
+    def __init__(self, package, roots, classes, step_seconds, changed):
         self.package = package
+        self.changed = changed
         self.roots = roots
         self.classes = classes
         self.step_seconds = step_seconds
@@ -969,7 +974,9 @@ class Run:
         instance = self.bound[cls]
         attribute = parts[-1]
         if inspect.getattr_static(instance, attribute, _MISSING) is _MISSING:
-            raise Refused(f"{name} is not an attribute of the instance, so the trace refuses the run")
+            if not self.changed:
+                raise Refused(f"{name} is not an attribute of the instance, so the trace refuses the run")
+            return {"status": "missing", "reason": f"{name} names no attribute of the instance"}
         owner = defining_class(instance, attribute)
         if owner.__module__ == package or str(owner.__module__).startswith(package + "."):
             names.add(f"{owner.__module__}.{owner.__qualname__}.{attribute}")
@@ -1206,7 +1213,7 @@ def run_steps(doc, snapshot, step_seconds, facts):
             facts["stub"] = "not_applicable"
             return
         facts["stub"] = "applied"
-    run = Run(package, roots, classes, step_seconds)
+    run = Run(package, roots, classes, step_seconds, doc["purpose"] == "changed")
     written = 0
     for step in doc["steps"]:
         if "repeat" in step:
@@ -1266,11 +1273,14 @@ def executor(args):
     return 0
 
 
-def judge_outcome(outcome, expected, kind, unresolved):
+def judge_outcome(outcome, expected, kind, unresolved, changed):
     """One outcome against its expectation: `matched`, `mismatched`, `skipped` or `unattempted`, with a reason for the last.
     A return is matched by canonical JSON, so 1 and true differ and no value is coerced. A raise is matched when the
     expected name is one of the classes the raise is an instance of (the class itself or a subclass; see the README).
-    `expected` is the expectation of a call, or the expected value of an observation."""
+    `expected` is the expectation of a call, or the expected value of an observation.
+
+    At `changed` (O92) a value with no form and an attribute or field missing from an object that exists are mismatches,
+    since the base run had them and so would have passed. At `base` they are not attempted."""
     status = outcome["status"]
     if kind == "call" and expected["kind"] == "raises" and expected["name"] in unresolved:
         return "unattempted", f"{expected['name']} names no exception class in the package or builtins"
@@ -1279,7 +1289,7 @@ def judge_outcome(outcome, expected, kind, unresolved):
     if status == "skipped":
         return "skipped", outcome["reason"]
     if status == "missing":
-        return "unattempted", outcome["reason"]
+        return ("mismatched", None) if changed else ("unattempted", outcome["reason"])
     if status == "raised":
         if kind == "call" and expected["kind"] == "raises" and expected["name"] in outcome["matches"]:
             return "matched", None
@@ -1289,6 +1299,8 @@ def judge_outcome(outcome, expected, kind, unresolved):
     if kind == "call" and expected["kind"] == "completes":
         return "matched", None
     if not outcome["form"]:
+        if changed:
+            return "mismatched", None
         return "unattempted", f"it returned a value that has no form: {outcome['reason']}"
     if not expected.get("form"):
         return "unattempted", "the expected value has no form"
@@ -1296,13 +1308,13 @@ def judge_outcome(outcome, expected, kind, unresolved):
     return ("matched" if same else "mismatched"), None
 
 
-def judge_item(item, unresolved):
+def judge_item(item, unresolved, changed):
     """One executed item judged: its status, the judgement of each outcome, and the first reason it could not be judged."""
-    call_status, call_reason = judge_outcome(item["call"], item["expect"], "call", unresolved)
+    call_status, call_reason = judge_outcome(item["call"], item["expect"], "call", unresolved, changed)
     verdicts = [(call_status, call_reason)]
     observed = []
     for fact in item["observations"]:
-        status, reason = judge_outcome(fact, fact.get("expected"), "observation", unresolved)
+        status, reason = judge_outcome(fact, fact.get("expected"), "observation", unresolved, changed)
         verdicts.append((status, reason))
         observed.append({"verdict": status, "fact": fact})
     status = next(
@@ -1383,7 +1395,8 @@ def judge(doc, facts):
     if problem:
         return "error", problem, [], {}
     unresolved = set(facts["unresolved"])
-    judged = [judge_item(item, unresolved) for item in facts["items"]]
+    changed = doc["purpose"] == "changed"
+    judged = [judge_item(item, unresolved, changed) for item in facts["items"]]
     entered = {}
     for position, item in enumerate(judged):
         for name in item["reached"]:

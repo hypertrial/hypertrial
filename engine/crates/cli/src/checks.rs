@@ -5,8 +5,8 @@
 //! loop has stopped and name the run to resume.
 
 use hypertrial_adapters::{
-    AdapterError, PYTHON_SOURCE, PythonHarness, RunInputs, Stub as AdapterStub, StubInputs,
-    StubKind as AdapterStubKind, StubRun, StubVerdict, run_check, run_check_stubbed,
+    AdapterError, PYTHON_SOURCE, Purpose, PythonHarness, RunInputs, Stub as AdapterStub,
+    StubInputs, StubKind as AdapterStubKind, StubRun, StubVerdict, run_check, run_check_stubbed,
 };
 use hypertrial_contracts::{Check, Digest, Revision};
 use hypertrial_orchestration::ports::{
@@ -128,6 +128,7 @@ impl CheckRunner for DockerChecks {
     ) -> Result<CheckOutcome, CheckRunError> {
         let work = self.work_for(inputs.result_id.as_str())?;
         let run_inputs = RunInputs {
+            purpose: Purpose::Base,
             result_id: &inputs.result_id,
             revision: &inputs.revision,
             package: &self.package,

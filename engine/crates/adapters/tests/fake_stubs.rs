@@ -315,6 +315,7 @@ fn a_stubbed_run_stages_only_the_body_with_its_stub_and_a_normal_run_stages_none
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: PACKAGE,
@@ -629,6 +630,7 @@ fn a_normal_run_whose_report_carries_a_stub_is_refused() {
     let result_id = RecordId::new("result-1").expect("id");
     let revision = revision();
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package: PACKAGE,

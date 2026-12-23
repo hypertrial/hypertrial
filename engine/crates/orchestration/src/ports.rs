@@ -199,7 +199,7 @@ impl CheckOutcome {
             && !inputs
                 .subjects
                 .iter()
-                .any(|subject| reached.contains(subject))
+                .any(|subject| reached.iter().any(|symbol| symbol.is_within(subject)))
         {
             "the run reached none of the check's subjects".to_owned()
         } else if !self.log_matches_result() {

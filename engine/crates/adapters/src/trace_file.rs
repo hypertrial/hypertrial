@@ -2,6 +2,7 @@
 //! crate's, not the harness's, so a Go harness reads the same bytes.
 
 use crate::error::AdapterError;
+use crate::run::Purpose;
 use crate::stub::Stub;
 use hypertrial_contracts::Trace;
 use serde_json::{Value, json};
@@ -16,9 +17,9 @@ pub fn is_package_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// The bytes of the trace document for `trace` against `package`.
-pub fn encode(package: &str, trace: &Trace) -> Result<Vec<u8>, AdapterError> {
-    document(package, trace, None)
+/// The bytes of the trace document for `trace` against `package`, for a run with `purpose`.
+pub fn encode(package: &str, trace: &Trace, purpose: Purpose) -> Result<Vec<u8>, AdapterError> {
+    document(package, trace, purpose, None)
 }
 
 /// The bytes of the trace document for `trace` against `package`, with `stub` in place: the document asks the harness to
@@ -26,13 +27,19 @@ pub fn encode(package: &str, trace: &Trace) -> Result<Vec<u8>, AdapterError> {
 pub(crate) fn encode_stubbed(
     package: &str,
     trace: &Trace,
+    purpose: Purpose,
     stub: &Stub,
 ) -> Result<Vec<u8>, AdapterError> {
     let replace = json!({"symbol": stub.subject.as_str(), "with": stub.kind.name()});
-    document(package, trace, Some(replace))
+    document(package, trace, purpose, Some(replace))
 }
 
-fn document(package: &str, trace: &Trace, replace: Option<Value>) -> Result<Vec<u8>, AdapterError> {
+fn document(
+    package: &str,
+    trace: &Trace,
+    purpose: Purpose,
+    replace: Option<Value>,
+) -> Result<Vec<u8>, AdapterError> {
     if !is_package_name(package) {
         return Err(AdapterError::InvalidInput {
             what: "target package",
@@ -45,6 +52,7 @@ fn document(package: &str, trace: &Trace, replace: Option<Value>) -> Result<Vec<
     let mut document: Value = json!({
         "format": TRACE_FORMAT,
         "package": package,
+        "purpose": purpose.name(),
         "steps": steps,
     });
     if let Some(replace) = replace {
@@ -97,7 +105,7 @@ mod tests {
 
     #[test]
     fn the_document_names_the_format_package_and_steps() {
-        let bytes = encode("waiting_queue", &trace()).expect("encodes");
+        let bytes = encode("waiting_queue", &trace(), Purpose::Base).expect("encodes");
         let document: Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(document["format"], TRACE_FORMAT);
         assert_eq!(document["package"], "waiting_queue");
@@ -121,11 +129,12 @@ mod tests {
             subject: Symbol::new("waiting_queue.queue.WaitingQueue.enqueue").expect("symbol"),
             kind: StubKind::Constant,
         };
-        let plain: Value =
-            serde_json::from_slice(&encode("waiting_queue", &trace()).expect("encodes"))
-                .expect("json");
+        let plain: Value = serde_json::from_slice(
+            &encode("waiting_queue", &trace(), Purpose::Base).expect("encodes"),
+        )
+        .expect("json");
         let stubbed: Value = serde_json::from_slice(
-            &encode_stubbed("waiting_queue", &trace(), &stub).expect("encodes"),
+            &encode_stubbed("waiting_queue", &trace(), Purpose::Base, &stub).expect("encodes"),
         )
         .expect("json");
         assert_eq!(
@@ -144,7 +153,10 @@ mod tests {
     fn a_package_name_must_be_a_public_identifier() {
         for name in ["", "_private", "a.b", "1abc", "a-b", "wait ing"] {
             assert!(!is_package_name(name), "{name:?} must be refused");
-            assert!(encode(name, &trace()).is_err(), "{name:?} must not encode");
+            assert!(
+                encode(name, &trace(), Purpose::Base).is_err(),
+                "{name:?} must not encode"
+            );
         }
         assert!(is_package_name("waiting_queue"));
     }

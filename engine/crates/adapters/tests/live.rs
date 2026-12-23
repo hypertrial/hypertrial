@@ -143,6 +143,7 @@ fn run_on(
     let result_id = RecordId::new("result-live").expect("id");
     let revision = Revision::new(REVISION).expect("revision");
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package,
@@ -316,7 +317,7 @@ fn known_gap_a_target_can_forge_a_pass_by_replacing_the_reporter() {
     fs::write(package.join("__init__.py"), "").expect("init");
     fs::write(package.join("forge.py"), FORGE).expect("forge module");
     let trace = json!({
-        "format": "hypertrial-trace/2",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "probepkg",
         "steps": [{
             "call": {"operation": "probepkg.forge.forge", "args": []},
@@ -372,7 +373,7 @@ fn write_probe(snapshot: &Path) {
 
 fn probe_trace(expected: &str) -> serde_json::Value {
     json!({
-        "format": "hypertrial-trace/2",
+        "format": "hypertrial-trace/2", "purpose": "base",
         "package": "probepkg",
         "steps": [{
             "call": {"operation": "probepkg.probe.probe", "args": []},
@@ -486,6 +487,7 @@ fn run_expecting_error(
     let result_id = RecordId::new("result-live").expect("id");
     let revision = Revision::new(REVISION).expect("revision");
     let inputs = RunInputs {
+        purpose: hypertrial_adapters::Purpose::Base,
         result_id: &result_id,
         revision: &revision,
         package,
@@ -1069,7 +1071,7 @@ fn the_harness_refuses_an_unknown_kind_a_foreign_subject_and_an_extra_key_on_its
         let staged = Scratch::new("live-refuse-inputs");
         fs::write(staged.work().join("harness.py"), PythonHarness.source()).expect("harness");
         let trace = json!({
-            "format": "hypertrial-trace/2",
+            "format": "hypertrial-trace/2", "purpose": "base",
             "package": "stubpkg",
             "steps": [returns_step("stubpkg.core.double", &[3], json!(6))],
             "replace": replace,

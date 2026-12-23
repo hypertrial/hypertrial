@@ -205,10 +205,35 @@ Each step is also reported with its own status over its rounds: the first that a
 mismatched, or of the last round, the symbols it entered, and the position of its last mismatch. The top-level
 `entered` gives the position, in the order the steps ran, at which each reached symbol was first entered.
 
+## Purpose
+
+Every normal run states its purpose, `base` or `changed` (`Purpose`). It is recorded in the trace document (`purpose`) and
+in the log (`purpose`, format `hypertrial-adapter-log/2`). A build, and a check of a revision with no base, are `base`. A
+revise at the changed revision, and a check of a revision that has a base, are `changed`. The callers pass `base` until
+the wiring of `changed` lands; no caller passes `changed` yet. A stubbed run is always `base`.
+
+At `base` the rules below are as stated. At `changed` (O92):
+
+- The control and the witness still run and their outcomes are recorded. A control that errors is recorded with
+  `control_outcome` `error`; neither the control nor the witness ever withholds the result. A witness that errors is
+  recorded as not reached, and its error stays in the log. A runner that cannot run still stops the check.
+- The control rule and the body rule do not apply. A failing body counts wherever its mismatch is, and need not enter a
+  subject. A failing control is recorded as it is.
+- A returned or read value with no form is a mismatch, and so is an attribute or a field that is missing from an object
+  that exists. At `base` both are not attempted, so the run is an error. A method that is missing is still not attempted.
+- An assignment to an attribute the instance lacks is refused at `base`, and is a mismatch at `changed`.
+
+The harness judges these, since it holds the values; the purpose reaches it in the trace document.
+
+**Subject or member.** A subject is entered when it, or a member of it, is entered: a symbol equal to the subject, or one
+that the subject followed by a dot begins (`Symbol::is_within` in `contracts`). The reached set, `witness_reached`, the
+gaps, the control and body rules, and `validate_against` in orchestration all use this one rule. A stubbed run's entry
+test (see "Stubbed checks") is exact, as before.
+
 ## The control rule
 
 A failing control counts only when a step whose call or observation mismatched entered a subject of the check (the
-`mismatch_entered_subject` predicate, per step). The control must fail at the claim's own step: a mismatch in setup, or at
+`mismatch_entered_subject` predicate, per step, subject or member). The control must fail at the claim's own step: a mismatch in setup, or at
 a step that enters no subject, says nothing about the claim. Such a control ends in `AdapterError::Incomplete` with role
 `control`. The control is judged first. Concretely:
 
@@ -221,8 +246,9 @@ a step that enters no subject, says nothing about the claim. Such a control ends
 
 ## The body rule
 
-A failing body counts only when a mismatch is at or after the first step whose entered symbols include a subject of the
-check (the `body_mismatch_counts` predicate, causal). Steps run in order in one process, so a subject's bad state set at an
+A failing body counts only when a mismatch is at or after the first position at which a subject, or a member of one, was
+entered (the `body_mismatch_counts` predicate, causal, over the report's positions). This applies at `base` only; see
+"Purpose". Steps run in order in one process, so a subject's bad state set at an
 earlier step can surface as a mismatch at a later step that enters no subject. Such a mismatch is kept, which is why the
 body rule is not per step. A mismatch before the first subject step (setup, or an expectation wrong before the subject
 runs) says nothing about the subject, and a body with no subject step has no such mismatch to keep. Either case ends in
@@ -252,9 +278,9 @@ function's documentation.
 
 ## The witness rule
 
-`witness_reached` is true only when the witness run **passed** and some step of it entered a subject during the step
-itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a subject. With no
-subjects it is false.
+`witness_reached` is true only when the witness run **passed** and some step of it entered a subject, or a member of one,
+during the step itself. Import-time work does not count. Bare construction satisfies it only when the constructor is a
+subject. With no subjects it is false.
 
 ## Stubbed checks
 
