@@ -66,7 +66,9 @@ impl<T> Gathered<T> {
 const CUT_REASON: &str = "the answer reached the output limit";
 
 /// Whether a stage recovers from an answer cut off at the output limit (O87). Its answers are long, so it can be asked in
-/// smaller groups or again. The other stages stop, as they do for any call that fails.
+/// smaller groups or again. The other stages stop, as they do for any call that fails. `checks-change` recovers as `checks`
+/// does. A cut-off `check-review` also writes a `truncated` line and does not stop the step, but it is never split: its group's
+/// checks are dropped (O96).
 fn recovers(stage: &str) -> bool {
     matches!(
         stage,
@@ -526,7 +528,8 @@ impl Run<'_> {
 /// Asks one group of a stage that recovers from a cut-off answer (O87). `ask` makes the group's request and gathers its items.
 /// A cut-off answer splits the group into two halves, the first the larger, and each half is asked as a group of its own, so
 /// that it is numbered and repaired on its own. A group of one item is refused, named by `label`, and gives no items, so the
-/// stage goes on.
+/// stage goes on. It is only for a stage whose items do not refer to each other by their number in the request: a half is
+/// numbered from 1 again, so `check-review` never uses it, and its reviews are gathered by `gather` alone.
 pub(crate) fn ask_group<I, T>(
     run: &mut Run<'_>,
     stage: &'static str,
@@ -881,6 +884,49 @@ pub(crate) mod tests {
     fn the_change_and_review_stages_recover_from_a_cut_off_answer() {
         assert!(recovers(checks_change::STAGE));
         assert!(recovers(check_review::STAGE));
+    }
+
+    /// A cut-off answer of `check-review` is not split: the gather makes one request, writes one `truncated` line, and gives
+    /// `Gathered::Cut` for it, so the caller drops the group's checks (O87, O96).
+    #[test]
+    fn a_cut_off_check_review_is_one_truncated_request_and_gives_a_cut() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            check_review::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            check_review::STAGE,
+            &review_prompt(),
+            &mut StageOut::default(),
+            &|value, _| check_review::read_reviews(value, 2),
+        );
+        let Ok(Gathered::Cut(keys)) = answer else {
+            panic!("the cut-off group gives a cut");
+        };
+        assert_eq!(keys.len(), 1, "one request is cut off");
+        assert_eq!(
+            model.requests().len(),
+            1,
+            "the cut-off request is not split"
+        );
+        let lines = store
+            .run_dir(&run)
+            .expect("the run")
+            .index_lines()
+            .expect("the index");
+        let truncated = lines
+            .iter()
+            .filter(|line| line.contains("\"kind\":\"truncated\""))
+            .count();
+        assert_eq!(truncated, 1, "one truncated line is written");
     }
 
     /// A false answer with no reason is a review, which refuses its check, and no repair is asked for (O96).
