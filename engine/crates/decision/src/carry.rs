@@ -35,7 +35,8 @@ pub enum CheckRun {
     Inconclusive,
     /// A counting run that passed.
     Passed,
-    /// A counting run that failed.
+    /// A run that failed. The search and judged proposals count it only when it counts as evidence. Carry-over and the
+    /// status hold read a failed run as `Failed` whether or not it counts (O93).
     Failed,
 }
 
@@ -46,7 +47,7 @@ pub struct CheckVerdict {
     pub check: RecordId,
     /// What the previous revision's results said.
     pub before: Verdict,
-    /// What the new run says.
+    /// What the new run says, as carry-over reads it: a failed run is `Failed` whether or not it counts.
     pub now: CheckRun,
 }
 
@@ -109,8 +110,8 @@ pub struct ClaimCarry {
     pub checks: Vec<CheckVerdict>,
     /// How the claim fared.
     pub class: CarryClass,
-    /// The checks that passed before and fail now, sorted. Non-empty only for `BehaviorChanged` and for orphans whose
-    /// changed check still counts; empty for `Removed`.
+    /// The checks that passed before and fail now, sorted, whether or not the failing run counts (O93). Non-empty only for
+    /// `BehaviorChanged` and for orphans whose changed check still fails; empty for `Removed`.
     pub behavior_changed: Vec<RecordId>,
 }
 
@@ -235,8 +236,9 @@ impl RevisionFacts {
 /// A claim carries over when its subject resolves, its checks all ran, and it has a claim record with the same identifier
 /// in `current`. A claim that carries over and has a check that passed before and fails now is `BehaviorChanged`. A claim
 /// whose subject does not resolve, or a check of which has no run or an errored run, is an orphan. A claim absent from
-/// `current` without an orphan reason is `Removed`. A run that does not count is `Inconclusive`: it cannot raise a
-/// change and it does not orphan the claim.
+/// `current` without an orphan reason is `Removed`. A failed run raises a change whether or not it counts (O93): the
+/// body failed. A run that passed and does not count is `Inconclusive`: it raises no change, and no run that does not
+/// count orphans the claim.
 ///
 /// `symbols` must go from the revision of `previous` to the revision of `current`, and is refused otherwise. Its change
 /// values are not read by this rule: the rule depends on resolution and on runs, and a changed subject is judged by its runs.
@@ -265,7 +267,7 @@ pub fn carry_over(
             .map(|check| CheckVerdict {
                 check: check.clone(),
                 before: verdict(&before, check),
-                now: run_of(facts.runs(), check),
+                now: changed_run_of(facts.runs(), check),
             })
             .collect();
         let reasons = identity.get(claim_id).cloned().unwrap_or_default();
@@ -584,6 +586,15 @@ pub(crate) fn run_of(runs: &BTreeMap<RecordId, CheckResult>, check: &RecordId) -
         Some(run) if !run.counts_as_evidence() => CheckRun::Inconclusive,
         Some(run) if run.outcome == RunOutcome::Passed => CheckRun::Passed,
         Some(_) => CheckRun::Failed,
+    }
+}
+
+/// What the supplied run says for the Behavior Changed judgement and for the status hold (O93). A run that failed is
+/// `Failed` whether or not it counts, since its body failed; every other run reads as [`run_of`].
+pub(crate) fn changed_run_of(runs: &BTreeMap<RecordId, CheckResult>, check: &RecordId) -> CheckRun {
+    match runs.get(check) {
+        Some(run) if run.outcome == RunOutcome::Failed => CheckRun::Failed,
+        _ => run_of(runs, check),
     }
 }
 
