@@ -1582,7 +1582,8 @@ fn a_failure_that_does_not_count_holds_the_claim_through_revise_and_a_later_chec
 }
 
 #[test]
-fn a_failure_that_does_not_count_keeps_the_claim_held_across_repeated_checks_of_a_revised_revision() {
+fn a_failure_that_does_not_count_keeps_the_claim_held_across_repeated_checks_of_a_revised_revision()
+{
     // O93 with the base walk: a second and a third check of a revised revision still see the base through the links of its
     // networks, so the failure keeps holding the claim after each.
     let ws = Workspace::new();
@@ -1594,7 +1595,10 @@ fn a_failure_that_does_not_count_keeps_the_claim_held_across_repeated_checks_of_
         let changed = Snapshot::copy_directory(&change, &ws.scratch(&format!("changed-{round}")))
             .expect("snapshot");
         let checked = check_with(&ws, &revised.revision, &changed, &runner).expect("check");
-        assert!(!checked.corroborated.contains(&id(CLAIM_ENQUEUE)), "check {round}");
+        assert!(
+            !checked.corroborated.contains(&id(CLAIM_ENQUEUE)),
+            "check {round}"
+        );
         assert_eq!(
             status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
             ClaimStatus::Observed,
@@ -1621,7 +1625,10 @@ fn a_failure_that_does_not_count_is_judged_as_today_on_a_network_with_no_base() 
     let runner = enqueue_failure_that_does_not_count();
     for round in 1..=2 {
         let report = check_with(&ws, &revision, &base, &runner).expect("check");
-        assert!(report.corroborated.contains(&id(CLAIM_ENQUEUE)), "check {round}");
+        assert!(
+            report.corroborated.contains(&id(CLAIM_ENQUEUE)),
+            "check {round}"
+        );
         assert_eq!(
             status_of(&load(&ws, &revision), CLAIM_ENQUEUE),
             ClaimStatus::Corroborated,

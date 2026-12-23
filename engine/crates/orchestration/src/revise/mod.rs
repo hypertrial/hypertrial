@@ -87,7 +87,7 @@ fn has_base(
         if previous.revision != *revision {
             return Ok(true);
         }
-        if !seen.insert(previous.network.clone()) {
+        if !seen.insert(previous.network) {
             return Err(ReviseError::Base {
                 reason: format!(
                     "the previous links of revision {revision} form a cycle at {}",
