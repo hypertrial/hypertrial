@@ -134,6 +134,15 @@ Three runs per case, blind adjudication. Before the replay, only Detection and F
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's; recorded, no fix round |
 | Tool-using agent | Reported beside the others. No bar |
 
+**The one-shot read runs on two models** (owner's decision, 2026-12-23: "Run both models").
+
+| Model | Role |
+| --- | --- |
+| `claude-opus-5-5`, the engine's own model | Sets the two bars that name the one-shot read: Detection ("no fewer than the one-shot read") and Recheck cost |
+| `claude-haiku-5-5`, the cheap option | Reported beside it. Sets no bar |
+
+Both read the same cases, three runs each, and are judged blind with the rest. The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. The rough estimate is $15 for 36 runs, scaled from the Haiku price and not measured, and it goes into the gate's cost estimate. The $0.01 for a one-shot read in the cost paragraph above is a Haiku price.
+
 ## Phase 2B: slim lifecycle and review page
 
 ### Scope
