@@ -59,29 +59,38 @@ fn document(package: &str, trace: &Trace, replace: Option<Value>) -> Result<Vec<
 mod tests {
     use super::*;
     use crate::stub::StubKind;
-    use hypertrial_contracts::{Call, Expectation, Integer, Scalar, Step, Symbol};
+    use hypertrial_contracts::{
+        Call, CallStep, Expectation, Integer, Scalar, Step, Symbol, Value as TraceValue,
+    };
 
     fn trace() -> Trace {
-        let call = |operation: &str, args: Vec<Scalar>| Call {
+        let call = |operation: &str, args: Vec<TraceValue>| Call {
             operation: Symbol::new(operation).expect("symbol"),
             args,
         };
         Trace::new(vec![
-            Step {
+            Step::Call(CallStep {
                 call: call(
                     "WaitingQueue.__init__",
-                    vec![Scalar::Int(Integer::new(1).expect("safe integer"))],
+                    vec![TraceValue::Scalar(Scalar::Int(
+                        Integer::new(1).expect("safe integer"),
+                    ))],
                 ),
-                expect: Expectation::Returns(Scalar::Null),
+                save: None,
+                expect: Expectation::Returns(TraceValue::Scalar(Scalar::Null)),
                 observations: vec![],
-            },
-            Step {
-                call: call("WaitingQueue.enqueue", vec![Scalar::Str("b".to_owned())]),
+            }),
+            Step::Call(CallStep {
+                call: call(
+                    "WaitingQueue.enqueue",
+                    vec![TraceValue::Scalar(Scalar::Str("b".to_owned()))],
+                ),
+                save: None,
                 expect: Expectation::Raises(
                     Symbol::new("waiting_queue.queue.QueueFull").expect("symbol"),
                 ),
                 observations: vec![],
-            },
+            }),
         ])
         .expect("two steps")
     }

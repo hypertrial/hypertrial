@@ -377,7 +377,10 @@ fn scalars_are_null_booleans_safe_integers_or_strings() {
     at_mut(&mut value, &["body", "steps", "1", "call", "args"]).clone_from(&json!([1.5]));
     assert!(matches!(parse(&value), Err(RecordError::WrongType { .. })));
     let mut value = value_of("check-full-enqueue");
-    at_mut(&mut value, &["body", "steps", "1", "call", "args"]).clone_from(&json!([[1]]));
+    at_mut(&mut value, &["body", "steps", "1", "call", "args"]).clone_from(&json!([[1.5]]));
+    assert!(matches!(parse(&value), Err(RecordError::WrongType { .. })));
+    let mut value = value_of("check-full-enqueue");
+    at_mut(&mut value, &["body", "steps", "1", "call", "args"]).clone_from(&json!([{"k": 1.5}]));
     assert!(matches!(parse(&value), Err(RecordError::WrongType { .. })));
     let mut value = value_of("check-full-enqueue");
     at_mut(&mut value, &["body", "steps", "1", "call", "args"])

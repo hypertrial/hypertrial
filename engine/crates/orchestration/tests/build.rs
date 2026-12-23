@@ -8206,7 +8206,7 @@ fn an_empty_or_long_trace_that_the_repair_repeats_is_recorded_and_the_rest_of_th
     // The first check of the first group is refused as an item, once for an empty trace and once for one of 201 steps, and the
     // repair repeats the refusal. Its refusal is recorded once under its check number, and the other four checks of the group
     // are kept: the build completes with 19 and 19 accepted checks.
-    for (empty, reason) in [(true, "at least one step"), (false, "201 steps")] {
+    for (empty, reason) in [(true, "at least one step"), (false, "at most 200 steps")] {
         let fixture = Fixture::new(&[]);
         let model = thirty_five_model();
         let mut reading = Reading::new(&model);

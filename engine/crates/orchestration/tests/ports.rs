@@ -7,7 +7,7 @@ use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
     Method, RecordId, RelPath, RunOutcome, Text, Trace,
 };
-use hypertrial_contracts::{Call, Expectation, Scalar, Step, Symbol};
+use hypertrial_contracts::{Call, CallStep, Expectation, Scalar, Step, Symbol, Value};
 use hypertrial_orchestration::Error;
 use hypertrial_orchestration::fake::{CounterIds, CounterNonce, FakeChecks, FakeModel, FixedClock};
 use hypertrial_orchestration::ports::{
@@ -205,14 +205,15 @@ fn the_worst_case_is_reported_without_a_send() {
 }
 
 fn check_for(id: &str) -> Check {
-    let trace = Trace::new(vec![Step {
+    let trace = Trace::new(vec![Step::Call(CallStep {
         call: Call {
             operation: Symbol::new("waiting_queue.WaitingQueue.enqueue").expect("symbol"),
-            args: vec![Scalar::Null],
+            args: vec![Value::Scalar(Scalar::Null)],
         },
-        expect: Expectation::Returns(Scalar::Null),
+        save: None,
+        expect: Expectation::Returns(Value::Scalar(Scalar::Null)),
         observations: Vec::new(),
-    }])
+    })])
     .expect("trace");
     Check {
         common: Common {

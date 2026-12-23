@@ -11,7 +11,8 @@
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
 
-use hypertrial_contracts::{Expectation, Symbol, Trace};
+use super::traces::expressible;
+use hypertrial_contracts::{CallStep, Expectation, Observation, Step, Symbol, Trace};
 use hypertrial_repository::{
     Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
@@ -359,7 +360,8 @@ pub fn harness_contract_in(
 ) -> Result<(), String> {
     let index = hierarchy.index;
     let package = hierarchy.package;
-    let steps = trace.steps();
+    expressible(name, trace)?;
+    let steps: Vec<&CallStep> = trace.steps().iter().filter_map(Step::as_call).collect();
     if steps.len() > MAX_STEPS {
         return Err(format!(
             "the {name} has {} steps, and the harness runs at most {MAX_STEPS}",
@@ -446,8 +448,8 @@ pub fn harness_contract_in(
         if named.unsettled {
             maybe_constructed = true;
         }
-        for observation in &step.observations {
-            let observed = observation.name.as_str();
+        for observed_symbol in step.observations.iter().filter_map(Observation::attribute) {
+            let observed = observed_symbol.as_str();
             let shown = echo(observed);
             let at = format!("{at} observes {shown}");
             // An observation is `Class.attribute`, with public names and no constructor (harness.py 190-198, 118-128).
@@ -521,7 +523,7 @@ fn bare_package_exceptions(
     let index = hierarchy.index;
     let package = hierarchy.package;
     let mut found = Vec::new();
-    for (number, step) in trace.steps().iter().enumerate() {
+    for (number, step) in trace.steps().iter().filter_map(Step::as_call).enumerate() {
         let Expectation::Raises(exception) = &step.expect else {
             continue;
         };
