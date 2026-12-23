@@ -5,6 +5,7 @@
 //! write nothing, call nothing and keep nothing. Nothing in `revise` calls them yet, so their outputs are not reported.
 
 use super::error::ReviseError;
+use crate::validate::contract::is_public_name;
 use hypertrial_contracts::{
     Basis, CheckResult, Claim, ClaimStatus, Network, Record, RecordId, RelPath, Symbol,
 };
@@ -173,7 +174,9 @@ pub(crate) fn fill(
     Ok(Fill { symbols, skipped })
 }
 
-/// A name is private when its own last component starts with `_` and is not a dunder name such as `__init__`.
+/// A name is private when any part of it below the package is not a public name, as the trace validator reads operation
+/// names (`validate/contract.rs`, `is_public_name`), except a dunder part such as `__init__`. A check cannot name such a
+/// symbol, so its claims could never be checked.
 #[cfg_attr(
     not(test),
     expect(
@@ -182,8 +185,10 @@ pub(crate) fn fill(
     )
 )]
 fn is_private(symbol: &Symbol) -> bool {
-    let name = symbol.as_str().rsplit('.').next().unwrap_or("");
-    name.starts_with('_') && !(name.len() > 4 && name.starts_with("__") && name.ends_with("__"))
+    symbol.as_str().split('.').skip(1).any(|part| {
+        let dunder = part.len() > 4 && part.starts_with("__") && part.ends_with("__");
+        !dunder && !is_public_name(part)
+    })
 }
 
 /// What both steps need from the inputs, each read once.
@@ -984,6 +989,46 @@ mod tests {
             filled.symbols,
             vec![Symbol::new(ENQUEUE).expect("a symbol")],
             "the private method, the added peek and the removed helper get none; {HIDDEN} is private"
+        );
+    }
+
+    #[test]
+    fn a_public_method_of_a_private_class_gets_no_fill() {
+        let pool = "class _Pool:\n    def take(self):\n        return 1\n";
+        let changed = "class _Pool:\n    def take(self):\n        return 2\n";
+        let base = [package(BASE_QUEUE), vec![("waiting_queue/pool.py", pool)]].concat();
+        let after = [
+            package(BASE_QUEUE),
+            vec![("waiting_queue/pool.py", changed)],
+        ]
+        .concat();
+        let filled = Scenario::new(&base, &after, &[]).filled(40);
+        assert_eq!(
+            filled.symbols,
+            Vec::<Symbol>::new(),
+            "take is public, but waiting_queue.pool._Pool is private, so no check can name it"
+        );
+    }
+
+    #[test]
+    fn a_public_function_in_a_private_module_gets_no_fill() {
+        let helpers = "def pick(items):\n    return items[0]\n";
+        let changed = "def pick(items):\n    return items[1]\n";
+        let base = [
+            package(BASE_QUEUE),
+            vec![("waiting_queue/_helpers.py", helpers)],
+        ]
+        .concat();
+        let after = [
+            package(BASE_QUEUE),
+            vec![("waiting_queue/_helpers.py", changed)],
+        ]
+        .concat();
+        let filled = Scenario::new(&base, &after, &[]).filled(40);
+        assert_eq!(
+            filled.symbols,
+            Vec::<Symbol>::new(),
+            "pick is public, but waiting_queue._helpers is a private module, so no check can name it"
         );
     }
 
