@@ -11,8 +11,9 @@
 //! subject. A rule that needs the run (whether a constructor raises, whether an attribute exists on the instance, whether a
 //! value is callable) is left to the harness, which reports it as an error.
 
-use super::traces::expressible;
-use hypertrial_contracts::{CallStep, Expectation, Observation, Step, Symbol, Trace};
+use hypertrial_contracts::{
+    AssignStep, CallStep, Expectation, Observation, Observed, RepeatItem, Step, Symbol, Trace,
+};
 use hypertrial_repository::{
     Binding, BindingRole, Definition, Resolution, SymbolIndex, SymbolKind, Unresolved,
 };
@@ -341,6 +342,51 @@ fn maybe_built(hierarchy: &mut Hierarchy<'_>, class: &Definition, maybe_construc
             .any(|name| matches!(hierarchy.member(class, name), Member::Outside(_)))
 }
 
+/// A step of a trace as the harness runs it in its first round: a call or an assignment, with the items of a repeat in
+/// place and in order (O90). Every rule that reads steps reads them through here, so a step inside a repeat is checked
+/// as a step outside one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Flat<'a> {
+    /// A call.
+    Call(&'a CallStep),
+    /// An assignment.
+    Assign(&'a AssignStep),
+}
+
+impl<'a> Flat<'a> {
+    /// The outcome the step expects.
+    pub(crate) fn expect(self) -> &'a Expectation {
+        match self {
+            Self::Call(call) => &call.expect,
+            Self::Assign(assign) => &assign.expect,
+        }
+    }
+
+    /// The observations the step expects after it.
+    pub(crate) fn observations(self) -> &'a [Observation] {
+        match self {
+            Self::Call(call) => &call.observations,
+            Self::Assign(assign) => &assign.observations,
+        }
+    }
+}
+
+/// The steps of a trace in the order the harness runs them in its first round.
+pub(crate) fn flat_steps(trace: &Trace) -> Vec<Flat<'_>> {
+    let mut steps = Vec::new();
+    for step in trace.steps() {
+        match step {
+            Step::Call(call) => steps.push(Flat::Call(call)),
+            Step::Assign(assign) => steps.push(Flat::Assign(assign)),
+            Step::Repeat(repeat) => steps.extend(repeat.steps.iter().map(|item| match item {
+                RepeatItem::Call(call) => Flat::Call(call),
+                RepeatItem::Assign(assign) => Flat::Assign(assign),
+            })),
+        }
+    }
+    steps
+}
+
 /// The static part of the harness contract, for one trace. `name` is the trace's name in the refusals. Each rule names
 /// the harness lines it mirrors. A refusal names the step and the reason, so the repair round can fix the step.
 pub fn harness_contract(
@@ -360,12 +406,11 @@ pub fn harness_contract_in(
 ) -> Result<(), String> {
     let index = hierarchy.index;
     let package = hierarchy.package;
-    expressible(name, trace)?;
-    let steps: Vec<&CallStep> = trace.steps().iter().filter_map(Step::as_call).collect();
-    if steps.len() > MAX_STEPS {
+    let steps = flat_steps(trace);
+    if trace.written_steps() > MAX_STEPS {
         return Err(format!(
             "the {name} has {} steps, and the harness runs at most {MAX_STEPS}",
-            steps.len()
+            trace.written_steps()
         ));
     }
     // A bare `raises` name stands for a builtin to the harness (harness.py 444-453), so a package exception written bare is
@@ -392,123 +437,279 @@ pub fn harness_contract_in(
     let mut maybe_constructed = false;
     for (number, step) in steps.iter().enumerate() {
         let at = format!("the {name} step {}", number + 1);
-        let written = step.call.operation.as_str();
-        let shown = echo(written);
-        let named =
-            resolve_call_in(hierarchy, written).map_err(|reason| format!("{at} {reason}"))?;
-        // A call's names are public, except `Class.__init__` (harness.py 165-174 through operation_name_ok, 118-128).
-        let parts = relative_parts(package, written);
-        if let Some(part) = refused_part(&parts, true) {
-            return Err(format!(
-                "{at} calls {shown}, which has {}: the harness calls public names only, and a class is constructed by `Class.__init__`",
-                echo(part)
-            ));
-        }
-        // What the first class or function on the path is (harness.py 325-360 locate, 385-415 invoke). A step whose name is
-        // unsettled is not refused on its shape: the definition it reaches may be replaced by a decorator, or the member
-        // may be an instance attribute.
-        if let Reached::Found(class, count) = reached(index, package, &parts)
-            && !named.unsettled
-        {
-            let class_name = echo(parts[count - 1]);
-            match (class.kind, &parts[count..]) {
-                (SymbolKind::Class, ["__init__"]) => {
-                    // A constructor step binds the class for the rest of the trace (harness.py 386-394).
-                    constructed.insert(class.symbol.as_str().to_owned());
+        match *step {
+            Flat::Call(call) => {
+                let written = call.call.operation.as_str();
+                let shown = echo(written);
+                let named = resolve_call_in(hierarchy, written)
+                    .map_err(|reason| format!("{at} {reason}"))?;
+                // A call's names are public, except `Class.__init__` (harness.py 165-174 through operation_name_ok, 118-128).
+                let parts = relative_parts(package, written);
+                if let Some(part) = refused_part(&parts, true) {
+                    return Err(format!(
+                        "{at} calls {shown}, which has {}: the harness calls public names only, and a class is constructed by `Class.__init__`",
+                        echo(part)
+                    ));
                 }
-                (SymbolKind::Class, [_]) => {
-                    // A method needs an instance of its class, bound by an earlier step (harness.py 395-397).
-                    if !constructed.contains(class.symbol.as_str())
-                        && !maybe_built(hierarchy, &class, maybe_constructed)
-                    {
-                        return Err(format!(
-                            "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
-                        ));
+                // What the first class or function on the path is (harness.py 325-360 locate, 385-415 invoke). A step whose name is
+                // unsettled is not refused on its shape: the definition it reaches may be replaced by a decorator, or the member
+                // may be an instance attribute.
+                if let Reached::Found(class, count) = reached(index, package, &parts)
+                    && !named.unsettled
+                {
+                    let class_name = echo(parts[count - 1]);
+                    match (class.kind, &parts[count..]) {
+                        (SymbolKind::Class, ["__init__"]) => {
+                            // A constructor step binds the class for the rest of the trace (harness.py 386-394).
+                            constructed.insert(class.symbol.as_str().to_owned());
+                        }
+                        (SymbolKind::Class, [_]) => {
+                            // A method needs an instance of its class, bound by an earlier step (harness.py 395-397).
+                            if !constructed.contains(class.symbol.as_str())
+                                && !maybe_built(hierarchy, &class, maybe_constructed)
+                            {
+                                return Err(format!(
+                                    "{at} calls {shown} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+                                ));
+                            }
+                        }
+                        (SymbolKind::Class, []) => {
+                            return Err(format!(
+                                "{at} calls {shown}, which names the class {class_name}: a class is constructed by `{shown}.__init__`"
+                            ));
+                        }
+                        (SymbolKind::Class, _) => {
+                            return Err(format!(
+                                "{at} calls {shown}, which names no method of a class"
+                            ));
+                        }
+                        // A module-level function is called directly (harness.py 412-414).
+                        (SymbolKind::Function, []) => {}
+                        _ => {
+                            return Err(format!(
+                                "{at} calls {shown}, which does not name a class or a function"
+                            ));
+                        }
                     }
                 }
-                (SymbolKind::Class, []) => {
-                    return Err(format!(
-                        "{at} calls {shown}, which names the class {class_name}: a class is constructed by `{shown}.__init__`"
-                    ));
+                if named.unsettled {
+                    maybe_constructed = true;
                 }
-                (SymbolKind::Class, _) => {
-                    return Err(format!(
-                        "{at} calls {shown}, which names no method of a class"
-                    ));
-                }
-                // A module-level function is called directly (harness.py 412-414).
-                (SymbolKind::Function, []) => {}
-                _ => {
-                    return Err(format!(
-                        "{at} calls {shown}, which does not name a class or a function"
-                    ));
-                }
+            }
+            Flat::Assign(assign) => {
+                assigned(hierarchy, &at, assign, &constructed, maybe_constructed)?;
             }
         }
-        if named.unsettled {
-            maybe_constructed = true;
-        }
-        for observed_symbol in step.observations.iter().filter_map(Observation::attribute) {
-            let observed = observed_symbol.as_str();
-            let shown = echo(observed);
-            let at = format!("{at} observes {shown}");
-            // An observation is `Class.attribute`, with public names and no constructor (harness.py 190-198, 118-128).
-            if !observed.contains('.') {
-                return Err(format!("{at}: an observation names `Class.attribute`"));
-            }
-            let parts = relative_parts(package, observed);
-            if let Some(part) = refused_part(&parts, false) {
-                return Err(format!(
-                    "{at}, which has {}: an observation names public names, as `Class.attribute`",
-                    echo(part)
-                ));
-            }
-            let Some((attribute, prefix)) = parts.split_last() else {
-                return Err(format!("{at}: an observation names `Class.attribute`"));
-            };
-            let not_a_class = || {
-                format!(
-                    "{at}: {} does not name a class of the package, so its attribute cannot be read",
-                    echo(&prefix.join("."))
-                )
-            };
-            let (class, count) = match reached(index, package, prefix) {
-                Reached::Found(class, count) => (class, count),
-                Reached::Missing => return Err(not_a_class()),
-                Reached::Unsettled => continue,
-            };
-            // A decorator may replace the class, so what the observation reads is not settled.
-            if class.unknown_decorator {
-                continue;
-            }
-            if class.kind != SymbolKind::Class || count != prefix.len() {
-                return Err(not_a_class());
-            }
-            let class_name = echo(prefix[count - 1]);
-            // The instance must be bound by a construction in this trace, which this step's call may be (harness.py
-            // 428-429).
-            if !constructed.contains(class.symbol.as_str())
-                && !maybe_built(hierarchy, &class, maybe_constructed)
-            {
-                return Err(format!(
-                    "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
-                ));
-            }
-            // A method read as an attribute is a bound method, which the harness does not return as a value (harness.py
-            // 439-440). An instance attribute of the same name may shadow it, and the engine cannot see every way one is
-            // set, so it refuses only when no attribute of the name can exist on the instance.
-            if let Member::Defined(definition) = hierarchy.member(&class, attribute)
-                && definition.kind == SymbolKind::Method
-                && !definition.property
-                && !hierarchy.may_shadow(&class, attribute)
-            {
-                return Err(format!(
-                    "{at}: {shown} is a method, not an attribute: an observation reads a property or an instance attribute"
-                ));
-            }
+        for observation in step.observations() {
+            observed(hierarchy, &at, observation, &constructed, maybe_constructed)?;
         }
     }
     Ok(())
+}
+
+/// The rules of one observation of a step (O90). An attribute is read as `Class.attribute`; a length is `Class`, which is
+/// read as the `len()` of its instance. A kept result is passed through, so the engine reads nothing in it.
+fn observed(
+    hierarchy: &mut Hierarchy<'_>,
+    at: &str,
+    observation: &Observation,
+    constructed: &BTreeSet<String>,
+    maybe_constructed: bool,
+) -> Result<(), String> {
+    match &observation.read {
+        Observed::Attribute(symbol) => observed_attribute(
+            hierarchy,
+            at,
+            symbol.as_str(),
+            constructed,
+            maybe_constructed,
+        ),
+        Observed::Length(class) => observed_length(
+            hierarchy,
+            at,
+            class.as_str(),
+            constructed,
+            maybe_constructed,
+        ),
+        Observed::Saved(_) => Ok(()),
+    }
+}
+
+/// The rules of an observation of `Class.attribute` (harness.py 190-198, 418-440, 428-429).
+fn observed_attribute(
+    hierarchy: &mut Hierarchy<'_>,
+    at: &str,
+    observed: &str,
+    constructed: &BTreeSet<String>,
+    maybe_constructed: bool,
+) -> Result<(), String> {
+    let index = hierarchy.index;
+    let package = hierarchy.package;
+    let shown = echo(observed);
+    let at = format!("{at} observes {shown}");
+    // An observation is `Class.attribute`, with public names and no constructor (harness.py 190-198, 118-128).
+    if !observed.contains('.') {
+        return Err(format!("{at}: an observation names `Class.attribute`"));
+    }
+    let parts = relative_parts(package, observed);
+    if let Some(part) = refused_part(&parts, false) {
+        return Err(format!(
+            "{at}, which has {}: an observation names public names, as `Class.attribute`",
+            echo(part)
+        ));
+    }
+    let Some((attribute, prefix)) = parts.split_last() else {
+        return Err(format!("{at}: an observation names `Class.attribute`"));
+    };
+    let not_a_class = || {
+        format!(
+            "{at}: {} does not name a class of the package, so its attribute cannot be read",
+            echo(&prefix.join("."))
+        )
+    };
+    let Some(class) = instance_class(index, package, prefix, &not_a_class)? else {
+        return Ok(());
+    };
+    let class_name = echo(prefix.last().copied().unwrap_or_default());
+    // The instance must be bound by a construction in this trace, which this step's call may be (harness.py 428-429).
+    require_built(hierarchy, &class, constructed, maybe_constructed, || {
+        format!(
+            "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+        )
+    })?;
+    // A method read as an attribute is a bound method, which the harness does not return as a value (harness.py
+    // 439-440). An instance attribute of the same name may shadow it, and the engine cannot see every way one is
+    // set, so it refuses only when no attribute of the name can exist on the instance.
+    if let Member::Defined(definition) = hierarchy.member(&class, attribute)
+        && definition.kind == SymbolKind::Method
+        && !definition.property
+        && !hierarchy.may_shadow(&class, attribute)
+    {
+        return Err(format!(
+            "{at}: {shown} is a method, not an attribute: an observation reads a property or an instance attribute"
+        ));
+    }
+    Ok(())
+}
+
+/// The rules of a length observation (O90, harness.py 1061-1081). `len()` of the instance runs the class's `__len__`, and a
+/// class whose order defines no `__len__` certainly has none, so the harness leaves the read unattempted: that is refused.
+fn observed_length(
+    hierarchy: &mut Hierarchy<'_>,
+    at: &str,
+    written: &str,
+    constructed: &BTreeSet<String>,
+    maybe_constructed: bool,
+) -> Result<(), String> {
+    let index = hierarchy.index;
+    let package = hierarchy.package;
+    let shown = echo(written);
+    let at = format!("{at} reads the length of {shown}");
+    let parts = relative_parts(package, written);
+    let not_a_class = || {
+        format!("{at}: {shown} does not name a class of the package, so its length cannot be read")
+    };
+    let Some(class) = instance_class(index, package, &parts, &not_a_class)? else {
+        return Ok(());
+    };
+    let class_name = echo(parts.last().copied().unwrap_or_default());
+    require_built(hierarchy, &class, constructed, maybe_constructed, || {
+        format!(
+            "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+        )
+    })?;
+    if matches!(hierarchy.member(&class, "__len__"), Member::Missing) {
+        return Err(format!(
+            "{at}: {shown} defines no `__len__` in the package, so the harness cannot read its length"
+        ));
+    }
+    Ok(())
+}
+
+/// The rules of an assignment step (O90): it sets a public attribute of an instance that the trace has constructed, as the
+/// harness does (harness.py 301-320 for the shape, 959-986 for the run). That the instance has the attribute is decided at
+/// run time, so it is not read here.
+fn assigned(
+    hierarchy: &mut Hierarchy<'_>,
+    at: &str,
+    assign: &AssignStep,
+    constructed: &BTreeSet<String>,
+    maybe_constructed: bool,
+) -> Result<(), String> {
+    let index = hierarchy.index;
+    let package = hierarchy.package;
+    let written = assign.assign.name.as_str();
+    let shown = echo(written);
+    let at = format!("{at} assigns {shown}");
+    if !written.contains('.') {
+        return Err(format!("{at}: an assignment names `Class.attribute`"));
+    }
+    let parts = relative_parts(package, written);
+    if let Some(part) = refused_part(&parts, false) {
+        return Err(format!(
+            "{at}, which has {}: an assignment names public names, as `Class.attribute`",
+            echo(part)
+        ));
+    }
+    let Some((_, prefix)) = parts.split_last() else {
+        return Err(format!("{at}: an assignment names `Class.attribute`"));
+    };
+    let not_a_class = || {
+        format!(
+            "{at}: {} does not name a class of the package, so its attribute cannot be set",
+            echo(&prefix.join("."))
+        )
+    };
+    let Some(class) = instance_class(index, package, prefix, &not_a_class)? else {
+        return Ok(());
+    };
+    let class_name = echo(prefix.last().copied().unwrap_or_default());
+    require_built(hierarchy, &class, constructed, maybe_constructed, || {
+        format!(
+            "{at} before any {class_name} is constructed in that trace: a `{class_name}.__init__` step comes first"
+        )
+    })
+}
+
+/// The class that an instance is read or set through, named by `prefix`. `Ok(None)` when the engine cannot settle the class,
+/// so the harness decides. `not_a_class` is the refusal for a prefix that names no class of the package.
+fn instance_class(
+    index: &SymbolIndex,
+    package: &str,
+    prefix: &[&str],
+    not_a_class: &dyn Fn() -> String,
+) -> Result<Option<Definition>, String> {
+    let (class, count) = match reached(index, package, prefix) {
+        Reached::Found(class, count) => (class, count),
+        Reached::Missing => return Err(not_a_class()),
+        Reached::Unsettled => return Ok(None),
+    };
+    // A decorator may replace the class, so what is read or set through it is not settled.
+    if class.unknown_decorator {
+        return Ok(None);
+    }
+    if class.kind != SymbolKind::Class || count != prefix.len() {
+        return Err(not_a_class());
+    }
+    Ok(Some(class))
+}
+
+/// Refuses an instance that no earlier step of the trace constructed, unless an unsettled step may have built it
+/// (harness.py 395-397, 428-429).
+fn require_built(
+    hierarchy: &mut Hierarchy<'_>,
+    class: &Definition,
+    constructed: &BTreeSet<String>,
+    maybe_constructed: bool,
+    refusal: impl FnOnce() -> String,
+) -> Result<(), String> {
+    if constructed.contains(class.symbol.as_str())
+        || maybe_built(hierarchy, class, maybe_constructed)
+    {
+        Ok(())
+    } else {
+        Err(refusal())
+    }
 }
 
 /// The bare `raises` names of `trace` that name an exception class of the package, as (step number from one, the name, the
@@ -523,8 +724,8 @@ fn bare_package_exceptions(
     let index = hierarchy.index;
     let package = hierarchy.package;
     let mut found = Vec::new();
-    for (number, step) in trace.steps().iter().filter_map(Step::as_call).enumerate() {
-        let Expectation::Raises(exception) = &step.expect else {
+    for (number, step) in flat_steps(trace).into_iter().enumerate() {
+        let Expectation::Raises(exception) = step.expect() else {
             continue;
         };
         let written = exception.as_str();

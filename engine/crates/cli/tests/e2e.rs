@@ -520,46 +520,48 @@ fn fidelity_reply(verdicts: &[&str]) -> Value {
 /// The checks replies of the happy path, one per `checks` call in the order the calls are asked. A file's obligations are
 /// asked by subject, and `WaitingQueue` sorts before `WaitingQueue.enqueue`, so the capacity obligation is asked first.
 fn checks_replies() -> [Value; 2] {
-    let node = |kind: &str, value: &str| json!({"kind": kind, "value": value});
-    let int = |value: i64| node("integer", &value.to_string());
-    let text = |value: &str| node("string", value);
-    let returns_null = json!({"kind": "returns", "value": node("null", "")});
-    let raises = |name: &str| json!({"kind": "raises", "value": text(name)});
     let step = |operation: &str, args: Value, expect: Value, observations: Value| json!({"call": {"operation": operation, "args": args}, "expect": expect, "observations": observations});
-    let size = |value: i64| json!([{"name": "WaitingQueue.size", "value": int(value)}]);
+    let size = |value: i64| json!([{"name": "WaitingQueue.size", "value": value}]);
+    let returns_null = json!({"returns": null});
+    let raises = |name: &str| json!({"raises": name});
     let enqueue_body = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
-        step("WaitingQueue.enqueue", json!([text("b")]), raises("waiting_queue.QueueFull"), size(1)),
+        step("WaitingQueue.__init__", json!([1]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), returns_null.clone(), size(1)),
+        step("WaitingQueue.enqueue", json!(["b"]), raises("waiting_queue.QueueFull"), size(1)),
     ]});
     let enqueue_control = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("b")]), returns_null.clone(), json!([])),
+        step("WaitingQueue.__init__", json!([1]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["b"]), returns_null.clone(), json!([])),
     ]});
     let enqueue_witness = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(1)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
+        step("WaitingQueue.__init__", json!([1]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), returns_null.clone(), size(1)),
     ]});
     let capacity_body = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), size(1)),
+        step("WaitingQueue.__init__", json!([2]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), returns_null.clone(), size(1)),
     ]});
     let capacity_control = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), raises("waiting_queue.QueueFull"), json!([])),
+        step("WaitingQueue.__init__", json!([2]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), raises("waiting_queue.QueueFull"), json!([])),
     ]});
     let capacity_witness = json!({"steps": [
-        step("WaitingQueue.__init__", json!([int(2)]), returns_null.clone(), json!([])),
-        step("WaitingQueue.enqueue", json!([text("a")]), returns_null.clone(), json!([])),
+        step("WaitingQueue.__init__", json!([2]), returns_null.clone(), json!([])),
+        step("WaitingQueue.enqueue", json!(["a"]), returns_null.clone(), json!([])),
     ]});
+    // Each trace is written as the text of its JSON (O94).
+    let check = |body: &Value, control: &Value, witness: &Value| {
+        json!({
+            "obligation": 1,
+            "body": body.to_string(),
+            "failing_control": control.to_string(),
+            "witness": witness.to_string(),
+        })
+    };
     [
-        json!({"checks": [
-            {"obligation": 1, "body": capacity_body, "failing_control": capacity_control, "witness": capacity_witness},
-        ]}),
-        json!({"checks": [
-            {"obligation": 1, "body": enqueue_body, "failing_control": enqueue_control, "witness": enqueue_witness},
-        ]}),
+        json!({"inexpressible": [], "checks": [check(&capacity_body, &capacity_control, &capacity_witness)]}),
+        json!({"inexpressible": [], "checks": [check(&enqueue_body, &enqueue_control, &enqueue_witness)]}),
     ]
 }
 

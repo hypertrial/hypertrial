@@ -1,155 +1,105 @@
-//! Check traces: the model's body, failing control and witness, parsed by the contracts crate and then checked against the
+//! Check traces: the model's body, failing control and witness, read by the contracts crate and then checked against the
 //! symbol index and the subject.
 
 use super::contract::{
-    Hierarchy, Named, Unsearchable, harness_contract_in, names_subject, resolve_call_in,
-    resolve_observation_in,
+    Flat, Hierarchy, Named, Unsearchable, flat_steps, harness_contract_in, names_subject,
+    resolve_call_in, resolve_observation_in,
 };
-use super::{array, exact_keys, string};
 use hypertrial_contracts::{
-    CallStep, Check, Expectation, Integer, Method, Observation, Provenance, Record, Revision, Step,
-    Symbol, Trace, Value as TraceValue,
+    Check, Common, Method, Provenance, Record, RecordError, RecordId, Revision, Symbol, Trace,
 };
 use hypertrial_repository::{Resolution, SymbolIndex, SymbolKind};
-use serde_json::{Map, Value, json};
-
-/// Decodes a trace as the model writes it into the trace [`parse_check`] reads. Every scalar is a node with a `kind` and
-/// a `value` of text, decoded by [`decode_scalar`]. Each expectation has a `kind` of `returns` or `raises`, and becomes
-/// the `returns` or `raises` field the contracts parser reads. Any other shape or text is refused. The refusal names no
-/// model value text; `exact_keys` names unexpected keys.
-pub fn decode_trace(trace: &Value) -> Result<Value, String> {
-    let object = object_of(trace, "a trace")?;
-    exact_keys(object, &["steps"], "a trace")?;
-    let steps = array(object, "steps")?
-        .iter()
-        .map(decode_step)
-        .collect::<Result<Vec<Value>, String>>()?;
-    Ok(json!({"steps": steps}))
-}
-
-fn decode_step(step: &Value) -> Result<Value, String> {
-    let object = object_of(step, "a step")?;
-    exact_keys(object, &["call", "expect", "observations"], "a step")?;
-    let call = decode_call(field(object, "call")?)?;
-    let expect = decode_expect(field(object, "expect")?)?;
-    let observations = array(object, "observations")?
-        .iter()
-        .map(decode_observation)
-        .collect::<Result<Vec<Value>, String>>()?;
-    Ok(json!({"call": call, "expect": expect, "observations": observations}))
-}
-
-fn decode_call(call: &Value) -> Result<Value, String> {
-    let object = object_of(call, "a call")?;
-    exact_keys(object, &["operation", "args"], "a call")?;
-    let args = array(object, "args")?
-        .iter()
-        .map(decode_scalar)
-        .collect::<Result<Vec<Value>, String>>()?;
-    Ok(json!({"operation": string(object, "operation")?, "args": args}))
-}
-
-fn decode_expect(expect: &Value) -> Result<Value, String> {
-    let object = object_of(expect, "an expectation")?;
-    exact_keys(object, &["kind", "value"], "an expectation")?;
-    let value = decode_scalar(field(object, "value")?)?;
-    match string(object, "kind")? {
-        "returns" => Ok(json!({"returns": value})),
-        "raises" => match value {
-            Value::String(name) => Ok(json!({"raises": name})),
-            _ => Err("an expectation that raises names its exception in a string".to_owned()),
-        },
-        _ => Err("an expectation is returns or raises".to_owned()),
-    }
-}
-
-fn decode_observation(observation: &Value) -> Result<Value, String> {
-    let object = object_of(observation, "an observation")?;
-    exact_keys(object, &["name", "value"], "an observation")?;
-    let value = decode_scalar(field(object, "value")?)?;
-    Ok(json!({"name": string(object, "name")?, "value": value}))
-}
-
-/// Decodes one scalar node. The node has `kind` and `value`, and `value` is text. A `null` has the empty text. A
-/// `boolean` has `true` or `false`. An `integer` has canonical decimal digits within ±(2^53 - 1): no plus sign, no leading
-/// zeros, and no `-0`. A `string` is its text, verbatim. Text that the kind does not allow is refused for this item, and
-/// the repair path runs. An unknown kind never reaches this function: the schema's `enum` on `kind` refuses the whole
-/// reply as malformed first, so no repair runs.
-pub fn decode_scalar(node: &Value) -> Result<Value, String> {
-    let object = object_of(node, "a scalar")?;
-    exact_keys(object, &["kind", "value"], "a scalar")?;
-    let text = string(object, "value")?;
-    match string(object, "kind")? {
-        "null" if text.is_empty() => Ok(Value::Null),
-        "null" => Err("a null scalar has the empty text".to_owned()),
-        "boolean" => match text {
-            "true" => Ok(Value::Bool(true)),
-            "false" => Ok(Value::Bool(false)),
-            _ => Err("a boolean scalar is true or false".to_owned()),
-        },
-        "integer" => integer_text(text)
-            .map(Value::from)
-            .ok_or_else(|| "an integer scalar is canonical decimal within 2^53 - 1".to_owned()),
-        "string" => Ok(Value::String(text.to_owned())),
-        _ => Err("a scalar is null, boolean, integer or string".to_owned()),
-    }
-}
-
-/// The integer that `text` spells, when it is canonical decimal within ±(2^53 - 1). Canonical means digits only, with a
-/// minus sign for a negative number, and no leading zero; so `-0`, `007` and `+1` are refused.
-fn integer_text(text: &str) -> Option<i64> {
-    let digits = text.strip_prefix('-').unwrap_or(text);
-    let canonical = !digits.is_empty()
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
-        && ((digits == "0" && !text.starts_with('-')) || !digits.starts_with('0'));
-    if !canonical {
-        return None;
-    }
-    let value: i64 = text.parse().ok()?;
-    Integer::new(value).ok().map(Integer::value)
-}
-
-fn object_of<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
-    value
-        .as_object()
-        .ok_or_else(|| format!("{what} is not an object"))
-}
-
-fn field<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a Value, String> {
-    object
-        .get(key)
-        .ok_or_else(|| format!("the object lacks the field `{key}`"))
-}
+use serde::de::IgnoredAny;
 
 /// The identifier a check carries until the build allocates its real one. It is a valid identifier, so the contracts
 /// parser accepts it.
 pub const PENDING_ID: &str = "chk-pending";
 
-/// Parses a check from the model's three traces, with the contracts parser. The check's method is `trace`, which the
-/// engine sets. The identifier is [`PENDING_ID`] until the caller replaces it.
+/// Whether a check must name a subject the stub search can use (O75). The build requires it: a subject the search cannot use
+/// is refused, and a shape (1) subject counts only its settled steps. `checks-change` runs its checks without the stub search,
+/// so it does not require it, and neither rule applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubSearch {
+    /// The build: the O75 refusals and the strict subject rule apply.
+    Required,
+    /// No stub search: a subject is not refused for the search, and a shape (1) subject counts by the ordinary rule.
+    NotRequired,
+}
+
+/// The stand-in for a trace that a probe record holds in the slots it does not read. It is a valid trace, so the record
+/// around the trace being read parses whatever that trace is.
+const PLACEHOLDER_TRACE: &str = r#"{"steps": [{"call": {"operation": "a.b", "args": []}, "expect": {"returns": null}, "observations": []}]}"#;
+
+/// Parses a check from the model's three traces, each the text of its JSON (O94). The text of a trace is read by the contracts
+/// parser through a check record, which is the only form it takes, so each trace is read in a probe record of its own. A trace
+/// that is not one JSON object with no key repeated, or that its shape refuses, is refused with its name. The check's method is
+/// `trace`, which the engine sets. The identifier is [`PENDING_ID`] until the caller replaces it.
 pub fn parse_check(
     revision: &Revision,
     provenance: &Provenance,
-    body: &Value,
-    failing_control: &Value,
-    witness: &Value,
+    body: &str,
+    failing_control: &str,
+    witness: &str,
 ) -> Result<Check, String> {
-    let provenance = serde_json::to_value(provenance).map_err(|error| error.to_string())?;
-    let value = json!({
-        "type": "check",
-        "id": PENDING_ID,
-        "revision": revision.as_str(),
-        "provenance": provenance,
-        "method": Method::Trace.as_str(),
-        "body": body,
-        "failing_control": failing_control,
-        "witness": witness,
-    });
-    match Record::from_value(&value) {
-        Ok(Record::Check(check)) => Ok(check),
-        Ok(_) => Err("the trace is not a check".to_owned()),
+    Ok(Check {
+        common: Common {
+            id: RecordId::new(PENDING_ID).map_err(|error| error.to_string())?,
+            revision: revision.clone(),
+            provenance: provenance.clone(),
+        },
+        method: Method::Trace,
+        body: read_trace("body", body, revision, provenance)?,
+        failing_control: read_trace("failing_control", failing_control, revision, provenance)?,
+        witness: read_trace("witness", witness, revision, provenance)?,
+    })
+}
+
+/// Reads one trace's text as the contracts parser reads a check's trace, in a probe record whose other traces are placeholders.
+/// `slot` is the field the trace is read as, which the refusals name.
+fn read_trace(
+    slot: &str,
+    text: &str,
+    revision: &Revision,
+    provenance: &Provenance,
+) -> Result<Trace, String> {
+    // The text must be one JSON value, so it sits in the probe unchanged. A syntax error is reported at its own position.
+    serde_json::from_str::<IgnoredAny>(text)
+        .map_err(|error| format!("the {slot} is not JSON: {error}"))?;
+    let placed = |name: &str| {
+        if name == slot {
+            text
+        } else {
+            PLACEHOLDER_TRACE
+        }
+    };
+    let probe = format!(
+        "{{\"type\": \"check\", \"id\": {id}, \"revision\": {revision}, \"provenance\": {provenance}, \"method\": \"trace\", \"body\": {body}, \"failing_control\": {control}, \"witness\": {witness}}}",
+        id = json_text(PENDING_ID)?,
+        revision = json_text(revision.as_str())?,
+        provenance = json_text(provenance)?,
+        body = placed("body"),
+        control = placed("failing_control"),
+        witness = placed("witness"),
+    );
+    match Record::from_json(&probe) {
+        Ok(Record::Check(check)) => Ok(match slot {
+            "body" => check.body,
+            "failing_control" => check.failing_control,
+            _ => check.witness,
+        }),
+        Ok(_) => Err(format!("the {slot} is not read as a check")),
+        // The text is one JSON value, so only a repeated key is left here. serde's position is the probe's, not the trace's.
+        Err(RecordError::InvalidJson { reason }) => Err(format!(
+            "the {slot} repeats a key: {}",
+            reason.split(" at line ").next().unwrap_or(&reason)
+        )),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// A value as JSON text, for the probe record.
+fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
 /// The engine's own rules for a parsed check: the body differs from its failing control, every operation of every trace
@@ -157,15 +107,16 @@ pub fn parse_check(
 /// member of it, or, when `subject` is a property, read it in an observation (O79), and each trace meets the static part of
 /// the harness contract (`harness_contract`). A step that calls a plain property subject is refused: the harness reads a
 /// property rather than calling it, so the step is written as an observation instead (O79, a named exception to the
-/// principle). The subject and the operations are compared by the definitions they resolve to, so a call through the
-/// package's re-export of the subject counts. A subject the search cannot stub is refused
-/// whatever the traces do, as the stage skips it (O75). The rule is the engine's, so it can refuse a check the model
-/// wrote; it does not make the check true.
+/// principle). An assignment, a length and a step inside a repeat reach a subject as a call does (O90). The subject and the
+/// operations are compared by the definitions they resolve to, so a call through the package's re-export of the subject
+/// counts. With `StubSearch::Required`, a subject the search cannot stub is refused whatever the traces do, as the stage skips
+/// it (O75). The rule is the engine's, so it can refuse a check the model wrote; it does not make the check true.
 pub fn check_rules(
     index: &SymbolIndex,
     package: &str,
     subject: &Symbol,
     check: &Check,
+    stubs: StubSearch,
 ) -> Result<(), String> {
     if check.body == check.failing_control {
         return Err("the body is the same trace as its failing control".to_owned());
@@ -173,17 +124,21 @@ pub fn check_rules(
     // One hierarchy serves every operation and trace of the check, so each class order is computed once.
     let mut hierarchy = Hierarchy::new(index, package);
     for (name, trace) in traces(check) {
-        expressible(name, trace)?;
-        for step in call_steps(trace) {
-            resolve_call_in(&mut hierarchy, step.call.operation.as_str())
-                .map_err(|reason| format!("the {name} {reason}"))?;
+        for step in flat_steps(trace) {
+            if let Flat::Call(call) = step {
+                resolve_call_in(&mut hierarchy, call.call.operation.as_str())
+                    .map_err(|reason| format!("the {name} {reason}"))?;
+            }
         }
     }
     let resolved = resolved_subject(index, subject);
     // The same predicate decides the skip and the refusal here, so the stage and this rule agree. A subject the search cannot
     // stub is refused outright, since no check of it can give a verdict. A subject the strict subject rule skips (`Refused`)
-    // is reached only by a settled step that calls it.
-    let verdict = hierarchy.unsearchable(subject);
+    // is reached only by a settled step that calls it. Without the stub search, neither applies.
+    let verdict = match stubs {
+        StubSearch::Required => hierarchy.unsearchable(subject),
+        StubSearch::NotRequired => None,
+    };
     if let Some(Unsearchable::Unstubbable(reason)) = &verdict {
         return Err(format!("the subject {subject} is not checkable: {reason}"));
     }
@@ -201,73 +156,6 @@ pub fn check_rules(
         harness_contract_in(&mut hierarchy, name, trace)?;
     }
     Ok(())
-}
-
-/// Refuses a trace that uses a form the checks reply does not express yet: a repeat, an assignment, a saved result, a
-/// `completes`, a list, map, bytes or round, or an observation that reads something other than `Class.attribute`. The
-/// reply decodes scalars and calls only, so no model trace has these forms today; a parsed record that has them is
-/// refused here, before any rule reads its steps. Every rule below reads the calls and the attribute observations that
-/// this leaves.
-pub(crate) fn expressible(name: &str, trace: &Trace) -> Result<(), String> {
-    for step in trace.steps() {
-        let call = match step {
-            Step::Call(call) => call,
-            Step::Assign(_) => {
-                return Err(format!(
-                    "the {name} assigns an attribute, which the checks reply does not express yet"
-                ));
-            }
-            Step::Repeat(_) => {
-                return Err(format!(
-                    "the {name} repeats steps, which the checks reply does not express yet"
-                ));
-            }
-        };
-        if call.save.is_some() || call.expect == Expectation::Completes {
-            return Err(format!(
-                "the {name} keeps a result of a call, which the checks reply does not express yet"
-            ));
-        }
-        for value in call.call.args.iter().chain(expected_value(&call.expect)) {
-            plain_scalar(name, value)?;
-        }
-        for observation in &call.observations {
-            if observation.attribute().is_none() {
-                return Err(format!(
-                    "the {name} reads a kept result or a length, which the checks reply does not express yet"
-                ));
-            }
-            plain_scalar(name, &observation.value)?;
-        }
-    }
-    Ok(())
-}
-
-/// The value an expectation names, when it names one.
-fn expected_value(expect: &Expectation) -> Option<&TraceValue> {
-    match expect {
-        Expectation::Returns(value) => Some(value),
-        Expectation::Raises(_) | Expectation::Completes => None,
-    }
-}
-
-/// Refuses a value that is not a scalar, as `expressible` does.
-fn plain_scalar(name: &str, value: &TraceValue) -> Result<(), String> {
-    match value {
-        TraceValue::Scalar(_) => Ok(()),
-        TraceValue::List(_)
-        | TraceValue::Map(_)
-        | TraceValue::Bytes(_)
-        | TraceValue::Saved(_)
-        | TraceValue::Round(_) => Err(format!(
-            "the {name} uses a list, map, bytes, a kept result or a round, which the checks reply does not express yet"
-        )),
-    }
-}
-
-/// The call steps of a trace. The rules read only these, after `expressible` has refused the other forms.
-fn call_steps(trace: &Trace) -> impl Iterator<Item = &CallStep> {
-    trace.steps().iter().filter_map(Step::as_call)
 }
 
 /// The three traces of a check, with the names the refusals use.
@@ -320,8 +208,9 @@ fn observed_subject(index: &SymbolIndex, subject: &Symbol) -> Observed {
     }
 }
 
-/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols its operation stands for, or reads it in an
-/// observation as `observed` allows (O79). `subject` is the resolved symbol's text.
+/// Whether some step of `trace` calls `subject`, or a member of it, by the symbols it stands for: a call by its operation, an
+/// assignment by the property it sets (a setter runs), and a length by its class's `__len__` (O90). An observation of an
+/// attribute reads `subject` as `observed` allows (O79). `subject` is the resolved symbol's text.
 fn calls(
     hierarchy: &mut Hierarchy<'_>,
     trace: &Trace,
@@ -329,19 +218,30 @@ fn calls(
     strict: bool,
     observed: Observed,
 ) -> bool {
-    call_steps(trace).any(|step| {
-        let called = resolve_call_in(hierarchy, step.call.operation.as_str())
-            .is_ok_and(|named| counts_as_call(&named, subject, strict));
-        called
-            || (observed != Observed::Never
-                && step
-                    .observations
-                    .iter()
-                    .filter_map(Observation::attribute)
-                    .any(|attribute| {
-                        resolve_observation_in(hierarchy, attribute.as_str())
-                            .is_some_and(|named| counts_as_read(&named, subject, strict, observed))
-                    }))
+    flat_steps(trace).into_iter().any(|step| {
+        let reaches = match step {
+            Flat::Call(call) => resolve_call_in(hierarchy, call.call.operation.as_str())
+                .is_ok_and(|named| counts_as_call(&named, subject, strict)),
+            Flat::Assign(assign) => resolve_observation_in(hierarchy, assign.assign.name.as_str())
+                .is_some_and(|named| counts_as_call(&named, subject, strict)),
+        };
+        reaches
+            || step
+                .observations()
+                .iter()
+                .any(|observation| match &observation.read {
+                    hypertrial_contracts::Observed::Attribute(attribute) => {
+                        observed != Observed::Never
+                            && resolve_observation_in(hierarchy, attribute.as_str()).is_some_and(
+                                |named| counts_as_read(&named, subject, strict, observed),
+                            )
+                    }
+                    hypertrial_contracts::Observed::Length(class) => {
+                        resolve_call_in(hierarchy, &format!("{}.__len__", class.as_str()))
+                            .is_ok_and(|named| counts_as_call(&named, subject, strict))
+                    }
+                    hypertrial_contracts::Observed::Saved(_) => false,
+                })
     })
 }
 
@@ -358,10 +258,13 @@ fn counts_as_read(named: &Named, subject: &str, strict: bool, observed: Observed
 /// Whether some settled step of `trace` calls `subject` itself. Used for a plain property, which the harness reads and does not
 /// call: a non-callable value is left unattempted (harness.py 404-405), so such a call cannot give a verdict (O79).
 fn calls_property(hierarchy: &mut Hierarchy<'_>, trace: &Trace, subject: &str) -> bool {
-    call_steps(trace).any(|step| {
-        resolve_call_in(hierarchy, step.call.operation.as_str()).is_ok_and(|named| {
-            !named.unsettled && named.symbols.iter().any(|symbol| symbol == subject)
-        })
+    flat_steps(trace).into_iter().any(|step| match step {
+        Flat::Call(call) => {
+            resolve_call_in(hierarchy, call.call.operation.as_str()).is_ok_and(|named| {
+                !named.unsettled && named.symbols.iter().any(|symbol| symbol == subject)
+            })
+        }
+        Flat::Assign(_) => false,
     })
 }
 
@@ -377,191 +280,39 @@ fn counts_as_call(named: &Named, subject: &str, strict: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{decode_scalar, decode_trace};
-    use serde_json::{Value, json};
-
-    fn node(kind: &str, value: &str) -> Value {
-        json!({"kind": kind, "value": value})
-    }
-
-    #[test]
-    fn a_null_is_the_empty_text_and_nothing_else() {
-        assert_eq!(decode_scalar(&node("null", "")), Ok(Value::Null));
-        assert!(decode_scalar(&node("null", "x")).is_err());
-        assert!(decode_scalar(&node("null", "null")).is_err());
-    }
-
-    #[test]
-    fn a_boolean_is_true_or_false_and_nothing_else() {
-        assert_eq!(decode_scalar(&node("boolean", "true")), Ok(json!(true)));
-        assert_eq!(decode_scalar(&node("boolean", "false")), Ok(json!(false)));
-        for bad in ["True", "1", "", "true "] {
-            assert!(decode_scalar(&node("boolean", bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn an_integer_is_canonical_decimal_within_two_to_the_53_minus_one() {
-        for (text, number) in [
-            ("0", 0_i64),
-            ("42", 42),
-            ("-7", -7),
-            ("9007199254740991", 9_007_199_254_740_991),
-            ("-9007199254740991", -9_007_199_254_740_991),
-        ] {
-            assert_eq!(
-                decode_scalar(&node("integer", text)),
-                Ok(json!(number)),
-                "{text}"
-            );
-        }
-        for bad in [
-            "-0",
-            "007",
-            "-05",
-            "+1",
-            "",
-            "-",
-            "1.5",
-            "1e3",
-            " 1",
-            "9007199254740992",
-            "-9007199254740992",
-            "x",
-        ] {
-            assert!(decode_scalar(&node("integer", bad)).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_string_is_its_text_verbatim() {
-        for text in ["", "a", " spaced ", "null", "true", "7"] {
-            assert_eq!(
-                decode_scalar(&node("string", text)),
-                Ok(json!(text)),
-                "{text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_scalar_with_another_kind_or_another_shape_is_refused() {
-        assert!(decode_scalar(&node("number", "1")).is_err());
-        assert!(decode_scalar(&json!("1")).is_err());
-        assert!(
-            decode_scalar(&json!({"kind": "string"})).is_err(),
-            "no value"
-        );
-        assert!(decode_scalar(&json!({"kind": "string", "value": "a", "extra": 1})).is_err());
-        assert!(
-            decode_scalar(&json!({"kind": "integer", "value": 1})).is_err(),
-            "not text"
-        );
-    }
-
-    fn trace(expect: Value, args: Value, observations: Value) -> Value {
-        json!({"steps": [{
-            "call": {"operation": "pkg.Queue.enqueue", "args": args},
-            "expect": expect,
-            "observations": observations,
-        }]})
-    }
-
-    #[test]
-    fn a_trace_decodes_to_the_contracts_shape() {
-        let decoded = decode_trace(&trace(
-            json!({"kind": "returns", "value": node("null", "")}),
-            json!([node("integer", "2"), node("string", "a")]),
-            json!([{"name": "Queue.size", "value": node("integer", "1")}]),
-        ))
-        .expect("a valid trace");
-        assert_eq!(
-            decoded,
-            json!({"steps": [{
-                "call": {"operation": "pkg.Queue.enqueue", "args": [2, "a"]},
-                "expect": {"returns": null},
-                "observations": [{"name": "Queue.size", "value": 1}],
-            }]})
-        );
-    }
-
-    #[test]
-    fn an_expectation_that_raises_names_its_exception_in_a_string() {
-        let decoded = decode_trace(&trace(
-            json!({"kind": "raises", "value": node("string", "pkg.QueueFull")}),
-            json!([]),
-            json!([]),
-        ))
-        .expect("a valid trace");
-        assert_eq!(
-            decoded["steps"][0]["expect"],
-            json!({"raises": "pkg.QueueFull"})
-        );
-        for bad in [
-            json!({"kind": "raises", "value": node("integer", "1")}),
-            json!({"kind": "raises", "value": node("null", "")}),
-        ] {
-            assert!(decode_trace(&trace(bad, json!([]), json!([]))).is_err());
-        }
-    }
-
-    #[test]
-    fn an_expectation_is_returns_or_raises_and_nothing_else() {
-        for kind in ["maybe", "Returns", ""] {
-            let expect = json!({"kind": kind, "value": node("null", "")});
-            assert!(
-                decode_trace(&trace(expect, json!([]), json!([]))).is_err(),
-                "{kind:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_trace_or_step_with_an_extra_or_missing_field_is_refused() {
-        assert!(
-            decode_trace(&json!({"steps": []})).is_ok(),
-            "an empty list of steps decodes"
-        );
-        assert!(decode_trace(&json!({"steps": [], "extra": 1})).is_err());
-        assert!(decode_trace(&json!({})).is_err());
-        let mut extra_step = trace(
-            json!({"kind": "returns", "value": node("null", "")}),
-            json!([]),
-            json!([]),
-        );
-        extra_step["steps"][0]["extra"] = json!(true);
-        assert!(decode_trace(&extra_step).is_err());
-        let mut missing_observations = trace(
-            json!({"kind": "returns", "value": node("null", "")}),
-            json!([]),
-            json!([]),
-        );
-        missing_observations["steps"][0]
-            .as_object_mut()
-            .expect("a step")
-            .remove("observations");
-        assert!(decode_trace(&missing_observations).is_err());
-    }
-
-    #[test]
-    fn a_trace_whose_scalar_is_not_canonical_is_refused() {
-        let bad = trace(
-            json!({"kind": "returns", "value": node("null", "")}),
-            json!([node("integer", "-0")]),
-            json!([]),
-        );
-        assert!(decode_trace(&bad).is_err());
-    }
-}
-
-#[cfg(test)]
 mod check_rule_tests {
-    use super::{check_rules, parse_check};
+    use super::StubSearch;
     use crate::validate::contract::{harness_contract, resolve_call};
     use hypertrial_contracts::{Check, Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
+
+    /// `parse_check` of the test's JSON values: each trace is written as its text, as the model writes it.
+    fn parse_check(
+        revision: &Revision,
+        provenance: &Provenance,
+        body: &Value,
+        failing_control: &Value,
+        witness: &Value,
+    ) -> Result<Check, String> {
+        super::parse_check(
+            revision,
+            provenance,
+            &body.to_string(),
+            &failing_control.to_string(),
+            &witness.to_string(),
+        )
+    }
+
+    /// `check_rules` as the build runs it, with the O75 refusals on.
+    fn check_rules(
+        index: &SymbolIndex,
+        package: &str,
+        subject: &Symbol,
+        check: &Check,
+    ) -> Result<(), String> {
+        super::check_rules(index, package, subject, check, StubSearch::Required)
+    }
 
     /// The package `pkg`. `queue.py` defines the class and `__init__.py` re-exports it, as the waiting-queue target does.
     /// The class has a constructor, a property, a dunder and a method, and the module has a function, so each rule is
@@ -2086,11 +1837,38 @@ class D(B, C):
 /// public is skipped by that name alone, as the stub search cannot stub it (`Unstubbable`), so no reach is read for it.
 #[cfg(test)]
 mod strict_subject_tests {
-    use super::{check_rules, counts_as_call, parse_check};
+    use super::{StubSearch, counts_as_call};
     use crate::validate::contract::{Hierarchy, Named, Unsearchable};
-    use hypertrial_contracts::{Provenance, Revision, Symbol};
+    use hypertrial_contracts::{Check, Provenance, Revision, Symbol};
     use hypertrial_repository::{Python, Snapshot, SymbolIndex};
     use serde_json::{Value, json};
+
+    /// `parse_check` of the test's JSON values: each trace is written as its text, as the model writes it.
+    fn parse_check(
+        revision: &Revision,
+        provenance: &Provenance,
+        body: &Value,
+        failing_control: &Value,
+        witness: &Value,
+    ) -> Result<Check, String> {
+        super::parse_check(
+            revision,
+            provenance,
+            &body.to_string(),
+            &failing_control.to_string(),
+            &witness.to_string(),
+        )
+    }
+
+    /// `check_rules` as the build runs it, with the O75 refusals on.
+    fn check_rules(
+        index: &SymbolIndex,
+        package: &str,
+        subject: &Symbol,
+        check: &Check,
+    ) -> Result<(), String> {
+        super::check_rules(index, package, subject, check, StubSearch::Required)
+    }
 
     /// An exception class with a method (shape 1) and a subclass that inherits it, a private method reached by an instance
     /// attribute, a class-body alias of the exception method, a normal method with an instance attribute to reach it by, a
@@ -2485,6 +2263,404 @@ class Pub(_Hidden):
             rules(&same, "pkg.mod.helper", body, control, witness),
             Ok(()),
             "a same-module function is asked"
+        );
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::{StubSearch, check_rules, parse_check};
+    use crate::validate::traces::strict_subject_tests::index_of;
+    use hypertrial_contracts::{Check, Provenance, Revision, Symbol};
+    use hypertrial_repository::SymbolIndex;
+    use serde_json::{Value, json};
+
+    /// The package `pkg`: a class with a property that has a setter, a dunder `__len__`, a method, a class with no `__len__`, a
+    /// function, and an exception the method raises.
+    const QUEUE: &str = "\
+class QueueFull(Exception):
+    pass
+
+
+class WaitingQueue:
+    def __init__(self, capacity):
+        self._capacity = capacity
+        self._items = []
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    @capacity.setter
+    def capacity(self, value):
+        self._capacity = value
+
+    def enqueue(self, item):
+        if len(self._items) >= self._capacity:
+            raise QueueFull(item)
+        self._items.append(item)
+
+    def __len__(self):
+        return len(self._items)
+
+
+class Plain:
+    def __init__(self):
+        self.count = 0
+
+
+def count_of(items):
+    return len(items)
+";
+
+    fn index() -> SymbolIndex {
+        index_of(&[
+            (
+                "pkg/__init__.py",
+                "from .queue import QueueFull, WaitingQueue, Plain, count_of\n",
+            ),
+            ("pkg/queue.py", QUEUE),
+        ])
+    }
+
+    fn revision() -> Revision {
+        Revision::new(&"a".repeat(40)).expect("a revision")
+    }
+
+    /// The check of `body`, `control` and `witness`, each the text of its JSON, as the model writes it.
+    fn check(body: &Value, control: &Value, witness: &Value) -> Result<Check, String> {
+        parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &body.to_string(),
+            &control.to_string(),
+            &witness.to_string(),
+        )
+    }
+
+    fn rules(
+        subject: &str,
+        body: &Value,
+        control: &Value,
+        witness: &Value,
+        stubs: StubSearch,
+    ) -> Result<(), String> {
+        let check = check(body, control, witness)?;
+        check_rules(
+            &index(),
+            "pkg",
+            &Symbol::new(subject).expect("a subject"),
+            &check,
+            stubs,
+        )
+    }
+
+    fn trace(steps: Vec<Value>) -> Value {
+        json!({"steps": steps})
+    }
+
+    fn returns_null() -> Value {
+        json!({"returns": null})
+    }
+
+    fn construct(capacity: i64) -> Value {
+        json!({"call": {"operation": "WaitingQueue.__init__", "args": [capacity]}, "expect": returns_null(), "observations": []})
+    }
+
+    fn enqueue(item: &str) -> Value {
+        json!({"call": {"operation": "WaitingQueue.enqueue", "args": [item]}, "expect": returns_null(), "observations": []})
+    }
+
+    fn assign(name: &str, value: Value) -> Value {
+        json!({"assign": {"name": name, "value": value}, "expect": returns_null(), "observations": []})
+    }
+
+    /// The control and the witness of a check on `enqueue`, which meet the subject rule and the contract.
+    fn enqueue_traces() -> (Value, Value) {
+        let control = trace(vec![
+            construct(1),
+            enqueue("a"),
+            json!({"call": {"operation": "WaitingQueue.enqueue", "args": ["b"]}, "expect": {"raises": "pkg.queue.QueueFull"}, "observations": []}),
+        ]);
+        let witness = trace(vec![construct(1), enqueue("a")]);
+        (control, witness)
+    }
+
+    const ENQUEUE: &str = "pkg.queue.WaitingQueue.enqueue";
+
+    /// The refusal of a body on `enqueue`, with the control and the witness that pass.
+    fn refused(body: Value) -> String {
+        let (control, witness) = enqueue_traces();
+        rules(ENQUEUE, &body, &control, &witness, StubSearch::Required)
+            .expect_err("the body is refused")
+    }
+
+    #[test]
+    fn an_assignment_to_a_property_of_the_subject_reaches_the_subject() {
+        // The subject is the property. Its assignment is the one call that reaches it, so the rule is met by an assignment
+        // that writes the subject's class, and is refused only by the other rules of the check.
+        let body = trace(vec![
+            construct(2),
+            assign("WaitingQueue.capacity", json!(3)),
+            enqueue("a"),
+        ]);
+        let (control, witness) = enqueue_traces();
+        assert_eq!(
+            rules(ENQUEUE, &body, &control, &witness, StubSearch::Required),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_assignment_that_sets_no_property_of_the_subject_does_not_reach_it() {
+        let body = trace(vec![construct(2), assign("WaitingQueue.extra", json!(3))]);
+        let (control, witness) = enqueue_traces();
+        let reason = rules(ENQUEUE, &body, &control, &witness, StubSearch::Required)
+            .expect_err("the body does not call enqueue");
+        assert!(reason.contains("does not call the subject"), "{reason}");
+    }
+
+    #[test]
+    fn an_assignment_before_its_instance_is_constructed_is_refused() {
+        let reason = refused(trace(vec![
+            assign("WaitingQueue.capacity", json!(3)),
+            enqueue("a"),
+        ]));
+        assert!(
+            reason.contains("assigns") && reason.contains("before any WaitingQueue is constructed"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_assignment_to_a_private_attribute_or_to_no_class_is_refused() {
+        let private = refused(trace(vec![
+            construct(1),
+            assign("WaitingQueue._capacity", json!(3)),
+            enqueue("a"),
+        ]));
+        assert!(private.contains("public names"), "{private}");
+        let no_class = refused(trace(vec![
+            construct(1),
+            assign("count_of.value", json!(3)),
+            enqueue("a"),
+        ]));
+        assert!(
+            no_class.contains("does not name a class of the package"),
+            "{no_class}"
+        );
+    }
+
+    #[test]
+    fn a_length_of_a_constructed_class_with_a_package_len_is_read() {
+        let body = trace(vec![
+            construct(1),
+            enqueue("a"),
+            json!({"call": {"operation": "count_of", "args": [[]]}, "expect": {"returns": 0}, "observations": [{"length": "WaitingQueue", "value": 1}]}),
+        ]);
+        let (control, witness) = enqueue_traces();
+        assert_eq!(
+            rules(ENQUEUE, &body, &control, &witness, StubSearch::Required),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_length_before_its_instance_is_constructed_is_refused() {
+        let reason = refused(trace(vec![
+            json!({"call": {"operation": "count_of", "args": [[]]}, "expect": {"returns": 0}, "observations": [{"length": "WaitingQueue", "value": 0}]}),
+            construct(1),
+            enqueue("a"),
+        ]));
+        assert!(
+            reason.contains(
+                "reads the length of WaitingQueue before any WaitingQueue is constructed"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_length_of_a_class_that_defines_no_len_is_refused() {
+        let reason = refused(trace(vec![
+            json!({"call": {"operation": "queue.Plain.__init__", "args": []}, "expect": returns_null(), "observations": [{"length": "queue.Plain", "value": 0}]}),
+            construct(1),
+            enqueue("a"),
+        ]));
+        assert!(reason.contains("defines no `__len__`"), "{reason}");
+    }
+
+    #[test]
+    fn a_length_of_a_name_that_is_not_a_class_is_refused() {
+        let reason = refused(trace(vec![
+            construct(1),
+            json!({"call": {"operation": "count_of", "args": [[]]}, "expect": {"returns": 0}, "observations": [{"length": "count_of", "value": 0}]}),
+            enqueue("a"),
+        ]));
+        assert!(
+            reason.contains("does not name a class of the package"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_repeat_reaches_the_subject_as_a_call_does() {
+        let body = trace(vec![
+            construct(2),
+            json!({"repeat": {"times": 2, "steps": [{"call": {"operation": "WaitingQueue.enqueue", "args": [{"$round": {"plus": 0, "times": 1}}]}, "expect": returns_null(), "observations": []}]}}),
+        ]);
+        let (control, witness) = enqueue_traces();
+        assert_eq!(
+            rules(ENQUEUE, &body, &control, &witness, StubSearch::Required),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_repeat_that_calls_no_subject_does_not_reach_it() {
+        let reason = refused(trace(vec![
+            construct(2),
+            json!({"repeat": {"times": 2, "steps": [{"call": {"operation": "count_of", "args": [[]]}, "expect": {"returns": 0}, "observations": []}]}}),
+        ]));
+        assert!(reason.contains("does not call the subject"), "{reason}");
+    }
+
+    #[test]
+    fn a_bare_package_exception_expected_by_an_assignment_in_a_repeat_is_refused() {
+        let reason = refused(trace(vec![
+            construct(2),
+            json!({"repeat": {"times": 1, "steps": [{"assign": {"name": "WaitingQueue.capacity", "value": 3}, "expect": {"raises": "QueueFull"}, "observations": []}]}}),
+            enqueue("a"),
+        ]));
+        assert!(
+            reason.contains("raises package exception classes by bare name"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn the_stub_switch_refuses_a_class_subject_only_when_the_search_is_required() {
+        let body = trace(vec![construct(1), enqueue("a")]);
+        let (control, witness) = enqueue_traces();
+        let class = "pkg.queue.WaitingQueue";
+        let refusal = rules(class, &body, &control, &witness, StubSearch::Required)
+            .expect_err("the search cannot stub a class");
+        assert!(refusal.contains("is not checkable"), "{refusal}");
+        assert_eq!(
+            rules(class, &body, &control, &witness, StubSearch::NotRequired),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_trace_that_is_not_json_is_refused_with_its_slot() {
+        let (control, witness) = enqueue_traces();
+        let refusal = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            "{\"steps\": [",
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("the body is not JSON");
+        assert!(refusal.starts_with("the body is not JSON"), "{refusal}");
+    }
+
+    #[test]
+    fn a_repeated_key_is_refused_with_its_slot_at_any_depth() {
+        let (control, witness) = enqueue_traces();
+        let top = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            "{\"steps\": [], \"steps\": []}",
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("a repeated key");
+        assert!(
+            top.starts_with("the body repeats a key: duplicate key \"steps\""),
+            "{top}"
+        );
+        let inner = "{\"steps\": [{\"call\": {\"operation\": \"WaitingQueue.enqueue\", \"args\": []}, \"call\": {}, \"expect\": {\"returns\": null}, \"observations\": []}]}".to_owned();
+        let nested = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &inner,
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("a repeated key in a step");
+        assert!(nested.starts_with("the body repeats a key"), "{nested}");
+    }
+
+    #[test]
+    fn a_trace_of_the_wrong_shape_is_refused_with_its_path() {
+        let (control, body) = enqueue_traces();
+        let refusal = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &body.to_string(),
+            &control.to_string(),
+            "[1]",
+        )
+        .expect_err("the witness is not an object");
+        assert!(refusal.contains("witness"), "{refusal}");
+    }
+
+    #[test]
+    fn a_saved_value_read_before_it_is_kept_is_refused_by_the_contracts_parser() {
+        let (control, witness) = enqueue_traces();
+        let body = trace(vec![
+            construct(1),
+            json!({"call": {"operation": "WaitingQueue.enqueue", "args": [{"$saved": "item"}]}, "expect": returns_null(), "observations": []}),
+            json!({"call": {"operation": "WaitingQueue.enqueue", "args": ["b"]}, "expect": returns_null(), "observations": [], "save": "item"}),
+        ]);
+        let refusal = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &body.to_string(),
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("the saved name is kept later");
+        assert!(
+            refusal.contains("a saved value reads a name an earlier step keeps"),
+            "{refusal}"
+        );
+    }
+
+    /// Every form of O90 in one body: a saved object, a repeat with a round, an assignment, a length, a list, a map, bytes, a
+    /// kept exception with a field read, and a comparison with a kept value.
+    fn every_form() -> Value {
+        json!({"steps": [
+            {"call": {"operation": "WaitingQueue.__init__", "args": [2]}, "expect": {"returns": null}, "observations": [], "save": "q"},
+            {"assign": {"name": "WaitingQueue.capacity", "value": 3}, "expect": {"returns": null}, "observations": []},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": [{"$bytes": "\u{0}\u{ff}"}]}, "expect": {"returns": null}, "observations": [{"length": "WaitingQueue", "value": 1}]},
+            {"call": {"operation": "count_of", "args": [[1, {"a": 2}]]}, "expect": {"completes": true}, "observations": [{"saved": "q.capacity", "value": {"$saved": "q"}}], "save": "n"},
+            {"repeat": {"times": 3, "steps": [
+                {"call": {"operation": "WaitingQueue.enqueue", "args": [{"$round": {"plus": 1, "times": 2}}]}, "expect": {"raises": "pkg.queue.QueueFull"}, "observations": []},
+                {"assign": {"name": "WaitingQueue.capacity", "value": {"$saved": "n"}}, "expect": {"returns": null}, "observations": [{"name": "WaitingQueue.capacity", "value": 0}]}
+            ]}},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": ["b"]}, "expect": {"raises": "pkg.queue.QueueFull"}, "observations": [{"saved": "err.count", "value": 1}], "save": "err"}
+        ]})
+    }
+
+    #[test]
+    fn every_form_is_read_as_written() {
+        let text = every_form().to_string();
+        let (control, witness) = enqueue_traces();
+        let read = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &text,
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect("every form is a valid trace");
+        assert_eq!(
+            serde_json::to_value(&read.body).expect("a trace serializes"),
+            every_form(),
+            "the trace reads back as it was written"
         );
     }
 }

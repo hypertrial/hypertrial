@@ -133,6 +133,8 @@ pub struct CheckCounts {
     pub refused_inferred_failing: u64,
     /// Checks beyond the first for an obligation, which are refused.
     pub refused_extra: u64,
+    /// Obligations the model said cannot be expressed, with its reason. Each is listed and stays a gap, and no repair asks for it.
+    pub inexpressible: u64,
 }
 
 /// How many model calls the build began, how many were billed, how many did not reply, and how many were replayed.
@@ -251,6 +253,7 @@ pub(crate) fn assemble(
             errored: count(state, "checks.errored"),
             refused_inferred_failing: count(state, "checks.refused_inferred_failing"),
             refused_extra: count(state, "checks.refused_extra"),
+            inexpressible: count(state, "checks.inexpressible"),
         },
         rejected: state.rejected.clone(),
         limits: crate::report::LIMITS

@@ -1,5 +1,6 @@
 //! Stage S4: checks. For each obligation, a trace that tests it, a failing control, and a witness that the case occurs.
-//! A trace is data. A pinned harness runs it, and no model code runs.
+//! A trace is data. A pinned harness runs it, and no model code runs. A trace is written as the JSON text of its steps, in a
+//! string, and the contracts crate reads it (O94).
 
 use super::{Prompt, PromptError, Repair, included, record_part};
 use hypertrial_contracts::{Record, RelPath};
@@ -9,87 +10,15 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/10";
+pub const PROMPT_VERSION: &str = "checks/11";
 
-/// A scalar, written as a node with a `kind` and a `value` of text. The kinds are null, boolean, integer and string, and
-/// the node is closed, so the schema needs no union of types, which the supported subset (`model/src/schema.rs`) lacks.
-/// `validate::traces::decode_scalar` decodes the node strictly before the contracts parser reads it.
-fn scalar() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["kind", "value"],
-        "properties": {
-            "kind": {"type": "string", "enum": ["null", "boolean", "integer", "string"]},
-            "value": {"type": "string"}
-        }
-    })
-}
-
-/// An expectation: `kind` is `returns` with a scalar value, or `raises` with a string-kind scalar naming the exception.
-/// The node is closed, so it holds one of the two without `oneOf`. The decoder checks the pairing.
-fn expectation() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["kind", "value"],
-        "properties": {
-            "kind": {"type": "string", "enum": ["returns", "raises"]},
-            "value": scalar()
-        }
-    })
-}
-
-/// A trace: a list of steps, each a call with its expected outcome and the observations expected after it. The schema holds no
-/// bound on the steps: an empty trace, or one of more than 200 steps, is refused item by item by the engine (O86).
-fn trace() -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["steps"],
-        "properties": {
-            "steps": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["call", "expect", "observations"],
-                    "properties": {
-                        "call": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["operation", "args"],
-                            "properties": {
-                                "operation": {"type": "string"},
-                                "args": {"type": "array", "items": scalar()}
-                            }
-                        },
-                        "expect": expectation(),
-                        "observations": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["name", "value"],
-                                "properties": {
-                                    "name": {"type": "string"},
-                                    "value": scalar()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    })
-}
-
-/// The schema of the reply: one check per entry, each naming the number of its obligation.
+/// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
+/// model says cannot be expressed. The engine refuses an obligation that is in both lists.
 pub fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["checks"],
+        "required": ["checks", "inexpressible"],
         "properties": {
             "checks": {
                 "type": "array",
@@ -99,9 +28,21 @@ pub fn schema() -> Value {
                     "required": ["obligation", "body", "failing_control", "witness"],
                     "properties": {
                         "obligation": {"type": "integer"},
-                        "body": trace(),
-                        "failing_control": trace(),
-                        "witness": trace()
+                        "body": {"type": "string"},
+                        "failing_control": {"type": "string"},
+                        "witness": {"type": "string"}
+                    }
+                }
+            },
+            "inexpressible": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["obligation", "reason"],
+                    "properties": {
+                        "obligation": {"type": "integer"},
+                        "reason": {"type": "string"}
                     }
                 }
             }
@@ -130,46 +71,115 @@ pub fn prompt(
     })
 }
 
+/// A call step as the instruction shows it. The tests read each example through the contracts parser.
+pub(crate) const EXAMPLE_CALL: &str = r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"returns": null}, "observations": [{"name": "Counter.total", "value": 1}]}"#;
+/// An assignment step.
+pub(crate) const EXAMPLE_ASSIGN: &str = r#"{"assign": {"name": "Counter.step", "value": 2}, "expect": {"returns": null}, "observations": []}"#;
+/// A repeat whose round number is in an argument.
+pub(crate) const EXAMPLE_REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"call": {"operation": "Counter.add", "args": [{"$round": {"plus": 1, "times": 2}}]}, "expect": {"returns": null}, "observations": []}]}}"#;
+/// A whole trace that keeps an object and passes it on, and expects the value it gives.
+pub(crate) const EXAMPLE_KEPT: &str = r#"{"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"returns": 2}, "observations": []}]}"#;
+/// A step that keeps the exception it expects, and reads one field of it.
+pub(crate) const EXAMPLE_EXCEPTION: &str = r#"{"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "counting.errors.TooBig"}, "observations": [{"saved": "err.limit", "value": 5}], "save": "err"}"#;
+/// An observation that compares with a value kept earlier.
+pub(crate) const EXAMPLE_COMPARE: &str =
+    r#"{"name": "Counter.total", "value": {"$saved": "start"}}"#;
+
+/// The instruction, with the package and the examples filled in. Every example is a value the contracts parser reads.
 fn instruction(package: &str) -> String {
-    format!(
-        "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order \
-given. Each obligation is a record; its sentence says what the code must meet. The file follows them.\n\
-\n\
-For each obligation write one check with three traces. A trace is a list of steps. Each step calls one operation with \
-scalar arguments, states what the call returns or the name of the exception it raises, and lists the observations \
-expected after the call.\n\
-- body: a trace that tests the obligation.\n\
-- failing_control: a different trace that the code must fail, with an expectation the code does not meet. That \
-expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the \
-code it calls, or, for a plain property (one decorated only with `@property` or one of its setter, getter or deleter), a step \
-whose observation reads it. A disagreement at any other step does not count, and the run then gives no verdict.\n\
-- witness: a trace that shows the case the obligation is about can occur.\n\
-\n\
-Write each operation relative to the package: `WaitingQueue.enqueue` names `{package}.WaitingQueue.enqueue`. Every \
-operation must be defined in the package. Each of the three traces must call the obligation's subject or a member of \
-it, or, when the subject is a plain property (one decorated only with `@property` or one of its setter, getter or deleter), \
-read it in an observation; a call of a plain property is refused. The subject may be named through its defining module, such as `queue.WaitingQueue.enqueue`, or through the package, such as `WaitingQueue.enqueue`, when the package \
-re-exports it. Both name the same definition, so a call through either calls the subject.\n\
-\n\
-The harness runs each trace in one process, step by step, against one import of the package. A trace that breaks one of \
-these rules makes the check fail or error, so write each trace to keep them. A trace has at most 200 steps.\n\
-- A class is constructed by a step whose operation is `Class.__init__`, with the constructor's arguments. A step that \
-names a class without `__init__` breaks the check.\n\
-- Construct a class before a step that calls one of its methods or reads one of its observations, in the same trace. The \
-call of a step counts for that step's observations.\n\
-- Use public names. No part of an operation or of an observation name starts with an underscore, and no dunder such as \
-`__len__` is called. The one exception is `__init__`, as the last part of a constructor.\n\
-- A property is read as an observation and is never called. Name it as an observation; a call to it breaks the check.\n\
-- An observation is named `Class.attribute`, the class and then the attribute, such as `WaitingQueue.size`. A bare name \
-such as `size` breaks the check. An observation reads a property or an instance attribute, not a method.\n\
-\n\
-Write every scalar as an object with two fields, `kind` and `value`, where `value` is text. A null has kind `null` and \
-value `\"\"`. A boolean has kind `boolean` and value `\"true\"` or `\"false\"`. An integer has kind `integer` and value its \
-decimal digits: zero is `\"0\"`, a negative number has a minus sign, and there is no plus sign, no leading zero and no \
-`-0`. The integer lies within ±(2^53 − 1). A string has kind `string` and \
-value the string itself. An expectation has kind `returns` with a scalar, or kind `raises` with a scalar of kind `string` \
-that names the exception. An exception the package defines is named by its dotted name from the package, such as \
-`{package}.module.Name`; a builtin exception is named by its bare name, such as `ValueError`. Reply with JSON only, \
-matching the schema, with obligation given as the number above.\n"
-    )
+    INSTRUCTION
+        .replace("{package}", package)
+        .replace("{call}", EXAMPLE_CALL)
+        .replace("{assign}", EXAMPLE_ASSIGN)
+        .replace("{repeat}", EXAMPLE_REPEAT)
+        .replace("{kept}", EXAMPLE_KEPT)
+        .replace("{exception}", EXAMPLE_EXCEPTION)
+        .replace("{compare}", EXAMPLE_COMPARE)
+}
+
+const INSTRUCTION: &str = "The records below are obligations about symbols of the Python package `{package}`, numbered 1 to n in the order given. Each obligation is a record; its sentence says what the code must meet. The file follows them.
+
+For each obligation, write one check, or list it under `inexpressible` with a reason. Each obligation is in exactly one list. A check has three traces. Each trace is the JSON text of a trace, written as a string:
+- body: a trace that tests the obligation.
+- failing_control: a different trace that the code must fail, with an expectation the code does not meet. That expectation must be at a step that enters the subject: a step whose call is the subject, or that reaches it through the code it calls, or, for a plain property (one decorated only with `@property` or one of its setter, getter or deleter), a step whose observation reads it. A disagreement at any other step does not count, and the run then gives no verdict.
+- witness: a trace that shows the case the obligation is about can occur.
+
+When a trace cannot express the obligation, give a reason under `inexpressible`. Give a reason instead of a substitute that tests something else: a substitute is refused. A reason is kept as written, and the obligation stays unchecked.
+
+A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
+- a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception.
+- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed, and expects returns null or a raise.
+- a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
+
+`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result).
+
+A value is null, true, false, an integer within ±(2^53 − 1), a string, a list, or a map whose keys are text and do not start with `$`. It can also be `{\"$bytes\": \"...\"}`, each character one byte from U+0000 to U+00FF; `{\"$saved\": \"name\"}` or `{\"$saved\": \"name.field\"}`, the kept value; or `{\"$round\": {\"plus\": p, \"times\": t}}`, which is t × round + p inside a repeat.
+
+Examples:
+- Keep an object and pass it on: {kept}
+- Keep an exception and read one of its fields: {exception}
+- Compare with a value kept earlier, after a step that saves `start`: {compare}
+
+Rules:
+- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a plain property, a trace reads it in an observation; a call of a plain property is refused.
+- Write each operation and observation relative to the package: `Counter.add` names `{package}.Counter.add`. Every operation is defined in the package. Use public names: no part starts with an underscore, and no dunder such as `__len__` is called, except `Class.__init__` as a constructor.
+- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never named alone.
+- An observation names `Class.attribute` and reads a property or an instance attribute, never a method. A property is read, never called.
+- Name a package exception by its dotted name, such as `{package}.module.Name`. Name a builtin exception by its bare name, such as `ValueError`.
+- A call that writes a file can name only a relative file in the working directory. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
+
+Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
+";
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        EXAMPLE_ASSIGN, EXAMPLE_CALL, EXAMPLE_COMPARE, EXAMPLE_EXCEPTION, EXAMPLE_KEPT,
+        EXAMPLE_REPEAT, instruction,
+    };
+    use crate::validate::traces::parse_check;
+    use hypertrial_contracts::{Provenance, Revision};
+
+    /// Each example is a trace the contracts parser reads. A step or an observation is wrapped in a trace of its own.
+    #[test]
+    fn every_example_is_a_trace_the_contracts_parser_reads() {
+        // The comparison reads the value a step keeps, so that step comes first.
+        let observed = format!(
+            r#"{{"steps": [{{"call": {{"operation": "Counter.add", "args": [0]}}, "expect": {{"completes": true}}, "observations": [], "save": "start"}}, {{"call": {{"operation": "Counter.add", "args": [1]}}, "expect": {{"returns": null}}, "observations": [{EXAMPLE_COMPARE}]}}]}}"#
+        );
+        let examples = [
+            format!(r#"{{"steps": [{EXAMPLE_CALL}]}}"#),
+            format!(r#"{{"steps": [{EXAMPLE_ASSIGN}]}}"#),
+            format!(r#"{{"steps": [{EXAMPLE_REPEAT}]}}"#),
+            EXAMPLE_KEPT.to_owned(),
+            format!(r#"{{"steps": [{EXAMPLE_EXCEPTION}]}}"#),
+            observed,
+        ];
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        for example in examples {
+            parse_check(&revision, &Provenance::Engine, &example, &example, &example)
+                .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+        }
+    }
+
+    #[test]
+    fn the_instruction_names_every_placeholder_it_fills() {
+        let text = instruction("pkg");
+        assert!(
+            !text.contains('{') || !text.contains("{call}"),
+            "a placeholder is unfilled"
+        );
+        for placeholder in [
+            "{package}",
+            "{call}",
+            "{assign}",
+            "{repeat}",
+            "{kept}",
+            "{exception}",
+            "{compare}",
+        ] {
+            assert!(!text.contains(placeholder), "{placeholder} is not filled");
+        }
+        assert!(text.contains("pkg"));
+    }
 }
