@@ -257,7 +257,7 @@ judged! {
     an_inherited_getattr_serves_a_missing_attribute_unattempted_at_both_purposes: vec![call("Child.__init__", json!([]), returns(Value::Null), json!([observe("Child.nothing", json!(1))]))] => "error", "error";
     an_observation_whose_expected_value_is_lost_fails_the_run: vec![saving("Ledger.__init__", json!([-1]), returns(Value::Null), json!([]), "l"), call("Holder.__init__", json!([]), returns(Value::Null), json!([observe("Holder.v", saved("l"))]))] => "failed", "failed";
     an_observation_whose_expected_value_names_a_missing_field_is_a_mismatch_at_changed: vec![saving("Holder.__init__", json!([]), returns(Value::Null), json!([]), "h"), call("Ledger.__init__", json!([1]), returns(Value::Null), json!([observe("Ledger.size", saved("h.nothing"))]))] => "error", "failed";
-    an_observation_whose_expected_value_is_unresolved_is_unattempted_at_both_purposes: vec![call("Ledger.__init__", json!([1]), returns(Value::Null), json!([observe("Ledger.size", saved("nobody"))]))] => "error", "error";
+    an_observation_whose_expected_value_is_unresolved_is_unattempted_at_both_purposes: vec![saving("Dynamic.__init__", json!([]), returns(Value::Null), json!([]), "d"), call("Ledger.__init__", json!([1]), returns(Value::Null), json!([observe("Ledger.size", saved("d.nothing"))]))] => "error", "error";
     a_name_observation_on_a_lost_class_is_skipped_and_fails_the_run: vec![call("Ledger.__init__", json!([-1]), returns(Value::Null), json!([])), call("rulespkg.core.accept", json!([]), returns(Value::Null), json!([observe("Ledger.size", json!(1))]))] => "failed", "failed";
     a_length_observation_on_a_lost_class_is_skipped_and_fails_the_run: vec![call("Ledger.__init__", json!([-1]), returns(Value::Null), json!([])), call("rulespkg.core.accept", json!([]), returns(Value::Null), json!([{"length": "Ledger", "value": 1}]))] => "failed", "failed";
     a_callable_instance_is_kept_and_passed_back_and_never_called: vec![ saving("rulespkg.core.make_callable", json!([]), json!({"completes": true}), json!([]), "c"), call("rulespkg.core.accept", json!([saved("c")]), returns(Value::Null), json!([])), ] => "passed", "passed";
@@ -305,8 +305,8 @@ judged! {
 }
 
 /// The status of an observation whose expected value is lost or names a missing field. A missing field is a mismatch at
-/// `changed`, and `unattempted` at `base`, as the base's error shows. An unresolved value makes the whole run an error, so it
-/// has no step status: its row is in the table.
+/// `changed`, and `unattempted` at `base`, as the base's error shows. A value that cannot be resolved is
+/// `unattempted` at both, which makes the run an error: its row is in the table.
 #[test]
 fn a_lost_and_missing_expected_value_give_their_observations_their_status() {
     let lost = vec![
