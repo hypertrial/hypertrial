@@ -132,6 +132,73 @@ pub fn apply_change(
     })
 }
 
+/// The code files that both snapshots hold, with different bytes, whose code outside every definition differs.
+///
+/// "Code outside every definition" is what the language's significant tokens leave once the lines of each definition
+/// are taken out, so a comment, a blank line or a change of layout does not count, and module-level code and imports do.
+/// A file that a fault stops from being read on either side is listed, since its code cannot then be compared. Only a file
+/// that both sides hold is judged: an added or removed file is the symbols' business. The result is in path order.
+pub fn code_changed_outside_definitions(
+    base: &Snapshot,
+    changed: &Snapshot,
+    languages: &[&dyn Language],
+) -> Result<Vec<RelPath>, RepositoryError> {
+    let mut found = Vec::new();
+    for (path, entry) in base.files() {
+        let modified = matches!(changed.file(path), Some(other) if other != entry);
+        if !modified {
+            continue;
+        }
+        for language in languages
+            .iter()
+            .filter(|language| language.recognizes(path))
+        {
+            let before = outside_tokens(base, path, *language)?;
+            let after = outside_tokens(changed, path, *language)?;
+            if before.is_none() || after.is_none() || before != after {
+                found.push(path.clone());
+                break;
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The depth and text of each significant token of `path` that lies on no line of a definition, in file order. `None` when
+/// the file cannot be read as tokens: its text is not UTF-8, or the language reports a fault in it.
+fn outside_tokens(
+    snapshot: &Snapshot,
+    path: &RelPath,
+    language: &dyn Language,
+) -> Result<Option<Vec<(u32, String)>>, RepositoryError> {
+    let Ok(text) = String::from_utf8(snapshot.read_bytes(path)?) else {
+        return Ok(None);
+    };
+    let scan = language.scan(path, &text);
+    if !scan.faults.is_empty() {
+        return Ok(None);
+    }
+    // A module's range is its whole file, so it is not a definition for this purpose.
+    let spans: Vec<(u32, u32)> = scan
+        .definitions
+        .iter()
+        .filter(|definition| definition.kind != SymbolKind::Module)
+        .map(|definition| (definition.lines.start(), definition.lines.end()))
+        .collect();
+    let outside = language
+        .significant_tokens(&text)
+        .into_iter()
+        .filter(|token| {
+            !spans
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(&token.line))
+        })
+        .map(|token| (token.depth, token.text))
+        .collect();
+    Ok(Some(outside))
+}
+
 /// The files that differ. A removed file and an added file with the same bytes and mode are one rename.
 fn file_changes(base: &Snapshot, changed: &Snapshot) -> Vec<FileChange> {
     let mut removed: Vec<(&RelPath, &FileEntry)> = Vec::new();

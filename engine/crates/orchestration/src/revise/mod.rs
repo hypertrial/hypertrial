@@ -45,6 +45,7 @@ mod error;
 mod ledger;
 mod report;
 mod restamp;
+mod select;
 mod symbols;
 
 pub use error::ReviseError;
