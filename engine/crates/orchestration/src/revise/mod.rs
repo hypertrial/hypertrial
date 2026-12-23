@@ -45,6 +45,7 @@ mod error;
 mod ledger;
 mod report;
 mod restamp;
+mod select;
 mod symbols;
 
 pub use error::ReviseError;
@@ -58,8 +59,8 @@ use crate::ports::{CheckRunner, NonceSource};
 use crate::report::{EngineReport, Environment};
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use hypertrial_contracts::{
-    Check, CheckResult, Claim, Cost, Digest, Network, Obligation, Record, RecordId, Revision,
-    Symbol,
+    Check, CheckResult, Claim, Cost, Digest, Network, Obligation, Purpose, Record, RecordId,
+    Revision, Symbol,
 };
 use hypertrial_decision::{
     Ambiguity, CarryClass, Corroboration, Finding, OrphanReason, RevisionFacts, carry_findings,
@@ -125,7 +126,12 @@ pub fn check(
     // Read before any check runs, so an unreadable ancestor stops the check before anything is run or written (O93).
     let has_base = base_of(ledger, &manifest)?.is_some();
     let checks = checks_of(&records);
-    let round = checks::run_all(ledger, snapshot, revision, &checks, ports)?;
+    let purpose = if has_base {
+        Purpose::Changed
+    } else {
+        Purpose::Base
+    };
+    let round = checks::run_all(ledger, snapshot, revision, purpose, &checks, ports)?;
     records.extend(round.records);
     let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
@@ -330,7 +336,14 @@ pub fn revise(
         });
     }
     let checks = checks_of(&restamped);
-    let round = checks::run_all(ledger, &changed.changed, &revision, &checks, ports)?;
+    let round = checks::run_all(
+        ledger,
+        &changed.changed,
+        &revision,
+        Purpose::Changed,
+        &checks,
+        ports,
+    )?;
     let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
     let origin = origin_of(&changed.changed)?;
     commit(

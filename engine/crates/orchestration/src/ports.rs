@@ -156,6 +156,9 @@ pub struct CheckInputs {
     /// The symbols the check is about, sorted: the subjects of the claims whose obligations the check discharges. A runner
     /// counts a run only when it reaches one of them, so a result that reached none of them is not evidence of the claim.
     pub subjects: Vec<Symbol>,
+    /// Why the run is made (O92). A build, and a check of a revision with no base, pass `Base`. A revise at the new
+    /// revision, and a check of a revision that has a base, pass `Changed`. The runner passes it on to the harness.
+    pub purpose: Purpose,
 }
 
 /// What a check run produced: the result record and the log the run wrote.

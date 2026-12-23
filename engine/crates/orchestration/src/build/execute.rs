@@ -16,8 +16,8 @@ use super::state::{DisagreeInput, Rejected, StageOut, State};
 use super::{BuildError, Halt, Run, Step};
 use crate::ports::{CheckInputs, CheckOutcome, IdKind, OutcomeMismatch};
 use hypertrial_contracts::{
-    Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Record, RecordId,
-    ResultRef, RunOutcome, Source, Symbol,
+    Basis, Check, CheckRef, Cites, Claim, Digest, Evidences, Method, Provenance, Purpose, Record,
+    RecordId, ResultRef, RunOutcome, Source, Symbol,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,6 +123,7 @@ fn begin(
             revision: inventory.revision.clone(),
             nonce,
             subjects,
+            purpose: Purpose::Base,
         });
     }
     let result_id = run
@@ -139,6 +140,7 @@ fn begin(
         revision: inventory.revision.clone(),
         nonce,
         subjects,
+        purpose: Purpose::Base,
     })
 }
 
@@ -196,6 +198,7 @@ fn reuse(
         revision: inventory.revision.clone(),
         nonce,
         subjects: vec![target.claim.subject().clone()],
+        purpose: Purpose::Base,
     };
     let outcome = CheckOutcome {
         result,
