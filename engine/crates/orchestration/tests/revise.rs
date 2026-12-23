@@ -1623,7 +1623,7 @@ fn a_failure_that_does_not_count_is_judged_as_today_on_a_network_with_no_base() 
     }));
     commit(&ws.store, &revision, &base, &records);
     let runner = enqueue_failure_that_does_not_count();
-    for round in 1..=2 {
+    for round in 1..=3 {
         let report = check_with(&ws, &revision, &base, &runner).expect("check");
         assert!(
             report.corroborated.contains(&id(CLAIM_ENQUEUE)),
