@@ -36,7 +36,8 @@ pub(super) fn is_event_stream(content_type: Option<&str>) -> bool {
 
 /// The message object of the stream `raw`, as JSON bytes for `reply::success`. `key` is the secret the attempt was signed
 /// with. A stream that is not valid UTF-8, is not framed as events, holds an event out of order or one that does not
-/// parse, reports an error, or ends before `message_stop` is malformed, with a fixed phrase that says which.
+/// parse, reports an error, gives no output count, or ends before `message_stop` is malformed, with a fixed phrase that
+/// says which. A stream that holds the key is refused with the key's phrase, whether or not it stopped.
 pub(super) fn assemble(raw: &[u8], key: &str) -> Result<Vec<u8>, ProviderError> {
     let text = std::str::from_utf8(raw).map_err(|_| malformed(NOT_UTF8))?;
     let mut assembly = Assembly::new(key);
@@ -59,12 +60,31 @@ pub(super) fn assemble(raw: &[u8], key: &str) -> Result<Vec<u8>, ProviderError> 
     }
     // A pending event that the body ends inside was not received, so it is dropped with `event`.
     let leaked = assembly.leaked;
+    if leaked && assembly.phase != Phase::Stopped {
+        // Without a stop no usage is final, so this refusal reads none, as the cut stream it is would be charged.
+        return Err(malformed(reply::KEY_REASON));
+    }
     let message = assembly.finish()?;
     let bytes = serde_json::to_vec(&message).map_err(|_| malformed(EVENT_SHAPE))?;
     if leaked {
         return Err(reply::unsafe_reply(&bytes));
     }
     Ok(bytes)
+}
+
+/// Whether an assembly error only says that the stream had not stopped. A failed read keeps its own error for such a
+/// stream, and reports any other reason the bytes hold.
+pub(super) fn merely_unstopped(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Malformed { reason, .. } if *reason == CUT_SHORT)
+}
+
+/// The bytes of `raw` without a last character that the read did not finish. A read that failed can stop inside a
+/// character, which says nothing about the stream.
+pub(super) fn read_prefix(raw: &[u8]) -> &[u8] {
+    match std::str::from_utf8(raw) {
+        Err(error) if error.error_len().is_none() => &raw[..error.valid_up_to()],
+        _ => raw,
+    }
 }
 
 fn malformed(reason: &'static str) -> ProviderError {
@@ -737,6 +757,112 @@ mod tests {
     }
 
     #[test]
+    fn each_cache_count_is_the_largest_seen_and_a_null_or_smaller_one_changes_nothing() {
+        let stream = event(
+            "message_start",
+            &json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 3, "output_tokens": 1,
+                          "cache_creation_input_tokens": 8000, "cache_read_input_tokens": 500}
+            }}),
+        ) + &block_start(0, json!({"type": "text", "text": ""}))
+            + &block_stop(0)
+            + &delta_event(
+                json!({"stop_reason": "end_turn"}),
+                Some(
+                    json!({"output_tokens": 5, "cache_creation_input_tokens": null,
+                            "cache_read_input_tokens": 0}),
+                ),
+            )
+            + &event("message_stop", &json!({"type": "message_stop"}));
+        let message = assembled(&stream);
+        assert_eq!(
+            message["usage"]["cache_creation_input_tokens"], 8000,
+            "a null does not erase it"
+        );
+        assert_eq!(
+            message["usage"]["cache_read_input_tokens"], 500,
+            "a smaller count does not lower it"
+        );
+    }
+
+    #[test]
+    fn the_last_stop_reason_that_is_not_null_stands_over_an_earlier_one() {
+        let two_reasons = |first: &str, second: &str| {
+            start()
+                + &block_start(0, json!({"type": "text", "text": ""}))
+                + &block_stop(0)
+                + &delta_event(
+                    json!({"stop_reason": first}),
+                    Some(json!({"output_tokens": 5})),
+                )
+                + &delta_event(
+                    json!({"stop_reason": second}),
+                    Some(json!({"output_tokens": 6})),
+                )
+                + &event("message_stop", &json!({"type": "message_stop"}))
+        };
+        assert_eq!(
+            assembled(&two_reasons("end_turn", "max_tokens"))["stop_reason"],
+            "max_tokens"
+        );
+        assert_eq!(
+            assembled(&two_reasons("max_tokens", "end_turn"))["stop_reason"],
+            "end_turn"
+        );
+    }
+
+    #[test]
+    fn a_later_message_delta_without_a_count_keeps_the_earlier_count() {
+        let stream = start()
+            + &block_start(0, json!({"type": "text", "text": ""}))
+            + &block_stop(0)
+            + &delta_event(
+                json!({"stop_reason": null}),
+                Some(json!({"output_tokens": 50})),
+            )
+            + &delta_event(json!({"stop_reason": "end_turn"}), None)
+            + &event("message_stop", &json!({"type": "message_stop"}));
+        let message = assembled(&stream);
+        assert_eq!(message["usage"]["output_tokens"], 50);
+        assert_eq!(message["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn a_stream_that_holds_the_key_and_did_not_stop_is_refused_with_the_key_phrase_and_no_usage() {
+        let stream =
+            start() + &block_start(0, json!({"type": "text", "text": KEY})) + &block_stop(0);
+        assert!(matches!(
+            refused(&stream, KEY),
+            ProviderError::Malformed {
+                reason: reply::KEY_REASON,
+                usage: None,
+                model: None
+            }
+        ));
+    }
+
+    #[test]
+    fn a_failed_read_that_stops_inside_a_character_is_cut_short_and_an_error_event_is_not() {
+        let whole = text_stream(&["é"]);
+        let at = whole.find('é').expect("the character");
+        let cut = &whole.as_bytes()[..at + 1];
+        let error = assemble(read_prefix(cut), "").expect_err("the stream had not stopped");
+        assert_eq!(reason_of(&error), CUT_SHORT);
+        assert!(merely_unstopped(&error));
+        let failed = refused(
+            &(start()
+                + &event(
+                    "error",
+                    &json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+                )),
+            "",
+        );
+        assert!(!merely_unstopped(&failed));
+    }
+
+    #[test]
     fn crlf_and_cr_line_ends_assemble_as_lf_does() {
         let lf = text_stream(&["a", "b"]);
         assert_eq!(
@@ -859,6 +985,17 @@ mod tests {
             (
                 "a known event after message_stop",
                 text_stream(&["x"]) + &block_start(1, json!({"type": "text", "text": ""})),
+            ),
+            (
+                "a content block after message_delta",
+                start()
+                    + &block_start(0, json!({"type": "text", "text": ""}))
+                    + &block_stop(0)
+                    + &delta_event(
+                        json!({"stop_reason": "end_turn"}),
+                        Some(json!({"output_tokens": 5})),
+                    )
+                    + &block_start(1, json!({"type": "text", "text": ""})),
             ),
             (
                 "message_delta after message_stop",

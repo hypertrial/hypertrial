@@ -164,6 +164,9 @@ pub(super) fn value_has_key(value: &Value, key: &str) -> bool {
     }
 }
 
+/// The phrase of a reply that contains the configured key.
+pub(super) const KEY_REASON: &str = "the reply contains the configured key";
+
 /// A reply that contains the configured key is refused, and its content is dropped. Its usage is still read, so the
 /// attempt is charged as an answered reply.
 pub(super) fn unsafe_reply(body: &[u8]) -> ProviderError {
@@ -171,7 +174,7 @@ pub(super) fn unsafe_reply(body: &[u8]) -> ProviderError {
         .ok()
         .and_then(|root| usage(root.get("usage")).ok());
     ProviderError::Malformed {
-        reason: "the reply contains the configured key",
+        reason: KEY_REASON,
         usage,
         model: None,
     }

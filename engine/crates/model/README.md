@@ -107,8 +107,10 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   known event after `message_stop`, is malformed (`a stream event is out of order`), and so is a delta that does not fit its
   block, such as a `text_delta` in a thinking block (`a stream delta does not fit its content block`). An `error` event is
   malformed (`the stream reported an error`) wherever it comes. A stream that ends before `message_stop` is cut short (`the
-  reply was cut short`). A read that fails or times out after `message_stop` has been read leaves a complete stream, which is
-  judged as one. A body over the 8 MiB limit is refused, even when its stream was complete before the limit. The text deltas of a text block are joined in order. `thinking` and `redacted_thinking` blocks are
+  reply was cut short`). A read that fails or times out leaves the bytes it got, and those bytes are judged as a stream. A stream
+  that stopped is judged, and a reason the bytes hold (an `error` event, a rule broken, the key) is reported, charged as it
+  would be without the failed read. A stream that had not stopped keeps the read's own error (`the reply was cut short`, or
+  a timeout). A body over the 8 MiB limit is refused, even when its stream was complete before the limit. The text deltas of a text block are joined in order. `thinking` and `redacted_thinking` blocks are
   assembled, with their text, signature or data, so the reply rules skip them and still check them for the key. Any other
   block is kept as it started, and the reply rules refuse it. The counts are cumulative, so each one of the four the reply
   rules read is the largest seen, in `message_start` or any `message_delta`. A null count changes nothing, and a count that is
@@ -345,7 +347,8 @@ An outcome records the fields of `TransferEntry`. Three are optional, and a line
   `response_digest` is the SHA-256 of the body bytes received, and `response_bytes` is their number. For a streamed reply, those bytes are the raw event stream as read, whether or not it was cut short. A body that could
   not be read whole gives the digest and length of the bytes received, so the whole body's length is then not known: a
   body cut short, a read that timed out after the headers, and a body over the read limit, for which the digest and
-  length cover the first bytes up to the limit (8 MiB), and the outcome is `malformed` as before. Nothing is set when no
+  length cover the first bytes up to the limit (8 MiB), and the outcome is `malformed` as before. A streamed reply whose read failed after `message_stop` can be an accepted
+  answer, so its digest and length then cover only the bytes read. Nothing is set when no
   HTTP reply arrived: a transport failure before a response, a timed-out lookup, a refused connection, or a credential
   that could not be read. A refused call (attempt 0) and a budget stop have none. The raw body is not kept: the log holds
   no provider text, so a refused reply is traced by its request id in the provider's console and by its digest and length.
@@ -424,8 +427,9 @@ in the phase notes:
 8. The streamed reply. The stream reader follows the public streaming format, and no live call has confirmed its event names,
    their order, the `content-type` of a 200, or the output count of its `message_delta` events. The probe confirms them only
    as far as its report shows: `outcome` is `completed`, `structured_answer_validated` is `true`, and `usage` gives an output
-   count. The probe's error report names only the error variant, not the stream rule that failed, and the transfer log keeps
-   only a digest and length of the stream, so a `malformed` result needs a separate look at the stream's bytes.
+   count. The probe's error report names only the error variant. The transfer log's `cause` gives the phrase of the rule
+   that failed (for example, `the reply was cut short`), so a `malformed` result is read from the log, and no second call is
+   needed to learn the reason. The stream's bytes are not kept.
 
 ## Live probe
 

@@ -278,16 +278,18 @@ impl ClaudeProvider {
                 usage: None,
                 model: None,
             }),
-            // A read that failed or timed out after `message_stop` leaves a complete stream, whose answer is judged. A body
-            // over the limit is refused, and any other stream that did not stop is classified as before.
+            // A read that failed or timed out leaves the bytes it got, which are judged as a stream. A stream that stopped is
+            // judged, and a reason the bytes hold is reported. A stream that had not stopped keeps the read's own error. A
+            // body over the limit is refused.
             (200, Err(error))
                 if event_stream && !matches!(error, ureq::Error::BodyExceedsLimit(_)) =>
             {
-                match stream::assemble(&body, secret) {
+                match stream::assemble(stream::read_prefix(&body), secret) {
                     Ok(message) => {
                         reply::success(&message, request.schema.is_some(), &facts, secret)
                     }
-                    Err(_) => Err(body_error(error)),
+                    Err(reason) if stream::merely_unstopped(&reason) => Err(body_error(error)),
+                    Err(reason) => Err(reason),
                 }
             }
             (200, Err(error)) => Err(body_error(error)),

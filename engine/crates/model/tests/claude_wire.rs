@@ -1642,18 +1642,29 @@ fn a_stream_whose_first_event_comes_at_once_and_whose_last_comes_seconds_later_c
 /// A 200 whose event stream `body` comes as one chunk of a chunked body. The server then waits `stall` and closes, or
 /// closes at once when there is none. Without the final chunk the body is cut short.
 fn chunked_base_url(body: &str, stall: Option<Duration>) -> String {
+    chunked_base_url_as("text/event-stream", body, stall)
+}
+
+fn chunked_base_url_as(content_type: &str, body: &str, stall: Option<Duration>) -> String {
+    chunked_bytes_base_url(content_type, body.as_bytes(), stall)
+}
+
+/// The same as `chunked_base_url_as`, for a body that need not be text.
+fn chunked_bytes_base_url(content_type: &str, body: &[u8], stall: Option<Duration>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let address = listener.local_addr().expect("address");
-    let wire = format!(
-        "HTTP/1.1 200 OK\r\nrequest-id: req_test_456\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
-        body.len(),
-        body
-    );
+    let mut wire = format!(
+        "HTTP/1.1 200 OK\r\nrequest-id: req_test_456\r\ncontent-type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    wire.extend_from_slice(b"\r\n");
     thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut request = [0_u8; 4096];
             let _ = stream.read(&mut request);
-            let _ = stream.write_all(wire.as_bytes());
+            let _ = stream.write_all(&wire);
             let _ = stream.flush();
             if let Some(pause) = stall {
                 thread::sleep(pause);
@@ -1762,4 +1773,110 @@ fn a_stream_without_an_output_count_is_malformed_and_charged_the_worst_case() {
     );
     assert_eq!(attempts, 1);
     assert_eq!(sink.entries()[0].cost, reserved(&sink));
+}
+
+fn error_event() -> String {
+    event(
+        "error",
+        &json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+    )
+}
+
+#[test]
+fn an_error_event_before_a_dropped_read_is_reported_as_the_error() {
+    let base_url = chunked_base_url(&(message_start(3) + &error_event()), None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the stream reported an error",
+            usage: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn an_error_event_before_a_stalled_read_is_reported_as_the_error_not_a_timeout() {
+    let base_url = chunked_base_url(
+        &(message_start(3) + &error_event()),
+        Some(Duration::from_secs(2)),
+    );
+    let (gateway, _, _) = gateway_with_timeout(&base_url, Duration::from_millis(300));
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the stream reported an error",
+            usage: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_key_in_a_stream_cut_before_its_stop_is_refused_with_the_key_phrase() {
+    let base_url = chunked_base_url(&(message_start(3) + &text_block(0, FAKE_KEY)), None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply contains the configured key",
+            usage: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_complete_stream_with_the_key_cut_after_its_stop_is_charged_its_usage() {
+    let body = message_start(3) + &text_block(0, FAKE_KEY) + &message_end("end_turn", 5);
+    let base_url = chunked_base_url(&body, None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply contains the configured key",
+            usage: Some(usage_of(3, 5)),
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_json_200_cut_short_keeps_the_read_error_and_is_charged_the_worst_case() {
+    let base_url = chunked_base_url_as("application/json", "{\"id\":", None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply was cut short",
+            usage: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_read_that_stops_inside_a_character_is_cut_short_not_an_invalid_stream() {
+    let whole = (message_start(3) + &text_block(0, "é")).into_bytes();
+    let at = whole
+        .windows(2)
+        .position(|pair| pair == [0xC3, 0xA9])
+        .expect("the character");
+    let base_url = chunked_bytes_base_url("text/event-stream", &whole[..at + 1], None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply was cut short",
+            usage: None,
+            model: None,
+        }
+    );
 }

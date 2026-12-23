@@ -109,8 +109,8 @@ pub struct Request {
     pub recorded_at: String,
 }
 
-/// The largest output limit for a request. The API refuses a non-streaming call longer than this, and a call this long
-/// could run past the per-attempt limit. The value is a cap this crate sets, not a figure the API documents.
+/// The largest output limit for a request. A call this long could run past the per-attempt limit. The value is a cap
+/// this crate sets, not a figure the API documents.
 pub const MAX_OUTPUT_TOKENS: u32 = 16_384;
 
 /// Prints lengths and digests for the system text and the schema, never their contents.
