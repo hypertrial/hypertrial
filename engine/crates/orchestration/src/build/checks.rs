@@ -181,12 +181,9 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
             )?);
         }
     }
+    // Identical checks are one answer already: gather keeps one item per key. Reasons are never merged, so a repeated reason is a
+    // second answer.
     answers.sort_by_key(Answer::order);
-    // Two identical checks are one check. Reasons are never merged, so a repeated reason is a second answer.
-    answers.dedup_by(|later, kept| match (later, kept) {
-        (Answer::Check(a), Answer::Check(b)) => a.key() == b.key(),
-        _ => false,
-    });
     // Exactly one answer per obligation: one check, or one reason (O94). The first given is kept, and each other is refused and
     // listed.
     let mut answered: BTreeSet<RecordId> = BTreeSet::new();
@@ -479,7 +476,7 @@ class WaitingQueue:
             call: RecordId::new("call-checks").expect("a call identifier"),
             model: Text::new("a-model").expect("a model"),
             cost: Cost::from_micro_dollars(5_000),
-            prompt_version: Text::new("checks/12").expect("a prompt version"),
+            prompt_version: Text::new("checks/13").expect("a prompt version"),
         }
     }
 

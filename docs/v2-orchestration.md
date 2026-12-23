@@ -471,7 +471,7 @@ every check, in this order:
   star imports of one module are read together, and a container that is unsettled this way leaves its members unsettled
   too. A re-export chain longer than the engine follows, or a cycle, is `Unresolved::TooManyHops`, unsettled in the same
   way. An order deeper than 256 classes is unsettled, and it is not kept for a later lookup. The rules are the engine's
-  and read the source, not a run: they do not make a check true.
+  and read the source, not a run: they do not make a check true. A `__len__` set outside the class body (`Late.__len__ = f`) does not count, so a length of that class is refused.
 
 **Obligations no check can search (O75).** Every obligation stays in the report: none is dropped from it. Four of the five shapes are not asked: each such obligation is listed in the checks stage's rejected list as "not checkable: " followed by its reason, and stays unchecked. Shape (3) is asked and marked. The shapes are decided by `Hierarchy::unsearchable` in `validate/contract.rs`, and tested in this order:
 - Shape (3), asked: the `__init__` of a class whose constructor is the package's. A check can call it, but the stub search cannot stub it (`stub_owner`, harness.py 572), so the obligation is asked and its claim is reported `cannot_be_searched`.
@@ -814,7 +814,7 @@ The reply is `{"checks": [{"obligation", "body", "failing_control", "witness"}],
 reason is the answer: there is no repair, the obligation stays a gap, it is listed with the reason, and it is counted (`checks.inexpressible`). The instruction says to give a reason, not a substitute that tests something else. This
 holds in the build too. The prompt also says that only relative file names in the working directory can be written, and that arguments are positional.
 
-**Validators.** An assignment, a `length` and a step inside a repeat reach a subject as a call does. A `save` binds in written order. A name the harness would refuse is refused, and what the engine cannot settle is left to the harness, as today (O74).
+**Validators.** An assignment, a `length` and a step inside a repeat reach a subject as a call does. A `save` binds in written order. A read of a property through a kept result counts as reaching that property, because the harness settles the class. A name the harness would refuse is refused, and what the engine cannot settle is left to the harness, as today (O74).
 
 ### New checks in `revise` (O95 to O97)
 

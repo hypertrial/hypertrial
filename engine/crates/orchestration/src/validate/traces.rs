@@ -88,8 +88,8 @@ fn read_trace(
             _ => check.witness,
         }),
         Ok(_) => Err(format!("the {slot} is not read as a check")),
-        // The text is one JSON value, so a duplicate key is the only syntax error left here. serde's position is the probe's,
-        // not the trace's, so the position is cut.
+        // A duplicate key is reported as one. Other syntax errors, such as a number out of range or nesting past the limit, are
+        // reported as they are. serde's position is the probe's, not the trace's, so the position is cut.
         Err(RecordError::InvalidJson { reason }) if reason.contains("duplicate key") => {
             Err(format!(
                 "the {slot} repeats a key: {}",
@@ -150,13 +150,22 @@ pub fn check_rules(
     }
     let strict = matches!(verdict, Some(Unsearchable::Refused(_)));
     let observed = observed_subject(index, subject);
+    let class = is_class(index, subject);
     for (name, trace) in traces(check) {
         if observed == Observed::Plain && calls_property(&mut hierarchy, trace, &resolved) {
             return Err(format!(
                 "the {name} calls {subject}, which is a property: the harness reads a property, so read it in an observation"
             ));
         }
-        if !calls(&mut hierarchy, trace, &resolved, strict, observed) {
+        if !calls(
+            index,
+            &mut hierarchy,
+            trace,
+            &resolved,
+            strict,
+            observed,
+            class,
+        ) {
             return Err(format!("the {name} does not call the subject {subject}"));
         }
         harness_contract_in(&mut hierarchy, name, trace)?;
@@ -218,18 +227,25 @@ fn observed_subject(index: &SymbolIndex, subject: &Symbol) -> Observed {
 /// assignment by the property it sets (a setter runs), and a length by its class's `__len__` (O90). An observation of an
 /// attribute reads `subject` as `observed` allows (O79). `subject` is the resolved symbol's text.
 fn calls(
+    index: &SymbolIndex,
     hierarchy: &mut Hierarchy<'_>,
     trace: &Trace,
     subject: &str,
     strict: bool,
     observed: Observed,
+    class: bool,
 ) -> bool {
     flat_steps(trace).into_iter().any(|step| {
         let reaches = match step {
             Flat::Call(call) => resolve_call_in(hierarchy, call.call.operation.as_str())
                 .is_ok_and(|named| counts_as_call(&named, subject, strict)),
+            // An unsettled assignment may set a property of the subject, which runs its setter, or enter a class through its
+            // member. No assignment runs a function or a method, so an unsettled name does not reach one (O90).
             Flat::Assign(assign) => resolve_observation_in(hierarchy, assign.assign.name.as_str())
-                .is_some_and(|named| counts_as_call(&named, subject, strict)),
+                .is_some_and(|named| {
+                    (!named.unsettled || observed != Observed::Never || class)
+                        && counts_as_call(&named, subject, strict)
+                }),
         };
         reaches
             || step
@@ -246,17 +262,34 @@ fn calls(
                         resolve_call_in(hierarchy, &format!("{}.__len__", class.as_str()))
                             .is_ok_and(|named| counts_as_call(&named, subject, strict))
                     }
-                    // A saved field is read through the kept result, whose class is not settled, so the harness decides (O74). It
-                    // counts only as a read of a property the field's name matches, and not under the strict rule.
+                    // A saved field is read through the kept result, whose class is not settled, so the harness decides (O74). For a
+                    // property it counts as a read of the property the field's name matches. For a class it counts when the class
+                    // has a property of that name, since the harness enters the class through its member. Neither counts under the
+                    // strict rule.
                     hypertrial_contracts::Observed::Saved(reference) => {
-                        observed != Observed::Never
-                            && !strict
+                        !strict
                             && reference.field().is_some_and(|field| {
-                                field.as_str() == subject.rsplit('.').next().unwrap_or(subject)
+                                let name = field.as_str();
+                                if observed != Observed::Never {
+                                    name == subject.rsplit('.').next().unwrap_or(subject)
+                                } else {
+                                    class && class_has_property(index, subject, name)
+                                }
                             })
                     }
                 })
     })
+}
+
+/// Whether `subject` is a class of the package, which the harness enters through its members.
+fn is_class(index: &SymbolIndex, subject: &Symbol) -> bool {
+    matches!(index.resolve(subject), Resolution::Defined(definition) if definition.kind == SymbolKind::Class)
+}
+
+/// Whether the class `subject` has a property named `field`.
+fn class_has_property(index: &SymbolIndex, subject: &str, field: &str) -> bool {
+    Symbol::new(&format!("{subject}.{field}"))
+        .is_ok_and(|member| observed_subject(index, &member) != Observed::Never)
 }
 
 /// Whether a resolved observation counts as a read of `subject` (O79). A plain property is read as a settled call would be. A
@@ -2868,32 +2901,34 @@ Late.__len__ = _measure
     #[test]
     fn a_kept_result_read_does_not_count_under_the_strict_rule() {
         // `Frozen`'s property `size` is skipped by the strict rule, so only a settled step counts. A kept result is not settled,
-        // and an unsettled call is not settled either: the body is refused under the search, and accepted without it.
-        let body = trace(vec![
-            kept(
-                "queue.helper",
-                json!([1]),
-                json!({"completes": true}),
-                json!([]),
-                "l",
-            ),
-            call_with(
-                "queue.helper",
-                json!([1]),
-                json!({"returns": 1}),
-                json!([{"saved": "l.size", "value": 1}]),
-            ),
-        ]);
-        let control = trace(vec![call_with(
-            "queue.helper",
-            json!([1]),
-            json!({"returns": 2}),
-            json!([]),
-        )]);
+        // and an unsettled call is not settled either. Both the body and the failing control reach the subject only through a
+        // saved read: the body is refused under the search, and both are accepted without it.
+        let read = |value: i64| {
+            trace(vec![
+                kept(
+                    "queue.helper",
+                    json!([1]),
+                    json!({"completes": true}),
+                    json!([]),
+                    "l",
+                ),
+                call_with(
+                    "queue.helper",
+                    json!([1]),
+                    json!({"returns": value}),
+                    json!([{"saved": "l.size", "value": value}]),
+                ),
+            ])
+        };
+        let body = read(1);
+        let control = read(2);
         let witness = body.clone();
         let reason = strict_rules(&body, &control, &witness, StubSearch::Required)
-            .expect_err("the strict rule does not count an unsettled read");
-        assert!(reason.contains("does not call the subject"), "{reason}");
+            .expect_err("the strict rule does not count a saved read");
+        assert!(
+            reason.starts_with("the body does not call the subject"),
+            "{reason}"
+        );
         assert_eq!(
             strict_rules(&body, &control, &witness, StubSearch::NotRequired),
             Ok(())
@@ -3065,5 +3100,328 @@ Late.__len__ = _measure
         assert!(!refusal.contains("repeats a key"), "{refusal}");
         assert!(refusal.starts_with("witness"), "{refusal}");
         let _ = witness;
+    }
+
+    /// A package with a function and a class that has a class attribute and a method, for the reach of an assignment (O90).
+    const CORE: &str = "\
+def make_box():
+    return 1
+
+
+class NoInit:
+    count = 0
+
+    def go(self):
+        return 1
+";
+
+    fn core_index() -> SymbolIndex {
+        index_of(&[
+            ("pkg/__init__.py", "from .core import make_box, NoInit\n"),
+            ("pkg/core.py", CORE),
+        ])
+    }
+
+    /// The rules of a check on `subject` in the core package.
+    fn core_rules(
+        subject: &str,
+        body: &Value,
+        control: &Value,
+        witness: &Value,
+        stubs: StubSearch,
+    ) -> Result<(), String> {
+        let check = check(body, control, witness)?;
+        check_rules(
+            &core_index(),
+            "pkg",
+            &Symbol::new(subject).expect("a subject"),
+            &check,
+            stubs,
+        )
+    }
+
+    #[test]
+    fn an_assignment_to_a_class_attribute_does_not_reach_a_function_or_a_method() {
+        // `count` is a plain class attribute, not a property, so setting it runs no code of the subject (ruling 1).
+        let body = trace(vec![
+            call_with("NoInit.__init__", json!([]), returns_null(), json!([])),
+            assign("NoInit.count", json!(3)),
+        ]);
+        let control = trace(vec![call_with(
+            "make_box",
+            json!([]),
+            json!({"returns": 2}),
+            json!([]),
+        )]);
+        let witness = trace(vec![call_with(
+            "make_box",
+            json!([]),
+            json!({"returns": 1}),
+            json!([]),
+        )]);
+        for subject in ["pkg.core.make_box", "pkg.core.NoInit.go"] {
+            let reason = core_rules(subject, &body, &control, &witness, StubSearch::Required)
+                .expect_err("a plain class attribute reaches no function or method");
+            assert!(
+                reason.contains("does not call the subject"),
+                "{subject}: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_read_of_a_property_reaches_a_class_subject_only_without_the_search() {
+        // The harness enters a class through its member, so a read of one of its properties through a kept result reaches the
+        // class (ruling 4). Under the search a class is unstubbable, so it is refused whatever its traces do.
+        let read = |field: &str| {
+            trace(vec![
+                // `Plain` is not a member of the class, so only the saved read can reach `WaitingQueue`.
+                kept(
+                    "Plain.__init__",
+                    json!([]),
+                    json!({"completes": true}),
+                    json!([]),
+                    "q",
+                ),
+                call_with(
+                    "count_of",
+                    json!([[]]),
+                    json!({"returns": 0}),
+                    json!([{"saved": format!("q.{field}"), "value": 1}]),
+                ),
+            ])
+        };
+        let (control, witness) = enqueue_traces();
+        let class = "pkg.queue.WaitingQueue";
+        assert_eq!(
+            rules(
+                class,
+                &read("capacity"),
+                &control,
+                &witness,
+                StubSearch::NotRequired
+            ),
+            Ok(())
+        );
+        let refusal = rules(
+            class,
+            &read("capacity"),
+            &control,
+            &witness,
+            StubSearch::Required,
+        )
+        .expect_err("a class is unstubbable under the search");
+        assert!(refusal.contains("is not checkable"), "{refusal}");
+        // `extra` is not a property of the class, so the read reaches nothing.
+        let reason = rules(
+            class,
+            &read("extra"),
+            &control,
+            &witness,
+            StubSearch::NotRequired,
+        )
+        .expect_err("the class has no property `extra`");
+        assert!(
+            reason.starts_with("the body does not call the subject"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_saved_read_is_ignored_when_the_subject_is_not_a_property() {
+        // `enqueue` is a method, which an observation never reads, so a saved field named `enqueue` reaches nothing.
+        let body = trace(vec![
+            kept(
+                "WaitingQueue.__init__",
+                json!([1]),
+                json!({"completes": true}),
+                json!([]),
+                "q",
+            ),
+            call_with(
+                "count_of",
+                json!([[]]),
+                json!({"returns": 0}),
+                json!([{"saved": "q.enqueue", "value": 1}]),
+            ),
+        ]);
+        let (control, witness) = enqueue_traces();
+        let reason = rules(ENQUEUE, &body, &control, &witness, StubSearch::Required)
+            .expect_err("a method is not read by an observation");
+        assert!(
+            reason.starts_with("the body does not call the subject"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_unsettled_step_excuses_a_missing_construction_for_a_length() {
+        // `queue.helper` is unsettled and may build the `WaitingQueue` that the length reads (harness.py 395-397).
+        let lazy = call_with("queue.helper", json!([1]), json!({"returns": 1}), json!([]));
+        let read = |value: i64| {
+            trace(vec![
+                lazy.clone(),
+                call_with(
+                    "count_of",
+                    json!([[]]),
+                    json!({"returns": 0}),
+                    json!([{"length": "WaitingQueue", "value": value}]),
+                ),
+            ])
+        };
+        assert_eq!(
+            rules(LEN, &read(1), &read(2), &read(1), StubSearch::NotRequired),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_earlier_unsettled_step_excuses_a_missing_construction_for_an_assignment() {
+        let lazy = call_with("queue.helper", json!([1]), json!({"returns": 1}), json!([]));
+        let set = |value: i64| {
+            trace(vec![
+                lazy.clone(),
+                assign("WaitingQueue.capacity", json!(value)),
+            ])
+        };
+        assert_eq!(
+            rules(CAPACITY, &set(3), &set(4), &set(1), StubSearch::Required),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_number_out_of_range_is_not_reported_as_a_repeated_key() {
+        let (control, witness) = enqueue_traces();
+        let refusal = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            "1e999",
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("a number out of range is not a trace");
+        assert!(refusal.starts_with("the body is not read: "), "{refusal}");
+        assert!(!refusal.contains("repeats a key"), "{refusal}");
+    }
+
+    #[test]
+    fn a_nesting_past_the_limit_is_not_reported_as_a_repeated_key() {
+        let (control, witness) = enqueue_traces();
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let refusal = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &deep,
+            &control.to_string(),
+            &witness.to_string(),
+        )
+        .expect_err("a nesting past the limit is not a trace");
+        assert!(refusal.starts_with("the body is not read: "), "{refusal}");
+        assert!(!refusal.contains("repeats a key"), "{refusal}");
+    }
+
+    #[test]
+    fn a_read_error_other_than_a_repeated_key_names_its_own_slot() {
+        let (control, witness) = enqueue_traces();
+        let as_control = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &control.to_string(),
+            "1e999",
+            &witness.to_string(),
+        )
+        .expect_err("a number out of range in the control");
+        assert!(
+            as_control.starts_with("the failing_control is not read: "),
+            "{as_control}"
+        );
+        let as_witness = parse_check(
+            &revision(),
+            &Provenance::Engine,
+            &control.to_string(),
+            &control.to_string(),
+            "1e999",
+        )
+        .expect_err("a number out of range in the witness");
+        assert!(
+            as_witness.starts_with("the witness is not read: "),
+            "{as_witness}"
+        );
+    }
+
+    /// The refusal of a body that calls `operation` once the queue is built and calls `enqueue`, with the usual control and
+    /// witness, on the subject `subject`.
+    fn refused_call_of(subject: &str, operation: &str) -> String {
+        let body = trace(vec![
+            construct(2),
+            enqueue("a"),
+            call_with(operation, json!([]), returns_null(), json!([])),
+        ]);
+        let (control, witness) = enqueue_traces();
+        rules(subject, &body, &control, &witness, StubSearch::Required)
+            .expect_err("the operation is refused")
+    }
+
+    #[test]
+    fn a_class_is_never_called_by_its_name_alone() {
+        let reason = refused_call_of(ENQUEUE, "WaitingQueue");
+        assert!(
+            reason.contains("calls WaitingQueue, which names the class WaitingQueue"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_dunder_is_never_called_except_as_a_constructor() {
+        let reason = refused_call_of(ENQUEUE, "WaitingQueue.__len__");
+        assert!(reason.contains("calls WaitingQueue.__len__"), "{reason}");
+    }
+
+    #[test]
+    fn a_property_that_is_the_subject_is_never_called() {
+        // The subject is the property, which the validator refuses a call of (the harness reads it, O79).
+        let reason = refused_call_of(CAPACITY, "WaitingQueue.capacity");
+        assert!(reason.contains("which is a property"), "{reason}");
+    }
+
+    #[test]
+    fn a_method_is_never_an_observation_on_a_call_step() {
+        let body = trace(vec![
+            construct(2),
+            call_with(
+                "WaitingQueue.enqueue",
+                json!(["a"]),
+                returns_null(),
+                json!([{"name": "WaitingQueue.enqueue", "value": 1}]),
+            ),
+        ]);
+        let (control, witness) = enqueue_traces();
+        let reason = rules(ENQUEUE, &body, &control, &witness, StubSearch::Required)
+            .expect_err("a method is not an attribute");
+        assert!(reason.contains("is a method, not an attribute"), "{reason}");
+    }
+
+    #[test]
+    fn a_method_of_a_kept_result_is_never_called() {
+        // A kept result's method is not a definition of the package, so the validator refuses a call of it (O74).
+        let body = trace(vec![
+            kept(
+                "WaitingQueue.__init__",
+                json!([1]),
+                json!({"completes": true}),
+                json!([]),
+                "q",
+            ),
+            enqueue("a"),
+            call_with("q.enqueue", json!(["b"]), returns_null(), json!([])),
+        ]);
+        let (control, witness) = enqueue_traces();
+        let reason = rules(ENQUEUE, &body, &control, &witness, StubSearch::Required)
+            .expect_err("a kept result's method is not a definition of the package");
+        assert!(
+            reason.contains("calls q.enqueue, which is not a definition of the package"),
+            "{reason}"
+        );
     }
 }
