@@ -17,8 +17,9 @@ use std::collections::BTreeSet;
 pub(crate) fn judge(inventory: &Inventory, state: &mut State) -> Step<()> {
     let network = network_of(state)?;
     let resolving = resolving(inventory, state);
+    // A build has no base, so only a counting failure holds a claim (O76).
     let outcomes =
-        corroborate_built(&network, &network, &resolving).map_err(BuildError::Decision)?;
+        corroborate_built(&network, &network, &resolving, false).map_err(BuildError::Decision)?;
     let mut corroborated = 0_u64;
     for (id, outcome) in outcomes {
         match outcome {

@@ -486,6 +486,11 @@ fn a_proposed_match_does_not_count_when_a_verdict_changes_or_is_not_judged() {
             run("passed", "passed", true),
             MatchFailure::Inconclusive(id(CHECK)),
         ),
+        // A failed run that does not count is not a counting run, so the proposal does not count either (O93 keeps this).
+        (
+            run("failed", "passed", true),
+            MatchFailure::Inconclusive(id(CHECK)),
+        ),
     ];
     for (run, expected) in cases {
         let proposal = ProposedMatch {

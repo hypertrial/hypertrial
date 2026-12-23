@@ -782,6 +782,28 @@ fn a_failed_run_that_does_not_count_holds_the_claim_and_is_behavior_changed() {
 }
 
 #[test]
+fn a_built_failure_that_does_not_count_holds_only_at_a_revision_with_a_base() {
+    // A build has no base, so it judges the failure as today (O76): the counting pass of the other check moves the claim.
+    // A check of a revision with a base holds it, since a failed result holds whether or not it counts (O93).
+    let mut values = two_checks_one_failing();
+    mirror(&mut values, RESULT, ("failed", "passed", true));
+    let network = network_of(&values);
+    let outcome_for = |has_base: bool| {
+        corroborate_built(&network, &network, &all_resolve(), has_base)
+            .expect("built")
+            .into_iter()
+            .find(|(name, _)| name == &id(FULL))
+            .expect("the claim is judged")
+            .1
+    };
+    assert!(matches!(outcome_for(false), Corroboration::Moved(_)));
+    assert_eq!(
+        outcome_for(true),
+        Corroboration::Stays(vec![Hold::CheckFailed { check: id(CHECK) }])
+    );
+}
+
+#[test]
 fn a_passed_run_that_does_not_count_corroborates_nothing_as_before() {
     let previous = network_of(&previous_with_second_check());
     for (control, witness) in [("error", true), ("failed", false), ("passed", true)] {
@@ -808,8 +830,8 @@ fn a_passed_run_that_does_not_count_corroborates_nothing_as_before() {
 #[test]
 fn a_fresh_build_holds_a_claim_whose_subject_does_not_resolve() {
     let values = network_of(&judged_values());
-    let outcomes =
-        corroborate_built(&values, &values, &symbols(&[DEQUEUE, WAITING_QUEUE])).expect("built");
+    let outcomes = corroborate_built(&values, &values, &symbols(&[DEQUEUE, WAITING_QUEUE]), false)
+        .expect("built");
     let outcome = outcomes
         .into_iter()
         .find(|(claim, _)| claim == &id(FULL))
@@ -821,7 +843,7 @@ fn a_fresh_build_holds_a_claim_whose_subject_does_not_resolve() {
 #[test]
 fn a_fresh_build_judges_a_check_with_no_result_as_no_result_and_never_as_an_orphan() {
     let values = network_of(&next_revision(&fixture_values()));
-    let outcomes = corroborate_built(&values, &values, &all_resolve()).expect("built");
+    let outcomes = corroborate_built(&values, &values, &all_resolve(), false).expect("built");
     let outcome = outcomes
         .into_iter()
         .find(|(claim, _)| claim == &id(FULL))
@@ -842,7 +864,7 @@ fn a_fresh_build_refuses_a_recorded_network_at_another_revision() {
     let recorded = network_of(&fixture_values());
     let current = network_of(&judged_values());
     assert!(matches!(
-        corroborate_built(&recorded, &current, &all_resolve()),
+        corroborate_built(&recorded, &current, &all_resolve(), false),
         Err(DecisionError::NotOneRevision { .. })
     ));
 }

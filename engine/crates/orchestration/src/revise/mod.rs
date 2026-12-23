@@ -127,7 +127,13 @@ pub fn check(
     let environment = Environment::from(ports.runner.environment());
     let resolving = symbols::resolving(&index, claim_subjects(&records).iter());
     let judged = network_of(&records)?;
-    let outcomes = corroborate_built(&judged, &judged, &resolving)?;
+    // A revision has a base when its network was revised from another revision (O93). A check writes its own revision as
+    // `previous`, so a check of a network that a check wrote has no base here.
+    let has_base = manifest
+        .previous
+        .as_ref()
+        .is_some_and(|previous| previous.revision != *revision);
+    let outcomes = corroborate_built(&judged, &judged, &resolving, has_base)?;
     let (records, applied) = apply(records, outcomes)?;
     let universe = symbols::universe(&records, &inventory);
     let gaps = gaps_of(&records, revision, &universe, &inventory, &index)?;

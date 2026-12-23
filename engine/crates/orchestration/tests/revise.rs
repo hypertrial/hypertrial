@@ -32,6 +32,8 @@ const ENQUEUE: &str = "waiting_queue.queue.WaitingQueue.enqueue";
 const SIZE: &str = "waiting_queue.queue.WaitingQueue.size";
 const CHECK_ENQUEUE: &str = "chk-enqueue-full";
 const CHECK_SIZE: &str = "chk-size-reports";
+/// A second check on the enqueue obligation, which only the tests that call `bootstrap_with_second_check` have.
+const CHECK_ENQUEUE_AGAIN: &str = "chk-enqueue-again";
 const CLAIM_ENQUEUE: &str = "clm-enqueue-rejects";
 const CLAIM_SIZE: &str = "clm-size-reports";
 /// The sentences the base network's enqueue claim and its obligation render to (`Sentence::for_claim` and
@@ -191,7 +193,10 @@ impl CheckRunner for Scripted {
 
 /// The symbols each check reaches: the symbol of its own subject, and the subjects it was asked about, as a real run does.
 fn reached_by(check: &Check, subjects: &[Symbol]) -> Vec<Symbol> {
-    let name = if check.common.id.as_str() == CHECK_ENQUEUE {
+    let name = if matches!(
+        check.common.id.as_str(),
+        CHECK_ENQUEUE | CHECK_ENQUEUE_AGAIN
+    ) {
         ENQUEUE
     } else {
         SIZE
@@ -1501,6 +1506,79 @@ fn non_counting_outcomes_leave_the_claim_observed() {
             "{case}"
         );
     }
+}
+
+/// The base of `bootstrap`, with a second check that discharges the enqueue obligation too. Both checks pass when judged.
+fn bootstrap_with_second_check(ws: &Workspace) -> (Revision, Snapshot) {
+    let base = base_snapshot(ws);
+    let revision = directory_revision(&base);
+    let mut records = base_records(&revision, &base);
+    records.push(check_record(CHECK_ENQUEUE_AGAIN, &revision));
+    records.push(Record::Discharges(Discharges {
+        common: engine("discharges-enqueue-again", &revision),
+        from: CheckRef::new(id(CHECK_ENQUEUE_AGAIN)),
+        to: ObligationRef::new(id("obl-enqueue-size")),
+    }));
+    commit(&ws.store, &revision, &base, &records);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    let report = check(&ws.store, &revision, &base, &ports).expect("bootstrap check");
+    assert_eq!(report.check_runs, 3);
+    assert!(report.check_errors.is_empty());
+    (revision, base)
+}
+
+/// The enqueue check fails with a control that passed, so its failure does not count. The second enqueue check passes and
+/// counts. Every other check passes.
+fn enqueue_failure_that_does_not_count() -> Scripted {
+    Scripted::new(|_, check, inputs| {
+        if check.common.id.as_str() == CHECK_ENQUEUE {
+            let shape = Shape {
+                control: RunOutcome::Passed,
+                ..COUNTING
+            };
+            Ok(shaped(check, inputs, RunOutcome::Failed, shape))
+        } else {
+            Ok(ran(check, inputs, RunOutcome::Passed))
+        }
+    })
+}
+
+#[test]
+fn a_failure_that_does_not_count_holds_the_claim_through_revise_and_a_later_check() {
+    // O93: at a revision with a base, a failed result holds its claim whether or not it counts. The second check passes
+    // and counts, so only the failure holds the claim back.
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with_second_check(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let runner = enqueue_failure_that_does_not_count();
+    let revised = run_revise(&ws, &base_revision, &base, &change, &runner).expect("revise");
+    assert!(
+        revised.findings.iter().any(|finding| matches!(
+            finding,
+            FindingEntry::BehaviorChanged { claim, .. } if claim == &id(CLAIM_ENQUEUE)
+        )),
+        "{:?}",
+        revised.findings
+    );
+    assert_eq!(
+        status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
+        ClaimStatus::Observed
+    );
+
+    let changed = Snapshot::copy_directory(&change, &ws.scratch("changed")).expect("snapshot");
+    let checked = check_with(&ws, &revised.revision, &changed, &runner).expect("check");
+    assert!(!checked.corroborated.contains(&id(CLAIM_ENQUEUE)));
+    assert_eq!(
+        status_of(&load(&ws, &revised.revision), CLAIM_ENQUEUE),
+        ClaimStatus::Observed
+    );
 }
 
 #[test]
