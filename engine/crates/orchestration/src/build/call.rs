@@ -548,6 +548,13 @@ pub(crate) fn ask_group<I, T>(
     label: &dyn Fn(&I) -> String,
     ask: &Ask<'_, I, T>,
 ) -> Step<Vec<T>> {
+    // A review is never split: its halves would settle different checks under one number, so a cut-off review is dropped
+    // by its group, not asked in halves (O87). Nothing is asked here for it.
+    if stage == prompt::check_review::STAGE {
+        return Err(Halt::Failed(BuildError::Invariant(format!(
+            "stage {stage} is asked as a group that is split, and a review is never split (O87)"
+        ))));
+    }
     match ask(run, group, out)? {
         Gathered::Items(items) => Ok(items),
         Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
@@ -665,7 +672,7 @@ fn part_key(part: &Part) -> Value {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Checked, Gathered, Halt, Keyed, ask_group, recovers, request_key};
+    use super::{BuildError, Checked, Gathered, Halt, Keyed, ask_group, recovers, request_key};
     use crate::build::journal::{CallInfo, Index};
     use crate::build::state::StageOut;
     use crate::build::{Run, Search};
@@ -1046,6 +1053,35 @@ pub(crate) mod tests {
         };
         assert_eq!(stage, "test-stage");
         assert!(reason.contains("the reply has no ok text"), "{reason}");
+    }
+
+    /// A review is never asked as a group that is split: `ask_group` gives an invariant error before any request, so a
+    /// cut-off review cannot be split into halves that settle different checks under one number (O87).
+    #[test]
+    fn a_review_is_not_asked_as_a_split_group() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, true);
+        let asked = std::cell::Cell::new(0);
+        let answer = ask_group(
+            &mut build,
+            check_review::STAGE,
+            &mut StageOut::default(),
+            &[1_u32, 2],
+            &|item: &u32| item.to_string(),
+            &|_run: &mut Run<'_>, _group: &[u32], _out: &mut StageOut| {
+                asked.set(asked.get() + 1);
+                Ok(Gathered::<u32>::Cut(Vec::new()))
+            },
+        );
+        assert!(
+            matches!(answer, Err(Halt::Failed(BuildError::Invariant(_)))),
+            "a review that is split is an invariant error"
+        );
+        assert_eq!(asked.get(), 0, "no request is asked for a split review");
+        assert!(model.requests().is_empty());
     }
 
     /// A group whose reply is malformed gives the same halt through `ask_group`, so the checks-change step can drop the group.
