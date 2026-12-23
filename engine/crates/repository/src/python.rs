@@ -226,13 +226,19 @@ fn file_tokens(text: &str) -> Vec<LexResult> {
 /// The indices of the first and last tokens of the types of the `except` clause whose keyword is at `except`, when the
 /// clause names several types without parentheses and has no `as`. Brackets and a lambda's parameters keep their commas
 /// to themselves, and the clause's colon is the first colon at bracket depth zero that no lambda claims. `None` for any
-/// other clause, and for one the parser must refuse, so the parser reports it as it would without this rule.
+/// other clause, and for one the parser must refuse. The parser then reports the file, though its message or position
+/// can differ from the one it gives without this rule, for example for `except A, **B:`.
 fn bare_types(items: &[LexResult], except: usize) -> Option<(usize, usize)> {
     let mut index = except + 1;
     if let Some(Ok((Tok::Star, _))) = items.get(index) {
         index += 1;
     }
     let first = index;
+    // A type that starts with `*` or `yield` is refused without parentheses, and accepted within them. `yield from`
+    // starts with the same `yield` token.
+    if let Some(Ok((Tok::Star | Tok::Yield, _))) = items.get(first) {
+        return None;
+    }
     let mut depth = 0_usize;
     let mut lambdas = 0_usize;
     let mut comma = false;
@@ -1289,6 +1295,16 @@ mod tests {
             ("except A, lambda a=1: a:", "A, lambda a=1: a"),
             ("except A, B if C else D:", "A, B if C else D"),
             ("except lambda a, *b: 1, C:", "lambda a, *b: 1, C"),
+            (
+                "except lambda a=lambda q, r: q: a, B:",
+                "lambda a=lambda q, r: q: a, B",
+            ),
+            (
+                "except A, lambda a=lambda q: q: a:",
+                "A, lambda a=lambda q: q: a",
+            ),
+            ("except (yield), B:", "(yield), B"),
+            ("except (yield x), B:", "(yield x), B"),
         ];
         for (clause, expected) in cases {
             let text = with_clause(clause);
@@ -1323,6 +1339,31 @@ mod tests {
                 (Tok::Rpar, TextRange::empty(TextSize::from(end as u32))),
             ]
         );
+    }
+
+    #[test]
+    fn a_leading_star_or_yield_is_refused_without_parentheses() {
+        // CPython 3.14 refuses each of these. Within the parentheses the rule adds, the parser would accept them.
+        let refused = [
+            "except yield x, B:",
+            "except yield x,:",
+            "except yield from g(), B:",
+            "except yield from g(),:",
+            "except yield, B:",
+            "except* yield x, B:",
+            "except* yield x,:",
+            "except* yield from g(), B:",
+            "except* *A, B:",
+            "except* *A,:",
+            "except* *(A, B), B:",
+            "except* *(A, B),:",
+        ];
+        for clause in refused {
+            assert!(
+                !accepted(&with_clause(clause)),
+                "{clause:?} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -1388,6 +1429,24 @@ mod tests {
             assert!(before.is_some(), "{clause:?}");
             assert_eq!(format!("{before:?}"), format!("{after:?}"), "{clause:?}");
         }
+    }
+
+    #[test]
+    fn a_run_of_except_keywords_is_read_in_linear_time() {
+        // Each clause's scan stops at the next `except`, so the run is read once. A scan that went on to the end of the
+        // file would make it quadratic. Measured on a 99,000-keyword run in the debug profile: about 0.1 s when linear,
+        // 36 s when quadratic. The bound is 10 s, so the linear version has room on a loaded machine.
+        let text = "except ".repeat(99_000);
+        let started = std::time::Instant::now();
+        let items = file_tokens(&text);
+        let elapsed = started.elapsed();
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item, Ok((Tok::Lpar | Tok::Rpar, _)))),
+            "no clause is rewritten"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
     }
 
     #[test]
