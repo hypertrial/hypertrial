@@ -278,6 +278,18 @@ impl ClaudeProvider {
                 usage: None,
                 model: None,
             }),
+            // A read that failed or timed out after `message_stop` leaves a complete stream, whose answer is judged. A body
+            // over the limit is refused, and any other stream that did not stop is classified as before.
+            (200, Err(error))
+                if event_stream && !matches!(error, ureq::Error::BodyExceedsLimit(_)) =>
+            {
+                match stream::assemble(&body, secret) {
+                    Ok(message) => {
+                        reply::success(&message, request.schema.is_some(), &facts, secret)
+                    }
+                    Err(_) => Err(body_error(error)),
+                }
+            }
             (200, Err(error)) => Err(body_error(error)),
             (_, _) => Err(reply::failure(status, &body, retry_after, secret)),
         }

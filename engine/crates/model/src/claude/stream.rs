@@ -16,6 +16,15 @@ const OUT_OF_ORDER: &str = "a stream event is out of order";
 const DELTA: &str = "a stream delta does not fit its content block";
 const STREAM_ERROR: &str = "the stream reported an error";
 const CUT_SHORT: &str = "the reply was cut short";
+const NO_OUTPUT_COUNT: &str = "the stream gives no output count";
+
+/// The usage counts that the reply rules read. They are cumulative, so each one is the largest seen.
+const COUNTS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+];
 
 /// Whether a 200 reply's content type names an event stream. Parameters after the media type, such as a charset, are
 /// ignored.
@@ -167,6 +176,8 @@ struct Assembly<'a> {
     open: Option<Block>,
     stop_reason: Value,
     stop_sequence: Value,
+    /// Whether a `message_delta` has given an output count, which the final usage needs.
+    output_counted: bool,
 }
 
 impl<'a> Assembly<'a> {
@@ -181,6 +192,7 @@ impl<'a> Assembly<'a> {
             open: None,
             stop_reason: Value::Null,
             stop_sequence: Value::Null,
+            output_counted: false,
         }
     }
 
@@ -232,8 +244,8 @@ impl<'a> Assembly<'a> {
             let value = message.get(field).cloned().unwrap_or(Value::Null);
             self.message.insert(field.to_owned(), value);
         }
-        if let Some(usage) = message.get("usage").and_then(Value::as_object) {
-            self.usage = usage.clone();
+        if let Some(usage) = message.get("usage") {
+            self.merge_usage(usage)?;
         }
         self.phase = Phase::Between;
         Ok(())
@@ -304,25 +316,56 @@ impl<'a> Assembly<'a> {
         Ok(())
     }
 
+    /// One or more `message_delta` events may follow the blocks. The last stop reason that is not null stands.
     fn message_delta(&mut self, object: &Map<String, Value>) -> Result<(), ProviderError> {
-        if self.phase != Phase::Between {
+        if !matches!(self.phase, Phase::Between | Phase::Delta) {
             return Err(malformed(OUT_OF_ORDER));
         }
         let delta = object
             .get("delta")
             .and_then(Value::as_object)
             .ok_or_else(|| malformed(EVENT_SHAPE))?;
-        self.stop_reason = delta.get("stop_reason").cloned().unwrap_or(Value::Null);
-        self.stop_sequence = delta.get("stop_sequence").cloned().unwrap_or(Value::Null);
-        // The counts in this event are cumulative, so each one replaces the count of `message_start`.
+        if let Some(reason) = delta.get("stop_reason").filter(|reason| !reason.is_null()) {
+            self.stop_reason = reason.clone();
+        }
+        if let Some(sequence) = delta
+            .get("stop_sequence")
+            .filter(|sequence| !sequence.is_null())
+        {
+            self.stop_sequence = sequence.clone();
+        }
         if let Some(usage) = object.get("usage") {
-            let usage = usage.as_object().ok_or_else(|| malformed(EVENT_SHAPE))?;
-            for (name, count) in usage {
-                self.usage.insert(name.clone(), count.clone());
-            }
+            let counted = self.merge_usage(usage)?;
+            self.output_counted |= counted;
         }
         self.phase = Phase::Delta;
         Ok(())
+    }
+
+    /// Merges one usage object into the counts, and says whether it gives an output count. Each count of `COUNTS` is the
+    /// largest seen, in `message_start` or any `message_delta`. A null count changes nothing, and a count that is not a
+    /// whole number is malformed. Other fields are kept as they come.
+    fn merge_usage(&mut self, usage: &Value) -> Result<bool, ProviderError> {
+        let usage = usage.as_object().ok_or_else(|| malformed(EVENT_SHAPE))?;
+        for (name, count) in usage {
+            if !COUNTS.contains(&name.as_str()) {
+                self.usage.insert(name.clone(), count.clone());
+                continue;
+            }
+            match count {
+                Value::Null => {}
+                Value::Number(_) => {
+                    let count = count.as_u64().ok_or_else(|| malformed(EVENT_SHAPE))?;
+                    let seen = self.usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+                    self.usage
+                        .insert(name.clone(), Value::from(seen.max(count)));
+                }
+                _ => return Err(malformed(EVENT_SHAPE)),
+            }
+        }
+        Ok(usage
+            .get("output_tokens")
+            .is_some_and(|count| count.as_u64().is_some()))
     }
 
     fn message_stop(&mut self) -> Result<(), ProviderError> {
@@ -337,6 +380,9 @@ impl<'a> Assembly<'a> {
     fn finish(mut self) -> Result<Value, ProviderError> {
         if self.phase != Phase::Stopped {
             return Err(malformed(CUT_SHORT));
+        }
+        if !self.output_counted {
+            return Err(malformed(NO_OUTPUT_COUNT));
         }
         let content = self.blocks.into_iter().map(Block::into_value).collect();
         self.message
@@ -419,6 +465,24 @@ mod tests {
         )
     }
 
+    /// A `message_delta` event with the given delta and, if any, usage.
+    fn delta_event(delta: Value, usage: Option<Value>) -> String {
+        let mut data = json!({"type": "message_delta", "delta": delta});
+        if let Some(usage) = usage {
+            data["usage"] = usage;
+        }
+        event("message_delta", &data)
+    }
+
+    /// A complete stream with one text block, whose only `message_delta` is `delta`.
+    fn with_delta(delta: String) -> String {
+        start()
+            + &block_start(0, json!({"type": "text", "text": ""}))
+            + &block_stop(0)
+            + &delta
+            + &event("message_stop", &json!({"type": "message_stop"}))
+    }
+
     /// A complete stream whose one text block is the deltas `pieces`, in order.
     fn text_stream(pieces: &[&str]) -> String {
         let mut out = start() + &block_start(0, json!({"type": "text", "text": ""}));
@@ -452,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_field_is_recognised_only_with_its_exact_name_and_a_space() {
+    fn the_content_type_names_an_event_stream_whatever_its_case_or_parameters() {
         assert!(is_event_stream(Some("text/event-stream")));
         assert!(is_event_stream(Some("Text/Event-Stream; charset=utf-8")));
         assert!(!is_event_stream(Some("application/json")));
@@ -473,38 +537,203 @@ mod tests {
     }
 
     #[test]
-    fn message_delta_counts_replace_those_of_message_start() {
+    fn message_delta_counts_are_the_largest_seen() {
         let message = assembled(&text_stream(&["x"]));
         assert_eq!(message["usage"]["input_tokens"], 3, "not in message_delta");
-        assert_eq!(message["usage"]["output_tokens"], 5, "replaced");
+        assert_eq!(
+            message["usage"]["output_tokens"], 5,
+            "larger than message_start's"
+        );
 
-        let replaced = start()
+        let stream = start()
             + &block_start(0, json!({"type": "text", "text": ""}))
             + &block_stop(0)
-            + &event(
-                "message_delta",
-                &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-                        "usage": {"input_tokens": 9}}),
+            + &delta_event(
+                json!({"stop_reason": "end_turn"}),
+                Some(json!({"input_tokens": 9, "output_tokens": 0})),
             )
             + &event("message_stop", &json!({"type": "message_stop"}));
-        let message = assembled(&replaced);
-        assert_eq!(message["usage"]["input_tokens"], 9);
+        let message = assembled(&stream);
+        assert_eq!(message["usage"]["input_tokens"], 9, "a larger count stands");
         assert_eq!(
             message["usage"]["output_tokens"], 1,
-            "no count in message_delta is kept"
+            "a smaller count does not"
         );
     }
 
     #[test]
-    fn a_message_delta_without_usage_keeps_the_usage_of_message_start() {
+    fn a_count_only_grows_and_a_null_count_changes_nothing() {
         let stream = start()
-            + &event(
-                "message_delta",
-                &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+            + &block_start(0, json!({"type": "text", "text": ""}))
+            + &block_stop(0)
+            + &delta_event(
+                json!({"stop_reason": null}),
+                Some(json!({"input_tokens": null, "output_tokens": 50})),
+            )
+            + &delta_event(
+                json!({"stop_reason": null}),
+                Some(
+                    json!({"input_tokens": 2, "output_tokens": 0, "cache_read_input_tokens": null}),
+                ),
             )
             + &event("message_stop", &json!({"type": "message_stop"}));
         let message = assembled(&stream);
-        assert_eq!(message["usage"]["output_tokens"], 1);
+        assert_eq!(
+            message["usage"]["input_tokens"], 3,
+            "null and smaller counts do not lower it"
+        );
+        assert_eq!(
+            message["usage"]["output_tokens"], 50,
+            "the largest seen stands"
+        );
+    }
+
+    #[test]
+    fn several_message_deltas_are_accepted_and_the_last_stop_reason_that_is_not_null_stands() {
+        let stream = start()
+            + &block_start(0, json!({"type": "text", "text": "x"}))
+            + &block_stop(0)
+            + &delta_event(
+                json!({"stop_reason": null, "stop_sequence": null}),
+                Some(json!({"output_tokens": 150, "service_tier": "standard"})),
+            )
+            + &delta_event(
+                json!({"stop_reason": "end_turn", "stop_sequence": "END"}),
+                Some(json!({"output_tokens": 200})),
+            )
+            + &delta_event(
+                json!({"stop_reason": null, "stop_sequence": null}),
+                Some(json!({"output_tokens": 200})),
+            )
+            + &event("message_stop", &json!({"type": "message_stop"}));
+        let message = assembled(&stream);
+        assert_eq!(message["stop_reason"], "end_turn");
+        assert_eq!(
+            message["stop_sequence"], "END",
+            "the stop sequence is kept the same way"
+        );
+        assert_eq!(message["usage"]["output_tokens"], 200);
+        assert_eq!(
+            message["usage"]["service_tier"], "standard",
+            "other fields come as they are"
+        );
+    }
+
+    #[test]
+    fn a_stream_without_an_output_count_in_any_message_delta_is_malformed_and_charged_the_worst_case()
+     {
+        let deltas = [
+            delta_event(json!({"stop_reason": "end_turn"}), None),
+            delta_event(
+                json!({"stop_reason": "end_turn"}),
+                Some(json!({"input_tokens": 9})),
+            ),
+            delta_event(
+                json!({"stop_reason": "end_turn"}),
+                Some(json!({"output_tokens": null})),
+            ),
+        ];
+        for delta in deltas {
+            let error = refused(&with_delta(delta), "");
+            assert_eq!(reason_of(&error), NO_OUTPUT_COUNT);
+            assert!(
+                matches!(error, ProviderError::Malformed { usage: None, .. }),
+                "no usage is read from a stream without a final count"
+            );
+        }
+    }
+
+    #[test]
+    fn a_usage_that_is_not_an_object_is_malformed() {
+        for delta in [
+            delta_event(json!({"stop_reason": "end_turn"}), Some(json!([1]))),
+            delta_event(json!({"stop_reason": "end_turn"}), Some(Value::Null)),
+        ] {
+            assert_eq!(reason_of(&refused(&with_delta(delta), "")), EVENT_SHAPE);
+        }
+        let start_usage_not_object = event(
+            "message_start",
+            &json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [], "stop_reason": null, "stop_sequence": null, "usage": 5
+            }}),
+        ) + &finish();
+        assert_eq!(
+            reason_of(&refused(&start_usage_not_object, "")),
+            EVENT_SHAPE
+        );
+    }
+
+    #[test]
+    fn a_count_that_is_not_a_whole_number_is_malformed() {
+        for usage in [
+            json!({"output_tokens": 5.5}),
+            json!({"output_tokens": "5"}),
+            json!({"input_tokens": -1, "output_tokens": 5}),
+        ] {
+            let delta = delta_event(json!({"stop_reason": "end_turn"}), Some(usage));
+            assert_eq!(reason_of(&refused(&with_delta(delta), "")), EVENT_SHAPE);
+        }
+    }
+
+    #[test]
+    fn a_message_delta_without_delta_is_malformed() {
+        let stream = with_delta(event(
+            "message_delta",
+            &json!({"type": "message_delta", "usage": {"output_tokens": 5}}),
+        ));
+        assert_eq!(reason_of(&refused(&stream, "")), EVENT_SHAPE);
+    }
+
+    #[test]
+    fn text_in_a_block_start_is_kept_before_its_deltas() {
+        let text = start()
+            + &block_start(0, json!({"type": "text", "text": "ab"}))
+            + &delta(0, json!({"type": "text_delta", "text": "cd"}))
+            + &block_stop(0)
+            + &finish();
+        assert_eq!(assembled(&text)["content"][0]["text"], "abcd");
+        let thinking = start()
+            + &block_start(
+                0,
+                json!({"type": "thinking", "thinking": "t", "signature": ""}),
+            )
+            + &delta(0, json!({"type": "thinking_delta", "thinking": "u"}))
+            + &block_stop(0)
+            + &finish();
+        assert_eq!(assembled(&thinking)["content"][0]["thinking"], "tu");
+    }
+
+    #[test]
+    fn a_delta_or_stop_with_the_wrong_index_is_out_of_order() {
+        let open = start() + &block_start(0, json!({"type": "text", "text": ""}));
+        let wrong_delta = open.clone() + &delta(1, json!({"type": "text_delta", "text": "x"}));
+        let wrong_stop = open + &block_stop(1);
+        for stream in [wrong_delta, wrong_stop] {
+            assert_eq!(reason_of(&refused(&stream, "")), OUT_OF_ORDER);
+        }
+    }
+
+    #[test]
+    fn a_type_that_is_not_a_string_is_refused_even_under_an_event_field() {
+        let ping = "event: ping\ndata: {\"type\": 5}\n\n";
+        let stream = start() + ping + &finish();
+        assert_eq!(reason_of(&refused(&stream, "")), EVENT_TYPE);
+    }
+
+    #[test]
+    fn the_message_type_is_the_one_the_stream_sent() {
+        let stream = event(
+            "message_start",
+            &json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "other", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 3, "output_tokens": 1}
+            }}),
+        ) + &finish();
+        assert_eq!(assembled(&stream)["type"], "other");
+        let error = judged(&stream, "").expect_err("the reply is refused");
+        assert_eq!(reason_of(&error), "the reply is not a message");
     }
 
     #[test]
@@ -626,7 +855,6 @@ mod tests {
                 "message_stop before message_delta",
                 start() + &event("message_stop", &json!({"type": "message_stop"})),
             ),
-            ("a second message_delta", start() + &finish() + &finish()),
             ("a second message_start", start() + &start()),
             (
                 "a known event after message_stop",

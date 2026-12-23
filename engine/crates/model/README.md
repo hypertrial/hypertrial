@@ -85,8 +85,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   (429) or an overload (503, 529), but only once the model's `zero_status_confirmed` is set. Until then those statuses
   are charged the worst case, and the builtin table sets none. Every other failure is charged the worst case, unless the
   reply reported usage. A reply that reports usage is charged that usage. A credential that cannot be read is charged
-  nothing, because that attempt sends nothing (see "Secret handling"). A streamed reply that is cut short or holds an `error`
-  event has no final usage, and neither does a 200 that is not an event stream, so each is charged the worst case.
+  nothing, because that attempt sends nothing (see "Secret handling"). A streamed reply that is cut short, holds an `error`
+  event, or gives no output count in any `message_delta` has no final usage, and neither does a 200 that is not an event
+  stream, so each is charged the worst case.
 - **Retries.** Only rate limits, overload and connections that cannot be opened before any byte is sent are retried. An invalid
   request is never retried. A retry that the budget cannot reserve is not made: the call ends with
   `CallError::RetryOverBudget`. A `retry-after` longer than the policy's cap ends the call. A backoff is jittered between
@@ -101,17 +102,22 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   comment; a blank line ends an event. Invalid UTF-8 is malformed (`the reply is not valid UTF-8`), and an event that the body
   ends inside was not received. Each event's data goes through the strict parser, and its `type` must agree with its `event:`
   field when both are present. The events must come in the order the API sends them: `message_start`, then each content
-  block in turn, numbered from 0 and each started, filled and stopped, then `message_delta`, then `message_stop`. A `ping`
+  block in turn, numbered from 0 and each started, filled and stopped, then one or more `message_delta`, then `message_stop`. A `ping`
   and any event type the crate does not know are skipped once their data parses. A known event out of order, including any
   known event after `message_stop`, is malformed (`a stream event is out of order`), and so is a delta that does not fit its
   block, such as a `text_delta` in a thinking block (`a stream delta does not fit its content block`). An `error` event is
   malformed (`the stream reported an error`) wherever it comes. A stream that ends before `message_stop` is cut short (`the
-  reply was cut short`). The text deltas of a text block are joined in order. `thinking` and `redacted_thinking` blocks are
+  reply was cut short`). A read that fails or times out after `message_stop` has been read leaves a complete stream, which is
+  judged as one. A body over the 8 MiB limit is refused, even when its stream was complete before the limit. The text deltas of a text block are joined in order. `thinking` and `redacted_thinking` blocks are
   assembled, with their text, signature or data, so the reply rules skip them and still check them for the key. Any other
-  block is kept as it started, and the reply rules refuse it. The counts in `message_delta` replace those of
-  `message_start`, because they are cumulative. The assembled message then passes the same rules as an unstreamed reply,
+  block is kept as it started, and the reply rules refuse it. The counts are cumulative, so each one of the four the reply
+  rules read is the largest seen, in `message_start` or any `message_delta`. A null count changes nothing, and a count that is
+  not a whole number is malformed. Other usage fields come as they are. At least one `message_delta` must give an output
+  count (`the stream gives no output count`), and a usage that is not an object is malformed. The last stop reason that is
+  not null stands. The assembled message then passes the same rules as an unstreamed reply,
   through the same code. The key check covers the raw stream, every decoded string of every event, and the assembled text,
-  so a key split over two deltas is refused, and the refused reply is charged its usage as before.
+  so a key split over two deltas is refused. A complete stream that holds the key is charged its usage, as an unstreamed reply
+  is. A stream that is cut short is charged the worst case, whether or not it holds the key.
 - **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
@@ -175,9 +181,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. For a streamed reply, the body is the raw stream, and the check covers it as described under "Streamed replies". It is charged from its usage, and its content is not returned. Two response headers are read: `request-id`, checked as an identifier as above, and `retry-after`, parsed as whole seconds.
-A `retry-after` that is not a whole number is ignored. No other header is read, so a key echoed in another header is not
-checked. An encoded or transformed key, such as base64, in a reply is not detected.
+  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. For a streamed reply, the body is the raw stream, and the check covers it as described under "Streamed replies". It is charged from its usage, and its content is not returned. Three response headers are read: `request-id`, checked as an identifier as above, `retry-after`, parsed as whole
+seconds, and `content-type`, whose media type decides whether a 200 is an event stream. A `retry-after` that is not a whole
+number is ignored. No other header is read, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
 - **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
@@ -372,7 +378,7 @@ that wrote them. The reply facts for each outcome kind are tested in `tests/clau
 - **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured. The name lookup before
   each send is in the accounted time, at its 30-second limit (see "Transport failures").
 - **Streaming.** The request sends `"stream": true`, and no thinking or effort field and no tools. The reply is judged only
-  when its stream has ended. A stream that stops early is an error, never a partial answer. The 8 MiB reply limit applies
+  once its stream has ended, and a stream that stops before `message_stop` is an error, never a partial answer. The 8 MiB reply limit applies
   to the raw stream, and the 300-second limit on an attempt covers the whole read, so a stream that goes quiet is not
   cut by its silence, only by that total time.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
@@ -415,10 +421,11 @@ in the phase notes:
 7. The statuses the API returns for a rejected request, a rate limit, and an overload are the ones in the zero-charge
    list above, and `zero_status_confirmed` is set for a model only after this is confirmed. Until then, every such status
    is charged the worst case.
-8. The streamed reply, as the stream reader expects it: the event names and their order, that each block's `index` counts from
-   0, that `message_delta` carries the cumulative output count, and that a 200 is `text/event-stream`. The reader follows the
-   public streaming format, and no live call has confirmed it. Record the event names the live call receives, and whether the
-   assembled text matches the answer.
+8. The streamed reply. The stream reader follows the public streaming format, and no live call has confirmed its event names,
+   their order, the `content-type` of a 200, or the output count of its `message_delta` events. The probe confirms them only
+   as far as its report shows: `outcome` is `completed`, `structured_answer_validated` is `true`, and `usage` gives an output
+   count. The probe's error report names only the error variant, not the stream rule that failed, and the transfer log keeps
+   only a digest and length of the stream, so a `malformed` result needs a separate look at the stream's bytes.
 
 ## Live probe
 

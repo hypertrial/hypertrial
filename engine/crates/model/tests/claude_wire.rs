@@ -1352,7 +1352,7 @@ fn a_stream_cut_in_the_middle_of_an_event_is_cut_short_and_logs_the_bytes_receiv
 }
 
 #[test]
-fn the_counts_of_message_delta_replace_those_of_message_start() {
+fn the_final_counts_of_the_stream_are_the_usage_of_the_reply() {
     let events =
         message_start(100) + &text_block(0, "{\"answer\": true}") + &message_end("end_turn", 20);
     let stub = Stub::start(vec![Reply::stream(&events)]);
@@ -1637,4 +1637,129 @@ fn a_stream_whose_first_event_comes_at_once_and_whose_last_comes_seconds_later_c
         .call(&request())
         .expect("a stream that pauses is not a timeout");
     assert_eq!(completion.response.text, "{\"answer\": true}");
+}
+
+/// A 200 whose event stream `body` comes as one chunk of a chunked body. The server then waits `stall` and closes, or
+/// closes at once when there is none. Without the final chunk the body is cut short.
+fn chunked_base_url(body: &str, stall: Option<Duration>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    let wire = format!(
+        "HTTP/1.1 200 OK\r\nrequest-id: req_test_456\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+        body.len(),
+        body
+    );
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(wire.as_bytes());
+            let _ = stream.flush();
+            if let Some(pause) = stall {
+                thread::sleep(pause);
+            }
+        }
+    });
+    format!("http://{address}")
+}
+
+fn complete_answer() -> String {
+    message_start(7) + &text_block(0, "{\"answer\": true}") + &message_end("end_turn", 2)
+}
+
+#[test]
+fn a_stream_that_is_cut_after_message_stop_is_judged_complete() {
+    let base_url = chunked_base_url(&complete_answer(), None);
+    let (gateway, _, _) = gateway(&base_url);
+    let completion = gateway
+        .call(&request())
+        .expect("the complete stream is judged");
+    assert_eq!(completion.response.text, "{\"answer\": true}");
+    assert_eq!(completion.response.usage, usage_of(7, 2));
+}
+
+#[test]
+fn a_stream_that_stalls_after_message_stop_is_judged_complete() {
+    let base_url = chunked_base_url(&complete_answer(), Some(Duration::from_secs(2)));
+    let (gateway, _, _) = gateway_with_timeout(&base_url, Duration::from_millis(300));
+    let completion = gateway
+        .call(&request())
+        .expect("the complete stream is judged before the time limit is reported");
+    assert_eq!(completion.response.usage, usage_of(7, 2));
+}
+
+#[test]
+fn a_stream_that_stalls_before_message_stop_still_times_out() {
+    let body = message_start(7) + &text_block(0, "{\"answer\": true}");
+    let base_url = chunked_base_url(&body, Some(Duration::from_secs(2)));
+    let (gateway, _, _) = gateway_with_timeout(&base_url, Duration::from_millis(300));
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(error, ProviderError::Timeout);
+}
+
+#[test]
+fn a_stream_cut_in_chunks_before_message_stop_is_cut_short() {
+    let body = message_start(7) + &text_block(0, "{\"answer\": true}");
+    let base_url = chunked_base_url(&body, None);
+    let (gateway, _, _) = gateway(&base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply was cut short",
+            usage: None,
+            model: None,
+        }
+    );
+}
+
+#[test]
+fn a_complete_stream_over_the_read_limit_is_still_refused() {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let ping = event("ping", &json!({"type": "ping"}));
+    let events = complete_answer() + &ping.repeat(LIMIT / ping.len() + 2);
+    assert!(events.len() > LIMIT);
+    let stub = Stub::start(vec![Reply::stream_with(
+        &events,
+        &[("request-id", "req_test_456")],
+    )]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, _, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the reply is larger than the limit",
+            usage: None,
+            model: None,
+        }
+    );
+    assert_eq!(
+        sole_entry(&sink).response_digest,
+        Some(Digest::of_bytes(&events.as_bytes()[..LIMIT]))
+    );
+}
+
+#[test]
+fn a_stream_without_an_output_count_is_malformed_and_charged_the_worst_case() {
+    let events = message_start(100)
+        + &text_block(0, "{\"answer\": true}")
+        + &event(
+            "message_delta",
+            &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+                    "usage": {"input_tokens": 100}}),
+        )
+        + &event("message_stop", &json!({"type": "message_stop"}));
+    let stub = Stub::start(vec![Reply::stream(&events)]);
+    let (gateway, _, sink) = gateway(&stub.base_url);
+    let (error, attempts, _) = expect_provider_error(gateway.call(&request()));
+    assert_eq!(
+        error,
+        ProviderError::Malformed {
+            reason: "the stream gives no output count",
+            usage: None,
+            model: None,
+        }
+    );
+    assert_eq!(attempts, 1);
+    assert_eq!(sink.entries()[0].cost, reserved(&sink));
 }
