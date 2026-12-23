@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "checks";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "checks/13";
+pub const PROMPT_VERSION: &str = "checks/14";
 
 /// The schema of the reply (O94): one check per obligation it names, each trace a string, and one reason per obligation the
 /// model says cannot be expressed. The engine refuses an obligation that is in both lists.
@@ -127,7 +127,7 @@ Rules:
 - Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never called by its name alone.
 - An observation with `name` reads a property or an instance attribute, never a method.
 - Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
-- Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
+- A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
 - A trace runs at most 10,000 steps.
 
 Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
@@ -267,6 +267,19 @@ mod tests {
         // A trace has 1 to 200 written steps.
         let empty = r#"{"steps": []}"#;
         assert!(parse_check(&revision, &Provenance::Engine, empty, empty, empty).is_err());
+    }
+
+    /// The rules the runner and the harness enforce: a file is written only in the working directory, and arguments are
+    /// positional (O90, the runner's read-only root; the call's `args` list).
+    #[test]
+    fn the_instruction_states_the_file_and_argument_rules() {
+        let text = instruction("pkg");
+        for sentence in [
+            "A file can be written only in the working directory, by a relative name such as `data.db`.",
+            "Arguments are positional, never by keyword.",
+        ] {
+            assert!(text.contains(sentence), "the instruction lacks: {sentence}");
+        }
     }
 
     #[test]

@@ -476,7 +476,7 @@ class WaitingQueue:
             call: RecordId::new("call-checks").expect("a call identifier"),
             model: Text::new("a-model").expect("a model"),
             cost: Cost::from_micro_dollars(5_000),
-            prompt_version: Text::new("checks/13").expect("a prompt version"),
+            prompt_version: Text::new("checks/14").expect("a prompt version"),
         }
     }
 

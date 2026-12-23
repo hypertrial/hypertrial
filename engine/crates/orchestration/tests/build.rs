@@ -3150,8 +3150,8 @@ const PINNED_PROMPTS: [(&str, (&str, &str)); 8] = [
     (
         "checks",
         (
-            "checks/13",
-            "aa14dfe7e408f549af6530f351feedab827f41e1c0a5dd59720ca83b30f56d23",
+            "checks/14",
+            "6322190205322f151a6fd60e314de7b14b714f2be287aa2e71aee8a53bab47c6",
         ),
     ),
     (
