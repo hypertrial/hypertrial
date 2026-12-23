@@ -481,7 +481,7 @@ impl SymbolIndex {
 
 /// For each line, the index of the definition that owns it: the innermost definition whose lines include it. Lines
 /// that no definition covers have no owner. Built in one pass per definition, largest first, so the innermost wins.
-fn owners_by_line(definitions: &[Definition], line_count: u32) -> Vec<Option<usize>> {
+pub(crate) fn owners_by_line(definitions: &[Definition], line_count: u32) -> Vec<Option<usize>> {
     let mut owners: Vec<Option<usize>> = vec![None; line_count as usize + 2];
     let mut order: Vec<usize> = (0..definitions.len())
         .filter(|&index| definitions[index].kind != SymbolKind::Module)

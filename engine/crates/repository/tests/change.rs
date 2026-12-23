@@ -5,8 +5,8 @@ mod common;
 use common::{DEMO_CORE, TestRepo, demo_files, snapshot_of, write};
 use hypertrial_contracts::{RelPath, Symbol};
 use hypertrial_repository::{
-    Change, ChangeSource, FileChange, Python, RepositoryError, Snapshot, SymbolChange,
-    SymbolChangeKind, apply_change,
+    Change, ChangeSource, FileChange, OutsideChange, Python, RepositoryError, Snapshot,
+    SymbolChange, SymbolChangeKind, apply_change, code_changed_outside_definitions,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -542,5 +542,181 @@ fn a_docstring_on_an_enclosing_method_does_not_change_its_nested_function() {
             SymbolChangeKind::BodyChanged
         )],
         "only the method changed"
+    );
+}
+
+/// Every code change outside definitions or outside a class's members, between a base of `base` files and a changed tree of
+/// `changed` files.
+fn outside_of(base: &[(&str, &str)], changed: &[(&str, &str)]) -> Vec<OutsideChange> {
+    let (dir, base_snapshot) = snapshot_of(base);
+    let source = changed_tree(dir.path(), "changed-src", changed);
+    let changed_snapshot = Snapshot::copy_directory(&source, &dir.path().join("changed-out"))
+        .expect("the changed tree copies");
+    code_changed_outside_definitions(&base_snapshot, &changed_snapshot, &[&Python])
+        .expect("the comparison runs")
+}
+
+/// The files whose code outside every definition differs.
+fn outside_changes(base: &[(&str, &str)], changed: &[(&str, &str)]) -> Vec<RelPath> {
+    outside_of(base, changed)
+        .into_iter()
+        .filter(|change| change.class.is_none())
+        .map(|change| change.path)
+        .collect()
+}
+
+const MODULE_BASE: &str = "LIMIT = 3\n\n\ndef f():\n    return LIMIT\n";
+
+#[test]
+fn a_comment_or_layout_outside_every_definition_is_not_a_code_change() {
+    let changed = "# a note\nLIMIT = 3\n\n\n\ndef f():\n    return LIMIT  # same\n";
+    let found = outside_changes(
+        &[("src/demo/a.py", MODULE_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_changed_constant_outside_every_definition_is_a_code_change() {
+    let changed = "LIMIT = 4\n\n\ndef f():\n    return LIMIT\n";
+    let found = outside_changes(
+        &[("src/demo/a.py", MODULE_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert_eq!(found, vec![rel("src/demo/a.py")]);
+}
+
+#[test]
+fn a_class_held_by_one_side_only_is_not_a_code_change_outside_its_members() {
+    // The change removes `Gone` and adds `Added`: each is a change of the class's symbol, not of the code outside a class.
+    let base = "class Gone:\n    LIMIT = 1\n\n\nclass Kept:\n    LIMIT = 1\n";
+    let changed = "class Kept:\n    LIMIT = 1\n\n\nclass Added:\n    LIMIT = 2\n";
+    let found = outside_of(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_changed_import_outside_every_definition_is_a_code_change() {
+    let base = "import os\n\n\ndef f():\n    return 1\n";
+    let changed = "import sys\n\n\ndef f():\n    return 1\n";
+    let found = outside_changes(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert_eq!(found, vec![rel("src/demo/a.py")]);
+}
+
+#[test]
+fn a_change_inside_a_definition_is_not_a_code_change_outside_it() {
+    let changed = "LIMIT = 3\n\n\ndef f():\n    return 2\n";
+    let found = outside_changes(
+        &[("src/demo/a.py", MODULE_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn only_the_file_whose_code_outside_definitions_changed_is_listed() {
+    let found = outside_changes(
+        &[
+            ("src/demo/a.py", MODULE_BASE),
+            ("src/demo/b.py", MODULE_BASE),
+            ("README.md", "# Demo\n"),
+        ],
+        &[
+            (
+                "src/demo/a.py",
+                "LIMIT = 4\n\n\ndef f():\n    return LIMIT\n",
+            ),
+            ("src/demo/b.py", "LIMIT = 3\n\n\ndef f():\n    return 2\n"),
+            ("README.md", "# Demo, changed\n"),
+        ],
+    );
+    assert_eq!(found, vec![rel("src/demo/a.py")]);
+}
+
+#[test]
+fn a_file_that_does_not_parse_on_one_side_is_listed_since_its_code_cannot_be_compared() {
+    let found = outside_changes(
+        &[("src/demo/a.py", MODULE_BASE)],
+        &[("src/demo/a.py", "def f(:\n    return 1\n")],
+    );
+    assert_eq!(found, vec![rel("src/demo/a.py")]);
+}
+
+#[test]
+fn an_added_or_removed_code_file_is_not_judged_here() {
+    let found = outside_changes(
+        &[("src/demo/a.py", MODULE_BASE)],
+        &[("src/demo/c.py", "LIMIT = 9\n")],
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+const QUEUE_BASE: &str =
+    "class Queue(Base):\n    LIMIT = 3\n\n    def size(self):\n        return 1\n";
+
+#[test]
+fn a_class_constant_changed_outside_its_members_is_a_change_of_that_class() {
+    let changed = "class Queue(Base):\n    LIMIT = 4\n\n    def size(self):\n        return 1\n";
+    let found = outside_of(
+        &[("src/demo/a.py", QUEUE_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].path, rel("src/demo/a.py"));
+    assert_eq!(found[0].class, Some(symbol("demo.a.Queue")));
+}
+
+#[test]
+fn a_changed_base_or_decorator_of_a_class_is_a_change_of_that_class() {
+    let changed =
+        "@final\nclass Queue(Other):\n    LIMIT = 3\n\n    def size(self):\n        return 1\n";
+    let found = outside_of(
+        &[("src/demo/a.py", QUEUE_BASE)],
+        &[("src/demo/a.py", changed)],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].class, Some(symbol("demo.a.Queue")));
+}
+
+#[test]
+fn a_change_inside_a_method_or_a_comment_in_a_class_body_is_not_a_class_change() {
+    let method = "class Queue(Base):\n    LIMIT = 3\n\n    def size(self):\n        return 2\n";
+    let comment = "class Queue(Base):\n    # a note\n    LIMIT = 3\n\n    def size(self):\n        return 1\n";
+    for changed in [method, comment] {
+        let found = outside_of(
+            &[("src/demo/a.py", QUEUE_BASE)],
+            &[("src/demo/a.py", changed)],
+        );
+        assert!(found.is_empty(), "{changed:?} gave {found:?}");
+    }
+}
+
+#[test]
+fn a_token_that_moves_out_of_a_block_is_a_code_change_though_the_same_tokens_remain() {
+    let base = "if True:\n    X = 1\n    Y = 2\n";
+    let changed = "if True:\n    X = 1\nY = 2\n";
+    let found = outside_changes(&[("src/demo/a.py", base)], &[("src/demo/a.py", changed)]);
+    assert_eq!(found, vec![rel("src/demo/a.py")]);
+}
+
+#[test]
+fn a_file_that_is_not_utf_8_on_one_side_is_listed_since_its_code_cannot_be_compared() {
+    // The base has no code outside its definitions, so an empty stand-in for the changed side would match it.
+    let base = "def f():\n    return 1\n";
+    let (dir, base_snapshot) = snapshot_of(&[("src/demo/a.py", base)]);
+    let source = changed_tree(dir.path(), "changed-src", &[("src/demo/a.py", base)]);
+    fs::write(source.join("src/demo/a.py"), b"def f():\n    return \xff\n")
+        .expect("the bytes are written");
+    let changed_snapshot = Snapshot::copy_directory(&source, &dir.path().join("changed-out"))
+        .expect("the changed tree copies");
+    let found = code_changed_outside_definitions(&base_snapshot, &changed_snapshot, &[&Python])
+        .expect("the comparison runs");
+    assert_eq!(
+        found,
+        vec![OutsideChange {
+            path: rel("src/demo/a.py"),
+            class: None,
+        }]
     );
 }
