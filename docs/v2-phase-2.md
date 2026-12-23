@@ -116,6 +116,8 @@ Paths are under `engine/crates/`.
 
 - A blind author with no engine access writes two sealed sets, A and B, on waiting-queue and ledger. Each set has 8 defects, 3 healthy or sound changes and 1 weak requirement on a method the search can test. Set B is opened only for a fix round.
 - Build ledger once first, as an unscored trial.
+
+  **Trial, recorded on 2026-12-23 before the run.** One build of ledger at `10bc6b97070591f266166efb3f6a5d3db72b5370`, package `ledger`, by the engine at `3c3950779df86e48256df36e2d18a78e5a8484ba`. Model `claude-opus-5-5` at $4 per million input tokens and $20 per million output tokens, the engine's own price table. `--max-dollars 10`, and at most 1,000 stub runs, the engine's default. Image `sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3`. It is unscored: it gives no evidence for the gate. It answers four questions: what a ledger build costs, whether it completes, how many obligations the wider traces can express, and which checks the harness refuses. A stop may be resumed under the same $10. What is left of the $10 may pay for one unscored `revise` with the new step on this build, on a change that is in no sealed set. Nothing in ledger or in the prompts is tuned to the result and then scored on it.
 - The owner installs and signs in to the `claude` CLI before Gate 2A. The pre-G3 probe then runs, and the tool-using agent runs at the gate with no bar. Its spend counts against 2A's limit.
 - The change-based baselines in `hypertrial-targets-eval` need ledger support for prompts and the VM image.
 
