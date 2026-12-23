@@ -66,7 +66,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
             ))));
         }
         let prompt =
-            sources_disagree::prompt(&inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
+            sources_disagree::prompt(inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
         let label = format!("pair {} {}", claims.0, claims.1);
         let judged = run
             .gather(
@@ -155,7 +155,7 @@ fn passage(
     key: &str,
     expected: &RelPath,
 ) -> Result<Cite, String> {
-    let cite = citations::check(&inventory.snapshot, &inventory.roles, value)?;
+    let cite = citations::check(inventory.snapshot, &inventory.roles, value)?;
     if &cite.path != expected {
         return Err(format!(
             "the {key} passage is in {}, not in {expected}",

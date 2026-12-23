@@ -455,7 +455,7 @@ fn stub_run(
         return Ok((ended.clone(), ended.entry(key)));
     }
     run.environment_ready()?;
-    let outcome = run.checks.run_stub(&inventory.snapshot, check, stub);
+    let outcome = run.checks.run_stub(inventory.snapshot, check, stub);
     // An unavailable runner stops the search, and nothing is indexed for this stub run, so a resumed search runs it again.
     if let Err(error) = &outcome
         && error.unavailable

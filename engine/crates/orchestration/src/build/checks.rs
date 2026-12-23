@@ -162,7 +162,7 @@ pub(crate) fn propose(run: &mut Run<'_>, inventory: &Inventory, state: &State) -
                         })
                         .collect();
                     let prompt = prompt_checks::prompt(
-                        &inventory.snapshot,
+                        inventory.snapshot,
                         &file,
                         &records,
                         &inventory.package,

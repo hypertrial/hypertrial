@@ -463,7 +463,8 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
             return Err(BuildError::LegacyRun { run: run.clone() });
         }
     }
-    let inventory = inventory::take(input.repo, input.revision, &package, input.scratch)?;
+    let (revision, snapshot) = inventory::export(input.repo, input.revision, input.scratch)?;
+    let inventory = Inventory::of(revision, &snapshot, &package)?;
     let key = build_key(&inventory.revision, &package)?;
     refuse_over_head(input, &inventory.revision, &key)?;
     let run_id = match input.resume {

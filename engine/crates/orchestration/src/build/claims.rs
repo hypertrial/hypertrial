@@ -51,7 +51,7 @@ pub(crate) fn stated(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
         return Ok(out);
     }
     let prompt = claims_stated::prompt(
-        &inventory.snapshot,
+        inventory.snapshot,
         &inventory.index,
         &inventory.package,
         &files,
@@ -82,7 +82,7 @@ pub(crate) fn inferred(run: &mut Run<'_>, inventory: &Inventory, state: &State) 
     let mut items = Vec::new();
     for file in inventory.code_files() {
         let prompt = claims_inferred::prompt(
-            &inventory.snapshot,
+            inventory.snapshot,
             &inventory.index,
             &inventory.package,
             &file,
@@ -222,7 +222,7 @@ fn check_item(
     }
     let cites = citations
         .iter()
-        .map(|cite| citations::check(&inventory.snapshot, &inventory.roles, cite))
+        .map(|cite| citations::check(inventory.snapshot, &inventory.roles, cite))
         .collect::<Result<Vec<Cite>, String>>()?;
     citations::check_basis(basis, &cites)?;
     let assumptions = array(object, "assumptions")?

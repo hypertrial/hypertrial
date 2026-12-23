@@ -89,7 +89,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
         }
         run.environment_ready()?;
         let inputs = begin(run, inventory, &key, vec![claim.subject().clone()])?;
-        let delta = match run.checks.run_check(&inventory.snapshot, &check, &inputs) {
+        let delta = match run.checks.run_check(inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
             // An unavailable runner stops the stage. The begun entry stays, so a resumed build runs this check again under
             // the same identifiers, and nothing is recorded for it.

@@ -27,7 +27,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> St
         };
         let subject = claim.subject().clone();
         let prompt = missing_claim::prompt(
-            &inventory.snapshot,
+            inventory.snapshot,
             &inventory.index,
             &inventory.package,
             &Record::Claim(claim.clone()),
