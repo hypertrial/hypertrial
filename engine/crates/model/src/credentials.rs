@@ -299,13 +299,14 @@ impl SystemStore {
     }
 
     /// The store that runs `program` in place of `security`, with a short limit. Only unit tests use it. Its OpenAI
-    /// reads are the real ones, so a test that reads the OpenAI item must use `with_native` instead.
+    /// reads panic, so a test that reads the OpenAI item must use `with_native` instead.
     #[cfg(test)]
     pub(crate) fn with_security_program(program: &Path, timeout: Duration) -> Self {
         Self {
             security: program.to_path_buf(),
             timeout,
-            ..Self::new()
+            native: refusing_native,
+            native_timeout: OPENAI_KEYCHAIN_LIMIT,
         }
     }
 
@@ -403,14 +404,22 @@ fn is_openai_item(service: &str, account: &str) -> bool {
     service == OPENAI_KEYCHAIN_SERVICE && account == OPENAI_KEYCHAIN_ACCOUNT
 }
 
-/// The macOS generic-password read of the login keychain, through the Security framework's safe functions. It may block on
-/// the owner's answer to a prompt, so the caller runs it on a thread with a limit.
+/// The macOS generic-password read, through the Security framework's safe functions and the default keychain search list,
+/// which `security find-generic-password` also searches. It may block on the owner's answer to a prompt, so the caller runs
+/// it on a thread with a limit.
 #[cfg(target_os = "macos")]
 fn macos_keychain_read(service: &str, account: &str) -> Result<Vec<u8>, NativeFailure> {
     security_framework::passwords::generic_password(
         security_framework::passwords::PasswordOptions::new_generic_password(service, account),
     )
     .map_err(|error| NativeFailure::Status(error.code()))
+}
+
+/// The native read that a unit test's store gets when the test does not name one. It panics, so no unit test can reach the
+/// real OpenAI Keychain read by accident. The panic ends the read's thread, and the read then fails as "did not finish".
+#[cfg(test)]
+fn refusing_native(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+    panic!("a unit test reached the real OpenAI Keychain read")
 }
 
 /// Off macOS there is no Keychain. The read answers so, and the OpenAI key is refused with a message that says so.
@@ -1631,5 +1640,53 @@ mod tests {
         );
         let store = SystemStore::with_native(&program, must_not_be_called, LIMIT);
         load_api_key(&store, &keychain()).expect("the stand-in prints a key");
+    }
+
+    /// Answers with the item's service and account, so a test can see the order they are given in.
+    fn echo_item(service: &str, account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(format!("{service}/{account}").into_bytes())
+    }
+
+    #[test]
+    fn the_native_read_is_given_the_service_and_then_the_account() {
+        let text = with_fake(echo_item)
+            .read(&openai_item())
+            .expect("reads")
+            .expect("present");
+        assert_eq!(text.as_str(), "hypertrial-openai/openai");
+    }
+
+    #[test]
+    fn an_item_that_matches_only_the_service_or_only_the_account_is_read_through_security() {
+        let service_only = stand_in("service-only", &format!("printf '%s\\n' '{FAKE_KEY}'"));
+        let source = SecretSource::Keychain {
+            service: OPENAI_KEYCHAIN_SERVICE.to_owned(),
+            account: "other".to_owned(),
+        };
+        let store = SystemStore::with_native(&service_only, refusing_native, LIMIT);
+        assert!(store.read(&source).expect("security answers").is_some());
+        let args = fs::read_to_string(service_only.with_file_name("service-only.args"))
+            .expect("the stand-in recorded its arguments");
+        assert_eq!(
+            args.trim(),
+            "find-generic-password -s hypertrial-openai -a other -w"
+        );
+
+        let account_only = stand_in("account-only", &format!("printf '%s\\n' '{FAKE_KEY}'"));
+        let source = SecretSource::Keychain {
+            service: "other".to_owned(),
+            account: OPENAI_KEYCHAIN_ACCOUNT.to_owned(),
+        };
+        let store = SystemStore::with_native(&account_only, refusing_native, LIMIT);
+        assert!(store.read(&source).expect("security answers").is_some());
+        let args = fs::read_to_string(account_only.with_file_name("account-only.args"))
+            .expect("the stand-in recorded its arguments");
+        assert_eq!(args.trim(), "find-generic-password -s other -a openai -w");
+    }
+
+    #[test]
+    fn the_openai_read_waits_at_most_120_seconds_for_the_owner() {
+        assert_eq!(SystemStore::new().native_timeout, Duration::from_secs(120));
+        assert_eq!(OPENAI_KEYCHAIN_LIMIT, Duration::from_secs(120));
     }
 }
