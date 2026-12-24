@@ -9,7 +9,7 @@ use crate::args::{
 };
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{CredentialFailure, LiveCredential, LiveModels, ReplayModels, allow_rule};
+use crate::model::{CredentialFailure, LiveCredential, LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
@@ -310,7 +310,12 @@ fn live_preflight_with(
         (ModelProvider::OpenAi, Some(Credentials::Ant)) => {
             Err("--provider openai takes --credentials keychain only".to_owned())
         }
-        (_, None) => Err("a live build needs --credentials keychain or ant".to_owned()),
+        (ModelProvider::Anthropic, None) => {
+            Err("a live build needs --credentials keychain or ant".to_owned())
+        }
+        (ModelProvider::OpenAi, None) => {
+            Err("a live build needs --credentials keychain".to_owned())
+        }
     }
 }
 
@@ -417,7 +422,7 @@ fn live_port(
 /// a replay run does. It is built only with the `test-seam` feature.
 #[cfg(feature = "test-seam")]
 pub fn replay_port_for_tests(identity: ModelIdentity) -> Box<dyn ModelCalls> {
-    Box::new(ReplayModels::new(identity))
+    Box::new(crate::model::ReplayModels::new(identity))
 }
 
 /// The live port over a provider that a test chooses. The end-to-end tests use it to send an `ant` call to a loopback stub.

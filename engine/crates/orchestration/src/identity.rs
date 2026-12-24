@@ -84,14 +84,13 @@ pub(crate) fn model_field(run: &Map<String, Value>) -> Result<Option<ModelIdenti
         .map(Text::new)
         .ok_or_else(shape)?
         .map_err(|_| shape())?;
-    let effort_matches = match provider.effort() {
-        None => object.get("effort") == Some(&Value::Null),
-        Some(effort) => object.get("effort") == Some(&Value::String(effort.to_owned())),
+    // The effort is null or text, and any text is read: a resume is refused for another effort, not the store (O102).
+    let effort = match object.get("effort") {
+        Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(Text::new(text).map_err(|_| shape())?),
+        _ => return Err(shape()),
     };
-    if !effort_matches {
-        return Err(shape());
-    }
-    Ok(Some(ModelIdentity::new(provider, model)))
+    Ok(Some(ModelIdentity::recorded(provider, model, effort)))
 }
 
 /// What a run began with, and whether it has its `complete` entry. `None` when the run has no `run` line.
@@ -234,12 +233,52 @@ mod tests {
             json!({"model": {"provider": "gemini", "model": "x", "effort": null}}),
             json!({"model": {"provider": "anthropic", "model": "x"}}),
             json!({"model": {"provider": "anthropic", "model": "x", "effort": null, "extra": 1}}),
-            json!({"model": {"provider": "anthropic", "model": "x", "effort": "xhigh"}}),
-            json!({"model": {"provider": "openai", "model": "x", "effort": null}}),
             json!({"model": {"provider": "openai", "model": "", "effort": "xhigh"}}),
+            // An effort that is neither null nor text is a shape fault, as a missing one is.
+            json!({"model": {"provider": "openai", "model": "x", "effort": 3}}),
+            json!({"model": {"provider": "openai", "model": "x", "effort": ["xhigh"]}}),
+            json!({"model": {"provider": "openai", "model": "x", "effort": ""}}),
         ] {
             assert!(model_field(&object(bad.clone())).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_effort_other_than_the_providers_is_read_and_a_resume_is_refused_for_it() {
+        // The store reads any text effort, so verify and the readers accept a run that recorded one. Only a resume compares
+        // it, and it refuses a difference as a usage error.
+        let medium = object(
+            json!({"model": {"provider": "openai", "model": "gpt-6.1-terra", "effort": "medium"}}),
+        );
+        let recorded = model_field(&medium)
+            .expect("any text effort is a shape the store reads")
+            .expect("a field");
+        assert_eq!(recorded.effort(), Some("medium"));
+        let null_effort = object(
+            json!({"model": {"provider": "anthropic", "model": "claude-haiku-5-5", "effort": null}}),
+        );
+        assert_eq!(
+            model_field(&null_effort)
+                .expect("shape")
+                .expect("a field")
+                .effort(),
+            None
+        );
+        let recorded = Recorded::Line(recorded);
+        let default = ModelIdentity::new(
+            ModelProvider::OpenAi,
+            Text::new("gpt-6.1-terra").expect("a model"),
+        );
+        assert_eq!(default.effort(), Some("xhigh"));
+        assert!(
+            !recorded.admits(&default),
+            "a resume with xhigh is refused for a medium run"
+        );
+        assert!(recorded.admits(&ModelIdentity::recorded(
+            ModelProvider::OpenAi,
+            Text::new("gpt-6.1-terra").expect("a model"),
+            Some(Text::new("medium").expect("text")),
+        )));
     }
 
     #[test]

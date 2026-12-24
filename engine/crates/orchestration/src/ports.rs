@@ -585,24 +585,41 @@ impl ModelProvider {
     }
 }
 
-/// The provider, model and effort of a run's model calls (O102). The effort follows from the provider.
+/// The provider, model and effort of a run's model calls (O102). The effort a call states is the provider's, unless a
+/// run line recorded another: a run line's effort is null or text, and a resume must name the same one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelIdentity {
     /// The provider the calls go to.
     pub provider: ModelProvider,
     /// The model the calls ask for.
     pub model: Text,
+    /// The reasoning effort of the calls, or `None` for a call with no effort.
+    effort: Option<Text>,
 }
 
 impl ModelIdentity {
-    /// The identity of calls to `model` at `provider`.
+    /// The identity of calls to `model` at `provider`, with the provider's effort.
     pub fn new(provider: ModelProvider, model: Text) -> Self {
-        Self { provider, model }
+        let effort = provider.effort().and_then(|effort| Text::new(effort).ok());
+        Self {
+            provider,
+            model,
+            effort,
+        }
+    }
+
+    /// The identity a run line records: the given effort, which may be another text or none.
+    pub fn recorded(provider: ModelProvider, model: Text, effort: Option<Text>) -> Self {
+        Self {
+            provider,
+            model,
+            effort,
+        }
     }
 
     /// The reasoning effort of the calls, as the run line records it.
-    pub fn effort(&self) -> Option<&'static str> {
-        self.provider.effort()
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_ref().map(Text::as_str)
     }
 
     /// The `model` field of a run line: `{"provider", "model", "effort"}`.

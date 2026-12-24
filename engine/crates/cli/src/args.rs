@@ -332,6 +332,11 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
             ));
         }
     };
+    let provider = match flags.optional("--provider").as_deref() {
+        None => ModelProvider::Anthropic,
+        Some(name) => ModelProvider::parse(name)
+            .ok_or_else(|| format!("--provider is anthropic or openai, not {name:?}; {usage}"))?,
+    };
     let credentials = match flags.optional("--credentials").as_deref() {
         None => None,
         Some("keychain") => Some(Credentials::Keychain),
@@ -344,8 +349,13 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
     };
     match (mode, credentials) {
         (ModelMode::Live, None) => {
+            // OpenAI takes the keychain only, so the message names only that (O101).
+            let choices = match provider {
+                ModelProvider::Anthropic => "keychain or ant",
+                ModelProvider::OpenAi => "keychain",
+            };
             return Err(format!(
-                "--model-mode live needs --credentials keychain or ant; {usage}"
+                "--model-mode live needs --credentials {choices}; {usage}"
             ));
         }
         (ModelMode::Replay, Some(_)) => {
@@ -366,11 +376,6 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
             ));
         }
         Some(name) => Some(name),
-    };
-    let provider = match flags.optional("--provider").as_deref() {
-        None => ModelProvider::Anthropic,
-        Some(name) => ModelProvider::parse(name)
-            .ok_or_else(|| format!("--provider is anthropic or openai, not {name:?}; {usage}"))?,
     };
     // The OpenAI key is read from its own Keychain item only (O101), so the `ant` sign-in is not a credential for it.
     if provider == ModelProvider::OpenAi && credentials == Some(Credentials::Ant) {
@@ -1469,6 +1474,36 @@ mod tests {
         assert!(
             message.contains("anthropic or openai, not \"azure\""),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_live_openai_build_without_a_credential_names_only_the_keychain() {
+        let openai = build_with(&["--provider", "openai", "--model-mode", "live"]);
+        let openai: Vec<OsString> = openai
+            .into_iter()
+            .map(|word| {
+                if word == "claude-haiku-5-5" {
+                    OsString::from("gpt-6.1-terra")
+                } else {
+                    word
+                }
+            })
+            .collect();
+        let Err(message) = parse(&openai) else {
+            panic!("a live OpenAI build needs a credential");
+        };
+        assert_eq!(
+            message,
+            format!("--model-mode live needs --credentials keychain; {USAGE_BUILD}")
+        );
+        // Claude's message is unchanged.
+        let Err(message) = parse(&build_with(&["--model-mode", "live"])) else {
+            panic!("a live build needs a credential");
+        };
+        assert_eq!(
+            message,
+            format!("--model-mode live needs --credentials keychain or ant; {USAGE_BUILD}")
         );
     }
 
