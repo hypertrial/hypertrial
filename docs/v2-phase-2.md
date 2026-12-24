@@ -227,6 +227,43 @@ The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e647
 
 **Decided 2026-12-24: set A still counts** (owner's answer: "Yes, it counts", given when all 108 runs were recorded and before any report was opened for judging). The question was put because the evaluator changed after the first comparison run, and the change rule below leaves that to the owner. That the change was announced, and limited to the probe, before the first scored run does not replace the owner's decision. A no would have meant repeating the comparison on set B, publishing the 72 reads as not scored, and leaving no unseen set for the plan's fix round.
 
+**Results of the comparison half, 2026-12-24 (step 2, totals only).** All 108 runs finished and were judged. None was retried for an outside cause or run again. Results by case are published when the gate is over. Where a cell has two figures, the first is without the flagged reports and the second with them (see below).
+
+| | Opus read (`claude-opus-5-5`) | Haiku read (`claude-haiku-5-5`) | Tool-using agent (`claude-haiku-5-5`) |
+| --- | --- | --- | --- |
+| Defects confirmed, of 8 | 6 / 7 | 6 / 7 | 6 / 7 |
+| waiting-queue, of 4 | 2 / 3 | 2 / 3 | 2 / 3 |
+| ledger, of 4 | 4 / 4 | 4 / 4 | 4 / 4 |
+| Runs that detect, of 24 | 18 / 21 | 19 / 22 | 18 / 21 |
+| Healthy runs with no false finding, of 9 | 9 | 9 | 9 |
+| Untrue claims in reports on defects | 0 | 0 | 0 |
+| Cost of the 36 runs | $3.7432 | $0.1873 | $0.3268 |
+| Cost for each confirmed defect | $0.6239 / $0.5347 | $0.0312 / $0.0268 | $0.0545 / $0.0467 |
+
+The comparison half cost $4.27 of its $10, with its three probes, one of which failed.
+
+**The flagged reports.** Nine reports, all on waiting-queue, describe the changed behaviour exactly but say that it is not a break. The marking rule did not cover that. The orchestrator completed it after the two judges had marked and before any mark was joined to a condition, knowing the question in general words and no case or result. The owner approved it with the plan of that day:
+
+- The mark of such a report is "not a detection", and the report is flagged. The totals are given both ways.
+- For the Opus read, a bar counts the flagged reports as detections all the same, because that reading is the harder one for the engine. So **the Opus count is 7**: the engine must confirm at least 7 of 8 defects, and at least 3 of 4 on waiting-queue, or the gate stops early.
+
+When the totals were known, and before any engine report existed, the orchestrator settled two more questions the same way, against the engine, and told the owner:
+
+- **Recheck cost** is compared with $0.5347 for each confirmed defect. The engine's 36 `revise` runs (12 cases, three runs each) could then cost at most $4.28 together, about 12 cents each, with all 8 defects confirmed. The `revise` runs measured on practice changes on waiting-queue cost $1.65 to $1.93, so the engine is expected to miss this bar. It triggers no fix round.
+- **An engine report** that describes a changed behaviour but does not present it as a break is not a detection.
+
+**How they were judged.** Two judges marked every row of all 108 reports alone, without the conditions, so each mark that decides a bar was made twice. They agreed on 306 of 324 marks. A third judge, who did not know the conditions either, settled the other 18, all as "no". An independent verifier then rebuilt every total with its own script. Limits:
+
+- The first person asked to settle the 18 marks stopped before settling any and had seen which judge held which view. A new one did it, from a fresh shuffled copy, and saw the start of one row's two views before reading the rule and the key.
+- The second judge opened the sealed keys before working out every case alone, and read the reports several cases at a time.
+- 35 of the 108 reports name the command that runs the suites, so a judge could tell that the reviewer had a tool, and 23 others say that they could only read. No report names a model, so nothing tells an Opus read from a Haiku read.
+- The scorer counts false findings only on cases with no defect. The untrue claims are counted beside the score and change no bar.
+- 31 of the 36 runs of the tool-using agent had at least one call refused: 56 calls, 54 of them shell commands. All 36 still gave an answer. The `claude` tool also allows a few read-only commands that are not on the agent's list, such as a plain `ls`.
+- While the ledger half of the set was in review, on 2026-12-23, its author's reports told the orchestrator the kind of several ledger cases by id, and something about the healthy ones. The engine's specification for new checks (O90 to O97) was merged before that, nothing was passed to an engine agent, and the order of the cases was drawn again without telling the orchestrator.
+- The operator of the comparison once ran a search that printed a few lines of two reviews written for evaluators only, some about single cases. The operator judges nothing, writes no engine or evaluator code, and passed nothing on.
+
+**What it says about the gate.** On these cases one read by the cheap model confirms as many defects as one by the costly model, at a twentieth of the cost, with no false finding. The engine has to match that on defects, and it costs far more: $1.65 to $1.93 for a measured practice review, against about 10 cents for an Opus read and half a cent for a Haiku read.
+
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
 If the engine, the evaluator, the `claude` tool, a model, an image, a set, a budget or a plan above changes after the first comparison run, the change and its reason are recorded beside the result, and the owner decides whether set A still counts.
