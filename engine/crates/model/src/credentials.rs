@@ -32,6 +32,13 @@ const SECURITY: &str = "/usr/bin/security";
 const NOT_FOUND: i32 = 44;
 /// A Keychain prompt in a headless run must not hang the caller.
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the OpenAI key's Keychain read may wait for the owner's answer to the Keychain prompt. Past it the read is
+/// given up, and the caller fails with the Keychain's timeout message.
+const OPENAI_KEYCHAIN_LIMIT: Duration = Duration::from_secs(120);
+/// The status the Keychain gives when the item does not exist (`errSecItemNotFound`).
+const ITEM_NOT_FOUND: i32 = -25300;
+/// The message when the Keychain refuses, is locked or fails. Claude's read and the OpenAI read both give it.
+const KEYCHAIN_FAILED: &str = "macOS Keychain access failed; unlock your login keychain";
 /// `security` prints its failures to stderr, sometimes with a zero exit status.
 const DIAGNOSTIC: &str = "security:";
 /// The `ant` program's name on `PATH`.
@@ -252,29 +259,69 @@ pub trait SecretStore: Send + Sync {
     fn read(&self, source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError>;
 }
 
-/// The real stores: the macOS Keychain through `security`, and environment variables.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The Keychain's own generic-password read of the `(service, account)` item. It answers with the item's bytes, or with
+/// why it gave none. The real one is `macos_keychain_read`; unit tests inject their own.
+pub(crate) type NativeRead = fn(&str, &str) -> Result<Vec<u8>, NativeFailure>;
+
+/// Why the Keychain's own read gave no item's bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeFailure {
+    /// The Keychain answered with this status. Off macOS the read never gives one, so only the tests construct it there.
+    #[cfg_attr(all(not(target_os = "macos"), not(test)), allow(dead_code))]
+    Status(i32),
+    /// There is no macOS Keychain on this system. The macOS read never gives it, so only the other systems, and the tests'
+    /// fakes, construct it.
+    #[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
+    NoKeychain,
+}
+
+/// The real stores: the Anthropic key's macOS Keychain item through `security`, and environment variables. The OpenAI key's
+/// item is read through the system's own interface instead, by `native`, so that the owner's answer to the prompt is given to
+/// this program.
+/// It is not `PartialEq`: a function pointer cannot be compared reliably.
+#[derive(Debug, Clone)]
 pub struct SystemStore {
     security: PathBuf,
     timeout: Duration,
+    native: NativeRead,
+    native_timeout: Duration,
 }
 
 impl SystemStore {
-    /// The store that runs `/usr/bin/security`.
+    /// The store that runs `/usr/bin/security`, and reads the OpenAI key's item through the system's own interface.
     pub fn new() -> Self {
         Self {
             security: PathBuf::from(SECURITY),
             timeout: KEYCHAIN_TIMEOUT,
+            native: macos_keychain_read,
+            native_timeout: OPENAI_KEYCHAIN_LIMIT,
         }
     }
 
-    /// The store that runs `program` in place of `security`, with a short limit. Only unit tests use it, so no test
-    /// can reach the real Keychain.
+    /// The store that runs `program` in place of `security`, with a short limit. Only unit tests use it. Its OpenAI
+    /// reads are the real ones, so a test that reads the OpenAI item must use `with_native` instead.
     #[cfg(test)]
     pub(crate) fn with_security_program(program: &Path, timeout: Duration) -> Self {
         Self {
             security: program.to_path_buf(),
             timeout,
+            ..Self::new()
+        }
+    }
+
+    /// The store that runs `program` in place of `security`, and `native` in place of the Keychain's own read, with
+    /// `native_timeout` as the wait for it. Only unit tests use it, so no test reaches the real Keychain.
+    #[cfg(test)]
+    pub(crate) fn with_native(
+        program: &Path,
+        native: NativeRead,
+        native_timeout: Duration,
+    ) -> Self {
+        Self {
+            security: program.to_path_buf(),
+            timeout: KEYCHAIN_TIMEOUT,
+            native,
+            native_timeout,
         }
     }
 
@@ -299,15 +346,77 @@ impl SystemStore {
             return Ok(None);
         }
         if !ran.status.success() || ran.marker_seen {
-            return Err(CredentialError::Store(
-                "macOS Keychain access failed; unlock your login keychain",
-            ));
+            return Err(CredentialError::Store(KEYCHAIN_FAILED));
         }
         let text = std::str::from_utf8(&ran.stdout)
             .map_err(|_| CredentialError::Store("the Keychain item is not text"))?;
         let value = text.trim_end_matches('\n');
         Ok((!value.is_empty()).then(|| Zeroizing::new(value.to_owned())))
     }
+
+    /// The OpenAI key's item, through the system's own read, not `security`. The read runs on a thread, and the wait for it
+    /// is given up after `native_timeout`. The thread is then left to finish, and what it returns is dropped with the
+    /// channel, which zeroes it. A missing item is `None`.
+    fn openai_keychain(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        let read = self.native;
+        let (service, account) = (service.to_owned(), account.to_owned());
+        let (sender, answer) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = read(&service, &account).map(Zeroizing::new);
+            // The send fails once the wait has been given up. The outcome is then dropped with it, and is zeroed.
+            let _ = sender.send(outcome);
+        });
+        let outcome = match answer.recv_timeout(self.native_timeout) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(CredentialError::Store(
+                    "the Keychain did not answer in time",
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(CredentialError::Store("the Keychain did not finish"));
+            }
+        };
+        let bytes = match outcome {
+            Ok(bytes) => bytes,
+            Err(NativeFailure::Status(ITEM_NOT_FOUND)) => return Ok(None),
+            Err(NativeFailure::Status(_)) => return Err(CredentialError::Store(KEYCHAIN_FAILED)),
+            Err(NativeFailure::NoKeychain) => {
+                return Err(CredentialError::Store(
+                    "the OpenAI key needs the macOS Keychain, which this system does not have",
+                ));
+            }
+        };
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| CredentialError::Store("the Keychain item is not text"))?;
+        let value = text.trim_end_matches('\n');
+        Ok((!value.is_empty()).then(|| Zeroizing::new(value.to_owned())))
+    }
+}
+
+/// Whether a Keychain item is the OpenAI key's. Only that item is read through the system's own interface.
+fn is_openai_item(service: &str, account: &str) -> bool {
+    service == OPENAI_KEYCHAIN_SERVICE && account == OPENAI_KEYCHAIN_ACCOUNT
+}
+
+/// The macOS generic-password read of the login keychain, through the Security framework's safe functions. It may block on
+/// the owner's answer to a prompt, so the caller runs it on a thread with a limit.
+#[cfg(target_os = "macos")]
+fn macos_keychain_read(service: &str, account: &str) -> Result<Vec<u8>, NativeFailure> {
+    security_framework::passwords::generic_password(
+        security_framework::passwords::PasswordOptions::new_generic_password(service, account),
+    )
+    .map_err(|error| NativeFailure::Status(error.code()))
+}
+
+/// Off macOS there is no Keychain. The read answers so, and the OpenAI key is refused with a message that says so.
+#[cfg(not(target_os = "macos"))]
+fn macos_keychain_read(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+    Err(NativeFailure::NoKeychain)
 }
 
 impl Default for SystemStore {
@@ -319,6 +428,9 @@ impl Default for SystemStore {
 impl SecretStore for SystemStore {
     fn read(&self, source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match source {
+            SecretSource::Keychain { service, account } if is_openai_item(service, account) => {
+                self.openai_keychain(service, account)
+            }
             SecretSource::Keychain { service, account } => self.keychain(service, account),
             SecretSource::Environment(name) => {
                 if name.is_empty()
@@ -1332,5 +1444,192 @@ mod tests {
             format!("{:?}", Credential::ApiKey(key)),
             "ApiKey(<redacted>)"
         );
+    }
+
+    // The OpenAI item is read through these fakes only. The values are fake, and the real Keychain is never reached: each
+    // store is built with `with_native`, and the status codes are the Security framework's, from the macOS SDK's SecBase.h.
+    const FAKE_OPENAI_KEY: &str = "sk-FAKE-TEST-KEY-0123456789";
+    const USER_CANCELED: i32 = -128;
+    const AUTH_FAILED: i32 = -25293;
+    const NOT_AVAILABLE: i32 = -25291;
+    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+    const INTERACTION_REQUIRED: i32 = -25315;
+
+    fn openai_item() -> SecretSource {
+        SecretSource::openai_keychain()
+    }
+
+    /// A program path that must not run. If a read of the OpenAI item reached `security`, the spawn would fail.
+    fn no_security() -> PathBuf {
+        PathBuf::from("/nonexistent/hypertrial-security-must-not-run")
+    }
+
+    fn with_fake(native: NativeRead) -> SystemStore {
+        SystemStore::with_native(&no_security(), native, LIMIT)
+    }
+
+    fn found(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(FAKE_OPENAI_KEY.as_bytes().to_vec())
+    }
+
+    fn found_with_a_newline(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(format!("{FAKE_OPENAI_KEY}\n").into_bytes())
+    }
+
+    fn missing(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(ITEM_NOT_FOUND))
+    }
+
+    fn denied(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(USER_CANCELED))
+    }
+
+    fn auth_failed(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(AUTH_FAILED))
+    }
+
+    fn locked(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(INTERACTION_NOT_ALLOWED))
+    }
+
+    fn interaction_required(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(INTERACTION_REQUIRED))
+    }
+
+    fn not_available(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::Status(NOT_AVAILABLE))
+    }
+
+    fn not_text(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(vec![0xff, 0xfe, b'x'])
+    }
+
+    fn cut_short(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(format!("sk-FAKE-{}", "a".repeat(120)).into_bytes())
+    }
+
+    fn too_slow(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(FAKE_OPENAI_KEY.as_bytes().to_vec())
+    }
+
+    fn no_keychain(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Err(NativeFailure::NoKeychain)
+    }
+
+    fn must_not_be_called(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        panic!("the Claude item is read through security, not through the native read")
+    }
+
+    #[test]
+    fn the_openai_key_is_read_through_the_native_read_and_security_never_runs() {
+        let key = load_openai_key(&with_fake(found), &openai_item()).expect("the fake holds a key");
+        assert_eq!(key.expose(), FAKE_OPENAI_KEY);
+        assert_eq!(format!("{key:?}"), "OpenAiKey(<redacted>)");
+    }
+
+    #[test]
+    fn a_newline_at_the_end_of_the_item_is_not_part_of_the_key() {
+        let key = load_openai_key(&with_fake(found_with_a_newline), &openai_item())
+            .expect("the fake holds a key");
+        assert_eq!(key.expose(), FAKE_OPENAI_KEY);
+    }
+
+    #[test]
+    fn an_openai_item_that_does_not_exist_is_missing() {
+        let store = with_fake(missing);
+        assert_eq!(store.read(&openai_item()), Ok(None));
+        assert_eq!(
+            load_openai_key(&store, &openai_item()).expect_err("missing"),
+            CredentialError::Missing(openai_item())
+        );
+    }
+
+    fn empty(_service: &str, _account: &str) -> Result<Vec<u8>, NativeFailure> {
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn an_openai_item_that_is_empty_is_missing() {
+        assert_eq!(with_fake(empty).read(&openai_item()), Ok(None));
+    }
+
+    #[test]
+    fn a_refused_or_failed_openai_read_keeps_the_keychain_message_and_names_no_key() {
+        for native in [denied as NativeRead, auth_failed] {
+            let error = with_fake(native).read(&openai_item()).expect_err("refused");
+            assert_eq!(error, CredentialError::Store(KEYCHAIN_FAILED));
+            assert!(!error.to_string().contains("sk-"));
+        }
+    }
+
+    #[test]
+    fn a_locked_keychain_keeps_the_keychain_message() {
+        for native in [locked as NativeRead, interaction_required, not_available] {
+            assert_eq!(
+                with_fake(native).read(&openai_item()),
+                Err(CredentialError::Store(KEYCHAIN_FAILED))
+            );
+        }
+    }
+
+    #[test]
+    fn an_openai_item_that_is_not_text_is_refused_without_its_bytes() {
+        let error = with_fake(not_text)
+            .read(&openai_item())
+            .expect_err("not text");
+        assert_eq!(
+            error,
+            CredentialError::Store("the Keychain item is not text")
+        );
+        assert!(!error.to_string().contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn an_openai_key_of_128_characters_is_refused_as_cut_short() {
+        let error = load_openai_key(&with_fake(cut_short), &openai_item()).expect_err("cut short");
+        assert_eq!(error, CredentialError::OpenAiCutShort(openai_item()));
+        assert!(!error.to_string().contains("sk-"));
+    }
+
+    #[test]
+    fn an_openai_read_that_is_too_slow_is_given_up_at_its_limit() {
+        let store = SystemStore::with_native(&no_security(), too_slow, Duration::from_millis(50));
+        let started = Instant::now();
+        assert_eq!(
+            store.read(&openai_item()),
+            Err(CredentialError::Store(
+                "the Keychain did not answer in time"
+            ))
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn an_openai_read_whose_thread_ends_without_an_answer_is_a_read_that_did_not_finish() {
+        assert_eq!(
+            with_fake(must_not_be_called).read(&openai_item()),
+            Err(CredentialError::Store("the Keychain did not finish"))
+        );
+    }
+
+    #[test]
+    fn off_macos_the_openai_key_is_refused_with_a_message_that_names_the_macos_keychain() {
+        let error =
+            load_openai_key(&with_fake(no_keychain), &openai_item()).expect_err("no keychain");
+        assert_eq!(
+            error.to_string(),
+            "the secret store could not be read: the OpenAI key needs the macOS Keychain, which this system does not have"
+        );
+    }
+
+    #[test]
+    fn the_claude_item_is_still_read_through_security_and_not_the_native_read() {
+        let program = stand_in(
+            "claude-through-security",
+            &format!("printf '%s\\n' '{FAKE_KEY}'"),
+        );
+        let store = SystemStore::with_native(&program, must_not_be_called, LIMIT);
+        load_api_key(&store, &keychain()).expect("the stand-in prints a key");
     }
 }
