@@ -96,7 +96,7 @@ Choose the inputs of the body so that it would tell the two versions apart if th
 - other types that the obligation allows;
 - the constants and conditions in the lines that differ: values just below, at and just above each of them.
 
-Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it.
+Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
 
 These rules are for the body; the failing control and the witness have their own purpose, given above. {leading} For example, {start} for one that returns, and {lead_raises} for one that raises. If the diff changes which exception a step raises, and the obligation does not name the exception, do not use that step in the body: the check could then fail for a reason that its obligation does not state. If the obligation cannot be tested without that step, list it under `inexpressible`. A raise that the diff adds or removes is no reason to avoid a step.
 
@@ -206,7 +206,7 @@ mod tests {
             (PROMPT_VERSION, digest.as_str()),
             (
                 "checks-change/2",
-                "359ae2095927464c4465380fc4674bfbd5f5e2c2df2b11f69f65650eb4de30b2"
+                "dd231126747113806e086763b2165099043d75cf52ae497506a9d2c71c4760de"
             ),
             "the version and the text are pinned together"
         );
