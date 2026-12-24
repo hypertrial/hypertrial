@@ -77,7 +77,7 @@ The last two are needed because ledger's public functions take a database connec
 
 *Scope of the sealed sets* (**Assumed**). A defect breaks behaviour that the healthy commit has, and shows when the package's public functions are called in one process and one thread. Timing, crash and network effects are out. The target's own tests still pass. Each set has 4 defects on each target, 2 healthy or sound changes on waiting-queue and 1 on ledger, and its weak requirement is on waiting-queue. The author is not told what traces can express.
 
-*Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. No ledger build has been made. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out), so a build may cost several times more. The unscored ledger build comes first, with its own $10 cap, and the gate's expected cost is then recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change, so the Recheck cost bar will probably be missed. It is recorded, and triggers no fix round.
+*Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out). The unscored ledger build came first, with its own $10 cap. It did not finish, and its estimate for a full ledger build is $26 to $35 (see the trial under Evaluation). The gate's expected cost is recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change on `claude-haiku-5-5`. The bar uses the read on `claude-opus-5-5` (see the owner's decision under Gate 2A), whose price is not measured yet. The Recheck cost bar may still be missed. It is recorded, and triggers no fix round.
 
 **Design.** `revise` gains a model step after the stored checks run. The change block above amends these steps:
 
@@ -117,6 +117,36 @@ Paths are under `engine/crates/`.
 
 - A blind author with no engine access writes two sealed sets, A and B, on waiting-queue and ledger. Each set has 8 defects, 3 healthy or sound changes and 1 weak requirement on a method the search can test. Set B is opened only for a fix round.
 - Build ledger once first, as an unscored trial.
+
+  **Trial, recorded on 2026-12-23 before the run.** One build of ledger at `10bc6b97070591f266166efb3f6a5d3db72b5370`, package `ledger`, by the engine at `3c3950779df86e48256df36e2d18a78e5a8484ba`. Model `claude-opus-5-5` at $4 per million input tokens and $20 per million output tokens, the engine's own price table. `--max-dollars 10`, and at most 1,000 stub runs, the engine's default. Image `sha256:ca0acbce7a9875a9754242b734e8c8dfba114a9e7791669cf32eb2108ca7aff3`. It is unscored: it gives no evidence for the gate. It is meant to answer four questions: what a ledger build costs, whether it completes, how many obligations the wider traces can express, and which checks the harness refuses. A stop may be resumed under the same $10. What is left of the $10 may pay for one unscored `revise` with the new step on this build, on a change that is in no sealed set. Nothing in ledger or in the prompts is tuned to the result and then scored on it.
+  **First attempt, 2026-12-23.** It stopped at its first model call (`claims-stated`, 130,787 request bytes): the connection was reset or closed after 62.6 s with no reply. The call is charged its worst case, $0.858735, against the $10. The run (`run-0001`) can be resumed. It waits for streamed replies (O98), because a repeat would probably be cut the same way.
+  **Second attempt, 2026-12-23**, engine `ecc384dc` (streamed replies). It stopped in `claims-stated`: the answer over all 30 files reached the output limit, and so did the second request for at most 30 claims. Spent so far: $1.577743. This led to O99, which asks again over halves of the files.
+  **Third and fourth attempts, 2026-12-23**, engine `ddd87e5f` (O99), with `--max-dollars` 4 and then 7 so that the rest could be estimated before it was paid for. Both stopped at their cap, the last in `obligations`. Spent in all: $6.524067. The trial is held there, with $3.48 of its $10 left.
+
+  Accepted claims are the engine's own counts, in the log of each stage (`counts`). The rest were repeats of a claim, or were refused.
+
+  | Stage | Calls | Result | Spent |
+  | --- | --- | --- | --- |
+  | `claims-stated` | 25 | 150 stated claims accepted, of 155 in the replies. 12 calls gave nothing: 1 cut connection and 11 cut-off answers, $3.79 | $5.29 |
+  | `claims-inferred` | 16 | 51 inferred claims accepted, of 70 in the replies | $0.48 |
+  | `edges` | 1 | 159 edges | $0.26 |
+  | `obligations` | 5 | 250 obligations for 107 of the 201 claims, not finished | $0.50 |
+  | `fidelity`, `checks`, `sources-disagree` | 0 | Not reached | $0 |
+
+  **What it answers.** Ledger gives 201 accepted claims, against 24 to 32 in the three waiting-queue builds of the rerun. **A full ledger build does not fit in $10.** The estimate is $26 to $35 a build:
+
+  | Part | Estimate | Basis |
+  | --- | --- | --- |
+  | `claims-stated` | $3.70 | Measured, without the interrupted call and the two repeats of the whole request |
+  | `claims-inferred`, `edges`, `obligations` | $1.70 | Measured, with `obligations` scaled from 107 claims to 201 (about 470 obligations) |
+  | `fidelity` | $1.40 | 201 calls at waiting-queue's $0.007 |
+  | `checks` | $8.40 to $9.50 | About 470 obligations at $0.0178 and $0.0202, from the two rerun builds that finished this stage |
+  | `sources-disagree` | $10.70 | 408 pairs of claims at about $0.0262, one call each |
+  | Larger files than waiting-queue's | $0 to $8 | A judgement. Each `checks` call sends a whole code file, each `sources-disagree` call two whole files, and `ledger.service` may be cut off in `obligations` |
+
+  The last three stages are not measured on ledger. The search and `missing-claim` are left out: a ledger build probably plans more than 1,000 stub runs, and both are then skipped. The trial does not answer how many obligations traces can express, or which checks the harness refuses.
+  **A fault it found.** The engine could not parse `src/ledger/codec.py`, which writes `except ValueError, RecursionError:` without parentheses, as Python 3.14 allows. Every claim about that file was refused, 8 in all, so a defect there could be found only through claims on other files. The fix is row O100 of [the orchestration spec](v2-orchestration.md).
+  **What it means for the gate.** The gate's engine plan makes three base builds for each target. Three ledger builds would cost $78 to $105, and $53.48 of the $60 is left. So the gate as planned does not fit, before the three waiting-queue builds ($1.42 to $3.78 each in the rerun), the 36 `revise` runs and the 108 comparison runs are counted. No gate run is made until a `revise` run and an Opus read are measured on changes in no sealed set and the owner has decided.
 - The owner installs and signs in to the `claude` CLI before Gate 2A. The pre-G3 probe then runs, and the tool-using agent runs at the gate with no bar. Its spend counts against 2A's limit.
 - The change-based baselines in `hypertrial-targets-eval` need ledger support for prompts and the VM image.
 
@@ -131,6 +161,17 @@ Three runs per case, blind adjudication. Before the replay, only Detection and F
 | Gaps | Set A's seeded weak requirement (set B's in a fix round), on a searchable method, is proposed as a missing claim in 2 of 3 runs. This replaces the Gaps bar of the prototype (see [the prototype brief](v2-prototype.md#verification)). Recorded pass or fail; no fix round before the replay |
 | Recheck cost | Cost per confirmed defect no higher than the one-shot read's; recorded, no fix round |
 | Tool-using agent | Reported beside the others. No bar |
+
+**The one-shot read runs on two models** (owner's decision, 2026-12-23: "Run both models"). The choice put to the owner gave each model the role below.
+
+| Model | Role |
+| --- | --- |
+| `claude-opus-5-5`, the engine's own model | Sets the two bars that name the one-shot read: Detection ("no fewer than the one-shot read") and Recheck cost |
+| `claude-haiku-5-5`, the cheap option | Reported beside it. Sets no bar |
+
+Both read the same cases, three runs each, and are judged blind with the rest. The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. Their price is not measured. From the sizes of the prompts and of the files a run may read, the evaluator estimates $17 to $71 for all 108 comparison runs (three conditions, 12 cases, three runs each), most of it Opus. The working is in `hypertrial-targets-eval`, `scoring/README.md`. One Opus read per target, on a change in no sealed set, is measured first.
+
+**How Recheck cost is worked out** (**Assumed**, fixed before any scored run). For each condition, the model dollars of all its scored runs over both targets, healthy and unfinished runs included, are divided once by the number of defects it confirmed over both targets. A defect is confirmed when at least 2 of its 3 runs detect it, as in Detection. Ratios are never averaged. The engine's dollars are its `revise` runs. Base builds and superseded attempts are reported beside the figure, for each target. A condition that confirms no defect has no figure. If that is so for the engine or for the Opus read, the two cannot be compared: the bar is recorded as not met, and the record says which side had no figure.
 
 ## Phase 2B: slim lifecycle and review page
 
