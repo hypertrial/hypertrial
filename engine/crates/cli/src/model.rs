@@ -6,11 +6,11 @@
 
 use hypertrial_contracts::{Cost, RecordId, Text};
 use hypertrial_model::{
-    AllowRule, CallError, Completion, Gateway, Included as ModelIncluded, Message,
-    Part as ModelPart, ProviderError, Request, Role,
+    AllowRule, CallError, Completion, Credential, Gateway, Included as ModelIncluded, Message,
+    OpenAiKey, Part as ModelPart, ProviderError, Request, Role,
 };
 use hypertrial_orchestration::ports::{
-    Clock, IdKind, ModelCallError, ModelCalls, ModelReply, ModelRequest, Part,
+    Clock, IdKind, ModelCallError, ModelCalls, ModelIdentity, ModelReply, ModelRequest, Part,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -278,38 +278,52 @@ pub fn reply_of(completion: Completion, call: &RecordId) -> Result<ModelReply, M
     })
 }
 
-/// The live port: the gateway, with the model it sends to, the clock that stamps its transfer log, and the slot that
-/// holds the credential failure of the last call that had one.
+/// The credential of a live build, as its preflight reads it. A Claude credential is the Anthropic key or the `ant`
+/// sign-in; an OpenAI credential is the OpenAI key (O101).
+#[derive(Debug)]
+pub enum LiveCredential {
+    /// The Anthropic credential.
+    Claude(Credential),
+    /// The OpenAI key, from its own Keychain item.
+    OpenAi(OpenAiKey),
+}
+
+/// The live port: the gateway, with the identity its calls carry, the clock that stamps its transfer log, and the slot
+/// that holds the credential failure of the last call that had one.
 pub struct LiveModels {
     gateway: Gateway,
-    model: Text,
+    identity: ModelIdentity,
     clock: Box<dyn Clock>,
     sign_in_failed: Rc<RefCell<Option<CredentialFailure>>>,
 }
 
 impl LiveModels {
-    /// A port over `gateway`, which sends every call to `model`. A call that fails on its credential stores that failure
-    /// in `sign_in_failed`.
+    /// A port over `gateway`, which sends every call to the model of `identity`. A call that fails on its credential stores
+    /// that failure in `sign_in_failed`.
     pub fn new(
         gateway: Gateway,
-        model: Text,
+        identity: ModelIdentity,
         clock: Box<dyn Clock>,
         sign_in_failed: Rc<RefCell<Option<CredentialFailure>>>,
     ) -> Self {
         Self {
             gateway,
-            model,
+            identity,
             clock,
             sign_in_failed,
         }
     }
 
     fn request(&self, request: &ModelRequest) -> Result<Request, ModelCallError> {
-        to_request(request, &self.model, self.clock.now().as_str())
+        to_request(request, &self.identity.model, self.clock.now().as_str())
     }
 }
 
 impl ModelCalls for LiveModels {
+    fn identity(&self) -> ModelIdentity {
+        self.identity.clone()
+    }
+
     /// The gateway's worst case for the request. It is a budget stop when that amount is more than the budget has left.
     /// A request the gateway refuses before the send is `NotSent`, with the gateway's fixed reason for it. Nothing is
     /// sent, logged or reserved.
@@ -354,10 +368,24 @@ impl LiveModels {
 }
 
 /// The replay port. It makes no call, reads no key and opens no network connection. Each request is refused before it is
-/// sent, so a build that needs a model call stops, and a build whose replies are all in its run index finishes.
-pub struct ReplayModels;
+/// sent, so a build that needs a model call stops, and a build whose replies are all in its run index finishes. It states
+/// the identity the run would call with, so a replay run records the same provider, model and effort.
+pub struct ReplayModels {
+    identity: ModelIdentity,
+}
+
+impl ReplayModels {
+    /// A replay port that states `identity`.
+    pub fn new(identity: ModelIdentity) -> Self {
+        Self { identity }
+    }
+}
 
 impl ModelCalls for ReplayModels {
+    fn identity(&self) -> ModelIdentity {
+        self.identity.clone()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         Err(refused(&request.call))
     }
@@ -380,7 +408,8 @@ mod tests {
         PriceTable, ProviderError, Request, RetryPolicy, SinkError, SyncWrite, TransferSink, Usage,
     };
     use hypertrial_orchestration::ports::{
-        Clock, Included, ModelCallError, ModelCalls, ModelRequest, Part, Timestamp,
+        Clock, Included, ModelCallError, ModelCalls, ModelIdentity, ModelProvider, ModelRequest,
+        Part, Timestamp,
     };
     use serde_json::json;
     use std::cell::RefCell;
@@ -471,7 +500,7 @@ mod tests {
     fn live(gateway: Gateway, model: &str) -> LiveModels {
         LiveModels::new(
             gateway,
-            Text::new(model).expect("model"),
+            ModelIdentity::new(ModelProvider::Anthropic, Text::new(model).expect("model")),
             Box::new(Fixed),
             Rc::default(),
         )
@@ -1148,7 +1177,7 @@ mod tests {
         let failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
         let models = LiveModels::new(
             gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
-            Text::new(MODEL).expect("model"),
+            ModelIdentity::new(ModelProvider::Anthropic, Text::new(MODEL).expect("model")),
             Box::new(Fixed),
             Rc::clone(&failed),
         );
@@ -1182,7 +1211,7 @@ mod tests {
         let failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
         let models = LiveModels::new(
             gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
-            Text::new(MODEL).expect("model"),
+            ModelIdentity::new(ModelProvider::Anthropic, Text::new(MODEL).expect("model")),
             Box::new(Fixed),
             Rc::clone(&failed),
         );
@@ -1219,7 +1248,7 @@ mod tests {
         let failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
         let models = LiveModels::new(
             gateway(provider, 10_000_000, Arc::new(MemorySink::new())),
-            Text::new(MODEL).expect("model"),
+            ModelIdentity::new(ModelProvider::Anthropic, Text::new(MODEL).expect("model")),
             Box::new(Fixed),
             Rc::clone(&failed),
         );
@@ -1340,8 +1369,12 @@ mod tests {
             call: call("call-run-0001-1"),
             charged: Cost::from_micro_dollars(0),
         };
-        assert_eq!(ReplayModels.worst_case(&request), Err(expected.clone()));
-        assert_eq!(ReplayModels.call(&request), Err(expected));
+        let replay = ReplayModels::new(ModelIdentity::new(
+            ModelProvider::Anthropic,
+            Text::new(MODEL).expect("model"),
+        ));
+        assert_eq!(replay.worst_case(&request), Err(expected.clone()));
+        assert_eq!(replay.call(&request), Err(expected));
     }
 
     #[test]

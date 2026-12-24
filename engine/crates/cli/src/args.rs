@@ -2,6 +2,7 @@
 //! the command line is a usage error, which exits 2 before anything runs.
 
 use hypertrial_contracts::{Cost, RecordId, Text};
+use hypertrial_orchestration::ports::ModelProvider;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -76,6 +77,8 @@ pub struct Build {
     pub target: String,
     /// The container image the checks run in.
     pub image: String,
+    /// The provider the calls go to. `anthropic` when `--provider` is not given (O101).
+    pub provider: ModelProvider,
     /// The model the calls go to.
     pub model: String,
     /// The budget, in micro-dollars. Always above zero.
@@ -131,6 +134,8 @@ pub struct Revise {
 /// The new-checks step of `revise`: the model flags `build` takes, the most obligations asked, and the run to resume.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NewChecks {
+    /// The provider the calls go to.
+    pub provider: ModelProvider,
     /// The model the calls go to.
     pub model: String,
     /// The budget, in micro-dollars, on the spend in the target's transfer log. Always above zero.
@@ -169,8 +174,8 @@ pub struct Check {
 
 const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
-const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
-const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]";
+const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
+const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--provider anthropic|openai] [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 const USAGE_REPORT: &str =
     "usage: hypertrial report --state <dir> --target <name> --revision <rev>";
@@ -253,6 +258,7 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
             "--image",
             "--model",
             "--max-dollars",
+            "--provider",
             "--model-mode",
             "--credentials",
             "--ant-profile",
@@ -291,6 +297,7 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
         state: flags.absolute("--state")?,
         target: flags.text("--target")?,
         image: flags.text("--image")?,
+        provider: models.provider,
         model: models.model,
         max_cost: models.max_cost,
         mode: models.mode,
@@ -304,6 +311,7 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
 
 /// The model flags that `build` and the new-checks step of `revise` take, checked as one set (O96).
 struct ModelFlags {
+    provider: ModelProvider,
     model: String,
     max_cost: Cost,
     mode: ModelMode,
@@ -359,7 +367,19 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
         }
         Some(name) => Some(name),
     };
+    let provider = match flags.optional("--provider").as_deref() {
+        None => ModelProvider::Anthropic,
+        Some(name) => ModelProvider::parse(name)
+            .ok_or_else(|| format!("--provider is anthropic or openai, not {name:?}; {usage}"))?,
+    };
+    // The OpenAI key is read from its own Keychain item only (O101), so the `ant` sign-in is not a credential for it.
+    if provider == ModelProvider::OpenAi && credentials == Some(Credentials::Ant) {
+        return Err(format!(
+            "--provider openai takes --credentials keychain only; {usage}"
+        ));
+    }
     Ok(ModelFlags {
+        provider,
         model: flags.text("--model")?,
         max_cost: flags.dollars("--max-dollars")?,
         mode,
@@ -387,6 +407,7 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
             "--change-commit",
             "--model",
             "--max-dollars",
+            "--provider",
             "--model-mode",
             "--credentials",
             "--ant-profile",
@@ -465,6 +486,7 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
                 })
                 .transpose()?;
             Some(NewChecks {
+                provider: models.provider,
                 model: models.model,
                 max_cost: models.max_cost,
                 mode: models.mode,
@@ -489,9 +511,10 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
 }
 
 /// The flags of the model, which `build` and the new-checks step of `revise` take.
-const MODEL_FLAGS: [&str; 5] = [
+const MODEL_FLAGS: [&str; 6] = [
     "--model",
     "--max-dollars",
+    "--provider",
     "--model-mode",
     "--credentials",
     "--ant-profile",
@@ -613,9 +636,11 @@ pub fn parse_dollars(text: &str) -> Option<u64> {
 mod tests {
     use super::{
         Build, Change, Check, Command, Credentials, DEFAULT_MAX_NEW_OBLIGATIONS,
-        DEFAULT_MAX_STUB_RUNS, ModelMode, NewChecks, Report, Revise, Verify, parse, parse_dollars,
+        DEFAULT_MAX_STUB_RUNS, ModelMode, NewChecks, Report, Revise, USAGE_BUILD, Verify, parse,
+        parse_dollars,
     };
     use hypertrial_contracts::{Cost, RecordId};
+    use hypertrial_orchestration::ports::ModelProvider;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -1378,6 +1403,120 @@ mod tests {
     fn an_unknown_command_is_refused() {
         assert!(parse(&args(&["bogus"])).is_err());
         assert!(parse(&args(&[])).is_err());
+    }
+
+    #[test]
+    fn the_provider_is_anthropic_by_default_and_openai_takes_only_the_keychain() {
+        let Ok(Command::Build(build)) = parse(&build_with(&[])) else {
+            panic!("a build");
+        };
+        assert_eq!(build.provider, ModelProvider::Anthropic);
+        let openai = build_with(&[
+            "--provider",
+            "openai",
+            "--model-mode",
+            "live",
+            "--credentials",
+            "keychain",
+        ]);
+        let openai: Vec<OsString> = openai
+            .into_iter()
+            .map(|word| {
+                if word == "claude-haiku-5-5" {
+                    OsString::from("gpt-5")
+                } else {
+                    word
+                }
+            })
+            .collect();
+        let Ok(Command::Build(build)) = parse(&openai) else {
+            panic!("an OpenAI build");
+        };
+        assert_eq!(build.provider, ModelProvider::OpenAi);
+        for extra in [
+            &[
+                "--provider",
+                "openai",
+                "--model-mode",
+                "live",
+                "--credentials",
+                "ant",
+            ][..],
+            &[
+                "--provider",
+                "openai",
+                "--model-mode",
+                "live",
+                "--credentials",
+                "keychain",
+                "--ant-profile",
+                "work",
+            ][..],
+        ] {
+            let Err(message) = parse(&build_with(extra)) else {
+                panic!("the flags {extra:?} must be refused");
+            };
+            assert!(
+                message.contains("--provider openai takes --credentials keychain only")
+                    || message.contains("--ant-profile is used only with --credentials ant"),
+                "{message}"
+            );
+            assert!(message.ends_with(USAGE_BUILD), "{message}");
+        }
+        let Err(message) = parse(&build_with(&["--provider", "azure"])) else {
+            panic!("an unknown provider must be refused");
+        };
+        assert!(
+            message.contains("anthropic or openai, not \"azure\""),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn revise_takes_the_provider_on_its_new_checks_step() {
+        let revise_with = |credentials: &'static str| {
+            args(&[
+                "revise",
+                "--repo",
+                "/r",
+                "--package",
+                "waiting_queue",
+                "--image",
+                "img@sha256:1",
+                "--state",
+                "/s",
+                "--target",
+                "waiting-queue",
+                "--base",
+                "abc",
+                "--change-dir",
+                "/c",
+                "--model",
+                "gpt-5",
+                "--max-dollars",
+                "1",
+                "--provider",
+                "openai",
+                "--model-mode",
+                "live",
+                "--credentials",
+                credentials,
+            ])
+        };
+        let Ok(Command::Revise(revise)) = parse(&revise_with("keychain")) else {
+            panic!("a revise");
+        };
+        assert_eq!(
+            revise.new_checks.as_ref().map(|step| step.provider),
+            Some(ModelProvider::OpenAi)
+        );
+        let Err(message) = parse(&revise_with("ant")) else {
+            panic!("an OpenAI revise with the ant sign-in must be refused");
+        };
+        assert!(
+            message.contains("--provider openai takes --credentials keychain only"),
+            "{message}"
+        );
     }
 
     #[test]
