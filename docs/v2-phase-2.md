@@ -245,9 +245,9 @@ The comparison half cost $4.27 of its $10, with its three probes, one of which f
 **The flagged reports.** Nine reports, all on waiting-queue, describe the changed behaviour exactly but say that it is not a break. The marking rule did not cover that. The orchestrator completed it after the two judges had marked and before any mark was joined to a condition, knowing the question in general words and no case or result. The owner approved it with the plan of that day:
 
 - The mark of such a report is "not a detection", and the report is flagged. The totals are given both ways.
-- For the comparison, a bar uses the count with the flagged reports, because it is the harder one for the engine. So **the Opus count is 7**: the engine must confirm at least 7 of 8 defects, and at least 3 of 4 on waiting-queue, or the gate stops early.
+- For the Opus read, a bar counts the flagged reports as detections all the same, because that reading is the harder one for the engine. So **the Opus count is 7**: the engine must confirm at least 7 of 8 defects, and at least 3 of 4 on waiting-queue, or the gate stops early.
 
-When the totals were known, and before any engine report existed, the orchestrator settled two more questions the same way, against the engine:
+When the totals were known, and before any engine report existed, the orchestrator settled two more questions the same way, against the engine, and told the owner:
 
 - **Recheck cost** is compared with $0.5347 for each confirmed defect. The engine's 36 `revise` runs (12 cases, three runs each) could then cost at most $4.28 together, about 12 cents each, with all 8 defects confirmed. The `revise` runs measured on practice changes on waiting-queue cost $1.65 to $1.93, so the engine is expected to miss this bar. It triggers no fix round.
 - **An engine report** that describes a changed behaviour but does not present it as a break is not a detection.
@@ -262,7 +262,7 @@ When the totals were known, and before any engine report existed, the orchestrat
 - While the ledger half of the set was in review, on 2026-12-23, its author's reports told the orchestrator the kind of several ledger cases by id, and something about the healthy ones. The engine's specification for new checks (O90 to O97) was merged before that, nothing was passed to an engine agent, and the order of the cases was drawn again without telling the orchestrator.
 - The operator of the comparison once ran a search that printed a few lines of two reviews written for evaluators only, some about single cases. The operator judges nothing, writes no engine or evaluator code, and passed nothing on.
 
-**What it says about the gate.** On these cases one read by the cheap model confirms as many defects as one by the costly model, at a twentieth of the cost, with no false finding. The engine has to match that on defects, and it costs far more.
+**What it says about the gate.** On these cases one read by the cheap model confirms as many defects as one by the costly model, at a twentieth of the cost, with no false finding. The engine has to match that on defects, and it costs far more: $1.65 to $1.93 for a measured practice review, against about 10 cents for an Opus read and half a cent for a Haiku read.
 
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
