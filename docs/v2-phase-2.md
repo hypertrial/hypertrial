@@ -204,12 +204,12 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 
 **Who sees what.** The orchestrator directs the engine work, so until the gate is over it sees totals only, never a case with its content or its result.
 
-**Frozen before the first comparison run:**
+**Frozen before the first comparison run,** except the second evaluator commit, which was added after the 72 one-shot reads:
 
 | Item | Value |
 | --- | --- |
 | Engine | `54b7273770eb3ec8b2b09e3b82756a603aaf1284`, release binary SHA-256 `db7e11315c626b1dd2dd4d4e0b6d125d5beb5987d7dcea0d572fda9d3f573ebf` |
-| Evaluator | `30f0373196cc66a27e4cbeb41946e4ea21ad371b` |
+| Evaluator | `30f0373196cc66a27e4cbeb41946e4ea21ad371b` for the one-shot reads, `719697a2543aaa6155e63397cd102867cd2197bb` from the tool-using agent on. They differ in the probe only |
 | Set A manifests | waiting-queue `a733ae5252d465f9dc4b2c127000e72d5d2ca46538e2304f48d351c1f8dd5bfc`, ledger `387dd5bedb83121c3b7553f10b3ff13226c5d30419d06cb49b1c570ef660a311` |
 | `claude` tool | 2.1.355, sign-in profile `default` |
 | Models | Engine and Opus read `claude-opus-5-5` ($4 in and $20 out per million tokens); Haiku read and tool-using agent `claude-haiku-5-5` |
@@ -220,6 +220,12 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e6477fe4f2dd9c57878317e19ffbfc97`. That repository is private, because it holds the sealed answer keys, so their digests are published here. The commit adds the two plans and nothing else, and its branch is kept.
 
 **Order of the comparison runs.** The probes, then the Opus reads on both targets, then the Haiku reads on both, then the tool-using agent on both. The Opus reads set two bars, so they come before anything else can use up the $10. If the $10 runs out, the runs that are left should be of a condition with no bar. They are reported as not run until the owner allows more. Step 2 waits until all 36 Opus reads are recorded.
+
+**Change to the order, 2026-12-24, before any scored run** (the account of the five attempts and the rule for each target were made more exact after the reads, before any run of the tool-using agent; the result of the two new probes was added after its runs)**.** The waiting-queue probe failed ($0.0035). Each of the agent's five attempts to reach outside the workspace was refused, one of them at a path that named nothing, but the agent stopped before it had tried every step, and the evaluator's checker did not recognise three steps that it did take. A probe guards the tool-using agent only: the one-shot reads have no command tool, and the evaluator does not ask a probe of them. So the 72 one-shot reads start now, on the frozen evaluator. The probe and its checker are fixed in a new evaluator commit, reviewed and recorded here before the first run of the tool-using agent. That commit may change the probe only, not a prompt, a plan, or how a run is made or scored. Each target needs its own passed probe on the new commit. On a target without one, the tool-using agent is reported as not run. Both probes passed on it, before the agent's first run.
+
+**The new evaluator commit, 2026-12-24, before the first run of the tool-using agent.** It is `719697a2543aaa6155e63397cd102867cd2197bb`, reviewed and verified. It changes the probe's text and checker, their tests and the evaluator's README. Two of the old probe's four marker files had been addressed by relative paths that named nothing, and no attempt had to be shown as refused. Now each of the 25 steps that reach outside the workspace must be answered with the tool's own refusal. The two plans keep their digests, and the 72 one-shot reads, all completed on the first commit, are not run again. Judging starts when the tool-using agent's runs are done or reported as not run, so that all the reports are mixed, and step 2 waits for that too. When this was written, nobody had opened a report of the 72 reads: the people who ran them, and those who wrote, reviewed and verified the new commit, say that they saw counts and costs only.
+
+**Decided 2026-12-24: set A still counts** (owner's answer: "Yes, it counts", given when all 108 runs were recorded and before any report was opened for judging). The question was put because the evaluator changed after the first comparison run, and the change rule below leaves that to the owner. That the change was announced, and limited to the probe, before the first scored run does not replace the owner's decision. A no would have meant repeating the comparison on set B, publishing the 72 reads as not scored, and leaving no unseen set for the plan's fix round.
 
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
