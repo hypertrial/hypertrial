@@ -1,10 +1,10 @@
 //! The writes the loops make, behind one trait, so that a test can fail one of them in the middle of a run.
 
 use crate::Error;
-use crate::ports::IdSource;
+use crate::ports::{IdSource, ModelProvider};
 use crate::report::{Environment, environment_of};
 use crate::store::{NetworkManifest, RunManifest, Store};
-use hypertrial_contracts::{Digest, Network, Record, Revision};
+use hypertrial_contracts::{Digest, Network, Record, RecordId, Revision};
 
 /// The store operations the loops use. [`Store`] implements it. A wrapper can fail one operation to simulate a crash.
 ///
@@ -46,6 +46,10 @@ pub trait Ledger: IdSource {
 
     /// The manifest of the completed run that made `network`, or `None` when no run that made it has its `complete` entry.
     fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, Error>;
+
+    /// The provider the run `run` began with, which a resume's hint names (O102). A run from before the provider was
+    /// recorded is Anthropic.
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, Error>;
 
     /// Moves the head of `revision` to `network` and records `report`, the digest of its engine report. This is the commit
     /// point.
@@ -111,6 +115,10 @@ impl Ledger for Store {
 
     fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
         Store::run_manifest_of(self, network)
+    }
+
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, Error> {
+        crate::identity::recorded_provider(self, run)
     }
 
     fn environment(&self, revision: &Revision) -> Result<Option<Environment>, Error> {

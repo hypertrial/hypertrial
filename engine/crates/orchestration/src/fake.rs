@@ -7,10 +7,10 @@
 use crate::Error;
 use crate::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, Clock, IdKind, IdSource, ModelCallError,
-    ModelCalls, ModelReply, ModelRequest, NonceSource, RunEnvironment, Stub, StubOutcome,
-    Timestamp,
+    ModelCalls, ModelIdentity, ModelProvider, ModelReply, ModelRequest, NonceSource,
+    RunEnvironment, Stub, StubOutcome, Timestamp,
 };
-use hypertrial_contracts::{Check, Cost, Digest, RecordId};
+use hypertrial_contracts::{Check, Cost, Digest, RecordId, Text};
 use hypertrial_repository::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,7 @@ pub struct FakeModel {
     scripted: Mutex<Vec<(Key, Result<ModelReply, ModelCallError>)>>,
     requests: Mutex<Vec<ModelRequest>>,
     worst_case: Mutex<Option<Cost>>,
+    identity: Mutex<Option<ModelIdentity>>,
 }
 
 impl FakeModel {
@@ -62,6 +63,11 @@ impl FakeModel {
         *locked(&self.worst_case) = Some(cost);
     }
 
+    /// Sets the provider, model and effort the fake reports. A fake that is not set reports Claude's `claude-haiku-5-5`.
+    pub fn set_identity(&self, identity: ModelIdentity) {
+        *locked(&self.identity) = Some(identity);
+    }
+
     /// Every request received, in order.
     pub fn requests(&self) -> Vec<ModelRequest> {
         locked(&self.requests).clone()
@@ -69,6 +75,15 @@ impl FakeModel {
 }
 
 impl ModelCalls for FakeModel {
+    fn identity(&self) -> ModelIdentity {
+        locked(&self.identity).clone().unwrap_or_else(|| {
+            ModelIdentity::new(
+                ModelProvider::Anthropic,
+                Text::new("claude-haiku-5-5").expect("a model name"),
+            )
+        })
+    }
+
     fn worst_case(&self, _request: &ModelRequest) -> Result<Cost, ModelCallError> {
         Ok(locked(&self.worst_case).unwrap_or(Cost::from_micro_dollars(0)))
     }

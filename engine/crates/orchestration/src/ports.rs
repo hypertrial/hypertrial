@@ -549,8 +549,89 @@ impl fmt::Display for ModelCallError {
 
 impl std::error::Error for ModelCallError {}
 
+/// The provider a run's model calls go to. A run's `run` line records it (O102), and a resume must name the same one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelProvider {
+    /// The Anthropic Messages API, which Claude models answer.
+    Anthropic,
+    /// The OpenAI Responses API.
+    OpenAi,
+}
+
+impl ModelProvider {
+    /// The provider's name, as the run line and the command line spell it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+        }
+    }
+
+    /// The provider named by `text`, if it is one.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "anthropic" => Some(Self::Anthropic),
+            "openai" => Some(Self::OpenAi),
+            _ => None,
+        }
+    }
+
+    /// The reasoning effort the run line records: `xhigh` for OpenAI, and none for Claude, whose request carries no effort.
+    pub fn effort(self) -> Option<&'static str> {
+        match self {
+            Self::Anthropic => None,
+            Self::OpenAi => Some("xhigh"),
+        }
+    }
+}
+
+/// The provider, model and effort of a run's model calls (O102). The effort follows from the provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelIdentity {
+    /// The provider the calls go to.
+    pub provider: ModelProvider,
+    /// The model the calls ask for.
+    pub model: Text,
+}
+
+impl ModelIdentity {
+    /// The identity of calls to `model` at `provider`.
+    pub fn new(provider: ModelProvider, model: Text) -> Self {
+        Self { provider, model }
+    }
+
+    /// The reasoning effort of the calls, as the run line records it.
+    pub fn effort(&self) -> Option<&'static str> {
+        self.provider.effort()
+    }
+
+    /// The `model` field of a run line: `{"provider", "model", "effort"}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider": self.provider.name(),
+            "model": self.model.as_str(),
+            "effort": self.effort(),
+        })
+    }
+}
+
+impl fmt::Display for ModelIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provider {}, model {}, effort {}",
+            self.provider.name(),
+            self.model.as_str(),
+            self.effort().unwrap_or("none")
+        )
+    }
+}
+
 /// Calls a model.
 pub trait ModelCalls {
+    /// The provider, model and effort the calls go to. A build's run line records them, and a resume must name them again.
+    fn identity(&self) -> ModelIdentity;
+
     /// The most `request.call` may cost, computed without sending anything. An adapter returns the worst case the model
     /// crate reserves for the request, so the journal's intent and the budget agree. Orchestration does not estimate
     /// cost itself (decision D5). An `Err` means nothing was sent: [`ModelCallError::BudgetStop`] when the worst case

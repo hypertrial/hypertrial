@@ -12,7 +12,7 @@ use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, ModelCallError,
-    ModelReply, Part, RunEnvironment,
+    ModelProvider, ModelReply, Part, RunEnvironment,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::revise::{
@@ -1189,6 +1189,10 @@ impl IdSource for Crashing<'_> {
 }
 
 impl Ledger for Crashing<'_> {
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, StoreError> {
+        self.inner.run_provider(run)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
         self.inner.head(revision)
     }
@@ -1811,6 +1815,10 @@ impl IdSource for Unreadable<'_> {
 }
 
 impl Ledger for Unreadable<'_> {
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, StoreError> {
+        self.inner.run_provider(run)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
         self.inner.head(revision)
     }
@@ -4624,7 +4632,7 @@ fn a_repeat_of_an_unfinished_run_names_the_run_and_a_resume_clears_it() {
         panic!("a repeat is stored");
     };
     assert_eq!(
-        repeat.unfinished.as_ref(),
+        repeat.unfinished.as_ref().map(|(run, _)| run),
         Some(&run),
         "the repeat names the run"
     );

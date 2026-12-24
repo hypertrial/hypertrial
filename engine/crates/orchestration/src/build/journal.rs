@@ -15,6 +15,7 @@
 use super::state::{Rejected, StageOut};
 use super::{BuildError, Halt, Step};
 use crate::Error as StoreError;
+use crate::identity::model_field;
 use crate::store::{IndexRules, JournalEntry, RunDir, TransferOutcome};
 use crate::validate::contract::Unsearchable;
 use hypertrial_contracts::{Cost, Digest, Record, RecordId, Text};
@@ -214,6 +215,10 @@ impl Index {
                     (Some(harness), Some(image)) => Some((harness.to_owned(), image.to_owned())),
                     _ => None,
                 };
+                // The rules admitted the field's shape (O102), so this read cannot fail on a line the index admits.
+                if let Some(object) = entry.as_object() {
+                    model_field(object).map_err(|reason| corrupt(&reason))?;
+                }
             }
             "reply" => {
                 let key = field(entry, "key")?.to_owned();

@@ -49,7 +49,7 @@ mod restamp;
 mod select;
 mod symbols;
 
-pub use error::{ReviseError, STEP_RESUME_FLAGS};
+pub use error::{ReviseError, STEP_RESUME_FLAGS, STEP_RESUME_FLAGS_OPENAI, step_resume_flags};
 pub use extend::Extend;
 pub use ledger::Ledger;
 pub use report::{
@@ -60,7 +60,7 @@ pub use report::{
 
 use crate::build::inventory::Inventory as BuildInventory;
 use crate::build::{Halt, Run};
-use crate::ports::{CheckRunner, NonceSource};
+use crate::ports::{CheckRunner, ModelProvider, NonceSource};
 use crate::report::{EngineReport, Environment};
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
 use extend::Extension;
@@ -108,8 +108,9 @@ pub struct StoredRevise {
     pub base_faults: Vec<FaultEntry>,
     /// Places in the changed tree that the repository could not read, in path order.
     pub changed_faults: Vec<FaultEntry>,
-    /// The run of the new checks, when its `complete` entry is not written yet: `--resume` with it finishes the revise.
-    pub unfinished: Option<RecordId>,
+    /// The run of the new checks and its provider, when its `complete` entry is not written yet: `--resume` with it
+    /// finishes the revise.
+    pub unfinished: Option<(RecordId, ModelProvider)>,
 }
 
 /// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
@@ -136,9 +137,11 @@ pub fn check(
         && let Some(run) = new_checks_run(&bytes)?
         && ledger.completed_run(&head)?.is_none()
     {
+        let provider = ledger.run_provider(&run)?;
         return Err(ReviseError::StepIncomplete {
             revision: revision.clone(),
             run,
+            provider,
         });
     }
     if snapshot.digest() != manifest.snapshot_digest {
@@ -367,7 +370,10 @@ pub fn revise(
             }
             let unfinished = match ledger.completed_run(&existing)? {
                 Some(_) => None,
-                None => Some(run),
+                None => {
+                    let provider = ledger.run_provider(&run)?;
+                    Some((run, provider))
+                }
             };
             return Ok(Revised::Stored(StoredRevise {
                 report: bytes,
@@ -513,6 +519,7 @@ pub fn revise(
             claims: &claims,
         };
         let run_id = stepped.run_id.clone();
+        let provider = stepped.run.models.identity().provider;
         extension = extend::run(
             &mut stepped.run,
             &sides,
@@ -520,7 +527,7 @@ pub fn revise(
             extend::begin(planned),
             stepped.logged.as_ref(),
         )
-        .map_err(|ended| extend::failed(ended, &run_id))?;
+        .map_err(|ended| extend::failed(ended, &run_id, provider))?;
     }
     // The new checks join the base only for the judgement: their base records are not in the stored network until the
     // commit, and their results at the base are stored by the step's `step` line.

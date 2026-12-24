@@ -359,12 +359,15 @@ pub(crate) fn open_step_run<'a>(
     let mut index = Index::open(&dir)?;
     let environment = checks.environment();
     let harness = environment.harness_sha256.to_string();
+    let identity = models.identity();
     if resume.is_some() {
         if index.build() != Some((&run_id, key)) {
             return Err(Halt::Failed(BuildError::Input(format!(
                 "run {run_id} is not a run of this change, package and cap"
             ))));
         }
+        crate::identity::refuse_resume(&dir, &identity)
+            .map_err(|reason| Halt::Failed(BuildError::Input(reason)))?;
     } else {
         index.append(
             &dir,
@@ -374,6 +377,7 @@ pub(crate) fn open_step_run<'a>(
                 "build": key,
                 "search": "off",
                 "environment": {"harness": harness, "image": environment.image_id},
+                "model": identity.to_json(),
             }),
         )?;
     }
@@ -571,6 +575,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
     let setting = search_setting(input.search);
     let environment = input.checks.environment();
     let harness = environment.harness_sha256.to_string();
+    let identity = input.models.identity();
     if input.resume.is_some() {
         if index.build() != Some((&run_id, key.as_str())) {
             return Err(BuildError::Input(format!(
@@ -585,6 +590,9 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
                 index.search().unwrap_or("none")
             )));
         }
+        // The provider, model and effort are fixed by the run's first invocation (O102). A resume with another is refused
+        // before anything is written or sent.
+        crate::identity::refuse_resume(&dir, &identity).map_err(BuildError::Input)?;
     } else {
         index
             .append(
@@ -595,6 +603,7 @@ pub fn build(input: &BuildInput<'_>) -> Result<BuildReport, BuildError> {
                     "build": key,
                     "search": setting,
                     "environment": {"harness": harness, "image": environment.image_id},
+                    "model": identity.to_json(),
                 }),
             )
             .map_err(into_error)?;

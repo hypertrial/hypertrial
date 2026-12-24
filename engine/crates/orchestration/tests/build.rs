@@ -17,8 +17,9 @@ use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::IdKind;
 use hypertrial_orchestration::ports::ModelRequest;
 use hypertrial_orchestration::ports::{
-    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls, ModelReply,
-    NonceSource, Part, RunEnvironment, Stub, StubKind, StubOutcome,
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, ModelCallError, ModelCalls,
+    ModelIdentity, ModelProvider, ModelReply, NonceSource, Part, RunEnvironment, Stub, StubKind,
+    StubOutcome,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::store::{JournalEntry, Store};
@@ -519,6 +520,10 @@ struct Misnamed<'m> {
 }
 
 impl ModelCalls for Misnamed<'_> {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         self.inner.worst_case(request)
     }
@@ -2721,6 +2726,10 @@ fn a_first_reply_refusal_the_repair_refuses_again_is_recorded_once() {
 struct Unpriced;
 
 impl ModelCalls for Unpriced {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, _request: &ModelRequest) -> Result<Cost, ModelCallError> {
         Err(ModelCallError::BudgetStop {
             spent: Cost::from_micro_dollars(0),
@@ -2754,6 +2763,10 @@ fn a_call_the_port_cannot_price_is_not_sent_and_stops_the_stage() {
 struct RefusedBeforeSend;
 
 impl ModelCalls for RefusedBeforeSend {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         Err(ModelCallError::NotSent {
             call: request.call.clone(),
@@ -4618,6 +4631,10 @@ struct CrashAt<'m> {
 }
 
 impl ModelCalls for CrashAt<'_> {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         self.inner.worst_case(request)
     }
@@ -7221,6 +7238,10 @@ impl<'m> Reading<'m> {
 }
 
 impl ModelCalls for Reading<'_> {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         self.inner.worst_case(request)
     }
@@ -8933,6 +8954,10 @@ struct CrashBefore<'m> {
 }
 
 impl ModelCalls for CrashBefore<'_> {
+    fn identity(&self) -> ModelIdentity {
+        claude_identity()
+    }
+
     fn worst_case(&self, request: &ModelRequest) -> Result<Cost, ModelCallError> {
         if request.stage.as_str() == self.stage {
             let seen = self.seen.get() + 1;
@@ -10167,4 +10192,12 @@ fn every_form_of_a_trace_is_stored_as_canonical_json() {
         serde_json::from_str::<Value>(&stored[0]).expect("the stored body is JSON"),
         body
     );
+}
+
+/// The identity of the scripted calls of these tests: Claude, as the Claude provider would report it.
+fn claude_identity() -> ModelIdentity {
+    ModelIdentity::new(
+        ModelProvider::Anthropic,
+        hypertrial_contracts::Text::new("claude-haiku-5-5").expect("a model name"),
+    )
 }
