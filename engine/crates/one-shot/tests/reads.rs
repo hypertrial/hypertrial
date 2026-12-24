@@ -157,7 +157,12 @@ fn a_completed_read_gives_the_review_and_the_log_gives_its_charge() {
     assert_eq!(out["provider"], "openai");
     assert_eq!(out["model_requested"], MODEL);
     assert_eq!(out["model_replied"], MODEL);
-    assert_eq!(out["effort"], Value::Null);
+    assert_eq!(out["effort"], hypertrial_model::REASONING_EFFORT);
+    let sent: Value = serde_json::from_str(&stub.bodies()[0]).expect("the request body is JSON");
+    assert_eq!(
+        sent["reasoning"]["effort"], out["effort"],
+        "the effort named is the effort sent"
+    );
     assert_eq!(out["request_id"], "req_stub_1");
     assert_eq!(out["usage"]["input_tokens"], 100);
     assert_eq!(out["usage"]["output_tokens"], 20);
@@ -190,6 +195,7 @@ fn a_refusal_is_refused_with_no_review_and_its_charge_is_logged() {
     assert_eq!(out["outcome"], "refused");
     assert_eq!(out["review"], Value::Null);
     assert_eq!(out["reason"], "the model declined to answer");
+    assert_eq!(out["effort"], hypertrial_model::REASONING_EFFORT);
     assert_eq!(outcomes(&log), vec![Outcome::Failed(FailureClass::Refused)]);
     assert_eq!(out["spent_usd"], dollars(total_charge(&log)));
     assert_no_key(&run, &log);
@@ -486,4 +492,36 @@ fn a_run_names_nothing_of_the_key_when_the_provider_refuses_it() {
     assert_eq!(out["reason"], "the provider refused the credential");
     assert_no_key(&run, &log);
     assert_eq!(stub.requests(), 1);
+}
+
+#[test]
+fn a_key_that_cannot_be_read_is_a_usage_error_and_nothing_is_sent() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let store = FakeStore::unreadable("the Keychain did not answer in time");
+    let base_url = stub.base_url.clone();
+    let provider = move |key: OpenAiKey| -> Box<dyn Provider> {
+        Box::new(
+            OpenAiProvider::with_loopback_base_url_for_tests(key, &base_url)
+                .expect("a loopback base URL"),
+        )
+    };
+    let run = run(
+        &setup.args("1.00", &log),
+        &Ports {
+            store: &store,
+            provider: &provider,
+            recorded_at: RECORDED,
+        },
+    );
+
+    assert_eq!(run.exit, 2);
+    assert_eq!(run.stdout, "");
+    assert_eq!(
+        run.stderr,
+        "error: the API key could not be read: the secret store could not be read: the Keychain did not answer in time"
+    );
+    assert_eq!(stub.requests(), 0);
+    assert!(!log.exists());
 }

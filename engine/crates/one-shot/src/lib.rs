@@ -8,7 +8,8 @@ pub mod input;
 use hypertrial_contracts::Cost;
 use hypertrial_model::{
     AllowRule, CallError, Completion, Gateway, Included, LogEvent, OpenAiKey, PriceTable, Provider,
-    ProviderError, RetryPolicy, SecretSource, SecretStore, Usage, load_openai_key, read_log,
+    ProviderError, REASONING_EFFORT, RetryPolicy, SecretSource, SecretStore, Usage,
+    load_openai_key, read_log,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -153,10 +154,8 @@ pub fn run(args: &[String], ports: &Ports<'_>) -> Run {
     };
     let key = match load_openai_key(ports.store, &SecretSource::openai_keychain()) {
         Ok(key) => key,
-        Err(error) => {
-            let reason = format!("the API key could not be read: {error}");
-            return finish(View::stop(Outcome::NotSent, reason), &context, 0, 0);
-        }
+        // Nothing was sent or written. A key that cannot be read, or a Keychain that gives no answer in time, is a usage error.
+        Err(error) => return usage(&format!("the API key could not be read: {error}")),
     };
     let gateway = match Gateway::open(
         (ports.provider)(key),
@@ -364,8 +363,7 @@ fn finish(view: View, context: &Context<'_>, spent_micro: u64, elapsed_ms: u64) 
         "provider": "openai",
         "model_requested": context.model,
         "model_replied": view.model_replied,
-        // The provider does not expose the effort it sent, so the field is null. See the README.
-        "effort": Value::Null,
+        "effort": REASONING_EFFORT,
         "request_id": request_id,
         "usage": usage_json(view.usage),
         "spent_usd": usd(spent_micro),
