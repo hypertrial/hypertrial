@@ -414,8 +414,8 @@ fn listed_json(items: &[input::Listed]) -> Vec<Value> {
 }
 
 /// The attempts made and the request id of the last of them, as the transfer log records them. An attempt counts when the log
-/// holds its intent, written before it was sent, or its outcome. Zero attempts and no id when the log holds none, or cannot be
-/// read.
+/// holds its intent, written before it was sent, or its outcome. The id is the last attempt's, or none when that attempt has no
+/// outcome in the log. Zero attempts and no id when the log holds none, or cannot be read.
 fn log_facts(path: &Path) -> (u32, Option<String>) {
     let Ok(text) = fs::read_to_string(path) else {
         return (0, None);
@@ -427,7 +427,11 @@ fn log_facts(path: &Path) -> (u32, Option<String>) {
     let mut request_id = None;
     for event in events {
         match event {
-            LogEvent::Intent(entry) => attempts = attempts.max(entry.attempt),
+            // An intent starts an attempt, so an id from an earlier attempt is no longer the last attempt's.
+            LogEvent::Intent(entry) => {
+                attempts = attempts.max(entry.attempt);
+                request_id = None;
+            }
             LogEvent::Outcome(entry) if entry.attempt > 0 => {
                 attempts = attempts.max(entry.attempt);
                 request_id = entry.provider_request_id;

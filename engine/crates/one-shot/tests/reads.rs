@@ -10,7 +10,7 @@ use hypertrial_one_shot::{Ports, Run, run};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -812,4 +812,78 @@ fn a_log_that_is_a_link_is_refused_and_its_target_is_left_alone() {
         fs::read_to_string(setup.path("target.jsonl")).expect("the target"),
         ""
     );
+}
+
+/// Reads one request to its end. The client waits for the reply, so a read that times out ends the request.
+fn drain_request(connection: &mut TcpStream) {
+    connection
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("a timeout");
+    let mut buffer = [0_u8; 65536];
+    while let Ok(read) = connection.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_request_id_from_an_earlier_attempt_is_not_reported_when_the_last_outcome_is_not_logged() {
+    let setup = Setup::new();
+    let log = setup.log();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let address = listener.local_addr().expect("the local address");
+    let log_path = log.clone();
+    let server = thread::spawn(move || {
+        // The first attempt is overloaded and has an id.
+        let (mut first, _) = listener.accept().expect("a connection");
+        drain_request(&mut first);
+        let body = json!({ "error": { "message": "m", "type": "t" } }).to_string();
+        write!(
+            first,
+            "HTTP/1.1 503 STUB\r\ncontent-type: application/json\r\ncontent-length: {}\r\nx-request-id: req_1\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the first reply");
+        drop(first);
+        // The second attempt is answered with an id. Its intent is in the log, and the log is replaced by a copy of itself,
+        // so the outcome write fails.
+        let (mut second, _) = listener.accept().expect("a second connection");
+        drain_request(&mut second);
+        let saved = log_path.with_extension("saved");
+        fs::copy(&log_path, &saved).expect("a copy");
+        fs::remove_file(&log_path).expect("the log is removed");
+        fs::rename(&saved, &log_path).expect("the copy is renamed");
+        let body = stream(
+            "response.completed",
+            response(
+                "completed",
+                json!([message(json!([output_text("{\"review\":\"paid\"}")]))]),
+                Some(usage()),
+            ),
+        );
+        write!(
+            second,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nx-request-id: req_2\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the second reply");
+    });
+    let run = run_against(&format!("http://{address}"), &setup.args("1.00", &log));
+    server.join().expect("the server thread");
+    let value = object(&run);
+    assert_eq!(value["outcome"], "failed");
+    assert_eq!(value["attempts"], 2);
+    assert_eq!(
+        value["request_id"],
+        Value::Null,
+        "the second attempt has no logged outcome"
+    );
+    let first_id = events(&log).into_iter().any(|event| match event {
+        LogEvent::Outcome(entry) => {
+            entry.attempt == 1 && entry.provider_request_id.as_deref() == Some("req_1")
+        }
+        _ => false,
+    });
+    assert!(first_id, "the first attempt's outcome holds its id");
 }
