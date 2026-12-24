@@ -49,8 +49,27 @@ fn the_builtin_table_names_its_date_and_source_and_models() {
     assert!(table.source().contains("pricing.py"));
     assert_eq!(
         table.model_ids().collect::<Vec<_>>(),
-        ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+        [
+            "claude-haiku-5-5",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gpt-6.1-terra"
+        ]
     );
+}
+
+#[test]
+fn each_model_names_its_provider_and_the_claude_entries_keep_the_table_source() {
+    let table = haiku();
+    assert_eq!(table.provider("claude-haiku-5-5"), Some("anthropic"));
+    assert_eq!(table.provider("gpt-6.1-terra"), Some("openai"));
+    assert_eq!(table.provider("claude-unknown-9"), None);
+    let claude = table.price("claude-haiku-5-5").expect("priced");
+    assert_eq!(claude.source(), table.source());
+    assert_eq!(claude.effective_date(), table.effective_date());
+    let openai = table.price("gpt-6.1-terra").expect("priced");
+    assert_eq!(openai.effective_date(), "2026-12-24");
+    assert!(openai.source().contains("OpenAI"));
 }
 
 #[test]
@@ -163,7 +182,7 @@ fn a_caller_table_replaces_the_builtin_one() {
           "unit": "micro_usd_per_million_tokens",
           "effective_date": "2027-01-01",
           "source": "a test table",
-          "models": { "claude-test-1": { "standard": { "input": 1000000, "output": 2000000, "cache_write": 1, "cache_read": 1 } } }
+          "models": { "claude-test-1": { "provider": "anthropic", "standard": { "input": 1000000, "output": 2000000, "cache_write": 1, "cache_read": 1 } } }
         }"#,
     )
     .expect("a valid table");
@@ -247,4 +266,41 @@ fn zero_charge_statuses_are_unconfirmed_in_the_builtin_table() {
     let table = PriceTable::builtin().expect("builtin prices");
     let price = table.price("claude-haiku-5-5").expect("haiku");
     assert!(!price.zero_status_confirmed());
+}
+
+#[test]
+fn the_openai_model_switches_to_its_long_prompt_rates_above_272000_tokens() {
+    let table = haiku();
+    let price = table.price("gpt-6.1-terra").expect("priced");
+    // At the threshold the standard tier applies: 272,000 tokens at $1.00 per million is $0.272.
+    assert_eq!(
+        price.cost(&input(272_000)).unwrap().micro_dollars(),
+        272_000
+    );
+    // One token more is the long tier for the whole request: 272,001 tokens at $2.00 per million.
+    assert_eq!(
+        price.cost(&input(272_001)).unwrap().micro_dollars(),
+        544_002
+    );
+    // Cache reads are priced when the table confirms them: 1,000 at $0.05 per million is 50 micro-dollars.
+    let cached = Usage {
+        cache_read_tokens: 1_000,
+        ..Usage::default()
+    };
+    assert_eq!(price.cost(&cached).unwrap().micro_dollars(), 50);
+}
+
+#[test]
+fn a_model_without_a_known_provider_is_refused() {
+    let table = |provider: &str| {
+        format!(
+            r#"{{"unit":"micro_usd_per_million_tokens","effective_date":"d","source":"s","models":{{"m":{{{provider}"standard":{{"input":1,"output":1,"cache_write":1,"cache_read":1}}}}}}}}"#
+        )
+    };
+    assert!(PriceTable::from_json(&table("")).is_err(), "no provider");
+    assert!(
+        PriceTable::from_json(&table(r#""provider":"unknown","#)).is_err(),
+        "an unknown provider"
+    );
+    assert!(PriceTable::from_json(&table(r#""provider":"openai","#)).is_ok());
 }

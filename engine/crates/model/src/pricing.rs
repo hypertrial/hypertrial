@@ -13,6 +13,8 @@ use std::fmt;
 const BUILTIN: &str = include_str!("../data/prices.json");
 const UNIT: &str = "micro_usd_per_million_tokens";
 const PER_MILLION: u128 = 1_000_000;
+/// The providers a model may belong to. A model names one of them in the table.
+const PROVIDERS: [&str; 2] = ["anthropic", "openai"];
 
 /// Why a price table is unusable, or why a model has no price.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,11 @@ struct LongPrompt {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrice {
+    /// The provider the model belongs to, such as `anthropic`.
+    provider: String,
+    /// Where this model's prices came from, and the date they took effect. Absent, the table's own are used.
+    source: Option<String>,
+    effective_date: Option<String>,
     standard: Rates,
     long_prompt: Option<LongPrompt>,
     /// Whether the cache write and read rates are confirmed against the provider's price list. Until they are, a
@@ -90,6 +97,9 @@ struct RawTable {
 /// The price of one model: a standard tier, and optionally a higher tier for prompts above a token count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Price {
+    provider: String,
+    source: String,
+    effective_date: String,
     standard: Rates,
     long_prompt: Option<LongPrompt>,
     cache_confirmed: bool,
@@ -98,6 +108,22 @@ pub struct Price {
 }
 
 impl Price {
+    /// The provider the model belongs to, such as `anthropic` or `openai`.
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// Where the model's prices came from, and the date they took effect. A model with none of its own gives the
+    /// table's.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The date the model's prices took effect.
+    pub fn effective_date(&self) -> &str {
+        &self.effective_date
+    }
+
     /// Whether a reply may name `echo` when the request named this model. An exact match is always accepted; any other
     /// id must be listed in the table.
     pub fn accepts_echo(&self, requested: &str, echo: &str) -> bool {
@@ -244,6 +270,9 @@ impl PriceTable {
             if model.is_empty() {
                 return Err(PriceError::Malformed("a model id is empty"));
             }
+            if !PROVIDERS.contains(&price.provider.as_str()) {
+                return Err(PriceError::Malformed("a model names an unknown provider"));
+            }
             if price.long_prompt.is_some_and(|long| long.above_tokens == 0) {
                 return Err(PriceError::Malformed("a long-prompt threshold is zero"));
             }
@@ -263,6 +292,11 @@ impl PriceTable {
             models.insert(
                 model,
                 Price {
+                    provider: price.provider,
+                    source: price.source.unwrap_or_else(|| raw.source.clone()),
+                    effective_date: price
+                        .effective_date
+                        .unwrap_or_else(|| raw.effective_date.clone()),
                     standard: price.standard,
                     long_prompt: price.long_prompt,
                     cache_confirmed: price.cache_confirmed,
@@ -293,6 +327,11 @@ impl PriceTable {
         self.models
             .get(model)
             .ok_or_else(|| PriceError::UnknownModel(model.to_owned()))
+    }
+
+    /// The provider `model` belongs to, or `None` when the table has no price for it.
+    pub fn provider(&self, model: &str) -> Option<&str> {
+        self.models.get(model).map(Price::provider)
     }
 
     /// The model ids the table prices, in sorted order.

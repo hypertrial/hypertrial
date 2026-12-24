@@ -4,6 +4,7 @@
   "source": "Copied from v1 src/hypertrial/pricing.py, whose comment cites the claude-api skill model table read on 2026-12-11. Input and output prices are from that source. Cache prices are not in it: they are set at 1.25x input for cache writes and 0.1x input for cache reads, and are unconfirmed. Not re-checked against Anthropic's published pricing for this change.",
   "models": {
     "claude-haiku-5-5": {
+      "provider": "anthropic",
       "standard": { "input": 100000, "output": 500000, "cache_write": 125000, "cache_read": 10000 },
       "long_prompt": {
         "above_tokens": 100000,
@@ -11,10 +12,23 @@
       }
     },
     "claude-sonnet-5-5": {
+      "provider": "anthropic",
       "standard": { "input": 2000000, "output": 10000000, "cache_write": 2500000, "cache_read": 200000 }
     },
     "claude-opus-5-5": {
+      "provider": "anthropic",
       "standard": { "input": 4000000, "output": 20000000, "cache_write": 5000000, "cache_read": 400000 }
+    },
+    "gpt-6.1-terra": {
+      "provider": "openai",
+      "source": "OpenAI pricing page and the model's page, standard tier, read 2026-12-24. Cache write and cache read prices are published. Zero-cost statuses are not confirmed.",
+      "effective_date": "2026-12-24",
+      "cache_confirmed": true,
+      "standard": { "input": 1000000, "output": 5000000, "cache_write": 1250000, "cache_read": 50000 },
+      "long_prompt": {
+        "above_tokens": 272000,
+        "rates": { "input": 2000000, "output": 7500000, "cache_write": 2500000, "cache_read": 100000 }
+      }
     }
   }
 }
