@@ -342,8 +342,13 @@ fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
         Some("keychain") => Some(Credentials::Keychain),
         Some("ant") => Some(Credentials::Ant),
         Some(other) => {
+            // OpenAI takes the keychain only, so its message names only that.
+            let choices = match provider {
+                ModelProvider::Anthropic => "keychain or ant",
+                ModelProvider::OpenAi => "keychain",
+            };
             return Err(format!(
-                "--credentials is keychain or ant, not {other:?}; {usage}"
+                "--credentials is {choices}, not {other:?}; {usage}"
             ));
         }
     };
@@ -465,8 +470,12 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
         && !no_new_checks
         && models.mode == ModelMode::Replay
     {
+        let choices = match models.provider {
+            ModelProvider::Anthropic => "keychain or ant",
+            ModelProvider::OpenAi => "keychain",
+        };
         return Err(format!(
-            "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain or ant, or add --no-new-checks; {USAGE_REVISE}"
+            "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials {choices}, or add --no-new-checks; {USAGE_REVISE}"
         ));
     }
     let new_checks = match models {
@@ -1504,6 +1513,86 @@ mod tests {
         assert_eq!(
             message,
             format!("--model-mode live needs --credentials keychain or ant; {USAGE_BUILD}")
+        );
+    }
+
+    #[test]
+    fn the_credential_messages_name_only_the_keychain_for_openai_and_are_unchanged_for_claude() {
+        let openai_words = |extra: &[&str]| -> Vec<OsString> {
+            build_with(extra)
+                .into_iter()
+                .map(|word| {
+                    if word == "claude-haiku-5-5" {
+                        OsString::from("gpt-6.1-terra")
+                    } else {
+                        word
+                    }
+                })
+                .collect()
+        };
+        let Err(message) = parse(&openai_words(&[
+            "--provider",
+            "openai",
+            "--credentials",
+            "password",
+        ])) else {
+            panic!("an unknown credential is refused");
+        };
+        assert_eq!(
+            message,
+            format!("--credentials is keychain, not \"password\"; {USAGE_BUILD}")
+        );
+        let Err(message) = parse(&build_with(&["--credentials", "password"])) else {
+            panic!("an unknown credential is refused");
+        };
+        assert_eq!(
+            message,
+            format!("--credentials is keychain or ant, not \"password\"; {USAGE_BUILD}")
+        );
+
+        // A replay step with openai asks for the keychain, and a Claude step still asks for keychain or ant.
+        let revise = |provider: &str, model: &str| -> Vec<OsString> {
+            args(&[
+                "revise",
+                "--repo",
+                "/r",
+                "--package",
+                "waiting_queue",
+                "--image",
+                "img@sha256:1",
+                "--state",
+                "/s",
+                "--target",
+                "waiting-queue",
+                "--base",
+                "abc",
+                "--change-dir",
+                "/c",
+                "--model",
+                model,
+                "--max-dollars",
+                "1",
+                "--provider",
+                provider,
+            ])
+        };
+        let Err(message) = parse(&revise("openai", "gpt-6.1-terra")) else {
+            panic!("a replay step is refused");
+        };
+        assert!(
+            message.starts_with(
+                "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain, or add --no-new-checks;"
+            ),
+            "{message}"
+        );
+        let Err(message) = parse(&revise("anthropic", "claude-haiku-5-5")) else {
+            panic!("a replay step is refused");
+        };
+        assert!(
+            message.starts_with(
+                "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain or ant, or add --no-new-checks;"
+            ),
+            "{message}"
         );
     }
 
