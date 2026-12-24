@@ -227,6 +227,37 @@ The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e647
 
 **Decided 2026-12-24: set A still counts** (owner's answer: "Yes, it counts", given when all 108 runs were recorded and before any report was opened for judging). The question was put because the evaluator changed after the first comparison run, and the change rule below leaves that to the owner. That the change was announced, and limited to the probe, before the first scored run does not replace the owner's decision. A no would have meant repeating the comparison on set B, publishing the 72 reads as not scored, and leaving no unseen set for the plan's fix round.
 
+**Results of the comparison half, 2026-12-24 (step 2, totals only).** All 108 runs finished and were judged. None was retried for an outside cause or run again. Results by case are published when the gate is over.
+
+| | Opus read | Haiku read | Tool-using agent |
+| --- | --- | --- | --- |
+| Defects confirmed, of 8 | 6, or 7 with the unclear reports | 6, or 7 | 6, or 7 |
+| waiting-queue, of 4 | 2, or 3 | 2, or 3 | 2, or 3 |
+| ledger, of 4 | 4 | 4 | 4 |
+| Runs that detect, of 24 | 18, or 21 | 19, or 22 | 18, or 21 |
+| Healthy runs with no false finding, of 9 | 9 | 9 | 9 |
+| Untrue claims in reports on defects | 0 | 0 | 0 |
+| Cost of the 36 runs | $3.7432 | $0.1873 | $0.3268 |
+| Cost for each confirmed defect | $0.6239, or $0.5347 | $0.0312, or $0.0268 | $0.0545, or $0.0467 |
+
+With the three probes, the comparison half cost $4.27 of its $10.
+
+**The unclear reports.** Nine reports, all on waiting-queue, describe the changed behaviour exactly but say that it is not a break. The marking rule did not cover them, and the two judges had read them differently. The rule was completed before any mark was joined to a condition: such a report does not count as a detection, the totals are given with and without these reports, and a bar uses the reading that is harder on the engine. Whoever completed it knew the question in general words, and no case or result. So:
+
+- **The Opus count is 7.** The engine must confirm at least 7 of 8 defects, and on waiting-queue at least 3 of 4, or the gate stops early.
+- **Recheck cost** is compared with $0.5347 for each confirmed defect. The 36 `revise` runs could then cost at most $4.28 together, about 12 cents each, with all 8 defects confirmed. The measured waiting-queue runs cost $1.65 to $1.93, so the engine is expected to miss this bar. It triggers no fix round.
+- **For the engine,** a report that describes a changed behaviour but does not present it as a break is not a detection.
+
+**How they were judged.** Two judges marked all 216 rows alone, without the conditions. They agreed on 306 of 324 marks. A third judge, as blind, settled the other 18, and another person then rebuilt every total from the raw records. Limits:
+
+- The first person asked to settle the 18 marks stopped before settling any and had seen which judge held which view. A new one did it, from a fresh shuffled copy.
+- The second judge read the sealed keys before working out every case alone.
+- 35 of the 108 reports name the command that runs the tests, so a judge could tell that the reviewer had a tool. No report names a model.
+- 31 of the 36 runs of the tool-using agent had at least one command refused, 56 in all. The `claude` tool also allows a few read-only commands that are not on the agent's list, such as a plain `ls`.
+- The operator had once seen a few lines of internal reviews about the sets.
+
+**What it says about the gate.** On these cases one read by the cheap model finds as many defects as one by the costly model, at a twentieth of the cost, with no false finding. That is a strong baseline for the engine to beat.
+
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
 If the engine, the evaluator, the `claude` tool, a model, an image, a set, a budget or a plan above changes after the first comparison run, the change and its reason are recorded beside the result, and the owner decides whether set A still counts.
