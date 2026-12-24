@@ -9,8 +9,8 @@
 
 use hypertrial_cli::args::{Credentials, ModelMode};
 use hypertrial_cli::{
-    Environment, Failure, Finish, LiveCredential, ModelSetup, execute_with, live_port_for_tests,
-    live_preflight_for_tests,
+    Environment, Failure, Finish, LiveCredential, ModelSetup, Production, execute_with,
+    live_port_for_tests, live_preflight_for_tests,
 };
 use hypertrial_contracts::{
     Artifact, Check, CheckResult, Common, Correspondence, Cost, Coverage, CoverageDegree, Digest,
@@ -18,7 +18,7 @@ use hypertrial_contracts::{
 };
 use hypertrial_model::fake::FakeStore;
 use hypertrial_model::{
-    AntProfile, ClaudeProvider, Credential, OpenAiProvider, take_synced_directories,
+    AntProfile, ClaudeProvider, Credential, OpenAiProvider, SecretSource, take_synced_directories,
 };
 use hypertrial_orchestration::fake::FakeModel;
 use hypertrial_orchestration::ports::{
@@ -37,6 +37,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -5000,4 +5001,517 @@ fn a_recorded_effort_other_than_the_providers_is_read_and_only_a_resume_that_nam
         "error: run run-0001 began with provider anthropic, model claude-haiku-5-5, effort medium; this resume names provider anthropic, model claude-haiku-5-5, effort none, and a resume must name the same provider, model and effort; nothing was written or sent",
     );
     assert_eq!(tree(&stopped.state), before, "nothing was written");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The resume guard of `revise`'s new-checks step, and the provider choice (O101, O102).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The new-checks flags of a live step: its model, its provider when one is named, its resume when one is given, and the
+/// keychain. The hint of a stopped step names the same flags.
+fn step_flags(model: &str, provider: Option<&str>, resume: Option<&str>) -> Vec<String> {
+    let mut words: Vec<String> = [
+        "--model",
+        model,
+        "--max-dollars",
+        "1",
+        "--max-new-obligations",
+        "40",
+    ]
+    .iter()
+    .map(|word| (*word).to_owned())
+    .collect();
+    if let Some(provider) = provider {
+        words.extend(["--provider".to_owned(), provider.to_owned()]);
+    }
+    words.extend(
+        ["--model-mode", "live", "--credentials", "keychain"]
+            .iter()
+            .map(|word| (*word).to_owned()),
+    );
+    if let Some(run) = resume {
+        words.extend(["--resume".to_owned(), run.to_owned()]);
+    }
+    words
+}
+
+/// The arguments of a revise of `change` with the owned flags of a step.
+fn revise_owned(sandbox: &Sandbox, change: &Path, flags: &[String]) -> Vec<String> {
+    let borrowed: Vec<&str> = flags.iter().map(String::as_str).collect();
+    revise_with(sandbox, change, &borrowed)
+}
+
+/// The refusal of a resume that names another identity than its run began with. Nothing is written or sent.
+fn began_with(run: &str, began: &str, names: &str) -> String {
+    format!(
+        "error: run {run} began with {began}; this resume names {names}, and a resume must name the same provider, model and effort; nothing was written or sent"
+    )
+}
+
+#[test]
+fn an_openai_revise_step_stopped_by_the_runner_refuses_a_resume_with_another_provider_and_is_finished_by_its_own()
+ {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let down = Fakes {
+        secrets: Some(Arc::new(FakeStore::holding(OPENAI_FAKE_KEY))),
+        outage_at: Some(2),
+        ..guard_step()
+    };
+
+    let stopped = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(OPENAI_MODEL, Some("openai"), None),
+        ),
+        &down,
+    );
+
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    assert_eq!(
+        stopped.stderr[0],
+        format!(
+            "error: runner unavailable: the fixture runner is down; nothing was committed; resume with --resume run-0002 --model {OPENAI_MODEL} --max-dollars 1.000000 --max-new-obligations 40 --provider openai --model-mode live --credentials keychain"
+        ),
+        "{:?}",
+        stopped.stderr
+    );
+    assert_eq!(
+        recorded_model(&sandbox, "run-0002"),
+        json!({"provider": "openai", "model": OPENAI_MODEL, "effort": "xhigh"})
+    );
+    let before = tree(&sandbox.state);
+
+    // The run began with OpenAI. A resume that names Anthropic is refused before the key is read, a port is made, or a
+    // scratch directory exists.
+    let claude_key = Arc::new(FakeStore::holding(FAKE_KEY));
+    let other_provider = Fakes {
+        secrets: Some(Arc::clone(&claude_key)),
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+    let refused = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(MODEL, None, Some("run-0002")),
+        ),
+        &other_provider,
+    );
+
+    assert_eq!(refused.code, 2, "{:?}", refused.stderr);
+    assert!(refused.stdout.is_none());
+    assert_eq!(
+        refused.stderr,
+        vec![began_with(
+            "run-0002",
+            &format!("provider openai, model {OPENAI_MODEL}, effort xhigh"),
+            &format!("provider anthropic, model {MODEL}, effort none"),
+        )]
+    );
+    assert_eq!(claude_key.reads(), 0, "no key is read");
+    assert!(
+        other_provider.setups.lock().unwrap().is_empty(),
+        "no port is made"
+    );
+    assert!(
+        other_provider.scratches().is_empty(),
+        "no check runner is made"
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+
+    // The right provider and model finish the run, and its key comes from the OpenAI item.
+    let openai_key = Arc::new(FakeStore::holding(OPENAI_FAKE_KEY));
+    let finish = Fakes {
+        secrets: Some(Arc::clone(&openai_key)),
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+    let resumed = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(OPENAI_MODEL, Some("openai"), Some("run-0002")),
+        ),
+        &finish,
+    );
+
+    assert_eq!(resumed.code, 0, "{:?}", resumed.stderr);
+    let checks = &stdout_of(&resumed)["report"]["new_checks"];
+    assert_eq!(checks["run"], "run-0002", "{checks}");
+    assert!(checks["stopped"].is_null(), "{checks}");
+    assert_eq!(openai_key.sources(), vec![SecretSource::openai_keychain()]);
+    assert_eq!(
+        *finish.setups.lock().unwrap(),
+        vec![(ModelMode::Live, None)],
+        "the resume asks for the live port"
+    );
+    assert_no_openai_key(&sandbox, &resumed);
+}
+
+#[test]
+fn a_claude_revise_step_stopped_by_the_runner_refuses_a_resume_with_another_model_and_is_finished_by_its_own()
+ {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let down = Fakes {
+        secrets: Some(Arc::new(FakeStore::holding(FAKE_KEY))),
+        outage_at: Some(2),
+        ..guard_step()
+    };
+
+    let stopped = call(
+        &revise_owned(&sandbox, &defect, &step_flags(MODEL, None, None)),
+        &down,
+    );
+
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    assert_eq!(
+        recorded_model(&sandbox, "run-0002"),
+        json!({"provider": "anthropic", "model": MODEL, "effort": null})
+    );
+    let before = tree(&sandbox.state);
+
+    let claude_key = Arc::new(FakeStore::holding(FAKE_KEY));
+    let other_model = Fakes {
+        secrets: Some(Arc::clone(&claude_key)),
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+    let refused = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags("claude-sonnet-5-5", None, Some("run-0002")),
+        ),
+        &other_model,
+    );
+
+    assert_eq!(refused.code, 2, "{:?}", refused.stderr);
+    assert_eq!(
+        refused.stderr,
+        vec![began_with(
+            "run-0002",
+            &format!("provider anthropic, model {MODEL}, effort none"),
+            "provider anthropic, model claude-sonnet-5-5, effort none",
+        )]
+    );
+    assert_eq!(claude_key.reads(), 0, "no key is read");
+    assert!(
+        other_model.setups.lock().unwrap().is_empty(),
+        "no port is made"
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+
+    let finish = Fakes {
+        secrets: Some(Arc::clone(&claude_key)),
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+    let resumed = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(MODEL, None, Some("run-0002")),
+        ),
+        &finish,
+    );
+
+    assert_eq!(resumed.code, 0, "{:?}", resumed.stderr);
+    let checks = &stdout_of(&resumed)["report"]["new_checks"];
+    assert_eq!(checks["run"], "run-0002", "{checks}");
+    assert!(checks["stopped"].is_null(), "{checks}");
+    assert_eq!(
+        claude_key.sources(),
+        vec![SecretSource::anthropic_keychain()]
+    );
+}
+
+#[test]
+fn a_finished_revise_step_is_returned_as_stored_whatever_provider_or_model_the_resume_names() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let done = Fakes {
+        secrets: Some(Arc::new(FakeStore::holding(OPENAI_FAKE_KEY))),
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+    let first = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(OPENAI_MODEL, Some("openai"), None),
+        ),
+        &done,
+    );
+    assert_eq!(first.code, 0, "{:?}", first.stderr);
+    let before = tree(&sandbox.state);
+
+    // A finished run is returned as stored, so a resume that names another provider or model is not refused (O96).
+    let claude = Fakes {
+        secrets: Some(Arc::new(FakeStore::holding(FAKE_KEY))),
+        ..Fakes::default()
+    };
+    let repeat = call(
+        &revise_owned(
+            &sandbox,
+            &defect,
+            &step_flags(MODEL, None, Some("run-0002")),
+        ),
+        &claude,
+    );
+
+    assert_eq!(repeat.code, 0, "{:?}", repeat.stderr);
+    assert_eq!(
+        stdout_of(&repeat)["report"]["new_checks"]["run"],
+        "run-0002",
+        "{:?}",
+        repeat.stdout
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+}
+
+#[test]
+fn a_revise_whose_model_is_of_the_other_provider_or_has_no_price_is_a_usage_error_that_writes_nothing()
+ {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let before = tree(&sandbox.state);
+
+    for (model, provider, message) in [
+        (
+            MODEL,
+            "openai",
+            "error: --model is a model of anthropic, not of openai",
+        ),
+        (
+            OPENAI_MODEL,
+            "anthropic",
+            "error: --model is a model of openai, not of anthropic",
+        ),
+        (
+            "gpt-unpriced",
+            "openai",
+            "error: --model is not a model with a price, so it is not an OpenAI model",
+        ),
+    ] {
+        let env = Fakes {
+            secrets: Some(Arc::new(FakeStore::holding(OPENAI_FAKE_KEY))),
+            script: guard_step().script,
+            ..Fakes::default()
+        };
+        let run = call(
+            &revise_owned(&sandbox, &defect, &step_flags(model, Some(provider), None)),
+            &env,
+        );
+
+        assert_eq!(run.code, 2, "{model} {provider}: {:?}", run.stderr);
+        assert_eq!(run.stderr, vec![message.to_owned()]);
+        assert!(run.stdout.is_none());
+        assert!(env.setups.lock().unwrap().is_empty(), "{model}: no port");
+        assert!(env.scratches().is_empty(), "{model}: no check runner");
+        assert_eq!(tree(&sandbox.state), before, "{model}: nothing was written");
+    }
+}
+
+#[test]
+fn each_live_model_reads_its_key_from_its_own_keychain_item() {
+    let claude = Sandbox::new();
+    let anthropic_key = Arc::new(FakeStore::holding(FAKE_KEY));
+    let env = Fakes {
+        secrets: Some(Arc::clone(&anthropic_key)),
+        ..Fakes::complete_run()
+    };
+    let run = call(
+        &claude.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &env,
+    );
+    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    assert_eq!(
+        anthropic_key.sources(),
+        vec![SecretSource::anthropic_keychain()]
+    );
+    drop(claude);
+
+    let openai = Sandbox::new();
+    let openai_key = Arc::new(FakeStore::holding(OPENAI_FAKE_KEY));
+    let env = Fakes {
+        secrets: Some(Arc::clone(&openai_key)),
+        ..Fakes::complete_run()
+    };
+    let run = call(&openai_build_args(&openai, &[]), &env);
+    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    assert_eq!(openai_key.sources(), vec![SecretSource::openai_keychain()]);
+}
+
+/// The preflight of a live keychain build of `provider` and `model` over `state`, with the key `key` in its store.
+fn live_setup<'a>(provider: ModelProvider, model: &'a str, state: &'a Path) -> ModelSetup<'a> {
+    ModelSetup {
+        mode: ModelMode::Live,
+        provider,
+        model,
+        max_cost: Cost::from_micro_dollars(1_000_000),
+        state,
+        target: TARGET,
+        credentials: Some(Credentials::Keychain),
+        ant_profile: None,
+        sign_in_failed: Rc::default(),
+    }
+}
+
+#[test]
+fn a_live_port_refuses_a_key_of_the_other_provider_and_is_made_for_its_own() {
+    let dir = TempDir::new().expect("temp dir");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).expect("state");
+    let claude = live_setup(ModelProvider::Anthropic, MODEL, &state);
+    let openai = live_setup(ModelProvider::OpenAi, OPENAI_MODEL, &state);
+    let key_for = |setup: &ModelSetup<'_>| {
+        let fake = match setup.provider {
+            ModelProvider::Anthropic => FAKE_KEY,
+            ModelProvider::OpenAi => OPENAI_FAKE_KEY,
+        };
+        live_preflight_for_tests(&FakeStore::holding(fake), setup)
+            .expect("the key")
+            .expect("a credential")
+    };
+    let not_its_provider = "the live model's credential is not the credential of its provider";
+
+    let refused = Production.models(&claude, Some(key_for(&openai)));
+    assert_eq!(refused.err().as_deref(), Some(not_its_provider));
+    let refused = Production.models(&openai, Some(key_for(&claude)));
+    assert_eq!(refused.err().as_deref(), Some(not_its_provider));
+    assert!(Production.models(&claude, Some(key_for(&claude))).is_ok());
+    assert!(Production.models(&openai, Some(key_for(&openai))).is_ok());
+}
+
+#[test]
+fn an_openai_call_refused_with_a_rate_limit_is_sent_again_inside_the_openai_deadline() {
+    // The stub answers the first request with 429 and `retry-after: 0`, so the wait is zero and the test waits for nothing.
+    // The retry is allowed only when the deadline covers the first attempt's time limit twice: the OpenAI deadline of 3,600
+    // seconds does, the default of 1,200 seconds does not (O101).
+    let sandbox = Sandbox::new();
+    let stub = StubAnthropic::start_openai(&stated_reply(), &[429]);
+    let env = Fakes {
+        secrets: Some(Arc::new(FakeStore::holding(OPENAI_FAKE_KEY))),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+
+    let run = call(&openai_build_args(&sandbox, &[]), &env);
+
+    assert!(
+        stub.authorizations().len() >= 2,
+        "the rate-limited call was not sent again: {:?} {:?}",
+        stub.authorizations(),
+        run.stderr
+    );
+    assert!(
+        !run.stderr
+            .iter()
+            .any(|line| line.contains("the provider's rate limit was reached")),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn verify_refuses_a_run_line_whose_model_field_is_of_another_shape_and_accepts_the_recorded_one() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    assert_eq!(sandbox.verify().code, 0, "the recorded shape is accepted");
+
+    for field in [
+        json!("claude-haiku-5-5"),
+        json!({"provider": "anthropic", "model": MODEL}),
+        json!({"provider": "gemini", "model": MODEL, "effort": null}),
+        json!({"provider": "openai", "model": "", "effort": "xhigh"}),
+        json!({"provider": "anthropic", "model": MODEL, "effort": 3}),
+    ] {
+        let edited = edit_index(&sandbox, "run-0001", |line| {
+            line.contains("\"kind\":\"run\"").then(|| {
+                let mut value: Value = serde_json::from_str(line).expect("the run line");
+                value["model"] = field.clone();
+                value.to_string()
+            })
+        });
+        assert_eq!(edited, 1, "the run line of {field}");
+
+        let run = sandbox.verify();
+
+        assert_eq!(run.code, 5, "{field}: {:?}", run.stdout);
+        assert!(
+            format!("{:?}", run.stdout)
+                .contains("the run's model is not a provider, model and effort"),
+            "{field}: {:?}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn an_old_run_whose_later_transfers_did_not_reply_is_still_named_by_its_last_reply() {
+    // Its journal ends with a call that was not sent, under the model `none`, and a call that failed, under another Claude
+    // model. Only a `replied` transfer counts (O102), so the run is still the model of its last reply.
+    let sandbox = Sandbox::new();
+    legacy_claude_run(&sandbox, |text| {
+        let mut lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a journal line"))
+            .collect();
+        let intent = lines
+            .iter()
+            .find(|line| line["kind"] == "intent")
+            .cloned()
+            .expect("an intent");
+        let replied = lines
+            .iter()
+            .rev()
+            .find(|line| line["kind"] == "transfer" && line["outcome"] == "replied")
+            .cloned()
+            .expect("a replied transfer");
+        for (call, model, outcome) in [
+            ("call-run-0001-90", "none", "not_sent"),
+            ("call-run-0001-91", "claude-sonnet-5-5", "failed"),
+        ] {
+            let mut intent = intent.clone();
+            intent["call"] = json!(call);
+            let mut transfer = replied.clone();
+            transfer["call"] = json!(call);
+            transfer["model"] = json!(model);
+            transfer["outcome"] = json!(outcome);
+            transfer["charged"] = json!("0.000000");
+            lines.push(intent);
+            lines.push(transfer);
+        }
+        lines.iter().map(|line| format!("{line}\n")).collect()
+    });
+    let before = tree(&sandbox.state);
+
+    let other = call(&resume_claude_with(&sandbox, MODEL), &Fakes::complete_run());
+
+    assert_eq!(other.code, 2, "{:?}", other.stderr);
+    assert!(
+        other.stderr[0].contains(
+            "began with provider anthropic, model scripted-model, effort none, from before"
+        ),
+        "{:?}",
+        other.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+
+    let same = call(
+        &resume_claude_with(&sandbox, "scripted-model"),
+        &Fakes::complete_run(),
+    );
+    assert_ne!(same.code, 2, "{:?}", same.stderr);
 }

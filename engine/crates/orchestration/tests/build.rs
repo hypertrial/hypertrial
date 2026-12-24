@@ -10201,3 +10201,85 @@ fn claude_identity() -> ModelIdentity {
         hypertrial_contracts::Text::new("claude-haiku-5-5").expect("a model name"),
     )
 }
+
+/// The identity of a model port: its provider, its model, and the effort the provider gives by default.
+fn model_identity(provider: ModelProvider, model: &str) -> ModelIdentity {
+    ModelIdentity::new(provider, Text::new(model).expect("a model name"))
+}
+
+#[test]
+fn a_build_resumed_with_another_provider_model_or_effort_than_its_run_began_with_is_refused_before_any_call()
+ {
+    // The run began with OpenAI at its default effort, and stopped at the budget. The build's own check refuses a resume
+    // that names another identity, with no call and no write, even where the CLI's check is not in the way (O102).
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_identity(model_identity(ModelProvider::OpenAi, "gpt-6.1-terra"));
+    first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    first.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(10_000),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    assert!(stopped.stopped.is_some(), "the first build stopped");
+
+    let others = [
+        ModelIdentity::new(
+            ModelProvider::Anthropic,
+            Text::new("claude-haiku-5-5").expect("model"),
+        ),
+        model_identity(ModelProvider::Anthropic, "claude-sonnet-5-5"),
+        ModelIdentity::recorded(
+            ModelProvider::OpenAi,
+            Text::new("gpt-6.1-terra").expect("model"),
+            Some(Text::new("medium").expect("effort")),
+        ),
+    ];
+    for other in others {
+        let second = FakeModel::new();
+        second.set_identity(other.clone());
+        happy_rest(&second);
+        let refused = run_with(&fixture, &second, &Runner::default(), Some(&stopped.run));
+        let reason = match refused {
+            Err(BuildError::Input(reason)) => reason,
+            unexpected => panic!("a refused resume is an input error, got {unexpected:?}"),
+        };
+        assert!(
+            reason.starts_with(
+                "run run-0001 began with provider openai, model gpt-6.1-terra, effort xhigh; this resume names "
+            ),
+            "{reason}"
+        );
+        assert!(second.requests().is_empty(), "{other}: no call was sent");
+    }
+}
+
+#[test]
+fn a_finished_build_is_returned_whatever_identity_its_resume_names() {
+    let fixture = Fixture::new(&[]);
+    let first = FakeModel::new();
+    first.set_identity(model_identity(ModelProvider::OpenAi, "gpt-6.1-terra"));
+    first.script("claims-stated", ok("call-stated", 10_000, stated_reply()));
+    first.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(10_000),
+        }),
+    );
+    let stopped = run(&fixture, &first, &Runner::default()).expect("a budget stop is a report");
+    let finish = FakeModel::new();
+    finish.set_identity(model_identity(ModelProvider::OpenAi, "gpt-6.1-terra"));
+    happy_rest(&finish);
+    let finished = run_with(&fixture, &finish, &Runner::default(), Some(&stopped.run))
+        .expect("the resume finishes the run");
+    assert_eq!(finished.stopped, None);
+
+    let other = FakeModel::new();
+    other.set_identity(model_identity(ModelProvider::Anthropic, "claude-haiku-5-5"));
+    let repeat = run_with(&fixture, &other, &Runner::default(), Some(&stopped.run))
+        .expect("a finished run is returned as stored, whatever identity is named (O102)");
+    assert_eq!(repeat.network, finished.network);
+    assert!(other.requests().is_empty(), "no call was sent");
+}

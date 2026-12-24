@@ -733,3 +733,53 @@ fn the_outcome_of_a_refused_reply_keeps_its_request_id_and_digest() {
     );
     assert!(outcome.response_digest.is_some());
 }
+
+#[test]
+fn an_error_reply_fills_the_diagnostics_http_status_error_type_and_error_code() {
+    let body = json!({"error": {
+        "type": "invalid_request_error",
+        "code": "unsupported_value",
+        "message": "the model is not open to this account",
+    }})
+    .to_string();
+    let stub = Stub::start(vec![Reply::status_with(
+        400,
+        &body,
+        &[("x-request-id", "req_error_1")],
+    )]);
+    let (gateway, _, _, diagnostics) = default_gateway(&stub.base_url);
+
+    assert!(gateway.call(&request()).is_err(), "a 400 is an error");
+
+    let last = diagnostics.last();
+    assert_eq!(last.http_status(), Some(400));
+    assert_eq!(last.error_type(), Some("invalid_request_error"));
+    assert_eq!(last.error_code(), Some("unsupported_value"));
+}
+
+#[test]
+fn a_request_id_that_is_not_text_is_recorded_as_invalid_at_the_call_site() {
+    // A header value of bytes that are not text. The stub sends them raw, so the reply's request id is the bytes.
+    let body = stream("response.completed", &response("completed", json!({})));
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\nx-request-id: req-",
+        body.len()
+    )
+    .into_bytes();
+    raw.push(0xff);
+    raw.extend_from_slice(format!("\r\n\r\n{body}").as_bytes());
+    let stub = Stub::start(vec![Reply::raw(&raw)]);
+    let (gateway, _, _, _) = default_gateway(&stub.base_url);
+
+    let completion = gateway.call(&request()).expect("completes");
+
+    assert_eq!(
+        completion
+            .response
+            .provider_request_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some("invalid"),
+        "a request id that is not text is recorded, not dropped"
+    );
+}

@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 pub struct FakeStore {
     outcome: Result<Option<String>, &'static str>,
     reads: AtomicUsize,
+    sources: Mutex<Vec<SecretSource>>,
 }
 
 impl FakeStore {
@@ -29,6 +30,7 @@ impl FakeStore {
         Self {
             outcome: Ok(Some(value.to_owned())),
             reads: AtomicUsize::new(0),
+            sources: Mutex::default(),
         }
     }
 
@@ -37,6 +39,7 @@ impl FakeStore {
         Self {
             outcome: Ok(None),
             reads: AtomicUsize::new(0),
+            sources: Mutex::default(),
         }
     }
 
@@ -45,6 +48,7 @@ impl FakeStore {
         Self {
             outcome: Err(reason),
             reads: AtomicUsize::new(0),
+            sources: Mutex::default(),
         }
     }
 
@@ -52,11 +56,23 @@ impl FakeStore {
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
     }
+
+    /// The source of each read, in order. It shows which item a caller read, when the store answers alike for every source.
+    pub fn sources(&self) -> Vec<SecretSource> {
+        self.sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl SecretStore for FakeStore {
-    fn read(&self, _source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError> {
+    fn read(&self, source: &SecretSource) -> Result<Option<Zeroizing<String>>, CredentialError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        self.sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(source.clone());
         match &self.outcome {
             Ok(value) => Ok(value.as_ref().map(|text| Zeroizing::new(text.clone()))),
             Err(reason) => Err(CredentialError::Store(reason)),
