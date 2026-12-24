@@ -22,7 +22,7 @@ only calls it.
 
 `build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]`
 
-`revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)`
+`revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]`
 
 `check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>`
 
@@ -36,8 +36,9 @@ only calls it.
 - `report` takes exactly the three flags, each once. `--revision` is checked against the rule `build` and `check` apply: 40
   or 64 lowercase hexadecimal digits. A non-empty `--revision` that does not match is exit 1, as it is for `build` and
   `check`, since `report` has no repository to pin it with. An empty `--revision` is a missing value and is exit 2.
-- `--max-dollars` is the budget for `build`, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
-  above zero. `revise` and `check` take no budget, and `revise` has no `--max-dollars` flag: it makes no model call.
+- `--max-dollars` is the budget of a model call, in US dollars: `5`, `0.5` or `0.012345`, at most six fractional digits,
+  above zero. `build` takes it. `revise` takes it only with the model flags, for the new-checks step (see below). `check`
+  takes no budget and makes no model call.
 - `--model-mode` is `replay` (the default) or `live`.
 - `--credentials` is `keychain` or `ant`, and it is required with `--model-mode live`. It has no default, so the operator
   always names the credential. Any other mode refuses it: a usage error. The name follows `--model-mode`, a choice flag,
@@ -57,6 +58,17 @@ only calls it.
   the run started with.
 - `revise` takes exactly one of `--change-dir` and `--change-commit`. `--grow` is refused with a usage error: claims for
   added symbols need orphan matching, which is not built.
+- `revise` runs the new-checks step (O95 to O97) when it is given the model flags `build` takes: `--model`, `--max-dollars`,
+  `--model-mode`, `--credentials` and `--ant-profile`. They are checked as `build` checks them, and a bad combination is a
+  usage error. `--no-new-checks` turns the step off, and then the model flags are checked and not used. Without the model
+  flags, `revise` prints what it printed before the step existed, and its report has no `new_checks` key.
+- `--max-new-obligations <n>` caps the obligations the step asks for. It is a whole number above zero, and its default is
+  40 (O95). It is refused without the model flags, and with `--no-new-checks`.
+- `--resume <run>` on `revise` is refused without the model flags, and with `--no-new-checks`. It names the run of a step
+  that ended before its commit, by a crash or an unavailable runner. A run that does not exist is exit 1, and so is a run
+  that is not the step's (a build's run, or another revision's), with nothing written.
+- The budget of a step is the target's cumulative one, as it is for `build`: the spend in the target's transfer log
+  counts against `--max-dollars`, so a step stops at its first call that the budget cannot cover.
 - `--change-dir` must be an existing directory. It must not be, contain, or lie inside the state directory or the
   target's scratch directory. Those checks run on resolved paths, before anything is cleared.
 
@@ -154,6 +166,39 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
 `faults` lists the places a revision or check could not read, and the checks that did not run (`check did not run:
 <reason>`). A fault line is `fault revise <path>: <reason>` or `fault check <path>: <reason>`. Faults do not change the
 exit code of `revise` or `check`, which is 0 when the loop finishes.
+
+### The new-checks step of `revise`
+
+With the model flags, `revise` runs the step after the stored checks. Its engine report carries `new_checks`: the run, the
+claims selected, the checks kept with their results at the base and at the changed revision, the obligations dropped and
+not expressed, the count not asked and not filled, the claims added, the stages whose reply was malformed after repair,
+`cost_usd`, and `stopped` when the step stopped. The rest of the stdout object is as it is for any revise.
+
+On stderr, a step prints one line per fact, and a revise without the step prints none of them:
+
+- `new checks <run>: <n> claims selected, <k> checks kept, <d> obligations dropped, <i> not expressible`
+- `kept check <check> for obligation <obligation> of claim <claim>`, with ` (a claim added by the new checks)` for a claim the
+  step added
+- `dropped obligation <obligation>: <why>: <reason>` and `not expressed obligation <obligation>: <reason>`
+- `not asked <n> obligations: ...` and `not filled <n> symbols with no claim`, when either is not zero
+- `malformed reply after repair: <stage>`, for each stage
+- `cost of the new checks: <usd> dollars`
+- `finding behavior changed <claim>: <sentence>` for each finding of the revision, with ` (on a claim added by the new
+  checks)` for a finding on an added claim. A finding is a result, and it exits 0, as it does without the step.
+
+Exit codes for the step:
+
+| Case | Exit | What it prints |
+|---|---|---|
+| The step ran to its end, or stopped | 0 | The stdout object. A stop prints `stopped <stage>: <reason>; the new checks of this revision are not resumed`, and the head is committed as it stopped. |
+| A finding from a new check | 0 | The finding in `report.findings`, and its stderr line. |
+| A call that the budget stops or that fails | 0 | As above. The step is not resumed: a repeat of the same command returns the stored report. |
+| A repeat of a committed revision, with or without the flags | 0 | `already_applied: true`, `check_runs: 0`, and no model call. |
+| `--resume` of a run that is not the step's, or of a run that does not exist | 1 | `error: revise: ...` or `error: no run ...`, and nothing written. |
+| The runner is unavailable before the commit | 4 | `error: runner unavailable: ...; resume with --resume <run>`. The run is resumed with the same command. |
+
+A step that stops is final. The spec's "Stop, resume and repeat" rule says so, and `--resume` only finishes a run that ended
+before its commit. To run the step again on the same change, the store must be new.
 
 ### Scratch
 

@@ -18,7 +18,7 @@ mod ports;
 
 pub use commands::{Failure, Finish, Outcome};
 #[cfg(feature = "test-seam")]
-pub use commands::{live_port_for_tests, live_preflight_for_tests};
+pub use commands::{live_port_for_tests, live_preflight_for_tests, replay_port_for_tests};
 pub use env::{Environment, ModelSetup, Production};
 
 use args::Command;

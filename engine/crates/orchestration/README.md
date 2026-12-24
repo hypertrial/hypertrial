@@ -61,6 +61,13 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   their inputs. The steps, the held-claim rule and the symbol states are in section 3 of the spec. A change applied to
   a revision that already has its head from the same base runs nothing and is reported as `already_applied`. `check`
   refuses a head that a stored network names as its previous.
+  With `Extend` (O96), `revise` also runs the new-checks step (`src/revise/extend/`, O95 to O97): it selects the claims that
+  the change touches, fills the symbols with no claim, asks the model for checks of their obligations in groups, and keeps
+  the checks that pass at the base and count at the changed revision. The step's calls use the target's budget, which
+  counts the spend the transfer log already holds. A step that stops (a budget stop, or a failed call) is committed as it
+  stopped, and `new_checks.stopped` says why. It is not resumed, as the spec's "Stop, resume and repeat" says. `--resume`
+  finishes a run that ended before its commit, from the logs its stages wrote, and for a head whose run has no `complete`
+  entry it writes that entry. A revise of a committed head returns it stored, with no call.
   Each check and revise report carries the environment of its runner (`report::Environment`: the harness digest and the
   image, O88). A no-op or an already applied revise carries the environment its head records, not its runner's. A build's
   report carries the environment its run recorded, not its runner's, so a replay-only resume under another runner still

@@ -124,7 +124,31 @@ pub struct Revise {
     pub base: String,
     /// What changed.
     pub change: Change,
+    /// The new-checks step (O95 to O97). `Some` when the model flags are given and `--no-new-checks` is not.
+    pub new_checks: Option<NewChecks>,
 }
+
+/// The new-checks step of `revise`: the model flags `build` takes, the most obligations asked, and the run to resume.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewChecks {
+    /// The model the calls go to.
+    pub model: String,
+    /// The budget, in micro-dollars, on the spend in the target's transfer log. Always above zero.
+    pub max_cost: Cost,
+    /// Live or replay.
+    pub mode: ModelMode,
+    /// The credential of a live step. `Some` exactly when `mode` is live.
+    pub credentials: Option<Credentials>,
+    /// The `ant` profile, given with `Credentials::Ant` only.
+    pub ant_profile: Option<String>,
+    /// The most obligations asked for. Above zero.
+    pub max_new_obligations: usize,
+    /// The run to resume, when given.
+    pub resume: Option<RecordId>,
+}
+
+/// The most obligations the step asks for when `--max-new-obligations` is not given (O95).
+pub const DEFAULT_MAX_NEW_OBLIGATIONS: usize = 40;
 
 /// The arguments of `check`.
 #[derive(Debug, PartialEq, Eq)]
@@ -146,7 +170,7 @@ pub struct Check {
 const USAGE_VERSION: &str = "usage: hypertrial version";
 const USAGE_VERIFY: &str = "usage: hypertrial verify --state <dir> --target <name>";
 const USAGE_BUILD: &str = "usage: hypertrial build --repo <dir> --revision <sha> --package <name> --state <dir> --target <name> --image <id> --model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--resume <run>] [--no-search | --max-stub-runs <n>]";
-const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>)";
+const USAGE_REVISE: &str = "usage: hypertrial revise --repo <dir> --package <name> --image <id> --state <dir> --target <name> --base <sha> (--change-dir <dir> | --change-commit <sha>) [--model <id> --max-dollars <usd> [--model-mode live|replay] [--credentials keychain|ant] [--ant-profile <name>] [--max-new-obligations <n>] [--resume <run>] | --no-new-checks]";
 const USAGE_CHECK: &str = "usage: hypertrial check --repo <dir> --package <name> --image <id> --state <dir> --target <name> --revision <sha>";
 const USAGE_REPORT: &str =
     "usage: hypertrial report --state <dir> --target <name> --revision <rev>";
@@ -255,50 +279,7 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
             }
         },
     };
-    let mode = match flags.optional("--model-mode").as_deref() {
-        None | Some("replay") => ModelMode::Replay,
-        Some("live") => ModelMode::Live,
-        Some(other) => {
-            return Err(format!(
-                "--model-mode is live or replay, not {other:?}; {USAGE_BUILD}"
-            ));
-        }
-    };
-    let credentials = match flags.optional("--credentials").as_deref() {
-        None => None,
-        Some("keychain") => Some(Credentials::Keychain),
-        Some("ant") => Some(Credentials::Ant),
-        Some(other) => {
-            return Err(format!(
-                "--credentials is keychain or ant, not {other:?}; {USAGE_BUILD}"
-            ));
-        }
-    };
-    match (mode, credentials) {
-        (ModelMode::Live, None) => {
-            return Err(format!(
-                "--model-mode live needs --credentials keychain or ant; {USAGE_BUILD}"
-            ));
-        }
-        (ModelMode::Replay, Some(_)) => {
-            return Err(format!(
-                "--credentials is used only with --model-mode live; {USAGE_BUILD}"
-            ));
-        }
-        _ => {}
-    }
-    let ant_profile = match flags.optional("--ant-profile") {
-        None => None,
-        Some(name) if name.is_empty() => {
-            return Err(format!("--ant-profile needs a value; {USAGE_BUILD}"));
-        }
-        Some(_) if credentials != Some(Credentials::Ant) => {
-            return Err(format!(
-                "--ant-profile is used only with --credentials ant; {USAGE_BUILD}"
-            ));
-        }
-        Some(name) => Some(name),
-    };
+    let models = model_flags(&flags)?;
     let resume = flags
         .optional("--resume")
         .map(|run| RecordId::new(&run).map_err(|error| format!("--resume {run:?}: {error}")))
@@ -310,15 +291,81 @@ fn parse_build(rest: &[&OsStr]) -> Result<Command, String> {
         state: flags.absolute("--state")?,
         target: flags.text("--target")?,
         image: flags.text("--image")?,
+        model: models.model,
+        max_cost: models.max_cost,
+        mode: models.mode,
+        credentials: models.credentials,
+        ant_profile: models.ant_profile,
+        resume,
+        no_search,
+        max_stub_runs,
+    }))
+}
+
+/// The model flags that `build` and the new-checks step of `revise` take, checked as one set (O96).
+struct ModelFlags {
+    model: String,
+    max_cost: Cost,
+    mode: ModelMode,
+    credentials: Option<Credentials>,
+    ant_profile: Option<String>,
+}
+
+/// Reads the model flags. The mode, the credential and the `ant` profile are checked against each other first; `--model`
+/// and `--max-dollars` are required.
+fn model_flags(flags: &Flags) -> Result<ModelFlags, String> {
+    let usage = flags.usage;
+    let mode = match flags.optional("--model-mode").as_deref() {
+        None | Some("replay") => ModelMode::Replay,
+        Some("live") => ModelMode::Live,
+        Some(other) => {
+            return Err(format!(
+                "--model-mode is live or replay, not {other:?}; {usage}"
+            ));
+        }
+    };
+    let credentials = match flags.optional("--credentials").as_deref() {
+        None => None,
+        Some("keychain") => Some(Credentials::Keychain),
+        Some("ant") => Some(Credentials::Ant),
+        Some(other) => {
+            return Err(format!(
+                "--credentials is keychain or ant, not {other:?}; {usage}"
+            ));
+        }
+    };
+    match (mode, credentials) {
+        (ModelMode::Live, None) => {
+            return Err(format!(
+                "--model-mode live needs --credentials keychain or ant; {usage}"
+            ));
+        }
+        (ModelMode::Replay, Some(_)) => {
+            return Err(format!(
+                "--credentials is used only with --model-mode live; {usage}"
+            ));
+        }
+        _ => {}
+    }
+    let ant_profile = match flags.optional("--ant-profile") {
+        None => None,
+        Some(name) if name.is_empty() => {
+            return Err(format!("--ant-profile needs a value; {usage}"));
+        }
+        Some(_) if credentials != Some(Credentials::Ant) => {
+            return Err(format!(
+                "--ant-profile is used only with --credentials ant; {usage}"
+            ));
+        }
+        Some(name) => Some(name),
+    };
+    Ok(ModelFlags {
         model: flags.text("--model")?,
         max_cost: flags.dollars("--max-dollars")?,
         mode,
         credentials,
         ant_profile,
-        resume,
-        no_search,
-        max_stub_runs,
-    }))
+    })
 }
 
 fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
@@ -338,8 +385,15 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
             "--base",
             "--change-dir",
             "--change-commit",
+            "--model",
+            "--max-dollars",
+            "--model-mode",
+            "--credentials",
+            "--ant-profile",
+            "--max-new-obligations",
+            "--resume",
         ],
-        &[],
+        &["--no-new-checks"],
         USAGE_REVISE,
     )?;
     let change = match (
@@ -354,6 +408,58 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
             ));
         }
     };
+    let no_new_checks = flags.switch("--no-new-checks");
+    let model_given = MODEL_FLAGS
+        .iter()
+        .any(|name| flags.optional(name).is_some());
+    let step_given =
+        flags.optional("--max-new-obligations").is_some() || flags.optional("--resume").is_some();
+    if step_given && !model_given {
+        return Err(format!(
+            "--max-new-obligations and --resume need the model flags --model and --max-dollars; {USAGE_REVISE}"
+        ));
+    }
+    if step_given && no_new_checks {
+        return Err(format!(
+            "--no-new-checks is not used with --max-new-obligations or --resume; {USAGE_REVISE}"
+        ));
+    }
+    let models = if model_given {
+        Some(model_flags(&flags)?)
+    } else {
+        None
+    };
+    let new_checks = match models {
+        Some(models) if !no_new_checks => {
+            let max_new_obligations = match flags.optional("--max-new-obligations") {
+                None => DEFAULT_MAX_NEW_OBLIGATIONS,
+                Some(text) => match text.parse::<usize>() {
+                    Ok(count) if count > 0 => count,
+                    _ => {
+                        return Err(format!(
+                            "--max-new-obligations is a whole number above zero, not {text:?}; {USAGE_REVISE}"
+                        ));
+                    }
+                },
+            };
+            let resume = flags
+                .optional("--resume")
+                .map(|run| {
+                    RecordId::new(&run).map_err(|error| format!("--resume {run:?}: {error}"))
+                })
+                .transpose()?;
+            Some(NewChecks {
+                model: models.model,
+                max_cost: models.max_cost,
+                mode: models.mode,
+                credentials: models.credentials,
+                ant_profile: models.ant_profile,
+                max_new_obligations,
+                resume,
+            })
+        }
+        _ => None,
+    };
     Ok(Command::Revise(Revise {
         repo: flags.path("--repo")?,
         package: flags.text("--package")?,
@@ -362,8 +468,18 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
         target: flags.text("--target")?,
         base: flags.text("--base")?,
         change,
+        new_checks,
     }))
 }
+
+/// The flags of the model, which `build` and the new-checks step of `revise` take.
+const MODEL_FLAGS: [&str; 5] = [
+    "--model",
+    "--max-dollars",
+    "--model-mode",
+    "--credentials",
+    "--ant-profile",
+];
 
 /// The flags of one command, each with its value. Every flag is named in the command's own list.
 struct Flags {
@@ -480,8 +596,8 @@ pub fn parse_dollars(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Build, Change, Check, Command, Credentials, DEFAULT_MAX_STUB_RUNS, ModelMode, Report,
-        Revise, Verify, parse, parse_dollars,
+        Build, Change, Check, Command, Credentials, DEFAULT_MAX_NEW_OBLIGATIONS,
+        DEFAULT_MAX_STUB_RUNS, ModelMode, NewChecks, Report, Revise, Verify, parse, parse_dollars,
     };
     use hypertrial_contracts::{Cost, RecordId};
     use std::ffi::OsString;
@@ -787,6 +903,156 @@ mod tests {
         );
     }
 
+    fn revise_words(extra: &[&str]) -> Vec<OsString> {
+        let mut words = vec![
+            "revise",
+            "--repo",
+            "/r",
+            "--package",
+            "p",
+            "--image",
+            "i",
+            "--state",
+            "/s",
+            "--target",
+            "t",
+            "--base",
+            "abc",
+            "--change-dir",
+            "/d",
+        ];
+        words.extend_from_slice(extra);
+        args(&words)
+    }
+
+    fn revise_step(extra: &[&str]) -> NewChecks {
+        match parse(&revise_words(extra)) {
+            Ok(Command::Revise(Revise {
+                new_checks: Some(step),
+                ..
+            })) => step,
+            other => panic!("expected a revise with the step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn revise_takes_the_model_flags_and_runs_the_step_with_the_default_cap() {
+        assert!(matches!(
+            parse(&revise_words(&[])),
+            Ok(Command::Revise(Revise {
+                new_checks: None,
+                ..
+            }))
+        ));
+        let step = revise_step(&[
+            "--model",
+            "m",
+            "--max-dollars",
+            "2",
+            "--model-mode",
+            "replay",
+        ]);
+        assert_eq!(step.model, "m");
+        assert_eq!(step.max_cost, Cost::from_micro_dollars(2_000_000));
+        assert_eq!(step.mode, ModelMode::Replay);
+        assert_eq!(step.max_new_obligations, 40, "the default cap (O95)");
+        assert_eq!(DEFAULT_MAX_NEW_OBLIGATIONS, 40);
+        assert_eq!(step.resume, None);
+        let live = revise_step(&[
+            "--model",
+            "m",
+            "--max-dollars",
+            "1",
+            "--model-mode",
+            "live",
+            "--credentials",
+            "ant",
+            "--ant-profile",
+            "p",
+            "--max-new-obligations",
+            "7",
+            "--resume",
+            "run-0003",
+        ]);
+        assert_eq!(live.mode, ModelMode::Live);
+        assert_eq!(live.credentials, Some(Credentials::Ant));
+        assert_eq!(live.ant_profile.as_deref(), Some("p"));
+        assert_eq!(live.max_new_obligations, 7);
+        assert_eq!(live.resume.as_ref().map(RecordId::as_str), Some("run-0003"));
+    }
+
+    #[test]
+    fn no_new_checks_turns_the_step_off_and_refuses_the_step_flags() {
+        assert!(matches!(
+            parse(&revise_words(&[
+                "--model",
+                "m",
+                "--max-dollars",
+                "1",
+                "--no-new-checks"
+            ])),
+            Ok(Command::Revise(Revise {
+                new_checks: None,
+                ..
+            }))
+        ));
+        for extra in [
+            vec!["--no-new-checks", "--max-new-obligations", "3"],
+            vec!["--no-new-checks", "--resume", "run-0001"],
+        ] {
+            let extra: Vec<&str> = extra;
+            let mut words = extra.clone();
+            words.extend(["--model", "m", "--max-dollars", "1"]);
+            assert!(
+                parse(&revise_words(&words)).is_err(),
+                "{extra:?} with --no-new-checks"
+            );
+        }
+    }
+
+    #[test]
+    fn the_step_flags_need_the_model_flags_and_a_positive_count() {
+        for extra in [
+            vec!["--max-new-obligations", "3"],
+            vec!["--resume", "run-0001"],
+        ] {
+            assert!(parse(&revise_words(&extra)).is_err(), "{extra:?} alone");
+        }
+        for count in ["0", "x", "-1", "2.5"] {
+            let words = [
+                "--model",
+                "m",
+                "--max-dollars",
+                "1",
+                "--max-new-obligations",
+                count,
+            ];
+            assert!(parse(&revise_words(&words)).is_err(), "count {count:?}");
+        }
+        assert!(
+            parse(&revise_words(&[
+                "--model",
+                "m",
+                "--max-dollars",
+                "1",
+                "--credentials",
+                "keychain"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&revise_words(&[
+                "--model",
+                "m",
+                "--max-dollars",
+                "1",
+                "--model-mode",
+                "live"
+            ]))
+            .is_err()
+        );
+    }
+
     #[test]
     fn revise_needs_exactly_one_change_and_refuses_grow() {
         let base = [
@@ -816,6 +1082,7 @@ mod tests {
                 target: "t".to_owned(),
                 base: "abc".to_owned(),
                 change: Change::Directory(PathBuf::from("/d")),
+                new_checks: None,
             }))
         );
         let mut commit = base.to_vec();

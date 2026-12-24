@@ -55,6 +55,9 @@ const COMMIT_DATE: &str = "2026-12-19T00:00:00Z";
 const GUARD: &str = "if len(self._items) >= self.capacity:";
 const DEFECT: &str = "if len(self._items) > self.capacity:";
 const GUARDED_FILE: &str = "waiting_queue/__init__.py";
+/// The oldest item leaves first. `DEQUEUE_DEFECT` removes the newest instead: a defect no built check of the fixture reads.
+const DEQUEUE_ORDER: &str = "return self._items.pop(0)";
+const DEQUEUE_DEFECT: &str = "return self._items.pop()";
 
 /// The fixture target, as the build loop's fixture has it.
 const FIXTURE: [(&str, &[u8]); 3] = [
@@ -115,6 +118,8 @@ struct Fakes {
     store_existed_at_read: Arc<Mutex<Option<bool>>>,
     /// The scratch directory each command handed to `checks`, so a test can see the paths the check runner is given.
     scratches: Arc<Mutex<Vec<PathBuf>>>,
+    /// Whether a replay command gets the production replay port, which refuses every call, rather than the scripted model.
+    replay_refuses: bool,
 }
 
 /// A fake API key of the shape the model crate accepts. No test reads a real key.
@@ -327,6 +332,9 @@ impl Environment for Fakes {
                     .map_err(|error| format!("the loopback stub: {error}"))?;
                 live_port_for_tests(setup, Box::new(provider))
             }
+            None if self.replay_refuses && setup.mode == ModelMode::Replay => {
+                Ok(hypertrial_cli::replay_port_for_tests())
+            }
             Some(Credential::ApiKey(_)) | None => Ok(Box::new(self.model())),
         }
     }
@@ -401,9 +409,15 @@ impl CheckRunner for FixtureChecks {
             ));
         }
         let source = fs::read(snapshot.root().join(GUARDED_FILE)).unwrap_or_default();
+        // A trace that calls `dequeue` judges the order it removes items in, as running it would. The others judge the
+        // guard of enqueue, and no built check calls `dequeue`.
+        let calls_dequeue = serde_json::to_string(&check.body)
+            .unwrap_or_default()
+            .contains("WaitingQueue.dequeue");
+        let marker = if calls_dequeue { DEQUEUE_ORDER } else { GUARD };
         let guard_holds = source
-            .windows(GUARD.len())
-            .any(|window| window == GUARD.as_bytes());
+            .windows(marker.len())
+            .any(|window| window == marker.as_bytes());
         let outcome = if guard_holds {
             RunOutcome::Passed
         } else {
@@ -745,6 +759,26 @@ fn fixture_files() -> Vec<(&'static str, Vec<u8>)> {
     FIXTURE
         .iter()
         .map(|(name, bytes)| (*name, bytes.to_vec()))
+        .collect()
+}
+
+/// The fixture with `dequeue` changed, and nothing else: a silent defect. The built claims and checks are about enqueue, so
+/// only a check the new-checks step asks for `dequeue` can find it.
+fn dequeue_defective_files() -> Vec<(&'static str, Vec<u8>)> {
+    fixture_files()
+        .into_iter()
+        .map(|(name, bytes)| {
+            if name == GUARDED_FILE {
+                let text = String::from_utf8(bytes).expect("utf-8");
+                assert!(text.contains(DEQUEUE_ORDER), "the fixture holds the order");
+                (
+                    name,
+                    text.replace(DEQUEUE_ORDER, DEQUEUE_DEFECT).into_bytes(),
+                )
+            } else {
+                (name, bytes)
+            }
+        })
         .collect()
 }
 
@@ -3661,4 +3695,537 @@ fn a_relative_state_gives_the_checks_absolute_paths_and_the_store_an_absolute_st
         0,
         "the store verifies at its absolute path"
     );
+}
+
+/// The step's `checks-change` reply: one check for each obligation number, with the trace of the first check of the build.
+fn step_checks_reply(numbers: &[u64]) -> Value {
+    let mut checks = checks_replies()[0].clone();
+    let first = checks["checks"][0].clone();
+    let items: Vec<Value> = numbers
+        .iter()
+        .map(|number| {
+            let mut check = first.clone();
+            check["obligation"] = json!(number);
+            check
+        })
+        .collect();
+    checks["checks"] = json!(items);
+    checks
+}
+
+/// The step's `check-review` reply that approves each numbered check.
+fn step_approve_reply(numbers: &[u64]) -> Value {
+    let reviews: Vec<Value> = numbers
+        .iter()
+        .map(|number| json!({"check": number, "tests_obligation": true, "only_required": true, "reason": ""}))
+        .collect();
+    json!({"reviews": reviews})
+}
+
+fn dequeue_checks_reply() -> Value {
+    let mut reply = checks_replies()[0].clone();
+    reply["checks"][0]["obligation"] = json!(1);
+    reply["checks"][0]["body"] = json!(dequeue_order_body().to_string());
+    reply
+}
+
+/// The trace that dequeues after two enqueues: the oldest item comes out first.
+fn dequeue_order_body() -> Value {
+    let step = |operation: &str, args: Value, expect: Value| json!({"call": {"operation": operation, "args": args}, "expect": expect, "observations": []});
+    json!({"steps": [
+        step("WaitingQueue.__init__", json!([2]), json!({"returns": null})),
+        step("WaitingQueue.enqueue", json!(["a"]), json!({"returns": null})),
+        step("WaitingQueue.enqueue", json!(["b"]), json!({"returns": null})),
+        step("WaitingQueue.dequeue", json!([]), json!({"returns": "a"})),
+    ]})
+}
+
+/// The model flags of a step in the fake environment: a live keychain step, whose calls the scripted model answers.
+const STEP_FLAGS: [&str; 8] = [
+    "--model",
+    MODEL,
+    "--max-dollars",
+    "1",
+    "--model-mode",
+    "live",
+    "--credentials",
+    "keychain",
+];
+
+/// The arguments of a revision of the change in `change`, with the flags given.
+fn revise_with(sandbox: &Sandbox, change: &Path, flags: &[&str]) -> Vec<String> {
+    let mut words = vec![
+        "--base",
+        sandbox.revision.as_str(),
+        "--change-dir",
+        path(change),
+    ];
+    words.extend_from_slice(flags);
+    sandbox.args("revise", &words)
+}
+
+/// The scripted model of a step whose one group asks for obligation 1 of each call, and approves it. The guard defect is
+/// found by the built checks as well, so this step only has to keep and report its checks.
+fn guard_step() -> Fakes {
+    let mut script = Vec::new();
+    for _ in 0..3 {
+        script.push(Scripted::Reply {
+            stage: "checks-change",
+            reply: step_checks_reply(&[1]),
+            cost_micro: 1_000,
+        });
+    }
+    for _ in 0..2 {
+        script.push(Scripted::Reply {
+            stage: "check-review",
+            reply: step_approve_reply(&[1]),
+            cost_micro: 1_000,
+        });
+    }
+    Fakes {
+        script,
+        ..Fakes::default()
+    }
+}
+
+/// The scripted model of a step on the silent defect: its one check dequeues, and the reviewer approves it.
+fn dequeue_step() -> Fakes {
+    Fakes {
+        script: vec![
+            Scripted::Reply {
+                stage: "checks-change",
+                reply: dequeue_checks_reply(),
+                cost_micro: 1_000,
+            },
+            Scripted::Reply {
+                stage: "check-review",
+                reply: step_approve_reply(&[1]),
+                cost_micro: 1_000,
+            },
+        ],
+        ..Fakes::default()
+    }
+}
+
+/// A revision of the silent defect, in a store of its own, with the flags and the scripted model given.
+fn silent_defect_revision(flags: &[&str], env: &Fakes) -> Run {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let change = sandbox.root.join("dequeue");
+    write_tree(&change, &dequeue_defective_files());
+    call(&revise_with(&sandbox, &change, flags), env)
+}
+
+#[test]
+fn a_revise_with_the_model_flags_runs_the_step_and_reports_what_it_kept_and_what_it_cost() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+
+    let run = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &guard_step());
+
+    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    let envelope = stdout_of(&run);
+    let checks = &envelope["report"]["new_checks"];
+    assert_eq!(checks["run"], "run-0002", "{checks}");
+    assert_eq!(
+        checks["cost_usd"], "0.004000",
+        "two groups, each a request and its review, of 0.001 each"
+    );
+    assert_eq!(checks["stopped"], Value::Null);
+    assert!(
+        checks["checks"]
+            .as_array()
+            .is_some_and(|kept| kept.len() == 2),
+        "{checks}"
+    );
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("new checks run-0002: 2 claims selected, 2 checks kept")),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stderr
+            .iter()
+            .filter(|line| line.starts_with("kept check "))
+            .count(),
+        2,
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains(&"cost of the new checks: 0.004000 dollars".to_owned()),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        sandbox.verify().code,
+        0,
+        "a head made with the step verifies"
+    );
+    let shown = reported(&sandbox, &sandbox.revision);
+    assert_eq!(shown.code, 0, "{:?}", shown.stderr);
+}
+
+#[test]
+fn a_revise_without_the_model_flags_or_with_no_new_checks_prints_the_same_object() {
+    let plain = {
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        let defect = sandbox.root.join("defect");
+        write_tree(&defect, &defective_files());
+        call(&revise_with(&sandbox, &defect, &[]), &Fakes::default())
+    };
+    assert_eq!(plain.code, 0, "{:?}", plain.stderr);
+    assert!(plain.stderr.is_empty(), "{:?}", plain.stderr);
+    assert!(
+        stdout_of(&plain)["report"].get("new_checks").is_none(),
+        "a revise without the step has no new_checks key"
+    );
+    let off = {
+        let sandbox = Sandbox::new();
+        built(&sandbox);
+        let defect = sandbox.root.join("defect");
+        write_tree(&defect, &defective_files());
+        let mut flags = STEP_FLAGS.to_vec();
+        flags.push("--no-new-checks");
+        call(&revise_with(&sandbox, &defect, &flags), &Fakes::default())
+    };
+    assert_eq!(off.code, 0, "{:?}", off.stderr);
+    assert_eq!(
+        off.stdout, plain.stdout,
+        "--no-new-checks is the revise without the flags"
+    );
+    assert!(off.stderr.is_empty(), "{:?}", off.stderr);
+}
+
+#[test]
+fn a_silent_defect_that_only_a_new_check_finds_is_a_finding_and_the_revise_without_the_step_misses_it()
+ {
+    let plain = silent_defect_revision(&[], &Fakes::default());
+    assert_eq!(plain.code, 0, "{:?}", plain.stderr);
+    assert_eq!(
+        stdout_of(&plain)["report"]["findings"],
+        json!([]),
+        "the built checks and claims do not see the defect"
+    );
+
+    let stepped = silent_defect_revision(&STEP_FLAGS, &dequeue_step());
+
+    assert_eq!(
+        stepped.code, 0,
+        "a finding is a result, as it is for a revise without the step: {:?}",
+        stepped.stderr
+    );
+    let findings = stdout_of(&stepped)["report"]["findings"].to_string();
+    assert!(
+        findings.contains("\"kind\":\"behavior_changed\"") && findings.contains("clm-0002"),
+        "{findings}"
+    );
+    assert!(
+        stepped
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("finding behavior changed clm-0002:")),
+        "{:?}",
+        stepped.stderr
+    );
+}
+
+#[test]
+fn a_stopped_step_exits_0_is_committed_as_it_stopped_and_a_repeat_returns_it_stored() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let stopped = Fakes {
+        script: vec![Scripted::BudgetStop {
+            stage: "checks-change",
+        }],
+        ..Fakes::default()
+    };
+
+    let run = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &stopped);
+
+    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("stopped checks-change: ")
+                && line.ends_with("the new checks of this revision are not resumed")),
+        "{:?}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.iter().all(|line| !line.contains("--resume")),
+        "a stopped step names no resume: {:?}",
+        run.stderr
+    );
+    assert_eq!(
+        stdout_of(&run)["report"]["new_checks"]["stopped"]["stage"],
+        "checks-change"
+    );
+    assert_eq!(sandbox.verify().code, 0, "the committed head verifies");
+
+    // A repeat returns the revision as it was committed, and calls nothing.
+    let repeat = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &guard_step());
+
+    assert_eq!(repeat.code, 0, "{:?}", repeat.stderr);
+    let envelope = stdout_of(&repeat);
+    assert_eq!(envelope["already_applied"], true);
+    assert_eq!(envelope["check_runs"], 0);
+    assert_eq!(
+        envelope["report"]["new_checks"]["stopped"]["stage"],
+        "checks-change"
+    );
+}
+
+#[test]
+fn a_revision_that_is_already_applied_is_returned_as_stored_with_its_step() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let first = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &guard_step());
+    assert_eq!(first.code, 0, "{:?}", first.stderr);
+
+    let again = call(
+        &revise_with(&sandbox, &defect, &STEP_FLAGS),
+        &Fakes::default(),
+    );
+
+    assert_eq!(again.code, 0, "{:?}", again.stderr);
+    let envelope = stdout_of(&again);
+    assert_eq!(envelope["already_applied"], true);
+    assert_eq!(envelope["check_runs"], 0);
+    assert_eq!(envelope["report"]["new_checks"]["run"], "run-0002");
+}
+
+#[test]
+fn a_resume_that_names_a_run_of_another_kind_exits_1_and_changes_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let before = tree(&sandbox.state);
+    let mut resume = STEP_FLAGS.to_vec();
+    resume.extend(["--resume", "run-0001"]);
+
+    let run = call(&revise_with(&sandbox, &defect, &resume), &guard_step());
+
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("error: revise: ")),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        tree(&sandbox.state),
+        before,
+        "a refused resume writes nothing"
+    );
+}
+
+#[test]
+fn a_resume_of_an_unknown_run_exits_1_before_anything_is_asked() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let before = tree(&sandbox.state);
+    let mut resume = STEP_FLAGS.to_vec();
+    resume.extend(["--resume", "run-0099"]);
+
+    let run = call(&revise_with(&sandbox, &defect, &resume), &guard_step());
+
+    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.contains("no run run-0099")),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before);
+}
+
+#[test]
+fn a_replay_step_makes_no_call_and_stops_at_its_first_call() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let replay = Fakes {
+        replay_refuses: true,
+        ..Fakes::default()
+    };
+    let flags = [
+        "--model",
+        MODEL,
+        "--max-dollars",
+        "1",
+        "--model-mode",
+        "replay",
+    ];
+
+    let run = call(&revise_with(&sandbox, &defect, &flags), &replay);
+
+    assert_eq!(
+        run.code, 0,
+        "a stopped step is committed, not a failed revise: {:?}",
+        run.stderr
+    );
+    let checks = &stdout_of(&run)["report"]["new_checks"];
+    assert_eq!(checks["cost_usd"], "0.000000", "{checks}");
+    assert!(
+        checks["checks"].as_array().is_some_and(Vec::is_empty),
+        "{checks}"
+    );
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("stopped checks-change: ")
+                && line.ends_with("the new checks of this revision are not resumed")),
+        "{:?}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let dequeue = sandbox.root.join("dequeue");
+    write_tree(&dequeue, &dequeue_defective_files());
+    let stub = StubAnthropic::start(&step_checks_reply(&[1]), &[]);
+    let live = Fakes {
+        ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let flags = |max: &'static str| {
+        [
+            "--model",
+            MODEL,
+            "--max-dollars",
+            max,
+            "--model-mode",
+            "live",
+            "--credentials",
+            "ant",
+            "--ant-profile",
+            "console",
+        ]
+    };
+
+    // The first step spends through the gateway, which writes the target's transfer log, and then stops on its failed check
+    // review. The head of that change is committed.
+    let first = call(&revise_with(&sandbox, &defect, &flags("1")), &live);
+    assert_eq!(first.code, 0, "{:?}", first.stderr);
+    let log = sandbox
+        .state
+        .join("transfer-logs")
+        .join(format!("{TARGET}.jsonl"));
+    assert!(log.is_file(), "the first step wrote the transfer log");
+    let sent = stub.authorizations().len();
+    assert!(sent > 0, "the first step sent calls to the stub");
+
+    // A second change, on the same store, with a cap below what the log already holds: its first call is refused by the
+    // budget, so nothing is sent and the step stops with nothing kept.
+    let capped = call(&revise_with(&sandbox, &dequeue, &flags("0.000001")), &live);
+
+    assert_eq!(capped.code, 0, "{:?}", capped.stderr);
+    let checks = &stdout_of(&capped)["report"]["new_checks"];
+    assert!(checks["stopped"].is_object(), "{checks}");
+    assert!(
+        checks["checks"].as_array().is_some_and(Vec::is_empty),
+        "{checks}"
+    );
+    assert_eq!(
+        stub.authorizations().len(),
+        sent,
+        "no request reached the stub once the cap was spent"
+    );
+}
+
+#[test]
+fn a_cap_of_one_obligation_asks_one_and_says_the_rest_were_not_asked() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let env = Fakes {
+        script: vec![
+            Scripted::Reply {
+                stage: "checks-change",
+                reply: step_checks_reply(&[1]),
+                cost_micro: 1_000,
+            },
+            Scripted::Reply {
+                stage: "check-review",
+                reply: step_approve_reply(&[1]),
+                cost_micro: 1_000,
+            },
+        ],
+        ..Fakes::default()
+    };
+    let mut flags = STEP_FLAGS.to_vec();
+    flags.extend(["--max-new-obligations", "1"]);
+
+    let run = call(&revise_with(&sandbox, &defect, &flags), &env);
+
+    assert_eq!(run.code, 0, "{:?}", run.stderr);
+    let checks = &stdout_of(&run)["report"]["new_checks"];
+    let not_asked = checks["not_asked"].as_u64().unwrap_or_default();
+    assert!(not_asked > 0, "the cap left obligations out: {checks}");
+    assert!(
+        run.stderr.contains(&format!(
+            "not asked {not_asked} obligations: the cap of --max-new-obligations left them out"
+        )),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        checks["checks"].as_array().map(Vec::len),
+        Some(1),
+        "one obligation was asked, and its check is kept: {checks}"
+    );
+}
+
+#[test]
+fn a_model_name_that_is_not_text_is_a_usage_error_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let before = tree(&sandbox.state);
+    let flags = [
+        "--model",
+        "haiku.",
+        "--max-dollars",
+        "1",
+        "--model-mode",
+        "replay",
+    ];
+
+    let run = call(&revise_with(&sandbox, &defect, &flags), &Fakes::default());
+
+    assert_eq!(run.code, 2, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.starts_with("error: --model: ")),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
 }

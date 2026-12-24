@@ -9,7 +9,9 @@
 use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
 use hypertrial_orchestration::report::EngineReport;
-use hypertrial_orchestration::revise::{CheckReport, FaultEntry, ReviseReport, StoredRevise};
+use hypertrial_orchestration::revise::{
+    CheckReport, FaultEntry, FindingEntry, ReviseReport, StoppedEntry, StoredRevise,
+};
 use hypertrial_orchestration::store::{Notice, StoreReport};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -39,6 +41,91 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) ->
         "stopped {}: {}; resume with --resume {run}{resume_flags}",
         stopped.stage, stopped.reason
     )
+}
+
+/// The stderr line of a revision whose new-checks step stopped (O96). The step is not resumed: the revision is committed with
+/// what it kept, and a repeat returns the stored report.
+pub fn revise_stop_line(stopped: &StoppedEntry) -> String {
+    format!(
+        "stopped {}: {}; the new checks of this revision are not resumed",
+        stopped.stage, stopped.reason
+    )
+}
+
+/// The stderr lines of a revision that ran the new-checks step (O96): the checks it kept, the obligations it dropped or could
+/// not express, the obligations the cap did not ask, its cost, and its findings, with a finding on a claim the step added
+/// marked. A revision without the step has none, so its stderr is what it was.
+pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
+    let Some(checks) = &report.new_checks else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "new checks {}: {} claims selected, {} checks kept, {} obligations dropped, {} not expressible",
+        checks.run,
+        checks.selected.len(),
+        checks.checks.len(),
+        checks.dropped.len(),
+        checks.inexpressible.len(),
+    )];
+    for kept in &checks.checks {
+        let added = if kept.added_claim {
+            " (a claim added by the new checks)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "kept check {} for obligation {} of claim {}{added}",
+            kept.check, kept.obligation, kept.claim
+        ));
+    }
+    for dropped in &checks.dropped {
+        lines.push(format!(
+            "dropped obligation {}: {}: {}",
+            dropped.obligation, dropped.why, dropped.reason
+        ));
+    }
+    for inexpressible in &checks.inexpressible {
+        lines.push(format!(
+            "not expressed obligation {}: {}",
+            inexpressible.obligation, inexpressible.reason
+        ));
+    }
+    if checks.not_asked > 0 {
+        lines.push(format!(
+            "not asked {} obligations: the cap of --max-new-obligations left them out",
+            checks.not_asked
+        ));
+    }
+    if checks.not_filled > 0 {
+        lines.push(format!(
+            "not filled {} symbols with no claim",
+            checks.not_filled
+        ));
+    }
+    for stage in &checks.malformed {
+        lines.push(format!("malformed reply after repair: {stage}"));
+    }
+    lines.push(format!(
+        "cost of the new checks: {} dollars",
+        checks.cost_usd
+    ));
+    for finding in &report.findings {
+        let FindingEntry::BehaviorChanged {
+            claim,
+            sentence,
+            added_claim,
+            ..
+        } = finding;
+        let added = if *added_claim {
+            " (on a claim added by the new checks)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "finding behavior changed {claim}{added}: {sentence}"
+        ));
+    }
+    lines
 }
 
 /// The stderr line that gives the cause of a live build's stop when a call's credential failed on its last attempt. The
@@ -252,8 +339,11 @@ fn value<T: Serialize + ?Sized>(report: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{StoredRevise, detail, fault_lines};
-    use hypertrial_contracts::RecordId;
+    use super::{StoredRevise, detail, fault_lines, new_checks_lines};
+    use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
+    use hypertrial_orchestration::revise::{
+        FindingEntry, Identity, KeptEntry, NewChecksReport, ReviseReport,
+    };
     use serde_json::json;
 
     #[test]
@@ -277,6 +367,93 @@ mod tests {
                 .any(|line| line.contains("run-0007") && line.contains("--resume run-0007")),
             "{lines:?}"
         );
+    }
+
+    fn id(text: &str) -> RecordId {
+        RecordId::new(text).expect("an id")
+    }
+
+    /// A revise report with one kept check and one finding, each on a claim the step added or on a carried one.
+    fn stepped_report(added: bool, cost: Cost) -> ReviseReport {
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let claim = id("clm-0007");
+        let carried = id("clm-0001");
+        let new_checks = NewChecksReport {
+            run: id("run-0002"),
+            selected: Vec::new(),
+            not_asked: 0,
+            not_filled: 0,
+            added_claims: Vec::new(),
+            checks: vec![KeptEntry {
+                check: id("chk-0002"),
+                obligation: id("obl-0001"),
+                claim: claim.clone(),
+                base_result: id("res-0001"),
+                result: id("res-0002"),
+                added_claim: added,
+            }],
+            dropped: Vec::new(),
+            inexpressible: Vec::new(),
+            malformed: Vec::new(),
+            no_diff: Vec::new(),
+            downgraded: Vec::new(),
+            cost_usd: cost,
+            stopped: None,
+        };
+        let finding = |claim: RecordId, added_claim: bool| FindingEntry::BehaviorChanged {
+            claim,
+            sentence: "the sentence".to_owned(),
+            checks: Vec::new(),
+            obligations: Vec::new(),
+            added_claim,
+        };
+        ReviseReport {
+            base: revision.clone(),
+            revision,
+            network: Digest::of_bytes(b"network"),
+            environment: None,
+            identity: Identity {
+                previous: Vec::new(),
+                carried: Vec::new(),
+                orphans: Vec::new(),
+                removed: Vec::new(),
+            },
+            findings: vec![finding(claim, added), finding(carried, false)],
+            gaps: Vec::new(),
+            check_runs: 0,
+            check_errors: Vec::new(),
+            model_cost: cost,
+            already_applied: false,
+            missing_sources: Vec::new(),
+            downgraded: Vec::new(),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            new_checks: Some(new_checks),
+            suspected: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_finding_and_a_kept_check_on_a_claim_the_step_added_are_marked_and_the_others_are_not() {
+        let report = stepped_report(true, Cost::from_micro_dollars(4_000));
+        let lines = new_checks_lines(&report);
+        assert_eq!(
+            lines,
+            vec![
+                "new checks run-0002: 0 claims selected, 1 checks kept, 0 obligations dropped, 0 not expressible".to_owned(),
+                "kept check chk-0002 for obligation obl-0001 of claim clm-0007 (a claim added by the new checks)".to_owned(),
+                "cost of the new checks: 0.004000 dollars".to_owned(),
+                "finding behavior changed clm-0007 (on a claim added by the new checks): the sentence".to_owned(),
+                "finding behavior changed clm-0001: the sentence".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_revise_without_the_step_has_no_step_lines() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        report.new_checks = None;
+        assert!(new_checks_lines(&report).is_empty());
     }
 
     #[test]
