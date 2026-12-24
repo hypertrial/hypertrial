@@ -250,10 +250,11 @@ this section says otherwise.
 
 **Strict schema check.** Before any send, `encode` takes the schema after the constraints the Claude request removes
 (`strip_unsupported`), and refuses it unless OpenAI's strict mode accepts it. The root must be an object. Each object must
-have `additionalProperties: false` and list every property in `required`. Every schema node must have a `type`. No node
-may have `default` or `examples`. A boolean schema is refused unless it is `false`. Nesting is at most 10 levels, with the
-root as level 1. A refused schema is `InvalidRequest`, with no status, and nothing is sent. The ten reply schemas of the
-engine pass this check (`tests/openai_schemas.rs`).
+have `additionalProperties: false`, a `properties` map and a `required` list, and `required` names each property once and
+no other name. Every schema node must have a `type`. An array must have `items`. No node may have an empty `enum`, `default`
+or `examples`. A boolean schema is refused, `false` included: only `additionalProperties` may be `false`. Nesting is at most
+10 levels, with the root as level 1. A refused schema is `InvalidRequest`, with no status, and nothing is sent. The ten
+reply schemas of the engine pass this check (`engine/crates/cli/tests/openai_schemas.rs`).
 
 **Reply.** A 200 must be an event stream: a `content-type` whose media type is `text/event-stream`. Any other 200 is
 malformed (`the reply is not an event stream`). The body is read whole, up to 32 MiB, and a larger body is malformed.

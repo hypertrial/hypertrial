@@ -224,8 +224,10 @@ fn usage(value: Option<&Value>) -> Result<Usage, &'static str> {
     };
     let cached = detail("cached_tokens")?;
     let written = detail("cache_write_tokens")?;
-    let uncached = input
-        .checked_sub(cached.saturating_add(written))
+    // The sum is checked, so a pair of counts that overflows is refused as more cached tokens than input tokens.
+    let uncached = cached
+        .checked_add(written)
+        .and_then(|sum| input.checked_sub(sum))
         .ok_or("the usage has more cached tokens than input tokens")?;
     Ok(Usage {
         input_tokens: uncached,
@@ -277,6 +279,16 @@ pub(super) fn failure(
     }
 }
 
+/// The `error.type` and `error.code` of an error body, each under the identifier rule, for the diagnostics. A text the rule
+/// refuses is `invalid`, and a body that does not parse, or has no such field, gives `None`.
+pub(super) fn error_identifiers(body: &[u8], key: &str) -> (Option<String>, Option<String>) {
+    let (kind, code) = error_kind_and_code(body);
+    (
+        kind.map(|text| identifier(&text, key)),
+        code.map(|text| identifier(&text, key)),
+    )
+}
+
 /// The `error.type` and `error.code` of a body that parses strictly. Only their names are compared, never shown.
 fn error_kind_and_code(body: &[u8]) -> (Option<String>, Option<String>) {
     let Ok(root) = strict::parse(body) else {
@@ -302,6 +314,7 @@ fn spend_limit(kind: Option<&str>, code: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_spend_limit_is_a_quota_type_or_a_limit_code_but_not_the_rate_limit() {
@@ -334,5 +347,49 @@ mod tests {
             "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 4},
         });
         assert!(usage(Some(&value)).is_err());
+    }
+
+    #[test]
+    fn an_error_body_gives_its_type_and_code_under_the_identifier_rule() {
+        let key = "sk-FAKE-NOT-IN-ANY-OUTPUT-0123456789";
+        let body = br#"{"error":{"type":"invalid_request_error","code":"model_not_found","message":"free text"}}"#;
+        assert_eq!(
+            error_identifiers(body, key),
+            (
+                Some("invalid_request_error".to_owned()),
+                Some("model_not_found".to_owned())
+            )
+        );
+        // A code that carries the key is not shown: it is `invalid`.
+        let echoed = format!(r#"{{"error":{{"type":"x","code":"{key}"}}}}"#);
+        assert_eq!(
+            error_identifiers(echoed.as_bytes(), key),
+            (Some("x".to_owned()), Some("invalid".to_owned()))
+        );
+        assert_eq!(error_identifiers(b"not json", key), (None, None));
+    }
+
+    #[test]
+    fn cached_and_written_counts_whose_sum_overflows_are_refused_as_more_than_the_input() {
+        let read = |input: u64, cached: u64, written: u64| {
+            let value = json!({
+                "input_tokens": input,
+                "output_tokens": 1,
+                "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
+            });
+            usage(Some(&value))
+        };
+        let refused = Err("the usage has more cached tokens than input tokens");
+        assert_eq!(read(10, u64::MAX, 1).map(|_| ()), refused.map(|_: ()| ()));
+        // With the input at the maximum, a saturated sum would subtract to zero and pass: the sum must be refused.
+        assert_eq!(
+            read(u64::MAX, u64::MAX, 1).map(|_| ()),
+            refused.map(|_: ()| ())
+        );
+        assert_eq!(
+            read(10, u64::MAX, u64::MAX).map(|_| ()),
+            refused.map(|_: ()| ())
+        );
+        assert!(read(10, 4, 3).is_ok(), "a sum within the input is taken");
     }
 }

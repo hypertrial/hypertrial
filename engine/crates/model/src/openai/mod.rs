@@ -47,6 +47,9 @@ pub struct Diagnostics {
     status: Option<String>,
     reasoning_tokens: Option<u64>,
     content_type: Option<String>,
+    http_status: Option<u16>,
+    error_type: Option<String>,
+    error_code: Option<String>,
 }
 
 impl Diagnostics {
@@ -73,6 +76,23 @@ impl Diagnostics {
     /// The media type of the reply, without its parameters. `/` and `+` are allowed in it.
     pub fn content_type(&self) -> Option<&str> {
         self.content_type.as_deref()
+    }
+
+    /// The HTTP status of the reply.
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// The `error.type` of an error reply, under the identifier rule. `None` for a reply that is not an error, or whose
+    /// body has no such field.
+    pub fn error_type(&self) -> Option<&str> {
+        self.error_type.as_deref()
+    }
+
+    /// The `error.code` of an error reply, under the identifier rule. `None` for a reply that is not an error, or whose
+    /// body has no such field.
+    pub fn error_code(&self) -> Option<&str> {
+        self.error_code.as_deref()
     }
 }
 
@@ -297,6 +317,9 @@ impl OpenAiProvider {
         let retry_refused =
             header_text(&response, "x-should-retry").is_some_and(|value| value.trim() == "false");
         self.diagnostics.update(|diagnostics| {
+            diagnostics.http_status = Some(status);
+            diagnostics.error_type = None;
+            diagnostics.error_code = None;
             diagnostics.content_type = content_type
                 .as_deref()
                 .map(|value| media_type(value, secret));
@@ -313,6 +336,13 @@ impl OpenAiProvider {
         let facts = ReplyFacts::new(request_id.as_deref(), &body, secret);
         *reply = Some(facts.clone());
         let structured = request.schema.is_some();
+        if status != 200 {
+            let (error_type, error_code) = reply::error_identifiers(&body, secret);
+            self.diagnostics.update(|diagnostics| {
+                diagnostics.error_type = error_type;
+                diagnostics.error_code = error_code;
+            });
+        }
         match (status, read) {
             (200, Ok(_)) if event_stream => {
                 let terminal = stream::assemble(&body, secret)?;
@@ -347,13 +377,14 @@ impl OpenAiProvider {
     }
 }
 
-/// The value of a response header, when it is text.
+/// The value of a response header, when the header is present. A value that is not text is the empty string, so an
+/// identifier made from it reads as `invalid`, as the Claude provider's request id does, rather than as absent.
 fn header_text(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
-    response
-        .headers()
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
+    response.headers().get(name).map(header_value_text)
+}
+
+fn header_value_text(value: &ureq::http::HeaderValue) -> String {
+    value.to_str().unwrap_or("").to_owned()
 }
 
 /// The wait the provider asks for: `retry-after-ms` in milliseconds, else `retry-after` in whole seconds.
@@ -372,4 +403,24 @@ fn retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<Duration> 
 fn media_type(content_type: &str, key: &str) -> String {
     let media = content_type.split(';').next().unwrap_or_default().trim();
     crate::provider::identifier_with(media, key, b"/+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_value_text;
+    use crate::provider::RequestId;
+    use ureq::http::HeaderValue;
+
+    #[test]
+    fn a_request_id_that_is_not_text_is_recorded_as_invalid_not_dropped() {
+        let raw = HeaderValue::from_bytes(b"req-\xff").expect("the bytes are a valid header value");
+        assert_eq!(header_value_text(&raw), "");
+        let recorded = RequestId::new(
+            &header_value_text(&raw),
+            "sk-FAKE-NOT-IN-ANY-OUTPUT-0123456789",
+        );
+        assert_eq!(recorded.as_str(), "invalid");
+        let text = HeaderValue::from_static("req_123");
+        assert_eq!(header_value_text(&text), "req_123");
+    }
 }

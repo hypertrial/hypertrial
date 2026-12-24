@@ -3,14 +3,17 @@
 //! text reaches an error.
 
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// The deepest a schema may nest. The root is level 1, and each property's schema and each `items` schema is one level
 /// deeper.
 const MAX_LEVEL: usize = 10;
 
 /// Refuses a schema that strict mode does not take: a root that is not an object, a node without a `type`, an object
-/// without `additionalProperties: false`, a property that is not in `required`, a boolean where a schema is expected
-/// (other than `false`), a `default` or `examples`, and nesting past `MAX_LEVEL`.
+/// without `additionalProperties: false`, an object without `properties` or `required`, a property that is not in
+/// `required`, a name that `required` lists twice or that is not a property, an array without `items`, an empty `enum`, a
+/// boolean where a schema is expected (`false` included: only `additionalProperties` may be `false`), a `default` or
+/// `examples`, and nesting past `MAX_LEVEL`.
 pub(super) fn check(schema: &Value) -> Result<(), &'static str> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return Err("the schema's root is not an object");
@@ -22,9 +25,9 @@ fn node(schema: &Value, level: usize) -> Result<(), &'static str> {
     if level > MAX_LEVEL {
         return Err("the schema nests more than 10 levels");
     }
+    // A boolean schema is refused, `false` included. `additionalProperties` is the only place `false` is taken, and
+    // `object` reads it from its parent node, not through this function.
     let map = match schema {
-        // `false` allows nothing, which strict mode takes. `true` allows anything, which it does not.
-        Value::Bool(false) => return Ok(()),
         Value::Object(map) => map,
         _ => return Err("a schema is not an object"),
     };
@@ -39,22 +42,44 @@ fn node(schema: &Value, level: usize) -> Result<(), &'static str> {
         if map.get("additionalProperties") != Some(&Value::Bool(false)) {
             return Err("an object does not set additionalProperties to false");
         }
-        let required: Vec<&str> = map
+        let properties = map
+            .get("properties")
+            .and_then(Value::as_object)
+            .ok_or("an object has no properties")?;
+        let required = map
             .get("required")
             .and_then(Value::as_array)
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        if let Some(properties) = map.get("properties").and_then(Value::as_object) {
-            for (name, sub) in properties {
-                if !required.contains(&name.as_str()) {
-                    return Err("a property is not listed in required");
-                }
-                node(sub, level + 1)?;
+            .ok_or("an object has no required list")?;
+        let mut listed = BTreeSet::new();
+        for name in required {
+            let name = name
+                .as_str()
+                .ok_or("required lists a name that is not text")?;
+            if !listed.insert(name) {
+                return Err("required lists a name twice");
+            }
+            if !properties.contains_key(name) {
+                return Err("required lists a name that is not a property");
             }
         }
+        for (name, sub) in properties {
+            if !listed.contains(name.as_str()) {
+                return Err("a property is not listed in required");
+            }
+            node(sub, level + 1)?;
+        }
+    }
+    if kind == "array" && !map.contains_key("items") {
+        return Err("an array has no items");
     }
     if let Some(items) = map.get("items") {
         node(items, level + 1)?;
+    }
+    if let Some(values) = map.get("enum") {
+        match values.as_array() {
+            Some(values) if !values.is_empty() => {}
+            _ => return Err("an enum is empty or is not a list"),
+        }
     }
     Ok(())
 }
@@ -120,8 +145,68 @@ mod tests {
     }
 
     #[test]
-    fn false_is_taken_as_a_schema_that_allows_nothing() {
-        let schema = json!({"type": "object", "properties": {"a": false}, "required": ["a"], "additionalProperties": false});
-        assert_eq!(check(&schema), Ok(()));
+    fn a_boolean_schema_is_refused_false_included() {
+        // Only `additionalProperties` may be `false`. A property or `items` schema of `false` allows nothing, and strict mode
+        // does not take it, so the check refuses it before a send.
+        let property = json!({"type": "object", "properties": {"a": false}, "required": ["a"], "additionalProperties": false});
+        assert!(check(&property).is_err(), "a false property schema");
+        let items = json!({"type": "object", "properties": {"a": {"type": "array", "items": false}}, "required": ["a"], "additionalProperties": false});
+        assert!(check(&items).is_err(), "a false items schema");
+        let root_true = json!({"type": "object", "properties": {"a": true}, "required": ["a"], "additionalProperties": false});
+        assert!(check(&root_true).is_err(), "a true property schema");
+    }
+
+    #[test]
+    fn the_object_and_array_rules_are_refused_each_on_its_own() {
+        let object = |change: fn(&mut Value)| {
+            let mut schema = json!({"type": "object", "properties": {"a": {"type": "string"}},
+                "required": ["a"], "additionalProperties": false});
+            change(&mut schema);
+            schema
+        };
+        assert!(
+            check(&object(|s| {
+                s.as_object_mut().expect("object").remove("properties");
+            }))
+            .is_err(),
+            "no properties"
+        );
+        assert!(
+            check(&object(|s| {
+                s.as_object_mut().expect("object").remove("required");
+            }))
+            .is_err(),
+            "no required"
+        );
+        assert!(
+            check(&object(|s| {
+                s["required"] = json!(["a", "a"]);
+            }))
+            .is_err(),
+            "a name listed twice"
+        );
+        assert!(
+            check(&object(|s| {
+                s["required"] = json!(["a", "b"]);
+            }))
+            .is_err(),
+            "a name that is not a property"
+        );
+        assert!(
+            check(&object(|s| {
+                s["required"] = json!([1]);
+            }))
+            .is_err(),
+            "a name that is not text"
+        );
+        assert!(check(&json!({"type": "object", "properties": {"a": {"type": "array"}}, "required": ["a"], "additionalProperties": false})).is_err(), "an array with no items");
+        assert!(check(&json!({"type": "object", "properties": {"a": {"type": "string", "enum": []}}, "required": ["a"], "additionalProperties": false})).is_err(), "an empty enum");
+        assert_eq!(
+            check(
+                &json!({"type": "object", "properties": {"a": {"type": "string", "enum": ["x"]}}, "required": ["a"], "additionalProperties": false})
+            ),
+            Ok(()),
+            "a non-empty enum is taken"
+        );
     }
 }

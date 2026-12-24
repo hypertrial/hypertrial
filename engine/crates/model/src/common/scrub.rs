@@ -33,9 +33,8 @@ pub(crate) fn value_has_key(value: &Value, key: &str) -> bool {
 /// The phrase of a reply that contains the configured key.
 pub(crate) const KEY_REASON: &str = "the reply contains the configured key";
 
-/// The value used in place of a provider-supplied string that does not match the strict pattern.
 /// Free text from a provider, such as an error message: scrubbed of the key, then kept only when it is printable ASCII
-/// with no key or key prefix left. Anything else is replaced by `invalid`.
+/// with no key or key prefix left. Anything else is replaced by `INVALID`.
 pub(crate) fn plain_text(text: &str, key: &str) -> String {
     let scrubbed = scrub(text, key);
     let strict = scrubbed.bytes().all(|b| (b' '..=b'~').contains(&b))

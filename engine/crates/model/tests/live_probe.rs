@@ -348,6 +348,9 @@ fn diagnostics_report(diagnostics: &Diagnostics) -> Value {
         "status": diagnostics.status(),
         "reasoning_tokens": diagnostics.reasoning_tokens(),
         "content_type": diagnostics.content_type(),
+        "http_status": diagnostics.http_status(),
+        "error_type": diagnostics.error_type(),
+        "error_code": diagnostics.error_code(),
     })
 }
 
