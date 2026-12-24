@@ -96,7 +96,7 @@ Choose the inputs of the body so that it would tell the two versions apart if th
 - other types that the obligation allows;
 - the constants and conditions in the lines that differ: values just below, at and just above each of them.
 
-Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
+Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it.
 
 These rules are for the body; the failing control and the witness have their own purpose, given above. {leading} For example, {start} for one that returns, and {lead_raises} for one that raises. If the diff changes which exception a step raises, and the obligation does not name the exception, do not use that step in the body: the check could then fail for a reason that its obligation does not state. If the obligation cannot be tested without that step, list it under `inexpressible`. A raise that the diff adds or removes is no reason to avoid a step.
 
@@ -201,10 +201,14 @@ mod tests {
         let (_dir, snapshot) = snapshot();
         let file = RelPath::new("pkg/queue.py").expect("a path");
         let built = prompt(&snapshot, &file, Vec::new(), &[], "pkg").expect("the prompt");
-        let digest = Digest::of_bytes(built.instruction.as_bytes());
+        let digest = Digest::of_bytes(built.instruction.as_bytes()).to_string();
         assert_eq!(
-            digest.to_string(),
-            "89a6263fe083762b1edad922967650af33220edc7cee72fe8751f04d43e6c325"
+            (PROMPT_VERSION, digest.as_str()),
+            (
+                "checks-change/2",
+                "ede9c047e1ed5c244d367b0b5aeabc1c6e5e5a33343ce725f34633232d2ba177"
+            ),
+            "the version and the text are pinned together"
         );
     }
 
@@ -310,11 +314,25 @@ mod tests {
                 check_steps(repeat["steps"].as_array().expect("steps"), example);
                 continue;
             }
+            if step.get("assign").is_some() {
+                assert_eq!(
+                    step["expect"],
+                    json!({"returns": null}),
+                    "an assignment that succeeds expects null: {example}"
+                );
+            }
             if let Some(call) = step.get("call") {
                 let constructor = call["operation"]
                     .as_str()
                     .unwrap_or_default()
                     .ends_with("__init__");
+                if constructor {
+                    assert_eq!(
+                        step["expect"],
+                        json!({"returns": null}),
+                        "a constructor that succeeds expects null: {example}"
+                    );
+                }
                 if step["expect"].get("returns") == Some(&Value::Null) {
                     assert!(
                         constructor,

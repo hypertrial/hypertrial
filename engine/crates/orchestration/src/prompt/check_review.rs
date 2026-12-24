@@ -249,7 +249,7 @@ How to read a trace:
 
 Answer two questions about each trace.
 1. tests_obligation: does the trace set up the condition of its obligation, and then observe its guarantee? Answer false when the condition is never set up, when no expectation reads what the guarantee says, or when the trace is about something else.
-2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing. {leading}
+2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. {leading}
 
 Answer from the obligation's sentence and the trace. Use the code only to see what the names mean. Do not judge whether the code meets an expectation, and do not judge whether the obligation is a good one or whether another check would be better.
 
@@ -574,10 +574,15 @@ pub(crate) mod tests {
         let (_dir, snapshot) = snapshot();
         let file = RelPath::new("pkg/queue.py").expect("a path");
         let built = prompt(&snapshot, &file, &[], &[], "pkg").expect("the prompt");
-        let digest = hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes());
+        let digest =
+            hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes()).to_string();
         assert_eq!(
-            digest.to_string(),
-            "4dd2ada93fa873474fbad9023ae93d31064711249f1c3f777b51058cd96ce06b"
+            (PROMPT_VERSION, digest.as_str()),
+            (
+                "check-review/2",
+                "5175ab29cd0f803208244965b4bdba4bd6fbec0a3923ab85ef5f36a9b6a27951"
+            ),
+            "the version and the text are pinned together"
         );
     }
 }
