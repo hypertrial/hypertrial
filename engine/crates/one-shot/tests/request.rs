@@ -424,3 +424,286 @@ fn an_empty_diff_with_trees_that_differ_is_a_usage_error() {
         "{error}"
     );
 }
+
+/// A property test of the listing: for 300 generated workspaces, the request's sources and its three lists, and the output's
+/// lists, are exactly what the rules say. Each entry is named once, on its own side. An added file is marked added, a removed
+/// file whose text was not sent is in the removed list, and no entry is in two lists.
+mod listing_property {
+    use hypertrial_model::{Included, Part};
+    use hypertrial_one_shot::input::build;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Entry {
+        File(Vec<u8>),
+        Link(String),
+    }
+
+    type Tree = BTreeMap<String, Entry>;
+
+    /// A small xorshift generator, so that the cases are the same on every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % bound
+        }
+    }
+
+    const NAMES: [&str; 20] = [
+        "a.py",
+        "b.md",
+        "c.rst",
+        "s.toml",
+        "uv.lock",
+        "LICENSE",
+        "UP.PY",
+        "sp ace.py",
+        "é.py",
+        "d",
+        "d/e.py",
+        "d/f.toml",
+        "x.py/y.py",
+        "x.py",
+        ".hid/h.py",
+        ".git",
+        "change.diff",
+        "revision1/a.py",
+        "pkg/__init__.py",
+        "-.md",
+    ];
+
+    fn entry(random: &mut Random) -> Entry {
+        match random.below(11) {
+            0 | 1 => Entry::File(vec![]),
+            2 => Entry::File(vec![0xff, b'\n']),
+            3 | 4 => Entry::File(b"one\n".to_vec()),
+            5 => Entry::File(b"two\n".to_vec()),
+            6 => Entry::File(b"no newline".to_vec()),
+            7 => Entry::File("caf\u{e9}\r\n- change/a.py (3 bytes)\n".as_bytes().to_vec()),
+            8 => Entry::Link("a.py".to_owned()),
+            9 => Entry::Link("b.md".to_owned()),
+            _ => Entry::Link("/etc/hosts".to_owned()),
+        }
+    }
+
+    /// Adds `entry` at `name` unless a path would be both a file and a directory.
+    fn put(tree: &mut Tree, name: &str, entry: Entry) {
+        if tree
+            .keys()
+            .any(|key| key.starts_with(&format!("{name}/")) || name.starts_with(&format!("{key}/")))
+        {
+            return;
+        }
+        tree.insert(name.to_owned(), entry);
+    }
+
+    fn write(root: &Path, tree: &Tree, git: bool) {
+        fs::create_dir_all(root).expect("a directory");
+        if git && !tree.contains_key(".git") {
+            fs::create_dir_all(root.join(".git")).expect("a directory");
+            fs::write(root.join(".git/x.py"), "GITSECRET").expect("a file");
+        }
+        for (name, entry) in tree {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+            match entry {
+                Entry::File(bytes) => fs::write(path, bytes).expect("a file"),
+                Entry::Link(target) => symlink(target, path).expect("a link"),
+            }
+        }
+    }
+
+    /// Whether the gateway would send this entry: a non-empty UTF-8 file with a sent name.
+    fn sent(name: &str, entry: &Entry) -> bool {
+        matches!(entry, Entry::File(bytes) if !bytes.is_empty() && std::str::from_utf8(bytes).is_ok())
+            && (name.ends_with(".py") || name.ends_with(".md") || name.ends_with(".rst"))
+    }
+
+    #[test]
+    fn every_entry_is_named_once_on_its_side_for_300_workspaces() {
+        for seed in 1..=300_u64 {
+            let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            for _ in 0..5 {
+                random.below(2);
+            }
+            let (mut before, mut after) = (Tree::new(), Tree::new());
+            for name in NAMES {
+                match random.below(7) {
+                    0 => {}
+                    1 => {
+                        let e = entry(&mut random);
+                        put(&mut before, name, e);
+                    }
+                    2 => {
+                        let e = entry(&mut random);
+                        put(&mut after, name, e);
+                    }
+                    3 => {
+                        let e = entry(&mut random);
+                        put(&mut before, name, e.clone());
+                        put(&mut after, name, e);
+                    }
+                    _ => {
+                        let e = entry(&mut random);
+                        put(&mut before, name, e);
+                        let e = entry(&mut random);
+                        put(&mut after, name, e);
+                    }
+                }
+            }
+            if random.below(12) == 0 {
+                after = before.clone();
+            }
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let ws = dir.path();
+            write(&ws.join("revision1"), &before, random.below(2) == 0);
+            write(&ws.join("change"), &after, random.below(2) == 0);
+            let diff = if random.below(6) == 0 { "" } else { "-x\n+y\n" };
+            fs::write(ws.join("change.diff"), diff).expect("the diff");
+
+            let built = build(ws, b"PROMPT", "gpt-6.1-terra", "2026-12-24T10:00:00Z");
+            if diff.is_empty() && before != after {
+                assert!(
+                    built.is_err(),
+                    "seed {seed}: an empty diff with differing trees is refused"
+                );
+                continue;
+            }
+            let input = built.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            let request = input.request.expect("the request is built");
+            request.validate().expect("the request is valid");
+
+            // The expected sources, and the expected lines of each list.
+            let mut sources: Vec<(String, String)> = Vec::new();
+            let (mut removed, mut not_shown, mut links) = (Vec::new(), Vec::new(), Vec::new());
+            if !diff.is_empty() {
+                sources.push(("change.diff".to_owned(), diff.to_owned()));
+            }
+            for (side, tree, other) in [("revision1", &before, &after), ("change", &after, &before)]
+            {
+                for (name, entry) in tree {
+                    let same = other.get(name) == Some(entry);
+                    if side == "change" && same {
+                        continue;
+                    }
+                    let mark = match (side, other.contains_key(name)) {
+                        ("revision1", false) => ", removed",
+                        ("revision1", true) => "",
+                        (_, true) => ", changed",
+                        (_, false) => ", added",
+                    };
+                    let path = format!("{side}/{name}");
+                    match entry {
+                        Entry::Link(_) => {
+                            links.push(format!("- {path} (symbolic link, not followed{mark})"));
+                        }
+                        Entry::File(bytes) => {
+                            let line = format!("- {path} ({} bytes{mark})", bytes.len());
+                            if sent(name, entry) {
+                                let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+                                sources.push((path, text));
+                                if mark == ", removed" {
+                                    removed.push(line);
+                                }
+                            } else if mark == ", removed" {
+                                removed.push(line);
+                            } else {
+                                not_shown.push(line);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let parts = &request.messages[0].parts;
+            let Part::Text(text) = &parts[0] else {
+                panic!("seed {seed}: the first part is the text");
+            };
+            let got: Vec<(String, String)> = parts[1..]
+                .iter()
+                .map(|part| match part {
+                    Part::Source {
+                        source: Included::Path(path),
+                        bytes,
+                    } => (path.clone(), bytes.clone()),
+                    _ => panic!("seed {seed}: a source is a path"),
+                })
+                .collect();
+            assert_eq!(got, sources, "seed {seed}: the sources");
+
+            // Each list of the text: its lines, sorted, against the expected lines.
+            let section = |title: &str| -> Vec<String> {
+                let start = text.find(title).expect("the list") + title.len() + 1;
+                let body = &text[start..];
+                let lines: Vec<String> = body[..body.find("\n\n").expect("the list ends")]
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                let mut lines: Vec<String> = if lines == ["- none"] { vec![] } else { lines };
+                lines.sort();
+                lines
+            };
+            for (title, mut want) in [
+                ("Listed as removed:", removed.clone()),
+                ("Listed as not shown:", not_shown.clone()),
+                ("Listed as links, not followed:", links.clone()),
+            ] {
+                want.sort();
+                assert_eq!(section(title), want, "seed {seed}: {title}");
+            }
+            assert!(
+                !request.messages[0].content().contains("GITSECRET"),
+                "seed {seed}"
+            );
+            assert_eq!(
+                text.contains("the two trees are identical"),
+                diff.is_empty(),
+                "seed {seed}: the identical-trees line"
+            );
+
+            // The output's lists: each entry once, the removed files whose text was sent in `removed` only.
+            let summary = &input.summary;
+            let all: Vec<&String> = summary
+                .not_shown
+                .iter()
+                .chain(&summary.removed)
+                .chain(&summary.links)
+                .map(|item| &item.path)
+                .collect();
+            let unique: BTreeSet<&&String> = all.iter().collect();
+            assert_eq!(
+                unique.len(),
+                all.len(),
+                "seed {seed}: an entry is in two lists"
+            );
+            assert_eq!(
+                all.len(),
+                removed.len() + not_shown.len() + links.len(),
+                "seed {seed}: the output lists hold every entry the text lists"
+            );
+            let sent_paths: BTreeSet<&String> = sources.iter().map(|(path, _)| path).collect();
+            assert!(
+                summary
+                    .removed
+                    .iter()
+                    .all(|item| sent_paths.contains(&item.path)),
+                "seed {seed}: a removed entry in `removed` has its text sent"
+            );
+            assert!(
+                summary
+                    .not_shown
+                    .iter()
+                    .chain(&summary.links)
+                    .all(|item| !sent_paths.contains(&item.path)),
+                "seed {seed}: an entry not sent is not a source"
+            );
+        }
+    }
+}
