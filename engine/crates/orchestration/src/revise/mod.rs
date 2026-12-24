@@ -42,22 +42,28 @@
 
 mod checks;
 mod error;
+mod extend;
 mod ledger;
 mod report;
 mod restamp;
 mod select;
 mod symbols;
 
-pub use error::ReviseError;
+pub use error::{ReviseError, STEP_RESUME_FLAGS};
+pub use extend::Extend;
 pub use ledger::Ledger;
 pub use report::{
-    AmbiguityEntry, CheckError, CheckReport, FaultEntry, FindingEntry, GapEntry, Identity,
-    MissingReason, MissingSourceEntry, OrphanEntry, OrphanReasonEntry, ReviseReport,
+    AmbiguityEntry, CheckError, CheckReport, DroppedEntry, FaultEntry, FindingEntry, GapEntry,
+    Identity, InexpressibleEntry, KeptEntry, MissingReason, MissingSourceEntry, NewChecksReport,
+    OrphanEntry, OrphanReasonEntry, ReviseReport, SelectedEntry, StoppedEntry,
 };
 
+use crate::build::inventory::Inventory as BuildInventory;
+use crate::build::{Halt, Run};
 use crate::ports::{CheckRunner, NonceSource};
 use crate::report::{EngineReport, Environment};
 use crate::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef};
+use extend::Extension;
 use hypertrial_contracts::{
     Check, CheckResult, Claim, Cost, Digest, Network, Obligation, Purpose, Record, RecordId,
     Revision, Symbol,
@@ -70,6 +76,7 @@ use hypertrial_evidence::{Gap, SymbolChanges, evidence};
 use hypertrial_repository::{
     ChangeSource, FileFault, Language, Origin, RepositoryError, Snapshot, SymbolIndex, apply_change,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -81,6 +88,28 @@ pub struct Ports<'a> {
     pub nonces: &'a dyn NonceSource,
     /// The languages of the target, which index its code.
     pub languages: &'a [&'a dyn Language],
+}
+
+/// What `revise` returns (O96).
+#[derive(Debug)]
+pub enum Revised {
+    /// A revise that ran, or whose head was made without the new checks: its report.
+    Made(Box<ReviseReport>),
+    /// A head made with the new checks, returned as stored. Nothing was run or written.
+    Stored(StoredRevise),
+}
+
+/// A stored revise report, returned as it was made (O96).
+#[derive(Debug)]
+pub struct StoredRevise {
+    /// The engine report, as its canonical bytes.
+    pub report: Vec<u8>,
+    /// Places in the base that the repository could not read, in path order.
+    pub base_faults: Vec<FaultEntry>,
+    /// Places in the changed tree that the repository could not read, in path order.
+    pub changed_faults: Vec<FaultEntry>,
+    /// The run of the new checks, when its `complete` entry is not written yet: `--resume` with it finishes the revise.
+    pub unfinished: Option<RecordId>,
 }
 
 /// The check loop: runs every check of the network at `revision` against `snapshot`, judges the claims with the status
@@ -101,6 +130,17 @@ pub fn check(
     let head = ledger.head(revision)?.ok_or_else(|| ReviseError::Base {
         reason: format!("revision {revision} has no head"),
     })?;
+    // The new checks of a head are recorded by their run's `complete` entry. Until it is written, `check` is refused, so the
+    // report of this revision is not replaced while the run is unfinished (O96).
+    if let Some(bytes) = ledger.head_report(revision)?
+        && let Some(run) = new_checks_run(&bytes)?
+        && ledger.completed_run(&head)?.is_none()
+    {
+        return Err(ReviseError::StepIncomplete {
+            revision: revision.clone(),
+            run,
+        });
+    }
     if snapshot.digest() != manifest.snapshot_digest {
         return Err(ReviseError::Base {
             reason: format!("the snapshot is not the one revision {revision} was made from"),
@@ -116,7 +156,7 @@ pub fn check(
     let inventory = symbols::inventory(&index);
     let network_records: Vec<Record> = network.records().cloned().collect();
     let missing = missing_sources(&network_records, snapshot);
-    let missing_ids = missing_ids(&missing);
+    let missing_ids = missing_id_set(&missing);
     let mut records = Vec::new();
     for record in &network_records {
         if !is_per_run(record) {
@@ -177,13 +217,19 @@ pub fn check(
 /// revision. `out` must be an empty directory for the changed tree.
 ///
 /// - When the changed snapshot has the same digest as the base, nothing is written, no check runs and no model is called.
-///   The report then names the base revision and network, carries every claim, and sets `already_applied`.
+///   The report then names the base revision and network, carries every claim, and sets `already_applied`. `extend` is not
+///   used then.
 /// - When the changed revision already has a head committed from this base, nothing runs and nothing is written. The
 ///   report is recomputed from the stored results, and `already_applied` is set. If the recomputation does not give the
 ///   stored network, the loop refuses with [`ReviseError::Internal`]: the store was changed after it was made, or an engine
 ///   with other judging rules made it, and then the change must be revised into a new store.
 /// - Otherwise every check of the base network runs at the new revision, the claims are carried over, and decision's
 ///   status rule judges them. Orphans are kept in the network and listed.
+///
+/// With `extend` (O96), the new checks of the change are added to the base as well. Their run is opened before any check
+/// runs, the stored checks run, the new checks are judged in their groups, and the changed network is committed with them.
+/// The head of a revision made with the new checks is returned as stored, and its run is completed when `extend` resumes it.
+/// A head made without them is refused when they are asked for, and so is a head that `check` moved after them.
 ///
 /// Fails before any head moves when a check outcome is refused, the changed revision is committed from another base, the
 /// base's checks ran under another environment or theirs is not recorded (`ReviseError::Environment`), or an internal
@@ -195,7 +241,8 @@ pub fn revise(
     change: ChangeSource<'_>,
     out: &Path,
     ports: &Ports<'_>,
-) -> Result<ReviseReport, ReviseError> {
+    extend: Option<&Extend<'_>>,
+) -> Result<Revised, ReviseError> {
     let (base_network, base_manifest) = ledger.load_network(base_revision)?;
     let base_digest = ledger
         .head(base_revision)?
@@ -225,7 +272,7 @@ pub fn revise(
             &base_index,
         )?;
         let missing = missing_sources(&base_records, &changed.changed);
-        return Ok(ReviseReport {
+        return Ok(Revised::Made(Box::new(ReviseReport {
             base: base_revision.clone(),
             revision: base_revision.clone(),
             network: base_digest,
@@ -246,7 +293,9 @@ pub fn revise(
             downgraded: Vec::new(),
             base_faults,
             changed_faults,
-        });
+            new_checks: None,
+            suspected: Vec::new(),
+        })));
     }
 
     let revision = revision_of(&changed.changed)?;
@@ -268,15 +317,18 @@ pub fn revise(
         network: base_digest,
     };
     let missing = missing_sources(&base_records, &changed.changed);
-    let missing_ids = missing_ids(&missing);
+    let missing_ids = missing_id_set(&missing);
     let restamped = restamp_base(&base_records, &revision, &changed.changed, &missing_ids)?;
-    let change_view = Transition {
-        base_network: &base_network,
-        from: base_revision,
-        to: &revision,
-        symbol_changes: &symbol_changes,
-        index: &index,
-        inventory: &inventory,
+    let step_key = match extend {
+        Some(extend) => Some(extend::key(
+            base_revision,
+            &base_digest,
+            &revision,
+            &changed.changed.digest(),
+            extend.package,
+            extend.max_new_obligations,
+        )?),
+        None => None,
     };
 
     if let Some(existing) = ledger.head(&revision)? {
@@ -288,18 +340,78 @@ pub fn revise(
                 reason: format!("revision {revision} is already committed from another base"),
             });
         }
+        // A head made with the new checks is returned as stored. Nothing is run, and a resume of its run writes only the
+        // `complete` entry the head's commit did not reach.
+        let report = ledger.head_report(&revision)?;
+        if let Some(bytes) = report
+            && let Some(run) = new_checks_run(&bytes)?
+        {
+            if let (Some(extend), Some(key)) = (extend, step_key.as_deref())
+                && let Some(resume) = extend.resume
+            {
+                if resume != &run {
+                    return Err(ReviseError::Resume {
+                        reason: format!(
+                            "run {resume} is not the run of revision {revision}, which is {run}"
+                        ),
+                    });
+                }
+                if ledger.completed_run(&existing)?.is_none() {
+                    let mut open =
+                        extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+                    let changed_inventory =
+                        inventory_of(&revision, &changed.changed, extend.package)?;
+                    let sources = extend::logged(&open)?.is_some_and(|logged| logged.sources);
+                    extend::finish(&mut open, key, &changed_inventory, &existing, sources)?;
+                }
+            }
+            let unfinished = match ledger.completed_run(&existing)? {
+                Some(_) => None,
+                None => Some(run),
+            };
+            return Ok(Revised::Stored(StoredRevise {
+                report: bytes,
+                base_faults,
+                changed_faults,
+                unfinished,
+            }));
+        }
+        if after_step(ledger, &revision, &existing)? {
+            return Err(ReviseError::RecheckedAfterStep {
+                revision: revision.clone(),
+            });
+        }
+        if extend.is_some() {
+            return Err(ReviseError::StepMissing {
+                revision: revision.clone(),
+            });
+        }
+        let change_view = Transition {
+            base_network: &base_network,
+            from: base_revision,
+            to: &revision,
+            symbol_changes: &symbol_changes,
+            index: &index,
+            inventory: &inventory,
+        };
         let per_run: Vec<Record> = stored
             .records()
             .filter(|record| is_per_run(record))
             .cloned()
             .collect();
-        let assembled = assemble(&change_view, restamped, per_run, &[])?;
+        let assembled = assemble(
+            &change_view,
+            restamped,
+            per_run,
+            &[],
+            &previous.iter().cloned().collect(),
+        )?;
         if network_of(&assembled.records)? != stored {
             return Err(ReviseError::Internal(format!(
                 "the stored network of revision {revision} is not the one this change makes: the store was changed after it was made, or an engine with other judging rules made it; in the second case, revise into a new store"
             )));
         }
-        return Ok(ReviseReport {
+        return Ok(Revised::Made(Box::new(ReviseReport {
             base: base_revision.clone(),
             environment: ledger.environment(&revision)?,
             revision,
@@ -320,7 +432,9 @@ pub fn revise(
             downgraded: assembled.downgraded,
             base_faults,
             changed_faults,
-        });
+            new_checks: None,
+            suspected: Vec::new(),
+        })));
     }
 
     // Behavior Changed compares the base's results with the new ones, so the base must have been checked under this runner.
@@ -335,8 +449,35 @@ pub fn revise(
             successor: ledger.successors(&base_digest)?.into_iter().next(),
         });
     }
+    // The step's run is opened before any check runs, so a resume that is refused writes nothing.
+    let mut step = match (extend, step_key.as_deref()) {
+        (Some(extend), Some(key)) => {
+            let mut run = extend::open(extend, base_revision, key, ports.runner, ports.nonces)?;
+            let logged = extend::logged(&run)?;
+            let base_inventory = inventory_of(base_revision, base, extend.package)?;
+            let planned = extend::plan(
+                extend,
+                &mut run,
+                &base_inventory,
+                base,
+                &base_records,
+                &base_network,
+                &changed,
+                ports.languages,
+                logged.as_ref(),
+            )?;
+            Some(Stepped {
+                run_id: run.dir.id().clone(),
+                run,
+                key,
+                planned,
+                logged,
+            })
+        }
+        _ => None,
+    };
     let checks = checks_of(&restamped);
-    let round = checks::run_all(
+    let mut round = checks::run_all(
         ledger,
         &changed.changed,
         &revision,
@@ -344,9 +485,177 @@ pub fn revise(
         &checks,
         ports,
     )?;
-    let assembled = assemble(&change_view, restamped, round.records, &round.errors)?;
+    let mut per_run = std::mem::take(&mut round.records);
+    let mut extension = Extension::default();
+    if let Some(stepped) = step.as_mut() {
+        let planned = &stepped.planned;
+        let asked = if planned.stopped.is_some() {
+            Vec::new()
+        } else {
+            extend::asked(
+                planned.network.as_ref().unwrap_or(&base_network),
+                &planned.selection,
+            )
+        };
+        let base_inventory_build = inventory_of(base_revision, base, extend_package(extend)?)?;
+        let fill: Vec<Record> = base_records
+            .iter()
+            .chain(planned.fill.iter())
+            .cloned()
+            .collect();
+        let claims = claims_of(&fill);
+        let sides = extend::Sides {
+            base,
+            inventory: &base_inventory_build,
+            changed: &changed.changed,
+            revision: &revision,
+            files: &changed.files,
+            claims: &claims,
+        };
+        let run_id = stepped.run_id.clone();
+        extension = extend::run(
+            &mut stepped.run,
+            &sides,
+            &asked,
+            extend::begin(planned),
+            stepped.logged.as_ref(),
+        )
+        .map_err(|ended| extend::failed(ended, &run_id))?;
+    }
+    // The new checks join the base only for the judgement: their base records are not in the stored network until the
+    // commit, and their results at the base are stored by the step's `step` line.
+    let (judged_network, judged_base, missing) = if extension.base.is_empty() {
+        (None, restamped, missing)
+    } else {
+        let joined: Vec<Record> = base_records
+            .iter()
+            .chain(extension.base.iter())
+            .cloned()
+            .collect();
+        // The sources of the new records can be missing too (O97).
+        let missing = missing_sources(&joined, &changed.changed);
+        let restamped = restamp_base(
+            &joined,
+            &revision,
+            &changed.changed,
+            &missing_id_set(&missing),
+        )?;
+        (Some(network_of(&joined)?), restamped, missing)
+    };
+    // Sources Disagree (O97) judges the pairs at the changed revision, so it runs after the join and before the step's line.
+    if let Some(stepped) = step.as_mut() {
+        // A stopped step skips Sources Disagree, unless the stop is in it: then its own log is replayed, and its kept pairs with
+        // it (O97).
+        let stopped_in_sources = extension
+            .report
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| stopped.stage == crate::prompt::sources_disagree::STAGE);
+        let changed_inventory = if extension.report.stopped.is_none() || stopped_in_sources {
+            Some(inventory_of(
+                &revision,
+                &changed.changed,
+                extend_package(extend)?,
+            )?)
+        } else {
+            None
+        };
+        let wanted = changed_inventory
+            .as_ref()
+            .is_some_and(|inventory| extend::sources_wanted(inventory, &changed.files));
+        // A line that says whether Sources Disagree ran must say what this change does, before anything is asked (O97).
+        if let Some(logged) = &stepped.logged
+            && logged.sources != wanted
+        {
+            return Err(ReviseError::Resume {
+                reason: format!(
+                    "the step line says Sources Disagree {}, which this change does not match; it was written by another build of the step",
+                    if logged.sources { "ran" } else { "did not run" }
+                ),
+            });
+        }
+        let sources = match &changed_inventory {
+            Some(inventory) => extend::sources(
+                &mut stepped.run,
+                inventory,
+                &judged_base,
+                &changed.files,
+                &missing_id_set(&missing),
+            )?,
+            None => None,
+        };
+        if let Some(sources) = sources {
+            // Sources Disagree ran, with or without a stop: what it judged is kept, and its stop ends the step (O97).
+            extension.sources = true;
+            extension.suspected = sources.suspected;
+            extension.sources_judged = sources.judged;
+            extension.sources_not_judged = sources.not_judged;
+            if sources.not_judged > 0 {
+                extension
+                    .report
+                    .malformed
+                    .push(crate::prompt::sources_disagree::STAGE.to_owned());
+            }
+            if let Some(stopped) = sources.stopped {
+                extension.report.stopped = Some(stopped);
+            }
+        }
+        extend::record(&mut stepped.run, &extension)?;
+        per_run.extend(extension.changed.iter().cloned());
+    }
+    let base_claims: BTreeSet<RecordId> = previous.iter().cloned().collect();
+    let change_view = Transition {
+        base_network: judged_network.as_ref().unwrap_or(&base_network),
+        from: base_revision,
+        to: &revision,
+        symbol_changes: &symbol_changes,
+        index: &index,
+        inventory: &inventory,
+    };
+    let assembled = assemble(
+        &change_view,
+        judged_base,
+        per_run,
+        &round.errors,
+        &base_claims,
+    )?;
     let origin = origin_of(&changed.changed)?;
-    commit(
+    let spent = match &step {
+        Some(stepped) => {
+            stepped
+                .run
+                .ledger()
+                .map_err(|halt| ReviseError::Internal(describe_halt(halt)))?
+                .spent
+        }
+        None => Cost::from_micro_dollars(0),
+    };
+    let new_checks = step.as_ref().map(|stepped| {
+        let mut report = NewChecksReport::of(
+            &stepped.run_id,
+            &stepped.planned.selection,
+            stepped.planned.not_filled,
+            &extension.report,
+            &assembled.downgraded,
+            spent,
+        );
+        report.added_claims = claim_ids(&extension.base);
+        for check in &mut report.checks {
+            check.added_claim = report.added_claims.contains(&check.claim);
+        }
+        report.sources_judged = extension.sources_judged;
+        report.sources_not_judged = extension.sources_not_judged;
+        report
+    });
+    let changed_inventory = match &step {
+        Some(_) => Some(inventory_of(
+            &revision,
+            &changed.changed,
+            extend_package(extend)?,
+        )?),
+        None => None,
+    };
+    let made = commit(
         ledger,
         assembled.records,
         NetworkManifest {
@@ -371,20 +680,120 @@ pub fn revise(
                 },
                 findings: assembled.findings,
                 gaps: assembled.gaps,
-                check_runs: round.check_runs,
+                check_runs: round.check_runs + extension.check_runs,
                 check_errors: round.errors,
-                model_cost: Cost::from_micro_dollars(0),
+                model_cost: spent,
                 already_applied: false,
                 missing_sources: missing_entries(missing),
                 downgraded: assembled.downgraded,
                 base_faults,
                 changed_faults,
+                new_checks,
+                suspected: extension.suspected.clone(),
             };
             let bytes =
                 EngineReport::from_revise(&report).and_then(|engine| engine.canonical_json());
             Ok((report, report_bytes(bytes)?))
         },
-    )
+    )?;
+    // The run is completed once its network is committed: its manifest names the network, and the `complete` entry names
+    // the manifest. A crash before this line is repaired by a resume that writes only this entry (O96).
+    if let (Some(stepped), Some(inventory)) = (step.as_mut(), changed_inventory.as_ref()) {
+        extend::finish(
+            &mut stepped.run,
+            stepped.key,
+            inventory,
+            &made.network,
+            extension.sources,
+        )?;
+    }
+    Ok(Revised::Made(Box::new(made)))
+}
+
+/// The step of a revise that is running (O96): its open run, what step 1 selected, and what its groups made.
+struct Stepped<'a> {
+    /// The run, open at the base revision.
+    run: Run<'a>,
+    /// The identifier of the run, which the report names.
+    run_id: RecordId,
+    /// The step's key, which the run's `run` line names.
+    key: &'a str,
+    /// What steps 1 and 2 gave: the selection, and the fill.
+    planned: extend::Planned,
+    /// The `step` line the run already has, when a resume reads one.
+    logged: Option<extend::Logged>,
+}
+
+/// The run's identifier of a stored report that was made with the new checks, or `None` for a report without them.
+fn new_checks_run(report: &[u8]) -> Result<Option<RecordId>, ReviseError> {
+    let value: Value = serde_json::from_slice(report)
+        .map_err(|error| ReviseError::Internal(format!("the stored report: {error}")))?;
+    let Some(run) = value.get("new_checks").and_then(|checks| checks.get("run")) else {
+        return Ok(None);
+    };
+    let run = run.as_str().ok_or_else(|| {
+        ReviseError::Internal("the stored report's new checks name no run".to_owned())
+    })?;
+    RecordId::new(run)
+        .map(Some)
+        .map_err(|error| ReviseError::Internal(format!("the stored report's run: {error}")))
+}
+
+/// Whether a network at `revision`, or one of the networks of that revision that it was made from by `check`, has a
+/// completed run of the new checks. A head that `check` moved after the new checks is refused by `revise` (O96).
+fn after_step(
+    ledger: &dyn Ledger,
+    revision: &Revision,
+    network: &Digest,
+) -> Result<bool, ReviseError> {
+    let mut current = *network;
+    loop {
+        if ledger.completed_run(&current)?.is_some() {
+            return Ok(true);
+        }
+        match ledger.network_manifest(&current)?.previous {
+            Some(link) if &link.revision == revision => current = link.network,
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// The derivation of each obligation of `records` from its claim, by the obligation's identifier.
+fn claims_of(records: &[Record]) -> BTreeMap<RecordId, RecordId> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Derives(edge) => Some((edge.to.id().clone(), edge.from.id().clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The package of the step, as a symbol.
+fn extend_package<'a>(extend: Option<&Extend<'a>>) -> Result<&'a str, ReviseError> {
+    extend
+        .map(|extend| extend.package)
+        .ok_or_else(|| ReviseError::Internal("the step has no package".to_owned()))
+}
+
+/// The inventory of `snapshot` at `revision`, for the package. The build's inventory, which the step reads its sides with.
+fn inventory_of<'a>(
+    revision: &Revision,
+    snapshot: &'a Snapshot,
+    package: &str,
+) -> Result<BuildInventory<'a>, ReviseError> {
+    let package =
+        Symbol::new(package).map_err(|error| ReviseError::Contracts(error.to_string()))?;
+    BuildInventory::of(revision.clone(), snapshot, &package)
+        .map_err(|error| ReviseError::Internal(error.to_string()))
+}
+
+fn describe_halt(halt: Halt) -> String {
+    match halt {
+        Halt::Failed(error) => error.to_string(),
+        Halt::Stop { stage, reason } => format!("stage {stage} stopped: {reason}"),
+        Halt::Malformed { stage, reason } => format!("stage {stage} is malformed: {reason}"),
+    }
 }
 
 /// The base network and the change to the new revision, as the judgement needs them.
@@ -430,6 +839,7 @@ fn assemble(
     mut records: Vec<Record>,
     per_run: Vec<Record>,
     errors: &[CheckError],
+    base_claims: &BTreeSet<RecordId>,
 ) -> Result<Assembled, ReviseError> {
     records.extend(per_run);
     let base_records: Vec<Record> = change.base_network.records().cloned().collect();
@@ -476,13 +886,23 @@ fn assemble(
         change.index,
     )?;
 
-    let findings = findings_of(
+    let mut findings = findings_of(
         carry_findings(change.base_network, &carry)?,
         change.base_network,
     )?;
+    // A claim the step added is not in the base's identity, and its findings are marked (O97).
+    for finding in &mut findings {
+        let FindingEntry::BehaviorChanged {
+            claim, added_claim, ..
+        } = finding;
+        *added_claim = !base_claims.contains(&*claim);
+    }
     let mut orphans = Vec::new();
     let mut removed = Vec::new();
     for claim in carry.claims() {
+        if !base_claims.contains(&claim.claim) {
+            continue;
+        }
         match &claim.class {
             CarryClass::Orphaned(reasons) => orphans.push(OrphanEntry {
                 claim: claim.claim.clone(),
@@ -504,7 +924,11 @@ fn assemble(
     }
     Ok(Assembled {
         records,
-        carried: success.verified,
+        carried: success
+            .verified
+            .into_iter()
+            .filter(|claim| base_claims.contains(claim))
+            .collect(),
         findings,
         orphans,
         removed,
@@ -557,6 +981,7 @@ fn findings_of(findings: Vec<Finding>, base: &Network) -> Result<Vec<FindingEntr
                     sentence: record.sentence().as_str().to_owned(),
                     checks: check_ids,
                     obligations: obligation_sentences,
+                    added_claim: false,
                 })
             }
             _ => Err(ReviseError::Internal(
@@ -777,7 +1202,7 @@ fn missing_sources(records: &[Record], snapshot: &Snapshot) -> Vec<(RecordId, Mi
     found
 }
 
-fn missing_ids(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
+fn missing_id_set(missing: &[(RecordId, MissingSourceEntry)]) -> BTreeSet<RecordId> {
     missing.iter().map(|(id, _)| id.clone()).collect()
 }
 
@@ -1073,6 +1498,7 @@ mod tests {
         assert_eq!(
             findings,
             vec![FindingEntry::BehaviorChanged {
+                added_claim: false,
                 claim: id("clm-a"),
                 sentence: CLAIM_A.to_owned(),
                 checks: vec![id("chk-c"), id("chk-e")],

@@ -4,10 +4,12 @@
 //! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
 //! unavailable, and 5 a store fault the command reads: `verify` reads the whole store, and `report` the files on its path.
 
-use crate::args::{Build, Change, Check, Credentials, ModelMode, Report, Revise, Verify};
+use crate::args::{
+    Build, Change, Check, Credentials, ModelMode, NewChecks, Report, Revise, Verify,
+};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{CredentialFailure, LiveModels, allow_rule};
+use crate::model::{CredentialFailure, LiveModels, ReplayModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
@@ -19,7 +21,7 @@ use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
 use hypertrial_orchestration::ports::ModelCalls;
 use hypertrial_orchestration::report::stored_report;
-use hypertrial_orchestration::revise::{self, Ports, ReviseError};
+use hypertrial_orchestration::revise::{self, Extend, Ports, ReviseError, Revised};
 use hypertrial_orchestration::store::Store;
 use hypertrial_repository::{
     ChangeSource, Language, Python, Repository, RepositoryError, Snapshot,
@@ -367,6 +369,13 @@ fn live_port(
     )))
 }
 
+/// The replay port of a build or a revision: it makes no call, and refuses each one. The end-to-end tests use it to show what
+/// a replay run does. It is built only with the `test-seam` feature.
+#[cfg(feature = "test-seam")]
+pub fn replay_port_for_tests() -> Box<dyn ModelCalls> {
+    Box::new(ReplayModels)
+}
+
 /// The live port over a provider that a test chooses. The end-to-end tests use it to send an `ant` call to a loopback stub.
 /// It is built only with the `test-seam` feature, which only this crate's dev-dependency on itself enables, so no shipped
 /// build can route a call through it.
@@ -381,14 +390,17 @@ pub fn live_port_for_tests(
 /// The flags a resume must give again. A run does not store the model mode or the credential, and a resume does not check
 /// them, so the advice names them. A replay build needs none.
 fn resume_flags(args: &Build) -> String {
-    match args.credentials {
+    credential_flags(args.credentials, args.ant_profile.as_deref())
+}
+
+/// The credential flags a resume must give again, with a leading space, or nothing for a replay.
+fn credential_flags(credentials: Option<Credentials>, ant_profile: Option<&str>) -> String {
+    match credentials {
         None => String::new(),
         Some(Credentials::Keychain) => " --model-mode live --credentials keychain".to_owned(),
         Some(Credentials::Ant) => {
-            let profile = args
-                .ant_profile
-                .as_deref()
-                .map_or_else(String::new, |name| format!(" --ant-profile {name}"));
+            let profile =
+                ant_profile.map_or_else(String::new, |name| format!(" --ant-profile {name}"));
             format!(" --model-mode live --credentials ant{profile}")
         }
     }
@@ -404,16 +416,50 @@ fn build_failure(error: BuildError) -> Failure {
     }
 }
 
-/// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed.
-fn revise_failure(error: ReviseError, stage: &str) -> Failure {
+/// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed. A
+/// `--resume` of another change, cap, package or revision is a usage error (spec section 7). `step` is the new-checks flags,
+/// which the resume must give again, because the run does not store them.
+fn revise_failure(error: ReviseError, stage: &str, step: Option<&NewChecks>) -> Failure {
     match error {
-        ReviseError::Unavailable { reason, .. } => Failure {
+        ReviseError::Unavailable { reason, run, .. } => Failure {
             code: UNAVAILABLE,
-            message: format!("runner unavailable: {reason}; nothing was committed"),
+            message: match run {
+                Some(run) => format!(
+                    "runner unavailable: {reason}; nothing was committed; resume with --resume {run}{}",
+                    step.map_or_else(String::new, revise_resume_flags)
+                ),
+                None => format!("runner unavailable: {reason}; nothing was committed"),
+            },
             notices: Vec::new(),
         },
         ReviseError::Store(error) => store_failure(error),
+        other @ ReviseError::Resume { .. } => usage(format!("{stage}: {other}")),
         other => cannot_run(format!("{stage}: {other}")),
+    }
+}
+
+/// The flags a revision's resume must give again: the model flags the step takes, the cap it ran with, and the credential.
+fn revise_resume_flags(step: &NewChecks) -> String {
+    format!(
+        " --model {} --max-dollars {} --max-new-obligations {}{}",
+        shell_word(&step.model),
+        step.max_cost,
+        step.max_new_obligations,
+        credential_flags(step.credentials, step.ant_profile.as_deref())
+    )
+}
+
+/// A value as one shell word, so the flags the message prints can be pasted: bare when a shell reads it as it is, otherwise in
+/// single quotes.
+fn shell_word(value: &str) -> String {
+    let bare = !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/:@+=,-".contains(&byte));
+    if bare {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -551,9 +597,14 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     }
 }
 
-/// `revise`: applies the change to the base revision and commits the network at the changed revision.
+/// `revise`: applies the change to the base revision and commits the network at the changed revision. With the model flags it
+/// also runs the new-checks step (O96), whose calls are made as a build's are, under the target's cumulative budget. A step
+/// that stops is committed as it stopped, and exits 0 with its stop line: it is not resumed.
 pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
     valid_target(&args.target)?;
+    if let Some(step) = &args.new_checks {
+        Text::new(&step.model).map_err(|error| usage(format!("--model: {error}")))?;
+    }
     let repository = Repository::open(&args.repo).map_err(repository_failure)?;
     let base_revision = repository.pin(&args.base).map_err(repository_failure)?;
     let state = resolve(&args.state)
@@ -588,9 +639,40 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
             }
         }
     };
+    if let Some(run) = args
+        .new_checks
+        .as_ref()
+        .and_then(|step| step.resume.as_ref())
+        .filter(|run| !run_dir(&args.state, &args.target, run).is_dir())
+    {
+        return Err(cannot_run(format!(
+            "no run {run} in target {} under {}",
+            args.target,
+            args.state.display()
+        )));
+    }
     env.runner_gate().map_err(unavailable)?;
+    let sign_in_failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
+    let setup = args.new_checks.as_ref().map(|step| ModelSetup {
+        mode: step.mode,
+        model: &step.model,
+        max_cost: step.max_cost,
+        state: &args.state,
+        target: &args.target,
+        credentials: step.credentials,
+        ant_profile: step.ant_profile.as_deref(),
+        sign_in_failed: Rc::clone(&sign_in_failed),
+    });
+    let credential = match &setup {
+        Some(setup) => env.model_preflight(setup).map_err(cannot_run)?,
+        None => None,
+    };
     let store = Store::open(&args.state, &args.target).map_err(store_failure)?;
     let _scratch = ScratchGuard::new(&args.state, &args.target);
+    let models = match &setup {
+        Some(setup) => Some(env.models(setup, credential).map_err(cannot_run)?),
+        None => None,
+    };
     let checks = env
         .checks(&args.image, &args.package, &scratch)
         .map_err(cannot_run)?;
@@ -610,10 +692,54 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         nonces: &nonces,
         languages: &languages,
     };
-    let report = revise::revise(&store, &base_revision, &base, change, &changed, &ports)
-        .map_err(|error| revise_failure(error, "revise"))?;
-    let (stdout, stderr) = output::revise(&report)
-        .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let extend = match (&args.new_checks, &models) {
+        (Some(step), Some(models)) => Some(Extend {
+            store: &store,
+            models: models.as_ref(),
+            package: &args.package,
+            max_new_obligations: step.max_new_obligations,
+            resume: step.resume.as_ref(),
+        }),
+        _ => None,
+    };
+    let revised = revise::revise(
+        &store,
+        &base_revision,
+        &base,
+        change,
+        &changed,
+        &ports,
+        extend.as_ref(),
+    )
+    .map_err(|error| revise_failure(error, "revise", args.new_checks.as_ref()))?;
+    let (stdout, mut stderr) = match &revised {
+        Revised::Made(report) => output::revise(report),
+        Revised::Stored(stored) => output::stored_revise(stored),
+    }
+    .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
+    let Revised::Made(report) = &revised else {
+        return Ok(Finish {
+            code: 0,
+            stdout: Some(stdout),
+            stderr,
+        });
+    };
+    stderr.extend(output::new_checks_lines(report));
+    // A stopped step is final: the revise is committed with what the step kept, and nothing resumes it (the spec's "Stop,
+    // resume and repeat"). So a stop is a result, exit 0, and the line says so. The cause of a failed `ant` sign-in is
+    // printed as for a build.
+    let stopped = report
+        .new_checks
+        .as_ref()
+        .and_then(|checks| checks.stopped.as_ref());
+    if let (Some(stopped), Some(step)) = (stopped, &args.new_checks) {
+        stderr.push(output::revise_stop_line(stopped));
+        let failure = sign_in_failed.borrow().clone();
+        if let Some(failure) = failure {
+            let sign_in = step.credentials == Some(Credentials::Ant);
+            stderr.push(output::sign_in_cause(&failure.cause(sign_in)));
+        }
+    }
     Ok(Finish {
         code: 0,
         stdout: Some(stdout),
@@ -648,7 +774,7 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
         languages: &languages,
     };
     let report = revise::check(&store, &revision, &snapshot, &ports)
-        .map_err(|error| revise_failure(error, "check"))?;
+        .map_err(|error| revise_failure(error, "check", None))?;
     let (stdout, stderr) = output::check(&report)
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
@@ -693,9 +819,9 @@ pub fn verify(args: &Verify) -> Outcome {
 mod tests {
     use super::{
         Failure, cannot_run, live_models, live_preflight_with, resolve, revise_failure,
-        state_entry_holder, store_failure, usage, valid_target,
+        revise_resume_flags, shell_word, state_entry_holder, store_failure, usage, valid_target,
     };
-    use crate::args::{Credentials, ModelMode};
+    use crate::args::{Credentials, ModelMode, NewChecks};
     use crate::env::ModelSetup;
     use hypertrial_contracts::{Cost, RecordId, Revision};
     use hypertrial_model::fake::FakeStore;
@@ -863,6 +989,7 @@ mod tests {
                 successor: None,
             },
             "revise",
+            None,
         );
         assert_eq!(failure.code, 1);
         assert!(
@@ -1012,6 +1139,27 @@ mod tests {
             cwd.join("relative-state")
                 .join("transfer-logs")
                 .join("t.jsonl")
+        );
+    }
+
+    #[test]
+    fn the_flags_a_step_prints_paste_as_the_words_they_are() {
+        assert_eq!(shell_word("claude-haiku-5-5"), "claude-haiku-5-5");
+        assert_eq!(shell_word("claude haiku"), "'claude haiku'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
+        let step = NewChecks {
+            model: "claude haiku".to_owned(),
+            max_cost: Cost::from_micro_dollars(1_000_000),
+            mode: ModelMode::Live,
+            credentials: Some(Credentials::Ant),
+            ant_profile: Some("work".to_owned()),
+            max_new_obligations: 40,
+            resume: None,
+        };
+        assert_eq!(
+            revise_resume_flags(&step),
+            " --model 'claude haiku' --max-dollars 1.000000 --max-new-obligations 40 --model-mode live --credentials ant --ant-profile work"
         );
     }
 }

@@ -4,10 +4,10 @@
 //! the model judges to disagree is listed as a suspected item that names both sources. It is never a finding: the decision
 //! crate has no finding kind for it (open decision O3), and orchestration must not mint verdicts.
 
-use super::call::Keyed;
+use super::call::{Gathered, Keyed};
 use super::inventory::Inventory;
 use super::state::{StageOut, State, Suspected};
-use super::{BuildError, Halt, Run, Step};
+use super::{BuildError, Halt, Refusal, Run, Step};
 use crate::prompt::sources_disagree;
 use crate::validate::citations::{self, Cite};
 use crate::validate::{exact_keys, string, text};
@@ -29,6 +29,21 @@ impl Keyed for Judgement {
     }
 }
 
+/// What the pairs of Sources Disagree gave: the output of the stage, the pairs judged and not judged, and, after a stop, the
+/// stop with the pairs it left unjudged.
+pub(crate) struct Pairs {
+    /// The disagreements and the counts of the stage.
+    pub(crate) out: StageOut,
+    /// The pairs whose judgement was kept.
+    pub(crate) judged: usize,
+    /// The pairs whose reply was refused as a whole or in its content, so they were not judged.
+    pub(crate) not_judged: usize,
+    /// The pairs a stop left unjudged, the stopped one included.
+    pub(crate) left: usize,
+    /// The stage that was running and the reason, when a stop ended the loop.
+    pub(crate) stopped: Option<(String, String)>,
+}
+
 /// Asks the model about each Sources Disagree candidate, and lists each pair it judges to disagree. `keep` chooses the pair
 /// of sources a claim pair is judged by, when it has several (see `source_candidates_where`).
 pub(crate) fn run(
@@ -37,9 +52,28 @@ pub(crate) fn run(
     state: &State,
     keep: &dyn Fn(&Source, &Source) -> bool,
 ) -> Step<StageOut> {
-    let mut out = StageOut::default();
+    Ok(pairs(run, inventory, state, keep, Refusal::Build)?.out)
+}
+
+/// The pairs of the stage, in the order the candidates give them. See [`Refusal`].
+pub(crate) fn pairs(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    keep: &dyn Fn(&Source, &Source) -> bool,
+    refusal: Refusal,
+) -> Step<Pairs> {
+    let mut found = Pairs {
+        out: StageOut::default(),
+        judged: 0,
+        not_judged: 0,
+        left: 0,
+        stopped: None,
+    };
     let network = Network::new(state.records.values().cloned().collect())?;
-    for candidate in source_candidates_where(&network, keep) {
+    let candidates: Vec<Candidate> = source_candidates_where(&network, keep);
+    let total = candidates.len();
+    for (index, candidate) in candidates.into_iter().enumerate() {
         let Candidate::SourcesDisagree {
             claims, sources, ..
         } = candidate
@@ -74,28 +108,48 @@ pub(crate) fn run(
         let prompt =
             sources_disagree::prompt(inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
         let label = format!("pair {} {}", claims.0, claims.1);
-        let judged = run
-            .gather(
-                sources_disagree::STAGE,
-                &prompt,
-                &mut out,
-                &|value, _info| {
-                    let fields = shape(value)?;
-                    let judgement = judge(inventory, &fields, &claims, &paths);
-                    Ok(vec![(label.clone(), judgement)])
-                },
-            )?
-            .items(sources_disagree::STAGE)?;
+        let gathered = match run.gather(
+            sources_disagree::STAGE,
+            &prompt,
+            &mut found.out,
+            &|value, _info| {
+                let fields = shape(value)?;
+                let judgement = judge(inventory, &fields, &claims, &paths);
+                Ok(vec![(label.clone(), judgement)])
+            },
+        ) {
+            Ok(gathered) => gathered,
+            Err(Halt::Stop { stage, reason }) if refusal == Refusal::Step => {
+                found.left = total - index;
+                found.stopped = Some((stage.to_owned(), reason));
+                break;
+            }
+            Err(halt) => return Err(halt),
+        };
+        let judged = match gathered {
+            // Both replies were refused in their content, so no item is kept: the pair is not judged (O97).
+            Gathered::Items(items) if items.is_empty() && refusal == Refusal::Step => {
+                found.not_judged += 1;
+                continue;
+            }
+            Gathered::Items(items) => items,
+            Gathered::Cut | Gathered::Malformed(_) if refusal == Refusal::Step => {
+                found.not_judged += 1;
+                continue;
+            }
+            other => other.items(sources_disagree::STAGE)?,
+        };
         for judgement in judged {
+            found.judged += 1;
             if judgement.disagree {
-                out.count("sources.disagree", 1);
-                out.suspected.push(suspected(&judgement));
+                found.out.count("sources.disagree", 1);
+                found.out.suspected.push(suspected(&judgement));
             } else {
-                out.count("sources.agree", 1);
+                found.out.count("sources.agree", 1);
             }
         }
     }
-    Ok(out)
+    Ok(found)
 }
 
 /// The shape of a reply: whether the passages disagree, the question they raise, and the two passages. A fault here is a

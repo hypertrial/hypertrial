@@ -1,12 +1,18 @@
 //! The errors of the check and revision loops.
 
 use crate::Error as StoreError;
+use crate::build::BuildError;
 use crate::report::Environment;
 use hypertrial_contracts::{Digest, RecordId, Revision};
 use hypertrial_decision::DecisionError;
 use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
 use std::fmt;
+
+/// The flags a resume of the new-checks step must give, with the values left to the operator: the engine does not know them.
+/// A resume must give the same base, change, package and `--max-new-obligations` as its run, and the model and the budget
+/// may differ; the live mode and the credential are needed for a call to be sent.
+pub const STEP_RESUME_FLAGS: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]";
 
 /// An error from the check or revision loop. A loop that fails before it commits writes no head, so the base head stays
 /// in force. Objects it stored before the failure are unnamed by any network and are harmless.
@@ -68,6 +74,39 @@ pub enum ReviseError {
         check: RecordId,
         /// Why, as the runner reported it.
         reason: String,
+        /// The run of the new checks, when the step was running. It is resumed with `--resume`.
+        run: Option<RecordId>,
+    },
+    /// The new checks' step failed with a fault, not a stop. Nothing was committed, and the run is resumed with `--resume`.
+    Step {
+        /// The run of the step.
+        run: RecordId,
+        /// The fault of the build that made the step fail.
+        source: Box<BuildError>,
+    },
+    /// `--resume` names a run that is not a run of this change, or was started with another cap, or cannot be resumed here.
+    Resume {
+        /// What does not match.
+        reason: String,
+    },
+    /// The revision's head was made without the new checks, and the request asks for them. Nothing was run or written.
+    StepMissing {
+        /// The revision.
+        revision: Revision,
+    },
+    /// The revision's head was moved by `check` after the new checks were made, so a revise cannot repeat them. Nothing was
+    /// run or written.
+    RecheckedAfterStep {
+        /// The revision.
+        revision: Revision,
+    },
+    /// The revision's head was made with the new checks, and their run has no `complete` entry yet, so `check` is refused.
+    /// `--resume RUN` of the revise writes the entry.
+    StepIncomplete {
+        /// The revision.
+        revision: Revision,
+        /// The run whose `complete` entry is missing.
+        run: RecordId,
     },
     /// An internal invariant does not hold. This is a bug in the loop, and nothing was committed.
     Internal(String),
@@ -117,9 +156,32 @@ impl fmt::Display for ReviseError {
                     ),
                 }
             }
-            Self::Unavailable { check, reason } => write!(
+            Self::Unavailable { check, reason, run } => match run {
+                None => write!(
+                    f,
+                    "the check runner is unavailable at check {check}, so nothing was committed: {reason}"
+                ),
+                Some(run) => write!(
+                    f,
+                    "the check runner is unavailable at check {check}, so nothing was committed: {reason}; resume with --resume {run}"
+                ),
+            },
+            Self::Step { run, source } => write!(
                 f,
-                "the check runner is unavailable at check {check}, so nothing was committed: {reason}"
+                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run} {STEP_RESUME_FLAGS}"
+            ),
+            Self::Resume { reason } => write!(f, "cannot resume: {reason}"),
+            Self::StepMissing { revision } => write!(
+                f,
+                "revision {revision} has a head made without the new checks, so they cannot be added to it; revise the change into a new store"
+            ),
+            Self::RecheckedAfterStep { revision } => write!(
+                f,
+                "revision {revision} was checked after its new checks were made, so they cannot be repeated; `hypertrial report` shows the current head"
+            ),
+            Self::StepIncomplete { revision, run } => write!(
+                f,
+                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} {STEP_RESUME_FLAGS} before checking"
             ),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
@@ -133,6 +195,7 @@ impl std::error::Error for ReviseError {
             Self::Repository(error) => Some(error),
             Self::Decision(error) => Some(error),
             Self::Evidence(error) => Some(error),
+            Self::Step { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }
@@ -159,5 +222,29 @@ impl From<DecisionError> for ReviseError {
 impl From<EvidenceError> for ReviseError {
     fn from(error: EvidenceError) -> Self {
         Self::Evidence(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReviseError, STEP_RESUME_FLAGS};
+    use crate::build::BuildError;
+    use hypertrial_contracts::RecordId;
+
+    #[test]
+    fn a_failed_step_names_the_flags_its_resume_needs() {
+        let run = RecordId::new("run-0002").expect("an id");
+        let failed = ReviseError::Step {
+            run,
+            source: Box::new(BuildError::Input("a line that is not JSON".to_owned())),
+        };
+        let message = failed.to_string();
+        assert!(
+            message.ends_with(&format!(
+                "; resume with --resume run-0002 {STEP_RESUME_FLAGS}"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("--model-mode live"), "{message}");
     }
 }

@@ -9,21 +9,26 @@ use hypertrial_contracts::{
     SourceRef, SourceRole, Statement, Symbol, Text,
 };
 use hypertrial_orchestration::Error as StoreError;
-use hypertrial_orchestration::fake::CounterNonce;
+use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::{
-    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, RunEnvironment,
+    CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, ModelCallError,
+    ModelReply, Part, RunEnvironment,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::revise::{
-    AmbiguityEntry, CheckReport, FindingEntry, GapEntry, Ledger, MissingReason, OrphanReasonEntry,
-    Ports, ReviseError, ReviseReport, check, revise,
+    AmbiguityEntry, CheckReport, Extend, FindingEntry, GapEntry, Ledger, MissingReason,
+    OrphanReasonEntry, Ports, ReviseError, ReviseReport, Revised, check, revise,
 };
-use hypertrial_orchestration::store::{NetworkManifest, NetworkOrigin, Previous, RecordRef, Store};
+use hypertrial_orchestration::store::{
+    NetworkManifest, NetworkOrigin, Previous, RecordRef, RunManifest, Store,
+};
 use hypertrial_repository::{ChangeSource, Language, Python, Snapshot};
+use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
@@ -548,7 +553,18 @@ fn run_revise(
         ChangeSource::Directory(change),
         &out,
         &ports,
+        None,
     )
+    .map(made)
+}
+
+/// The report of a revise without the new checks, which makes its report. A stored report would mean the revision was already
+/// made, which no test of this helper repeats.
+fn made(revised: Revised) -> ReviseReport {
+    match revised {
+        Revised::Made(report) => *report,
+        Revised::Stored(_) => panic!("a revise without the new checks returned a stored report"),
+    }
 }
 
 /// A name for an output directory, unique per change directory.
@@ -774,6 +790,7 @@ fn regressed_check_raises_behavior_changed_and_keeps_the_claim_observed() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -808,6 +825,7 @@ fn behavior_changed_finding_carries_the_stored_sentences_of_its_claim_and_obliga
             sentence,
             checks,
             obligations,
+            ..
         },
     ] = report.findings.as_slice()
     else {
@@ -905,6 +923,7 @@ fn an_orphan_whose_changed_check_fails_is_a_finding_with_its_base_sentences() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -1061,6 +1080,7 @@ fn a_counting_failed_body_is_behavior_changed() {
     assert_eq!(
         report.findings,
         vec![FindingEntry::BehaviorChanged {
+            added_claim: false,
             claim: id(CLAIM_ENQUEUE),
             sentence: ENQUEUE_SENTENCE.to_owned(),
             checks: vec![id(CHECK_ENQUEUE)],
@@ -1173,6 +1193,14 @@ impl Ledger for Crashing<'_> {
         self.inner.head(revision)
     }
 
+    fn head_report(&self, revision: &Revision) -> Result<Option<Vec<u8>>, StoreError> {
+        Ledger::head_report(self.inner, revision)
+    }
+
+    fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, StoreError> {
+        self.inner.completed_run(network)
+    }
+
     fn load_network(&self, revision: &Revision) -> Result<(Network, NetworkManifest), StoreError> {
         self.inner.load_network(revision)
     }
@@ -1266,6 +1294,7 @@ fn crash_before_the_head_moves_keeps_the_base_head_and_a_rerun_succeeds() {
         ChangeSource::Directory(&change),
         &out,
         &ports,
+        None,
     )
     .expect_err("the head write fails");
     assert!(matches!(error, ReviseError::Store(_)), "got {error}");
@@ -1291,6 +1320,7 @@ fn crash_before_the_head_moves_keeps_the_base_head_and_a_rerun_succeeds() {
         ChangeSource::Directory(&change),
         &out,
         &ports,
+        None,
     )
     .expect_err("a record write fails");
     assert_eq!(error.to_string(), format!("store: {}", injected()));
@@ -1306,7 +1336,9 @@ fn crash_before_the_head_moves_keeps_the_base_head_and_a_rerun_succeeds() {
         ChangeSource::Directory(&change),
         &out,
         &ports,
+        None,
     )
+    .map(made)
     .expect("rerun");
     assert_eq!(report.revision, changed_revision);
     assert_eq!(
@@ -1442,7 +1474,9 @@ fn a_change_to_a_committed_revision_is_applied_from_a_repository() {
             nonces: &nonces,
             languages: &languages,
         },
+        None,
     )
+    .map(made)
     .expect("commit revise");
     assert_eq!(report.revision, changed_revision);
     assert_eq!(report.identity.carried, claim_ids());
@@ -1781,6 +1815,14 @@ impl Ledger for Unreadable<'_> {
         self.inner.head(revision)
     }
 
+    fn head_report(&self, revision: &Revision) -> Result<Option<Vec<u8>>, StoreError> {
+        Ledger::head_report(self.inner, revision)
+    }
+
+    fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, StoreError> {
+        self.inner.completed_run(network)
+    }
+
     fn load_network(&self, revision: &Revision) -> Result<(Network, NetworkManifest), StoreError> {
         self.inner.load_network(revision)
     }
@@ -1884,7 +1926,9 @@ fn a_repeated_revise_with_a_failure_that_does_not_count_is_already_applied_with_
         ChangeSource::Directory(&change),
         &ws.scratch("out-first"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("first");
     assert!(!first.already_applied);
     assert!(
@@ -1903,7 +1947,9 @@ fn a_repeated_revise_with_a_failure_that_does_not_count_is_already_applied_with_
         ChangeSource::Directory(&change),
         &ws.scratch("out-second"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("second");
     assert!(second.already_applied);
     assert_eq!(second.check_runs, 0);
@@ -2159,7 +2205,9 @@ fn applying_the_same_change_twice_is_a_no_op_the_second_time() {
         ChangeSource::Directory(&change),
         &ws.scratch("out-first"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("first");
     assert!(!first.already_applied);
     assert_eq!(first.check_runs, 2);
@@ -2172,7 +2220,9 @@ fn applying_the_same_change_twice_is_a_no_op_the_second_time() {
         ChangeSource::Directory(&change),
         &ws.scratch("out-second"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("second");
     assert!(second.already_applied);
     assert_eq!(second.check_runs, 0);
@@ -2225,7 +2275,9 @@ fn a_commit_with_the_base_tree_is_a_no_op() {
             nonces: &nonces,
             languages: &languages,
         },
+        None,
     )
+    .map(made)
     .expect("revise");
 
     assert!(report.already_applied);
@@ -2309,7 +2361,9 @@ fn verify_reports_no_faults_after_an_already_applied_revise() {
             ChangeSource::Directory(&change),
             &ws.scratch(out),
             &ports,
+            None,
         )
+        .map(made)
         .expect("revise");
     }
     verify_read_only(ws);
@@ -2342,6 +2396,7 @@ fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
         ChangeSource::Directory(&change),
         &ws.scratch("out-put"),
         &ports,
+        None,
     )
     .expect_err("a record write fails");
     // The head write fails: the manifest is stored, and no head names it.
@@ -2358,6 +2413,7 @@ fn verify_reports_no_faults_after_a_revise_that_failed_mid_way() {
         ChangeSource::Directory(&change),
         &ws.scratch("out-head"),
         &ports,
+        None,
     )
     .expect_err("the head write fails");
     verify_read_only(ws);
@@ -2948,7 +3004,9 @@ fn a_repeated_revise_of_a_regression_is_already_applied_with_the_same_findings()
             nonces: &nonces,
             languages: &languages,
         },
+        None,
     )
+    .map(made)
     .expect("repeated revise");
     assert!(again.already_applied);
     assert_eq!(again.check_runs, 0);
@@ -2987,7 +3045,9 @@ fn a_repeated_revise_after_a_check_of_the_revised_revision_is_already_applied() 
             nonces: &nonces,
             languages: &languages,
         },
+        None,
     )
+    .map(made)
     .expect("repeated revise");
     assert!(again.already_applied);
     assert_eq!(again.check_runs, 0);
@@ -3236,4 +3296,3505 @@ fn a_base_with_a_successor_under_another_harness_is_told_to_build_in_a_new_state
     assert!(message.contains("new state directory"), "{message}");
     assert!(message.contains("harness"), "{message}");
     assert!(!message.contains("run `check`"), "{message}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// New checks in revise (O96): the step joined to the revision loop
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The package the new checks are asked for. The fixture's module is `waiting_queue.queue`, so its package is this one.
+const PACKAGE_NAME: &str = "waiting_queue";
+
+/// A base run of a new check that passes and counts (the outcome the step keeps), for `Stepping::new`.
+const PASS: Option<RunOutcome> = Some(RunOutcome::Passed);
+/// A run of a new check that fails.
+const FAIL: Option<RunOutcome> = Some(RunOutcome::Failed);
+/// A run of a new check that gives no result, as a timeout does.
+const NO_RESULT: Option<RunOutcome> = None;
+
+/// A runner for the new checks. The two stored checks always pass, as `all_pass` does. A new check takes the next outcome of
+/// its purpose from a queue: `None` gives no result, and an empty queue passes. Every run from the `down_from`th on is
+/// unavailable.
+#[derive(Default)]
+struct Stepping {
+    base: Mutex<VecDeque<Option<RunOutcome>>>,
+    changed: Mutex<VecDeque<Option<RunOutcome>>>,
+    runs: Mutex<Vec<(String, Purpose)>>,
+    down_from: Mutex<Option<usize>>,
+    /// A check that gives no result at the changed revision, when set.
+    silent: Mutex<Option<String>>,
+}
+
+impl Stepping {
+    fn new(base: &[Option<RunOutcome>], changed: &[Option<RunOutcome>]) -> Self {
+        Self {
+            base: Mutex::new(base.iter().copied().collect()),
+            changed: Mutex::new(changed.iter().copied().collect()),
+            ..Self::default()
+        }
+    }
+
+    /// The check `check` fails at the changed revision, as a stored check that stops holding does.
+    fn failing_at_changed(self, check: &str) -> Self {
+        *self.silent.lock().expect("lock") = Some(check.to_owned());
+        self
+    }
+
+    /// Every run from the `count`th on is unavailable.
+    fn down_from(self, count: usize) -> Self {
+        *self.down_from.lock().expect("lock") = Some(count);
+        self
+    }
+
+    /// The checks asked for at `purpose`, in order.
+    fn asked(&self, purpose: Purpose) -> Vec<String> {
+        self.runs
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|(_, found)| *found == purpose)
+            .map(|(check, _)| check.clone())
+            .collect()
+    }
+
+    /// The number of runs asked for, of any check and purpose.
+    fn total(&self) -> usize {
+        self.runs.lock().expect("lock").len()
+    }
+}
+
+impl CheckRunner for Stepping {
+    fn environment(&self) -> RunEnvironment {
+        RunEnvironment {
+            harness_sha256: Digest::of_bytes(b"harness"),
+            image_id: "image-test".to_owned(),
+        }
+    }
+
+    fn run_check(
+        &self,
+        _snapshot: &Snapshot,
+        check: &Check,
+        inputs: &CheckInputs,
+    ) -> Result<CheckOutcome, CheckRunError> {
+        let count = {
+            let mut runs = self.runs.lock().expect("lock");
+            runs.push((check.common.id.as_str().to_owned(), inputs.purpose));
+            runs.len()
+        };
+        let down = *self.down_from.lock().expect("lock");
+        if down.is_some_and(|from| count >= from) {
+            return Err(CheckRunError::unavailable("the runner is gone"));
+        }
+        let silent = self.silent.lock().expect("lock").clone();
+        if inputs.purpose == Purpose::Changed && silent.as_deref() == Some(check.common.id.as_str())
+        {
+            return Ok(ran(check, inputs, RunOutcome::Failed));
+        }
+        if matches!(check.common.id.as_str(), CHECK_ENQUEUE | CHECK_SIZE) {
+            return Ok(ran(check, inputs, RunOutcome::Passed));
+        }
+        let queue = if inputs.purpose == Purpose::Base {
+            &self.base
+        } else {
+            &self.changed
+        };
+        match queue.lock().expect("lock").pop_front().unwrap_or(PASS) {
+            Some(outcome) => Ok(ran(check, inputs, outcome)),
+            None => Err(CheckRunError::new("the runner gave no result")),
+        }
+    }
+}
+
+/// A trace of the fixture's enqueue: the class is built, and an item is added. Its operations are named from the package.
+fn join_step(operation: &str, args: Value) -> Value {
+    json!({
+        "call": {"operation": operation, "args": args},
+        "expect": {"returns": null},
+        "observations": [],
+    })
+}
+
+/// A trace that passes on the base: a queue of capacity one takes one item.
+fn join_body() -> String {
+    json!({"steps": [
+        join_step("queue.WaitingQueue.__init__", json!([1])),
+        join_step("queue.WaitingQueue.enqueue", json!(["a"])),
+    ]})
+    .to_string()
+}
+
+/// A trace whose second enqueue raises on the base, so the failing control fails there as it must.
+fn join_control() -> String {
+    json!({"steps": [
+        join_step("queue.WaitingQueue.__init__", json!([1])),
+        join_step("queue.WaitingQueue.enqueue", json!(["a"])),
+        join_step("queue.WaitingQueue.enqueue", json!(["b"])),
+    ]})
+    .to_string()
+}
+
+/// The reply of `checks-change` that writes one check for each numbered obligation of the request, on `enqueue`.
+fn checks_change(numbers: &[u64]) -> Value {
+    let checks: Vec<Value> = numbers
+        .iter()
+        .map(|number| {
+            json!({
+                "obligation": number,
+                "body": join_body(),
+                "failing_control": join_control(),
+                "witness": join_body(),
+            })
+        })
+        .collect();
+    json!({"checks": checks, "inexpressible": []})
+}
+
+/// The reply of `check-review` that approves each numbered check.
+fn approve_all(numbers: &[usize]) -> Value {
+    let reviews: Vec<Value> = numbers
+        .iter()
+        .map(|number| {
+            json!({"check": number, "tests_obligation": true, "only_required": true, "reason": ""})
+        })
+        .collect();
+    json!({"reviews": reviews})
+}
+
+/// The reply of `check-review` that refuses check 1.
+fn refuse_first() -> Value {
+    json!({"reviews": [
+        {"check": 1, "tests_obligation": false, "only_required": true, "reason": "the test also checks the size"},
+    ]})
+}
+
+/// A model reply with the given value, as the adapter gives it.
+fn model_reply(value: Value) -> Result<ModelReply, ModelCallError> {
+    Ok(ModelReply {
+        value,
+        call: RecordId::new("call-echo").expect("a call"),
+        model: Text::new("model-test").expect("a model"),
+        cost: Cost::from_micro_dollars(1_000),
+    })
+}
+
+/// The ports of a revise or a check, with the given runner.
+fn ports_for<'a>(
+    runner: &'a dyn CheckRunner,
+    nonces: &'a CounterNonce,
+    languages: &'a [&'a dyn Language],
+) -> Ports<'a> {
+    Ports {
+        runner,
+        nonces,
+        languages,
+    }
+}
+
+/// Runs a revise of `change` over the base with the new checks, with `cap` obligations at most and `resume`, when given.
+fn revise_with_checks(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+    models: &FakeModel,
+    resume: Option<&RecordId>,
+) -> Result<Revised, ReviseError> {
+    revise_capped(ws, base_revision, base, change, runner, models, resume, 40)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a test helper that passes every input of a revise"
+)]
+fn revise_capped(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+    models: &FakeModel,
+    resume: Option<&RecordId>,
+    cap: usize,
+) -> Result<Revised, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = ports_for(runner, &nonces, &languages);
+    let extend = Extend {
+        store: &ws.store,
+        models,
+        package: PACKAGE_NAME,
+        max_new_obligations: cap,
+        resume,
+    };
+    let out = unique(ws, "out");
+    revise(
+        &ws.store,
+        base_revision,
+        base,
+        ChangeSource::Directory(change),
+        &out,
+        &ports,
+        Some(&extend),
+    )
+}
+
+/// The report of a revise that committed, or was made without the step.
+fn committed(revised: Result<Revised, ReviseError>) -> ReviseReport {
+    made(revised.expect("the revise"))
+}
+
+/// The canonical engine report bytes of a report, which a stored head returns.
+fn engine_bytes(report: &ReviseReport) -> Vec<u8> {
+    EngineReport::from_revise(report)
+        .and_then(|engine| engine.canonical_json())
+        .expect("the report")
+}
+
+/// A directory that no earlier call of this test used. A revise needs an empty directory for the changed tree.
+fn unique(ws: &Workspace, name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    ws.scratch(&format!("{name}-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// The changed snapshot of `change`, read into a directory of its own.
+fn changed_snapshot(ws: &Workspace, change: &Path) -> Snapshot {
+    Snapshot::copy_directory(change, &unique(ws, "snap")).expect("the changed snapshot")
+}
+
+/// A tree of the fixture in which `enqueue` and `size` are rewritten without changing what they do on reachable states: the
+/// queue never holds more than its capacity, so `>=` and `==` agree. Both symbols change, so each has its own group.
+fn healthy_tree(root: &Path) -> PathBuf {
+    let change = change_tree(root, "base");
+    let file = change.join("waiting_queue/queue.py");
+    let text = fs::read_to_string(&file).expect("queue.py");
+    let rewritten = text
+        .replace(
+            "if len(self.items) >= self.capacity:",
+            "if len(self.items) == self.capacity:",
+        )
+        .replace(
+            "        return len(self.items)",
+            "        return int(len(self.items))",
+        );
+    assert_ne!(rewritten, text, "the rewrite changes the file");
+    fs::write(&file, rewritten).expect("write the rewrite");
+    change
+}
+
+/// The index of a run, as the store keeps it: its lines are removed from the end, which is a crash before the last line.
+fn drop_last_index_line(ws: &Workspace, run: &RecordId) {
+    let path = ws
+        .target_dir()
+        .join("runs")
+        .join(run.as_str())
+        .join("index.jsonl");
+    let text = fs::read_to_string(&path).expect("the index");
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.pop().expect("a line to drop");
+    fs::write(&path, lines.join("\n") + "\n").expect("the index is written");
+}
+
+/// A revise of the change with no step, through the same ports as `revise_with_checks`.
+fn revise_without_step(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+) -> Result<Revised, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = ports_for(runner, &nonces, &languages);
+    let out = unique(ws, "out");
+    revise(
+        &ws.store,
+        base_revision,
+        base,
+        ChangeSource::Directory(change),
+        &out,
+        &ports,
+        None,
+    )
+}
+
+#[test]
+fn a_defect_no_stored_check_sees_is_a_finding_on_the_stored_claim() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
+    // Two calls of 1000 micro-dollars each, the checks-change call and its review, are the step's cost and the revise's.
+    assert_eq!(new_checks.cost_usd.micro_dollars(), 2_000);
+    assert_eq!(report.model_cost.micro_dollars(), 2_000);
+    assert!(
+        report.findings.iter().any(|finding| matches!(
+            finding,
+            FindingEntry::BehaviorChanged { claim, .. } if claim.as_str() == CLAIM_ENQUEUE
+        )),
+        "{:?}",
+        report.findings
+    );
+    let verified = ws.store.verify();
+    assert!(verified.ok(), "{verified:?}");
+}
+
+#[test]
+fn a_healthy_rewrite_gives_no_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let models = FakeModel::new();
+    // Both symbols change and both claims are selected, so two groups are asked: one for each claim's obligation.
+    for _ in 0..3 {
+        models.script("checks-change", model_reply(checks_change(&[1])));
+        models.script("check-review", model_reply(approve_all(&[1])));
+    }
+    let runner = judged_by_source();
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    // A step that runs to its end is not stopped, so nothing of it is unfinished. The size obligation's body is refused, since
+    // it does not call `size`: the step goes on past it, and the refusal is listed.
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "refused", "{new_checks:?}");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_check_that_fails_on_the_base_never_becomes_a_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    // The first request and its second request: no review is asked, since no check qualifies.
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    let runner = Stepping::new(&[FAIL, FAIL], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "base");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_check_the_review_refuses_never_becomes_a_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(refuse_first()));
+    let runner = Stepping::new(&[PASS], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "review");
+    assert_eq!(
+        new_checks.dropped[0].reason,
+        "the test also checks the size"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_unstable_check_never_becomes_a_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    // The change fails once and then passes: the check is unstable, and it is dropped.
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, PASS]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "unstable");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_new_check_that_times_out_makes_no_orphan() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[NO_RESULT]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "no_result", "{new_checks:?}");
+    assert!(report.identity.orphans.is_empty(), "{:?}", report.identity);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_budget_stop_keeps_the_stored_findings_and_the_finished_groups() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    // The second group's request is refused by the budget.
+    models.script(
+        "checks-change",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let runner = Stepping::new(&[PASS, PASS], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    let stopped = new_checks.stopped.as_ref().expect("the step stopped");
+    assert_eq!(stopped.stage, "checks-change");
+    assert_eq!(stopped.unfinished, 1, "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_crash_in_a_group_is_resumed_with_no_model_call_repeated() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    // The runs are the two stored checks at the changed revision, the base run, then the changed run, which is down.
+    let down = Stepping::new(&[PASS], &[]).down_from(4);
+    let error = revise_with_checks(&ws, &base_revision, &base, &change, &down, &models, None)
+        .expect_err("the runner is down");
+    let ReviseError::Unavailable { run: Some(run), .. } = error else {
+        panic!("unavailable, with its run: {error:?}");
+    };
+    assert!(ws.store.head(&base_revision).expect("head").is_some());
+    let paid = models.requests().len();
+    let changed_revision = revision_of_snapshot(&changed_snapshot(&ws, &change));
+    assert_eq!(
+        ws.store.head(&changed_revision).expect("head"),
+        None,
+        "nothing is committed"
+    );
+
+    let up = Stepping::new(&[], &[FAIL, FAIL]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &up,
+        &models,
+        Some(&run),
+    ));
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume pays for no completed call"
+    );
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.run, run);
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_after_a_base_run_does_not_run_it_again() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let down = Stepping::new(&[PASS], &[]).down_from(4);
+    let ReviseError::Unavailable { run: Some(run), .. } =
+        revise_with_checks(&ws, &base_revision, &base, &change, &down, &models, None)
+            .expect_err("the runner is down")
+    else {
+        panic!("unavailable, with its run");
+    };
+    // The base run of the new check is in the index: the resume asks for its base run only once more, after the change.
+    let up = Stepping::new(&[], &[FAIL, FAIL]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &up,
+        &models,
+        Some(&run),
+    ));
+    // The first base run is in the index, so only the second, after the changed run fails, is asked for.
+    assert_eq!(
+        up.asked(Purpose::Base).len(),
+        1,
+        "the first base run was not run again"
+    );
+    assert_eq!(report.new_checks.expect("the new checks").checks.len(), 1);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_after_the_head_moved_only_writes_the_complete_entry() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    let network = first.network;
+    assert!(ws.store.run_manifest_of(&network).expect("read").is_some());
+    // The head moved, and the crash came before the `complete` entry.
+    drop_last_index_line(&ws, &run);
+    assert!(ws.store.run_manifest_of(&network).expect("read").is_none());
+
+    let runner = Stepping::new(&[], &[]);
+    let paid = models.requests().len();
+    let stored = match revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume")
+    {
+        Revised::Stored(stored) => stored,
+        Revised::Made(_) => panic!("a head that was made is returned as stored"),
+    };
+    assert_eq!(stored.report, engine_bytes(&first));
+    assert_eq!(runner.total(), 0, "no check runs");
+    assert_eq!(models.requests().len(), paid, "no call");
+    assert!(
+        ws.store.run_manifest_of(&network).expect("read").is_some(),
+        "the entry is written"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_repeat_returns_the_stored_report_with_and_without_flags() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    for revised in [
+        revise_with_checks(&ws, &base_revision, &base, &change, &runner, &models, None),
+        revise_without_step(&ws, &base_revision, &base, &change, &runner),
+    ] {
+        let Revised::Stored(stored) = revised.expect("the repeat") else {
+            panic!("a repeat of a head made with the step is stored");
+        };
+        assert_eq!(stored.report, engine_bytes(&first));
+    }
+    assert_eq!(runner.total(), 0, "a repeat runs no check");
+    assert_eq!(models.requests().len(), paid, "a repeat calls no model");
+}
+
+#[test]
+fn flags_on_a_head_made_without_the_step_are_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let plain = committed(revise_without_step(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &all_pass(),
+    ));
+    assert!(plain.new_checks.is_none());
+    let models = FakeModel::new();
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the step is missing");
+    assert!(
+        matches!(error, ReviseError::StepMissing { .. }),
+        "{error:?}"
+    );
+    assert_eq!(models.requests().len(), 0, "nothing is asked");
+}
+
+#[test]
+fn a_repeat_after_a_check_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    // `check` re-checks the revision with its complete step, which moves the head.
+    let snapshot = changed_snapshot(&ws, &change);
+    let revision = revision_of_snapshot(&snapshot);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = ports_for(&runner, &nonces, &languages);
+    check(&ws.store, &revision, &snapshot, &ports).expect("the check");
+    assert_ne!(ws.store.head(&revision).expect("head"), Some(first.network));
+
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    )
+    .expect_err("re-checked after the step");
+    assert!(
+        matches!(error, ReviseError::RecheckedAfterStep { .. }),
+        "{error:?}"
+    );
+    let error = revise_without_step(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+    )
+    .expect_err("re-checked after the step");
+    assert!(
+        matches!(error, ReviseError::RecheckedAfterStep { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_check_is_refused_while_the_steps_run_is_not_complete() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    drop_last_index_line(&ws, &run);
+    let snapshot = changed_snapshot(&ws, &change);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = ports_for(&runner, &nonces, &languages);
+    let error = check(&ws.store, &first.revision, &snapshot, &ports).expect_err("refused");
+    let flags = hypertrial_orchestration::revise::STEP_RESUME_FLAGS;
+    assert!(
+        error.to_string().ends_with(&format!(
+            "resume it with --resume {run} {flags} before checking"
+        )),
+        "{error}"
+    );
+    match error {
+        ReviseError::StepIncomplete { run: named, .. } => assert_eq!(named, run),
+        other => panic!("refused while incomplete: {other:?}"),
+    }
+}
+
+#[test]
+fn an_unavailable_runner_in_the_step_commits_nothing_and_names_the_run() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let down = Stepping::new(&[PASS], &[]).down_from(4);
+    let error = revise_with_checks(&ws, &base_revision, &base, &change, &down, &models, None)
+        .expect_err("the runner is down");
+    match &error {
+        ReviseError::Unavailable { run: Some(run), .. } => {
+            assert_eq!(run.as_str(), "run-0001", "{error:?}");
+            assert!(error.to_string().contains("--resume run-0001"), "{error}");
+        }
+        other => panic!("unavailable, with its run: {other:?}"),
+    }
+    let snapshot = changed_snapshot(&ws, &change);
+    assert_eq!(
+        ws.store
+            .head(&revision_of_snapshot(&snapshot))
+            .expect("head"),
+        None,
+        "nothing is committed"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_with_another_cap_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let down = Stepping::new(&[PASS], &[]).down_from(4);
+    let ReviseError::Unavailable { run: Some(run), .. } =
+        revise_with_checks(&ws, &base_revision, &base, &change, &down, &models, None)
+            .expect_err("the runner is down")
+    else {
+        panic!("unavailable, with its run");
+    };
+    let error = revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+        41,
+    )
+    .expect_err("another cap");
+    assert!(matches!(error, ReviseError::Resume { .. }), "{error:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_naming_another_run_is_refused_when_the_head_is_made() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert_eq!(
+        report.new_checks.as_ref().map(|new| new.checks.len()),
+        Some(1)
+    );
+    // The head is made by run-0001. A resume that names another run is refused, and nothing is run or asked.
+    let other = RecordId::new("run-0002").expect("a run");
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&other),
+    )
+    .expect_err("another run");
+    assert!(matches!(error, ReviseError::Resume { .. }), "{error:?}");
+    assert_eq!(
+        models.requests().len(),
+        2,
+        "the request and the review only"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_step_on_a_base_made_with_the_step_runs_and_verifies() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert_eq!(
+        first.new_checks.as_ref().map(|new| new.checks.len()),
+        Some(1)
+    );
+    // The second change is made on the revision the first step made, so its base carries the first step's check.
+    let made_base = Snapshot::copy_directory(&change, &ws.scratch("made-base")).expect("the base");
+    let second_change = change_tree(&ws.scratch("second-change"), "init");
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let second = committed(revise_with_checks(
+        &ws,
+        &first.revision,
+        &made_base,
+        &second_change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert_ne!(second.revision, first.revision);
+    assert!(second.new_checks.is_some(), "{second:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_stop_is_not_resumed_when_only_the_complete_entry_is_missing() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    models.script(
+        "checks-change",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    drop_last_index_line(&ws, &run);
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let stored = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume");
+    assert!(matches!(stored, Revised::Stored(_)), "{stored:?}");
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume asks for nothing more"
+    );
+    assert_eq!(runner.total(), 0);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn two_changes_to_one_base_do_not_affect_each_other() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let base_head = ws.store.head(&base_revision).expect("head");
+    let regression = change_tree(&ws.scratch("regression"), "regression");
+    let healthy = healthy_tree(&ws.scratch("healthy"));
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &regression,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let second = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &healthy,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    ));
+    assert_ne!(first.network, second.network);
+    assert_ne!(first.revision, second.revision);
+    assert_eq!(
+        ws.store.head(&base_revision).expect("head"),
+        base_head,
+        "the base is unchanged"
+    );
+    let (base_network, _) = ws.store.load_network(&base_revision).expect("the base");
+    assert!(
+        base_network
+            .records()
+            .all(|record| !matches!(record, Record::Check(_))
+                || record.id().as_str() == CHECK_ENQUEUE
+                || record.id().as_str() == CHECK_SIZE),
+        "the base holds none of the new checks"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_revise_without_the_step_has_no_new_checks_key() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let report = committed(revise_without_step(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &all_pass(),
+    ));
+    assert!(report.new_checks.is_none());
+    let engine: Value = serde_json::from_slice(&engine_bytes(&report)).expect("json");
+    assert!(engine.get("new_checks").is_none(), "{engine}");
+}
+
+/// The revision of a snapshot, read from its digest, as the loops name a directory's revision.
+fn revision_of_snapshot(snapshot: &Snapshot) -> Revision {
+    directory_revision(snapshot)
+}
+
+#[test]
+fn a_malformed_reply_is_listed_and_drops_its_checks() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    // The reply has the wrong shape, and so does its repair: the group's checks are dropped and its stage is listed.
+    let malformed = json!({"checks": "none", "inexpressible": []});
+    models.script("checks-change", model_reply(malformed.clone()));
+    models.script("checks-change", model_reply(malformed));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["checks-change/1/1".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "malformed");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_cap_of_zero_asks_nothing_and_counts_what_it_leaves_out() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        0,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.selected.len(),
+        1,
+        "the claim is selected: {new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.not_asked, 1, "{new_checks:?}");
+    assert!(models.requests().is_empty(), "no model call is made");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_refusal_without_a_reason_is_listed_with_no_reason_given() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script(
+        "check-review",
+        model_reply(json!({"reviews": [
+            {"check": 1, "tests_obligation": false, "only_required": true, "reason": ""},
+        ]})),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "review");
+    assert_eq!(new_checks.dropped[0].reason, "no reason given");
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_malformed_repair_keeps_the_first_replys_check_and_names_its_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    // The first reply has one check for the obligation and one for a number the request does not give, which is refused.
+    // Its repair is malformed as a whole, so the first reply's accepted check is kept and the stage is named.
+    let mut first = checks_change(&[1]);
+    first["checks"]
+        .as_array_mut()
+        .expect("the checks")
+        .push(json!({"obligation": 99, "body": join_body(), "failing_control": join_control(), "witness": join_body()}));
+    models.script("checks-change", model_reply(first));
+    models.script(
+        "checks-change",
+        model_reply(json!({"checks": "none", "inexpressible": []})),
+    );
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["checks-change/1/1".to_owned()],
+        "{new_checks:?}"
+    );
+    assert_eq!(
+        new_checks.checks.len(),
+        1,
+        "the first reply's check is kept: {new_checks:?}"
+    );
+    assert_eq!(
+        models.requests().len(),
+        3,
+        "the first request, its repair and the review"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_repeat_from_another_base_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let regression = change_tree(&ws.scratch("regression"), "regression");
+    let comment = change_tree(&ws.scratch("comment"), "comment");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &regression,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    // Another base, committed by a revise with no step: the comment tree, made from the base.
+    let other = committed(revise_without_step(
+        &ws,
+        &base_revision,
+        &base,
+        &comment,
+        &all_pass(),
+    ));
+    let other_base = changed_snapshot(&ws, &comment);
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    for revised in [
+        revise_with_checks(
+            &ws,
+            &other.revision,
+            &other_base,
+            &regression,
+            &runner,
+            &models,
+            None,
+        ),
+        revise_without_step(&ws, &other.revision, &other_base, &regression, &runner),
+    ] {
+        let error = revised.expect_err("the head was made from another base");
+        assert!(matches!(error, ReviseError::Base { .. }), "{error:?}");
+    }
+    assert_eq!(runner.total(), 0, "no check runs");
+    assert_eq!(models.requests().len(), paid, "no call");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_repeat_of_an_unfinished_run_names_the_run_and_a_resume_clears_it() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    drop_last_index_line(&ws, &run);
+    let runner = Stepping::new(&[], &[]);
+    let Revised::Stored(repeat) =
+        revise_with_checks(&ws, &base_revision, &base, &change, &runner, &models, None)
+            .expect("the repeat")
+    else {
+        panic!("a repeat is stored");
+    };
+    assert_eq!(
+        repeat.unfinished.as_ref(),
+        Some(&run),
+        "the repeat names the run"
+    );
+    let Revised::Stored(resumed) = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume") else {
+        panic!("a resume of a head is stored");
+    };
+    assert_eq!(
+        resumed.unfinished, None,
+        "the resume wrote the complete entry"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_claim_that_no_longer_counts_is_listed_as_downgraded() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let models = FakeModel::new();
+    script_complete(&models);
+    // The stored check on enqueue fails at the changed revision, so its claim is held there and lapses.
+    let runner = Stepping::new(&[PASS, PASS], &[]).failing_at_changed(CHECK_ENQUEUE);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(
+        report
+            .downgraded
+            .iter()
+            .any(|claim| claim.as_str() == CLAIM_ENQUEUE),
+        "{:?}",
+        report.downgraded
+    );
+    assert_eq!(new_checks.downgraded, report.downgraded);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_obligation_the_model_cannot_express_is_listed_with_its_reason() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script(
+        "checks-change",
+        model_reply(json!({
+            "checks": [],
+            "inexpressible": [{"obligation": 1, "reason": "the queue cannot be set up in one trace"}],
+        })),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.inexpressible.len(), 1, "{new_checks:?}");
+    assert_eq!(
+        new_checks.inexpressible[0].reason,
+        "the queue cannot be set up in one trace"
+    );
+    assert_eq!(
+        models.requests().len(),
+        1,
+        "no review is asked for an inexpressible obligation"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_symbol_with_no_claim_is_counted_as_not_filled() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // The constructor changes and has no claim, so step 2 fills it. The fill finds no claim of it, so the symbol is counted.
+    let change = change_tree(&ws.scratch("change"), "base");
+    let file = change.join("waiting_queue/queue.py");
+    let text = fs::read_to_string(&file).expect("queue.py");
+    let rewritten = text.replace("self.capacity = capacity", "self.capacity = int(capacity)");
+    assert_ne!(rewritten, text, "the rewrite changes the constructor");
+    fs::write(&file, rewritten).expect("write the rewrite");
+    let models = FakeModel::new();
+    models.script("claims-inferred", model_reply(json!({"claims": []})));
+    script_complete(&models);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.not_filled, 1, "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_changed_file_that_is_not_utf8_is_listed_with_no_diff() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "base");
+    let file = change.join("waiting_queue/queue.py");
+    let mut bytes = fs::read(&file).expect("queue.py");
+    bytes.extend_from_slice(b"# caf\xe9\n");
+    fs::write(&file, bytes).expect("write the rewrite");
+    let models = FakeModel::new();
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.no_diff,
+        vec!["waiting_queue/queue.py".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_malformed_second_request_drops_its_checks_and_names_its_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    // The first check fails on the base, so the second request is asked; its reply and its repair are malformed.
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script(
+        "checks-change",
+        model_reply(json!({"checks": "none", "inexpressible": []})),
+    );
+    models.script(
+        "checks-change",
+        model_reply(json!({"checks": "none", "inexpressible": []})),
+    );
+    let runner = Stepping::new(&[FAIL, FAIL], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["checks-change/1/2".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "malformed");
+    assert_eq!(
+        models.requests().len(),
+        3,
+        "the first request, the second and its repair; no review"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_malformed_review_drops_its_group_and_names_its_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        vec!["check-review/1".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "malformed");
+    assert_eq!(
+        models.requests().len(),
+        3,
+        "the check, the review and its repair"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_after_a_malformed_reply_makes_no_call() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    models.script("check-review", model_reply(json!({"reviews": "none"})));
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let run = first
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .run
+        .clone();
+    drop_last_index_line(&ws, &run);
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let Revised::Stored(resumed) = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume") else {
+        panic!("a resume of a head is stored");
+    };
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "a final malformed reply is not asked again"
+    );
+    assert_eq!(resumed.report, engine_bytes(&first));
+    assert_eq!(resumed.unfinished, None);
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_approved_check_with_a_refused_duplicate_reading_is_kept() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    // Two approvals of check 1: the label refuses the duplicate, so the reply is repaired, and both readings stand, so the
+    // check is kept. The repair gives the same two approvals.
+    let twice = json!({"reviews": [
+        {"check": 1, "tests_obligation": true, "only_required": true, "reason": ""},
+        {"check": 1, "tests_obligation": true, "only_required": true, "reason": ""},
+    ]});
+    models.script("check-review", model_reply(twice.clone()));
+    models.script("check-review", model_reply(twice));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+/// The inferred claim of `__init__`, which cites one line of the base's `queue.py`.
+fn init_claim(line: u64, quote: &str) -> Value {
+    json!({"claims": [{
+        "subject": "waiting_queue.queue.WaitingQueue.__init__",
+        "condition": "a queue is built",
+        "guarantee": "the capacity is stored",
+        "citations": [{"path": "waiting_queue/queue.py", "start": line, "end": line, "quote": quote}],
+        "assumptions": [],
+    }]})
+}
+
+/// The one obligation of the inferred claim of `__init__`.
+fn init_obligations() -> Value {
+    json!({"obligations": [
+        {"claim": 1, "subject": "waiting_queue.queue.WaitingQueue.__init__", "condition": "the capacity is an int", "guarantee": "the capacity is stored as given"},
+    ]})
+}
+
+/// The fidelity judgement of the one obligation of `__init__`, which covers its claim.
+fn init_fidelity() -> Value {
+    json!({
+        "judgements": [{"obligation": 1, "verdict": "part_of_claim"}],
+        "claim_covered": true,
+        "missing": "",
+    })
+}
+
+/// The stages of the fill for `__init__`, then the group of its one obligation.
+fn script_init_fill(models: &FakeModel, line: u64, quote: &str) {
+    models.script("claims-inferred", model_reply(init_claim(line, quote)));
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+}
+
+#[test]
+fn a_defect_is_a_finding_on_an_added_claim_and_is_marked() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    let [FindingEntry::BehaviorChanged { added_claim, .. }] = report.findings.as_slice() else {
+        panic!("one finding, got {:?}", report.findings);
+    };
+    assert!(*added_claim, "{:?}", report.findings);
+    assert!(
+        !report
+            .identity
+            .carried
+            .contains(&new_checks.added_claims[0])
+    );
+}
+
+/// The step's revise on a store whose head write fails: the crash after the run's `step` line and before the head moves.
+fn revise_unheaded(
+    ws: &Workspace,
+    base_revision: &Revision,
+    base: &Snapshot,
+    change: &Path,
+    runner: &dyn CheckRunner,
+    models: &FakeModel,
+    resume: Option<&RecordId>,
+) -> Result<Revised, ReviseError> {
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let ports = ports_for(runner, &nonces, &languages);
+    let extend = Extend {
+        store: &ws.store,
+        models,
+        package: PACKAGE_NAME,
+        max_new_obligations: 40,
+        resume,
+    };
+    let crashing = Crashing {
+        inner: &ws.store,
+        fail_put_record_at: None,
+        fail_set_head: true,
+        puts: Cell::new(0),
+    };
+    let out = unique(ws, "out");
+    revise(
+        &crashing,
+        base_revision,
+        base,
+        ChangeSource::Directory(change),
+        &out,
+        &ports,
+        Some(&extend),
+    )
+}
+
+/// A step that stops in its second group, then a resume of its run that asks for nothing more and commits (O96). The first
+/// attempt crashes before its head moves when `unheaded`, and is a committed head without its `complete` entry otherwise.
+fn stopped_then_resumed(ws: &Workspace, stop: ModelCallError, unheaded: bool) {
+    let (base_revision, base) = bootstrap(ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let changed_revision = directory_revision(
+        &Snapshot::copy_directory(&change, &ws.scratch("probe")).expect("probe"),
+    );
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    models.script("checks-change", Err(stop));
+    let first_runner = Stepping::new(&[PASS, PASS], &[]);
+    let run = RecordId::new("run-0001").expect("run");
+    let first = if unheaded {
+        let error = revise_unheaded(
+            ws,
+            &base_revision,
+            &base,
+            &change,
+            &first_runner,
+            &models,
+            None,
+        )
+        .expect_err("the head write fails");
+        assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+        assert_eq!(ws.store.head(&changed_revision).expect("head"), None);
+        None
+    } else {
+        Some(committed(revise_with_checks(
+            ws,
+            &base_revision,
+            &base,
+            &change,
+            &first_runner,
+            &models,
+            None,
+        )))
+    };
+    if let Some(first) = &first {
+        drop_last_index_line(ws, &first.new_checks.as_ref().expect("the new checks").run);
+    }
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let resumed = revise_with_checks(
+        ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume");
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume asks for nothing more"
+    );
+    assert!(ws.store.verify().ok());
+    match resumed {
+        Revised::Made(report) => {
+            assert!(unheaded, "a head that moved is returned as stored");
+            let new_checks = report.new_checks.as_ref().expect("the new checks");
+            assert_eq!(new_checks.run, run);
+            assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+            let stopped = new_checks.stopped.as_ref().expect("the step is stopped");
+            assert_eq!(stopped.stage, "checks-change", "{stopped:?}");
+            assert_eq!(
+                ws.store.head(&report.revision).expect("head"),
+                Some(report.network),
+                "the resume commits the network"
+            );
+        }
+        Revised::Stored(stored) => {
+            assert!(!unheaded, "a head that never moved is committed here");
+            assert_eq!(stored.unfinished, None, "the resume completes the run");
+            let network = ws
+                .store
+                .head(&changed_revision)
+                .expect("head")
+                .expect("the head moved");
+            assert!(
+                ws.store.completed_run(&network).expect("run").is_some(),
+                "the resume writes the complete entry"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_budget_stop_is_not_resumed_even_when_the_head_never_moved() {
+    let ws = Workspace::new();
+    stopped_then_resumed(
+        &ws,
+        ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        },
+        true,
+    );
+}
+
+#[test]
+fn a_failed_call_is_not_resumed_even_when_the_head_never_moved() {
+    let ws = Workspace::new();
+    stopped_then_resumed(
+        &ws,
+        ModelCallError::Failed {
+            call: RecordId::new("call-failed").expect("call"),
+            charged: Cost::from_micro_dollars(0),
+            reason: "the connection was refused",
+        },
+        true,
+    );
+}
+
+#[test]
+fn a_failed_call_is_not_resumed_when_only_the_complete_entry_is_missing() {
+    let ws = Workspace::new();
+    stopped_then_resumed(
+        &ws,
+        ModelCallError::Failed {
+            call: RecordId::new("call-failed").expect("call"),
+            charged: Cost::from_micro_dollars(0),
+            reason: "the connection was refused",
+        },
+        false,
+    );
+}
+
+/// The step on the regression change, with one check that the model writes and the reviewer approves.
+fn regression_with_one_check(ws: &Workspace, runner: &Stepping) -> ReviseReport {
+    let (base_revision, base) = bootstrap(ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    committed(revise_with_checks(
+        ws,
+        &base_revision,
+        &base,
+        &change,
+        runner,
+        &models,
+        None,
+    ))
+}
+
+#[test]
+fn a_check_that_does_not_pass_the_base_again_is_dropped_as_unstable() {
+    let ws = Workspace::new();
+    // The first base run passes, the change fails, and the base fails again: the check is not kept, whatever the change does
+    // the second time.
+    let runner = Stepping::new(&[PASS, FAIL], &[FAIL, FAIL]);
+    let report = regression_with_one_check(&ws, &runner);
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "unstable", "{new_checks:?}");
+    assert_eq!(
+        new_checks.dropped[0].reason, "the base does not pass again",
+        "{new_checks:?}"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_change_with_no_result_the_second_time_does_not_fail_again() {
+    let ws = Workspace::new();
+    // The change fails once, then gives no result: that is not a second failure, so the check is dropped as unstable.
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, NO_RESULT]);
+    let report = regression_with_one_check(&ws, &runner);
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(new_checks.checks.is_empty(), "{new_checks:?}");
+    assert_eq!(new_checks.dropped.len(), 1, "{new_checks:?}");
+    assert_eq!(new_checks.dropped[0].why, "unstable", "{new_checks:?}");
+    assert_eq!(
+        new_checks.dropped[0].reason, "the change does not fail again",
+        "{new_checks:?}"
+    );
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
+#[test]
+fn a_stop_at_the_review_counts_the_runs_the_group_made() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script(
+        "check-review",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let runner = Stepping::new(&[PASS, PASS], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    let stopped = new_checks.stopped.as_ref().expect("the step is stopped");
+    assert!(stopped.stage.starts_with("check-review"), "{stopped:?}");
+    // Every run the revise made is counted, including the base run of the group the stop ended.
+    assert_eq!(report.check_runs, runner.total(), "{report:?}");
+}
+
+/// The inferred claim of `__init__` as one item of a reply.
+fn init_claim_item(line: u64, quote: &str) -> Value {
+    json!({
+        "subject": "waiting_queue.queue.WaitingQueue.__init__",
+        "condition": "a queue is built",
+        "guarantee": "the capacity is stored",
+        "citations": [{"path": "waiting_queue/queue.py", "start": line, "end": line, "quote": quote}],
+        "assumptions": [],
+    })
+}
+
+/// The inferred claim of `size` as one item of a reply: a claim about another symbol of the same file.
+fn size_claim_item() -> Value {
+    json!({
+        "subject": "waiting_queue.queue.WaitingQueue.size",
+        "condition": "the queue holds items",
+        "guarantee": "size reports the number of items held",
+        "citations": [{"path": "waiting_queue/queue.py", "start": 18, "end": 18, "quote": "def size(self):"}],
+        "assumptions": [],
+    })
+}
+
+/// The answer of `claims-inferred` that is cut off at the output limit.
+fn truncated_reply() -> Result<ModelReply, ModelCallError> {
+    Err(ModelCallError::Truncated {
+        call: RecordId::new("call-echo").expect("a call"),
+        charged: Cost::from_micro_dollars(1_000),
+    })
+}
+
+/// A change that rewrites the queue file as `queue`, and nothing else of the base.
+fn change_queue(root: &Path, queue: &str) -> PathBuf {
+    copy_tree(&fixture("base"), root);
+    fs::write(root.join("waiting_queue/queue.py"), queue).expect("write the queue");
+    root.to_path_buf()
+}
+
+/// A queue file that has four lines: `__init__` changed, and no line that a claim of the base cites after its fourth.
+const SHORT_QUEUE: &str = "class WaitingQueue:\n    def __init__(self, capacity):\n        self.capacity = int(capacity)\n        self.items = []\n";
+
+/// The one line of the base spec that the tests of Sources Disagree change.
+const ORIGINAL_SPEC_LINE: &str =
+    "- Enqueueing into a full queue is rejected and leaves the size unchanged.";
+const CHANGED_SPEC_LINE: &str = "- Enqueueing into a full queue is accepted and grows the queue.";
+const QUEUE_TEST: &str = "tests/test_queue.py";
+const SIZE_TEST: &str = "tests/test_size.py";
+
+/// The base tree with the two test files, and the spec with `spec_line` in place of the original line. `queue_test` keeps
+/// `tests/test_queue.py`, which a test may remove.
+fn pair_tree(root: &Path, spec_line: &str, queue_test: bool) -> PathBuf {
+    copy_tree(&fixture("base"), root);
+    let spec = fs::read_to_string(root.join("docs/spec.md")).expect("the spec");
+    fs::write(
+        root.join("docs/spec.md"),
+        spec.replace(ORIGINAL_SPEC_LINE, spec_line),
+    )
+    .expect("write the spec");
+    fs::create_dir_all(root.join("tests")).expect("the tests directory");
+    if queue_test {
+        fs::write(
+            root.join(QUEUE_TEST),
+            "def test_enqueue_rejects_when_full():\n    assert True\n",
+        )
+        .expect("write the queue test");
+    }
+    fs::write(
+        root.join(SIZE_TEST),
+        "def test_size_counts_items():\n    assert True\n",
+    )
+    .expect("write the size test");
+    root.to_path_buf()
+}
+
+/// The records a pair test adds to the base: two stated claims on `enqueue`, one citing the spec and one the queue test, and
+/// two stated claims on `size`, one citing each test file. So the `enqueue` pair cites the spec and the `size` pair cites no
+/// document that changes in the tests.
+fn pair_records(revision: &Revision, base: &Snapshot) -> Vec<Record> {
+    let digest = |path: &str| {
+        base.file(&RelPath::new(path).expect("path"))
+            .expect("file")
+            .digest()
+    };
+    let source = |id: &str, path: &str| {
+        Record::Source(Source {
+            common: engine(id, revision),
+            path: RelPath::new(path).expect("path"),
+            lines: LineRange::new(1, 1).expect("lines"),
+            role: SourceRole::Test,
+            content_digest: digest(path),
+        })
+    };
+    let claim = |id: &str, subject: &str, guarantee: &str| {
+        Record::Claim(
+            Claim::new(
+                model(id, revision),
+                Symbol::new(subject).expect("symbol"),
+                Basis::Stated,
+                ClaimStatus::Observed,
+                statement(subject, "the queue is in use", guarantee),
+            )
+            .expect("claim"),
+        )
+    };
+    let cites = |id: &str, from: &str, to: &str| {
+        Record::Cites(Cites {
+            common: engine(id, revision),
+            from: ClaimRef::new(id_of(from)),
+            to: SourceRef::new(id_of(to)),
+        })
+    };
+    vec![
+        source("src-test-queue", QUEUE_TEST),
+        source("src-test-size", SIZE_TEST),
+        claim(
+            "clm-queue-test",
+            ENQUEUE,
+            "enqueue rejects the new item when the queue is full",
+        ),
+        claim("clm-size-queue", SIZE, "size counts the items it holds"),
+        claim("clm-size-size", SIZE, "size counts the items it holds"),
+        cites("cites-queue-test", "clm-queue-test", "src-test-queue"),
+        cites("cites-size-queue", "clm-size-queue", "src-test-queue"),
+        cites("cites-size-size", "clm-size-size", "src-test-size"),
+    ]
+}
+
+fn id_of(value: &str) -> RecordId {
+    RecordId::new(value).expect("an id")
+}
+
+/// The base of the pair tests: the fixture with the pair records, checked as the bootstrap checks it.
+fn pair_bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
+    let root = pair_tree(&ws.scratch("pair-tree"), ORIGINAL_SPEC_LINE, true);
+    let base = Snapshot::copy_directory(&root, &ws.scratch("pair-base")).expect("the pair base");
+    let revision = directory_revision(&base);
+    let mut records = base_records(&revision, &base);
+    records.extend(pair_records(&revision, &base));
+    commit(&ws.store, &revision, &base, &records);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &revision, &base, &ports).expect("the pair check");
+    (revision, base)
+}
+
+/// The text of each request of one stage: its instructions, the included file text and the records, in order.
+fn requests_of(models: &FakeModel, stage: &str) -> Vec<String> {
+    models
+        .requests()
+        .iter()
+        .filter(|request| request.stage.as_str() == stage)
+        .map(|request| {
+            request
+                .parts
+                .iter()
+                .map(|part| match part {
+                    Part::Instruction(text) => text.clone(),
+                    Part::Included(included) => {
+                        String::from_utf8_lossy(included.bytes()).into_owned()
+                    }
+                    Part::Record { json, .. } => json.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
+}
+
+#[test]
+fn the_fill_reads_the_base_so_its_claims_are_about_the_base_code() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let asked = requests_of(&models, "claims-inferred");
+    assert_eq!(asked.len(), 1, "one request for the one file");
+    assert!(
+        asked[0].contains("self.capacity = capacity"),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("int(capacity)"), "{}", asked[0]);
+}
+
+#[test]
+fn a_claim_about_another_symbol_is_dropped_from_the_fill() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):"), size_claim_item()]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    // The size claim names another symbol, so it is left out without a refusal, and only the `__init__` claim is added.
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+    assert!(new_checks.dropped.is_empty(), "{new_checks:?}");
+}
+
+#[test]
+fn fill_is_skipped_when_tier_1_reaches_the_cap() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // `enqueue` changed and has its stored claim, whose one obligation is the cap: the fill of `__init__` is skipped.
+    let change = change_tree(&ws.scratch("change"), "init_enqueue");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    assert!(
+        requests_of(&models, "claims-inferred").is_empty(),
+        "the fill makes no request"
+    );
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.not_filled, 1, "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+}
+
+#[test]
+fn a_missing_source_of_an_added_claim_is_listed() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // The claim cites line 9 of the base, and the change rewrites the file in four lines, so the citation is past its end.
+    let change = change_queue(&ws.scratch("change"), SHORT_QUEUE);
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let added = report
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .added_claims
+        .first()
+        .expect("the added claim")
+        .clone();
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == "waiting_queue/queue.py" && entry.claims.contains(&added)),
+        "{:?}",
+        report.missing_sources
+    );
+    // Its lines are not in the changed file, so its source keeps the digest of the base file it was read from.
+    let base_digest = base
+        .file(&RelPath::new("waiting_queue/queue.py").expect("path"))
+        .expect("the base file")
+        .digest();
+    let network = load(&ws, &report.revision);
+    let sources: Vec<&Source> = network
+        .records()
+        .filter_map(|record| match record {
+            Record::Source(source) if source.path.as_str() == "waiting_queue/queue.py" => {
+                Some(source)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!sources.is_empty(), "the queue file is cited");
+    for source in sources {
+        assert_eq!(source.content_digest, base_digest, "{source:?}");
+    }
+    assert!(ws.store.verify().ok());
+}
+#[test]
+fn a_cut_off_claims_answer_in_the_step_is_asked_again_over_its_file() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script("claims-inferred", truncated_reply());
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):")]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    assert_eq!(
+        requests_of(&models, "claims-inferred").len(),
+        2,
+        "cut off, then once more"
+    );
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.added_claims.len(), 1, "{new_checks:?}");
+}
+
+#[test]
+fn a_malformed_claims_answer_ends_the_fill_and_counts_its_symbol() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    // The reply and its repair are both malformed, so the fill ends with no claim and its symbol is not filled.
+    models.script("claims-inferred", model_reply(json!({"bad": true})));
+    models.script("claims-inferred", model_reply(json!({"bad": true})));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.not_filled, 1, "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+    assert_eq!(
+        new_checks.malformed,
+        ["claims-inferred".to_owned()],
+        "{new_checks:?}"
+    );
+    assert!(requests_of(&models, "obligations").is_empty());
+}
+
+#[test]
+fn a_malformed_fidelity_reply_drops_its_claim_and_its_edges() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):")]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(json!({"bad": true})));
+    models.script("fidelity", model_reply(json!({"bad": true})));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let runner = Stepping::new(&[PASS, PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    // The claim has no obligation kept, so it is not added, and no edge of it is kept: the network verifies.
+    assert!(new_checks.added_claims.is_empty(), "{new_checks:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn an_added_claim_has_a_succeeds_edge_to_its_base_copy_and_is_not_in_identity() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    let added = report
+        .new_checks
+        .as_ref()
+        .expect("the new checks")
+        .added_claims
+        .first()
+        .expect("the added claim")
+        .clone();
+    let network = load(&ws, &report.revision);
+    let edges: Vec<&Record> = network
+        .records()
+        .filter(|record| match record {
+            Record::Succeeds(edge) => edge.from.id() == &added,
+            _ => false,
+        })
+        .collect();
+    let [Record::Succeeds(edge)] = edges.as_slice() else {
+        panic!("one succeeds edge from the added claim: {edges:?}");
+    };
+    assert_eq!(edge.to.id(), &added);
+    assert_eq!(edge.to_revision, base_revision);
+    assert!(
+        !report.identity.previous.contains(&added),
+        "{:?}",
+        report.identity
+    );
+    assert!(
+        !report.identity.carried.contains(&added),
+        "{:?}",
+        report.identity
+    );
+}
+
+#[test]
+fn a_changed_document_rejudges_only_the_pairs_that_cite_it() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let runner = Stepping::new(&[], &[]);
+    committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    // Three pairs of stated claims exist, but only the one that cites the changed spec is judged again.
+    assert_eq!(requests_of(&models, "sources-disagree").len(), 1);
+}
+
+#[test]
+fn an_unchanged_document_makes_no_call() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    // Only the queue changes, so no document or test does.
+    let root = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, true);
+    fs::write(
+        root.join("waiting_queue/queue.py"),
+        fs::read_to_string(fixture("changes/init.py")).expect("the variant"),
+    )
+    .expect("write the queue");
+    let models = FakeModel::new();
+    script_init_fill(&models, 9, "def __init__(self, capacity):");
+    let runner = Stepping::new(&[PASS], &[FAIL, FAIL]);
+    let report = committed(revise_capped(
+        &ws,
+        &base_revision,
+        &base,
+        &root,
+        &runner,
+        &models,
+        None,
+        1,
+    ));
+    // The step reaches Sources Disagree only when it is not stopped, so the empty count below means it made no call.
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+}
+
+#[test]
+fn a_pair_whose_cited_file_is_gone_is_skipped() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    // The queue test is removed: the document changed, but the pairs that cite that file have no source to judge.
+    let change = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, false);
+    let models = FakeModel::new();
+    let runner = Stepping::new(&[], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+    assert!(report.suspected.is_empty(), "{:?}", report.suspected);
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == QUEUE_TEST),
+        "{:?}",
+        report.missing_sources
+    );
+}
+
+#[test]
+fn a_disagreeing_pair_is_suspected_and_not_a_finding() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let runner = Stepping::new(&[], &[]);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        None,
+    ));
+    assert_eq!(report.suspected.len(), 1, "{:?}", report.suspected);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(
+        report
+            .new_checks
+            .as_ref()
+            .expect("the new checks")
+            .checks
+            .is_empty()
+    );
+}
+
+/// A reply of `sources-disagree` that finds the pair in agreement, with a passage in each file.
+fn agreement(spec: &str, test: &str) -> Value {
+    json!({
+        "disagree": false,
+        "statement": "",
+        "first": {"path": "docs/spec.md", "start": 4, "end": 4, "quote": spec},
+        "second": {"path": QUEUE_TEST, "start": 1, "end": 1, "quote": test},
+    })
+}
+
+/// A reply of `sources-disagree` that finds the pair in disagreement, with a passage in each file.
+fn disagreement(spec: &str, test: &str) -> Value {
+    json!({
+        "disagree": true,
+        "statement": "the spec says the enqueue is accepted, and the test says it is rejected",
+        "first": {"path": "docs/spec.md", "start": 4, "end": 4, "quote": spec},
+        "second": {"path": QUEUE_TEST, "start": 1, "end": 1, "quote": test},
+    })
+}
+
+/// The model replies of a step that stops at `place`: 0 is the first request of the first group, 1 its review, 2 the
+/// request of the second group, 3 its review. Each earlier request and review is answered.
+fn script_stop(models: &FakeModel, place: usize) {
+    let stop = || -> Result<ModelReply, ModelCallError> {
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        })
+    };
+    if place == 0 {
+        models.script("checks-change", stop());
+        return;
+    }
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    if place == 1 {
+        models.script("check-review", stop());
+        return;
+    }
+    models.script("check-review", model_reply(approve_all(&[1])));
+    if place == 2 {
+        models.script("checks-change", stop());
+        return;
+    }
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", stop());
+}
+
+/// The model replies of a step that finishes both of its groups.
+fn script_complete(models: &FakeModel) {
+    // The first group is one request and its review. The second group asks once more, when its first request gives a check
+    // that does not pass on the base (a second request), and is then reviewed.
+    for _ in 0..3 {
+        models.script("checks-change", model_reply(checks_change(&[1])));
+    }
+    for _ in 0..2 {
+        models.script("check-review", model_reply(approve_all(&[1])));
+    }
+}
+
+#[test]
+fn a_resumed_step_reports_what_the_uninterrupted_one_does_at_every_stop() {
+    for place in 0..4 {
+        let uninterrupted = {
+            let ws = Workspace::new();
+            let (base_revision, base) = bootstrap(&ws);
+            let change = healthy_tree(&ws.scratch("change"));
+            let models = FakeModel::new();
+            script_stop(&models, place);
+            committed(revise_with_checks(
+                &ws,
+                &base_revision,
+                &base,
+                &change,
+                &Stepping::new(&[PASS, PASS], &[]),
+                &models,
+                None,
+            ))
+        };
+        let resumed = {
+            let ws = Workspace::new();
+            let (base_revision, base) = bootstrap(&ws);
+            let change = healthy_tree(&ws.scratch("change"));
+            let models = FakeModel::new();
+            script_stop(&models, place);
+            let error = revise_unheaded(
+                &ws,
+                &base_revision,
+                &base,
+                &change,
+                &Stepping::new(&[PASS, PASS], &[]),
+                &models,
+                None,
+            )
+            .expect_err("the head write fails");
+            assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+            let paid = models.requests().len();
+            let runner = Stepping::new(&[PASS, PASS], &[]);
+            let run = RecordId::new("run-0001").expect("run");
+            let resumed = revise_with_checks(
+                &ws,
+                &base_revision,
+                &base,
+                &change,
+                &runner,
+                &models,
+                Some(&run),
+            )
+            .expect("the resume");
+            assert_eq!(
+                models.requests().len(),
+                paid,
+                "place {place}: asks nothing more"
+            );
+            let Revised::Made(report) = resumed else {
+                panic!("place {place}: the head never moved, so the report is made");
+            };
+            *report
+        };
+        assert_eq!(
+            resumed.new_checks, uninterrupted.new_checks,
+            "place {place}: the step"
+        );
+        assert_eq!(
+            resumed.check_runs, uninterrupted.check_runs,
+            "place {place}: the check runs"
+        );
+        // The result ids of a rerun are numbered past those of the crashed attempt, as a rerun of a plain revise is (its
+        // results differ in ids alone). Everything else of the report is compared.
+        let mut resumed = resumed;
+        resumed.network = uninterrupted.network;
+        assert_eq!(resumed, uninterrupted, "place {place}: the whole report");
+    }
+}
+
+/// The run's `step` line, rewritten by `forge` as another build would have written it: the log is put back under its new
+/// digest, and the index names it.
+fn forge_step_line(ws: &Workspace, run: &RecordId, forge: impl FnOnce(&mut Value)) {
+    let path = ws
+        .target_dir()
+        .join("runs")
+        .join(run.as_str())
+        .join("index.jsonl");
+    let text = fs::read_to_string(&path).expect("the index");
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let at = lines
+        .iter()
+        .position(|line| line.contains("\"stage\":\"step\""))
+        .expect("the step line");
+    let mut entry: Value = serde_json::from_str(&lines[at]).expect("an index line");
+    let digest = Digest::from_hex(entry["log"].as_str().expect("the log")).expect("a digest");
+    let mut payload: Value =
+        serde_json::from_slice(&ws.store.get_log(&digest).expect("the step log"))
+            .expect("a step payload");
+    forge(&mut payload);
+    let log = ws
+        .store
+        .put_log(&serde_json::to_vec(&payload).expect("the payload"))
+        .expect("the forged log");
+    entry["log"] = json!(log.to_string());
+    lines[at] = entry.to_string();
+    fs::write(&path, lines.join("\n") + "\n").expect("the index is written");
+}
+
+/// A step that made its calls and whose head never moved, with its step line forged by `forge`, then resumed with no runner
+/// and no reply. Returns the error of the resume, which must not ask for anything.
+fn forged_resume(script: impl FnOnce(&FakeModel), forge: impl FnOnce(&mut Value)) -> ReviseError {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    let models = FakeModel::new();
+    script(&models);
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let run = RecordId::new("run-0001").expect("run");
+    forge_step_line(&ws, &run, forge);
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let resumed = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    );
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "a refused resume asks nothing"
+    );
+    resumed.expect_err("the resume is refused")
+}
+
+#[test]
+fn a_step_line_counting_fewer_groups_than_a_complete_step_is_refused() {
+    let error = forged_resume(script_complete, |payload| payload["groups"] = json!(1));
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_step_line_stopped_with_every_group_finished_is_refused() {
+    let error = forged_resume(
+        |models| script_stop(models, 2),
+        |payload| payload["groups"] = json!(2),
+    );
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_step_line_without_check_runs_is_refused_with_its_reason() {
+    let error = forged_resume(script_complete, |payload| {
+        payload
+            .as_object_mut()
+            .expect("an object")
+            .remove("check_runs");
+    });
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("check_runs")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_step_line_saying_sources_disagree_ran_for_a_change_that_asks_for_no_document_check_is_refused()
+{
+    let error = forged_resume(script_complete, |payload| payload["sources"] = json!(true));
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("Sources Disagree")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_step_line_whose_records_are_changed_is_refused_as_not_the_log_of_its_run() {
+    let error = forged_resume(script_complete, |payload| payload["records"] = json!([]));
+    assert!(
+        matches!(&error, ReviseError::Internal(reason) if reason.contains("does not give the step line")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_deleted_document_cited_by_a_kept_check_is_listed_as_missing() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    fs::remove_file(change.join("docs/spec.md")).expect("delete the spec");
+    let models = FakeModel::new();
+    script_complete(&models);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.checks.len(), 1, "{new_checks:?}");
+    assert!(
+        report
+            .missing_sources
+            .iter()
+            .any(|entry| entry.path == "docs/spec.md"),
+        "{:?}",
+        report.missing_sources
+    );
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_stop_in_the_fill_is_not_resumed_and_asks_nothing() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let paid = models.requests().len();
+    let runner = Stepping::new(&[], &[]);
+    let run = RecordId::new("run-0001").expect("run");
+    let Revised::Made(report) = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &runner,
+        &models,
+        Some(&run),
+    )
+    .expect("the resume") else {
+        panic!("the head never moved, so the report is made");
+    };
+    assert_eq!(models.requests().len(), paid, "the resume asks nothing");
+    let new_checks = report.new_checks.as_ref().expect("the new checks");
+    let stopped = new_checks.stopped.as_ref().expect("the step is stopped");
+    assert_eq!(stopped.stage, "claims-inferred", "{stopped:?}");
+    assert!(ws.store.verify().ok());
+}
+
+#[test]
+fn a_resume_that_only_restores_the_complete_entry_records_sources_disagree_as_it_ran() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    // Only the spec changes, so Sources Disagree runs (it finds no pair of claims to judge) and no check does.
+    let change = change_tree(&ws.scratch("change"), "base");
+    let spec = change.join("docs/spec.md");
+    let text = fs::read_to_string(&spec).expect("the spec");
+    fs::write(&spec, text.replace(ORIGINAL_SPEC_LINE, CHANGED_SPEC_LINE)).expect("write the spec");
+    let models = FakeModel::new();
+    let first = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = first.new_checks.as_ref().expect("the new checks");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    drop_last_index_line(&ws, &new_checks.run);
+    let run = new_checks.run.clone();
+    let resumed = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect("the resume");
+    // The head moved, so the resume returns it as stored and only restores the complete entry.
+    assert!(matches!(resumed, Revised::Stored(_)), "{resumed:?}");
+    let manifest = ws
+        .store
+        .run_manifest_of(&first.network)
+        .expect("the manifest")
+        .expect("a manifest for the network");
+    assert_eq!(
+        manifest.status["sources_disagree"],
+        json!("ran"),
+        "{:?}",
+        manifest.status
+    );
+    assert!(ws.store.verify().ok());
+}
+
+/// The pair tree with the spec line changed, and `enqueue` and `size` changed as well, so the step has groups before Sources
+/// Disagree runs.
+fn pair_and_code_change(root: &Path) -> PathBuf {
+    let root = pair_tree(root, CHANGED_SPEC_LINE, true);
+    let file = root.join("waiting_queue/queue.py");
+    let text = fs::read_to_string(&file).expect("queue.py");
+    let rewritten = text
+        .replace(
+            "if len(self.items) >= self.capacity:",
+            "if len(self.items) == self.capacity:",
+        )
+        .replace(
+            "        return len(self.items)",
+            "        return int(len(self.items))",
+        );
+    assert_ne!(rewritten, text, "the queue changed");
+    fs::write(&file, rewritten).expect("write the queue");
+    root
+}
+
+/// The replies of a step whose two groups finish, and whose Sources Disagree call stops on the budget.
+fn sources_stop_script(models: &FakeModel) {
+    for _ in 0..4 {
+        models.script("checks-change", model_reply(checks_change(&[1])));
+        models.script("check-review", model_reply(approve_all(&[1])));
+    }
+    models.script(
+        "sources-disagree",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+}
+
+/// A step that stopped in Sources Disagree after every group finished is resumed after a crash of the head write, and
+/// asks nothing more. A stop in a group stage is still refused when its count is wrong (the test above).
+#[test]
+fn a_stop_in_sources_disagree_after_every_group_resumes_without_a_call_after_a_crash() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_and_code_change(&ws.scratch("change"));
+    let models = FakeModel::new();
+    sources_stop_script(&models);
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let paid = models.requests().len();
+    let run = RecordId::new("run-0001").expect("run");
+
+    let resumed = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        Some(&run),
+    ));
+
+    assert_eq!(
+        models.requests().len(),
+        paid,
+        "the resume asks nothing more"
+    );
+    let stopped = resumed
+        .new_checks
+        .as_ref()
+        .and_then(|new| new.stopped.as_ref())
+        .expect("the step stopped");
+    assert_eq!(stopped.stage, "sources-disagree");
+    assert!(ws.store.verify().ok(), "{:?}", ws.store.verify());
+}
+
+/// M2: the records a step writes are named by its index, so `verify` sees them referenced, and deleting any one of them is a
+/// fault.
+#[test]
+fn a_step_records_are_named_by_its_index_and_each_one_is_a_fault_when_deleted() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "regression");
+    let models = FakeModel::new();
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let verified = ws.store.verify();
+    assert!(verified.ok(), "{verified:?}");
+    assert!(verified.notices.is_empty(), "{:?}", verified.notices);
+
+    let index =
+        fs::read_to_string(ws.target_dir().join("runs/run-0001/index.jsonl")).expect("the index");
+    let records: Vec<String> = index
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == "stage" && entry["stage"] == "step")
+        .flat_map(|entry| {
+            entry["records"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|digest| digest.as_str().expect("a digest").to_owned())
+        })
+        .collect();
+    assert!(!records.is_empty(), "the step wrote records: {index}");
+    for digest in &records {
+        let object = ws
+            .target_dir()
+            .join("objects")
+            .join(&digest[..2])
+            .join(format!("{digest}.json"));
+        let kept = object.with_extension("json.kept");
+        fs::rename(&object, &kept).expect("move the object aside");
+        let faulted = ws.store.verify();
+        assert!(!faulted.ok(), "deleting {digest} is a fault");
+        fs::rename(&kept, &object).expect("move the object back");
+    }
+    assert!(ws.store.verify().ok());
+}
+
+/// The pair base with a second stated claim on the queue, which cites the test file: two pairs for Sources Disagree.
+fn two_pairs_bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
+    let root = pair_tree(&ws.scratch("pair-tree"), ORIGINAL_SPEC_LINE, true);
+    let base = Snapshot::copy_directory(&root, &ws.scratch("pair-base")).expect("the pair base");
+    let revision = directory_revision(&base);
+    let mut records = base_records(&revision, &base);
+    records.extend(pair_records(&revision, &base));
+    records.push(Record::Claim(
+        Claim::new(
+            model("clm-queue-test-two", &revision),
+            Symbol::new(ENQUEUE).unwrap(),
+            Basis::Stated,
+            ClaimStatus::Observed,
+            statement(ENQUEUE, "the queue is in use", "another reading"),
+        )
+        .unwrap(),
+    ));
+    records.push(Record::Cites(Cites {
+        common: engine("cites-queue-test-two", &revision),
+        from: ClaimRef::new(id_of("clm-queue-test-two")),
+        to: SourceRef::new(id_of("src-test-queue")),
+    }));
+    commit(&ws.store, &revision, &base, &records);
+    let nonces = CounterNonce::default();
+    let languages = languages();
+    let runner = all_pass();
+    let ports = Ports {
+        runner: &runner,
+        nonces: &nonces,
+        languages: &languages,
+    };
+    check(&ws.store, &revision, &base, &ports).expect("the two-pair check");
+    (revision, base)
+}
+
+/// A refused pair is not judged and the loop goes on; a stop keeps the pairs judged before it and counts the rest.
+#[test]
+fn a_step_judges_the_pairs_it_can_and_counts_what_a_stop_leaves() {
+    type Reply = Result<ModelReply, ModelCallError>;
+    // (case, replies, suspected, judged, not judged, left by a stop)
+    type Row = (&'static str, Vec<Reply>, usize, usize, usize, Option<usize>);
+    let yes = || {
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        ))
+    };
+    let bad = || model_reply(json!({"bad": 1}));
+    let budget = || -> Result<ModelReply, ModelCallError> {
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        })
+    };
+    // A pair whose quote is not in its file, refused as a whole reply does not lose its content.
+    let wrong = || {
+        let mut reply = disagreement(CHANGED_SPEC_LINE, "def test_enqueue_rejects_when_full():");
+        reply["first"]["quote"] = json!("words that are not there at all");
+        model_reply(reply)
+    };
+    let cases: [Row; 4] = [
+        (
+            "second refused in content",
+            vec![yes(), wrong(), wrong()],
+            1,
+            1,
+            1,
+            None,
+        ),
+        ("second malformed", vec![yes(), bad(), bad()], 1, 1, 1, None),
+        ("second stopped", vec![yes(), budget()], 1, 1, 0, Some(1)),
+        ("first malformed", vec![bad(), bad(), yes()], 1, 1, 1, None),
+    ];
+    for (case, replies, suspected, judged, not_judged, left) in cases {
+        let ws = Workspace::new();
+        let (base_revision, base) = two_pairs_bootstrap(&ws);
+        let change = pair_tree(&ws.scratch("change"), CHANGED_SPEC_LINE, true);
+        let models = FakeModel::new();
+        for reply in replies {
+            models.script("sources-disagree", reply);
+        }
+        let report = committed(revise_with_checks(
+            &ws,
+            &base_revision,
+            &base,
+            &change,
+            &Stepping::new(&[], &[]),
+            &models,
+            None,
+        ));
+        let new_checks = report.new_checks.as_ref().expect("the step ran");
+        assert!(
+            !requests_of(&models, "sources-disagree").is_empty(),
+            "{case}: a doc change starts Sources Disagree"
+        );
+        assert_eq!(report.suspected.len(), suspected, "{case}");
+        assert_eq!(new_checks.sources_judged, judged, "{case}");
+        assert_eq!(new_checks.sources_not_judged, not_judged, "{case}");
+        // Every pair ends in exactly one of judged, not judged, or left by the stop: the two pairs of the base.
+        let unfinished = new_checks
+            .stopped
+            .as_ref()
+            .map_or(0, |stopped| stopped.unfinished);
+        assert_eq!(
+            judged + not_judged + unfinished,
+            2,
+            "{case}: every pair ends in one state"
+        );
+        assert_eq!(
+            new_checks
+                .stopped
+                .as_ref()
+                .map(|stopped| stopped.unfinished),
+            left,
+            "{case}"
+        );
+        assert_eq!(
+            new_checks
+                .malformed
+                .iter()
+                .any(|stage| stage == "sources-disagree"),
+            not_judged > 0,
+            "{case}: a refused pair is named"
+        );
+        assert!(ws.store.verify().ok(), "{case}");
+    }
+}
+
+/// The fill of `__init__` for three claims, one obligation each, with the first claim's fidelity reply refused twice.
+fn three_claim_fill(models: &FakeModel, refused_obligations: bool) {
+    let items: Vec<Value> = (0..3)
+        .map(|index| {
+            let mut item = init_claim_item(9, "def __init__(self, capacity):");
+            item["guarantee"] = json!(format!("the capacity is stored, reading {index}"));
+            item
+        })
+        .collect();
+    models.script("claims-inferred", model_reply(json!({"claims": items})));
+    let obligations: Vec<Value> = (1..=3)
+        .map(|claim| {
+            json!({"claim": claim, "subject": "waiting_queue.queue.WaitingQueue.__init__",
+                   "condition": format!("the capacity is an int, {claim}"),
+                   "guarantee": format!("the capacity is stored as given, {claim}")})
+        })
+        .collect();
+    models.script(
+        "obligations",
+        model_reply(json!({"obligations": obligations})),
+    );
+    if refused_obligations {
+        // The first claim is not covered, so it is derived again, and the re-derivation is refused twice.
+        models.script("fidelity", model_reply(json!({"judgements": [{"obligation": 1, "verdict": "unrelated"}], "claim_covered": false, "missing": "the reason"})));
+        models.script("obligations", model_reply(json!({"bad": 1})));
+        models.script("obligations", model_reply(json!({"bad": 1})));
+    } else {
+        models.script("fidelity", model_reply(json!({"bad": 1})));
+        models.script("fidelity", model_reply(json!({"bad": 1})));
+    }
+    for _ in 0..2 {
+        models.script("fidelity", model_reply(init_fidelity()));
+        models.script("fidelity", model_reply(init_fidelity()));
+    }
+    for _ in 0..8 {
+        models.script("checks-change", model_reply(checks_change(&[1, 2])));
+        models.script("check-review", model_reply(approve_all(&[1, 2])));
+    }
+}
+
+/// A refused fidelity reply leaves only its claim uncovered, and the fill goes on with the others.
+#[test]
+fn a_refused_fidelity_reply_leaves_only_its_claim_uncovered() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    three_claim_fill(&models, false);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS, PASS, PASS], &[FAIL, FAIL, FAIL, FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert!(new_checks.stopped.is_none(), "{new_checks:?}");
+    assert_eq!(new_checks.malformed, ["fidelity"], "{new_checks:?}");
+    assert_eq!(new_checks.added_claims.len(), 2, "{report:?}");
+    // A kept check is marked as added exactly when its claim is one the fill added.
+    assert!(
+        new_checks.checks.iter().any(|check| check.added_claim),
+        "{new_checks:?}"
+    );
+    for check in &new_checks.checks {
+        assert_eq!(
+            check.added_claim,
+            new_checks.added_claims.contains(&check.claim),
+            "{check:?}"
+        );
+    }
+    assert!(ws.store.verify().ok());
+}
+
+/// A re-derivation whose reply is refused as a whole is named by its own stage, `obligations`.
+#[test]
+fn a_refused_rederivation_is_named_by_its_own_stage() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(json!({"claims": [init_claim_item(9, "def __init__(self, capacity):")]})),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(json!({"judgements": [{"obligation": 1, "verdict": "unrelated"}], "claim_covered": false, "missing": "the reason"})));
+    models.script("obligations", model_reply(json!({"bad": 1})));
+    models.script("obligations", model_reply(json!({"bad": 1})));
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert_eq!(new_checks.malformed, ["obligations"], "{new_checks:?}");
+    assert!(new_checks.added_claims.is_empty(), "{report:?}");
+    assert!(ws.store.verify().ok());
+}
+
+/// A step stopped in a group does not run Sources Disagree, even when a reply for it is scripted.
+#[test]
+fn sources_disagree_does_not_run_after_a_group_stops_the_step() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        model_reply(init_claim(9, "def __init__(self, capacity):")),
+    );
+    models.script("obligations", model_reply(init_obligations()));
+    models.script("fidelity", model_reply(init_fidelity()));
+    script_stop(&models, 0);
+    models.script(
+        "sources-disagree",
+        model_reply(disagreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks
+            .stopped
+            .as_ref()
+            .map(|stopped| stopped.stage.as_str()),
+        Some("checks-change"),
+        "{new_checks:?}"
+    );
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+    assert!(ws.store.verify().ok());
+}
+
+/// A change to a test file alone starts Sources Disagree, so its pairs are judged again.
+#[test]
+fn a_test_file_change_alone_starts_sources_disagree() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, true);
+    fs::write(
+        change.join(QUEUE_TEST),
+        "def test_enqueue_rejects_when_full():\n    assert 1 == 1\n",
+    )
+    .expect("write the changed queue test");
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert!(
+        !requests_of(&models, "sources-disagree").is_empty(),
+        "a test-file change alone starts Sources Disagree: {new_checks:?}"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+/// The fit rule (O96, O97): a step line stopped in Sources Disagree fits only when every group finished, so a group count of
+/// zero is refused, although the stop is later than the groups.
+#[test]
+fn a_step_line_stopped_in_sources_disagree_with_a_group_count_that_is_not_all_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_and_code_change(&ws.scratch("change"));
+    let models = FakeModel::new();
+    sources_stop_script(&models);
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let run = RecordId::new("run-0001").expect("run");
+    forge_step_line(&ws, &run, |payload| payload["groups"] = json!(0));
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect_err("the forged step line is refused");
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
+}
+
+/// The fit rule: a step line stopped in the fill, which selected no group, fits only with no group finished.
+#[test]
+fn a_step_line_stopped_in_the_fill_with_a_finished_group_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let run = RecordId::new("run-0001").expect("run");
+    forge_step_line(&ws, &run, |payload| payload["groups"] = json!(1));
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect_err("the forged step line is refused");
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
+}
+
+/// On a change that asks for Sources Disagree: a step stopped in its first group does not run it, although the change would
+/// start it (its test file and its code changed).
+#[test]
+fn sources_disagree_does_not_run_after_a_group_stops_a_step_whose_change_asks_for_it() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_and_code_change(&ws.scratch("change"));
+    let models = FakeModel::new();
+    script_stop(&models, 0);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks
+            .stopped
+            .as_ref()
+            .map(|stopped| stopped.stage.as_str()),
+        Some("checks-change"),
+        "{new_checks:?}"
+    );
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+    assert!(ws.store.verify().ok());
 }

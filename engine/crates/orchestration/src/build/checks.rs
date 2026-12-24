@@ -85,6 +85,9 @@ impl Keyed for Answer {
     }
 }
 
+/// The start of the reason a rejected inexpressible obligation carries, so a step can tell it from a refusal.
+pub(crate) const INEXPRESSIBLE: &str = "cannot be expressed: ";
+
 /// The most obligations one `checks` call carries. A subject's obligations are split into consecutive calls of at most this
 /// many, because one reply for more than that can exceed the output limit (O73).
 pub(crate) const CHECKS_PER_CALL: usize = 5;
@@ -258,7 +261,7 @@ pub(crate) fn settle(
                 out.rejected.push(Rejected {
                     stage: stage.to_owned(),
                     item: format!("obligation {obligation}"),
-                    reason: format!("cannot be expressed: {}", echo(&reason)),
+                    reason: format!("{INEXPRESSIBLE}{}", echo(&reason)),
                     record: None,
                 });
                 continue;

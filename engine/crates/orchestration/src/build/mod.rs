@@ -261,6 +261,17 @@ pub(crate) enum Halt {
 /// A stage's result: the value, or the reason it stopped.
 pub(crate) type Step<T> = Result<T, Halt>;
 
+/// How a stage of a step treats a reply refused as a whole, or a stop (O97). A build ends the stage at either (S9), and its
+/// output is lost with it. A step judges what it can: a refused reply is not judged, and the stage goes on with the others.
+/// A stop ends the step's stage with what it judged before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A build: a refused reply or a stop ends the stage.
+    Build,
+    /// A step: a refused reply is not judged, and the stage goes on; a stop keeps what was judged before it.
+    Step,
+}
+
 macro_rules! halt_from {
     ($($source:ty => $variant:expr),* $(,)?) => {
         $(impl From<$source> for Halt {
@@ -328,6 +339,73 @@ impl Run<'_> {
     }
 }
 
+/// Opens the run of a step of a revise (O96), in the store. A new run is allocated and its `run` line names `key`, the step's
+/// key. A resume names a run whose `run` line names `key`, so another change, package or cap is refused before anything is
+/// written. A resumed run whose recorded environment is not the runner's is refused at its first check (`environment_ready`).
+pub(crate) fn open_step_run<'a>(
+    store: &'a Store,
+    models: &'a dyn ModelCalls,
+    checks: &'a dyn CheckRunner,
+    nonces: &'a dyn NonceSource,
+    revision: &Revision,
+    key: &str,
+    resume: Option<&RecordId>,
+) -> Step<Run<'a>> {
+    let run_id = match resume {
+        Some(run) => run.clone(),
+        None => store.allocate_id(IdKind::Run)?,
+    };
+    let dir = store.run_dir(&run_id)?;
+    let mut index = Index::open(&dir)?;
+    let environment = checks.environment();
+    let harness = environment.harness_sha256.to_string();
+    if resume.is_some() {
+        if index.build() != Some((&run_id, key)) {
+            return Err(Halt::Failed(BuildError::Input(format!(
+                "run {run_id} is not a run of this change, package and cap"
+            ))));
+        }
+    } else {
+        index.append(
+            &dir,
+            &json!({
+                "kind": "run",
+                "run": run_id.as_str(),
+                "build": key,
+                "search": "off",
+                "environment": {"harness": harness, "image": environment.image_id},
+            }),
+        )?;
+    }
+    let mismatch = match index.environment() {
+        Some((recorded_harness, recorded_image))
+            if resume.is_some()
+                && (recorded_harness, recorded_image)
+                    != (harness.as_str(), environment.image_id.as_str()) =>
+        {
+            Some(Mismatch {
+                run: run_id.clone(),
+                recorded: (recorded_harness.to_owned(), recorded_image.to_owned()),
+                current: (harness.clone(), environment.image_id.clone()),
+            })
+        }
+        _ => None,
+    };
+    Ok(Run {
+        store,
+        models,
+        checks,
+        nonces,
+        revision: revision.clone(),
+        dir,
+        index,
+        replayed: 0,
+        search: Search::Off,
+        mismatch,
+        malformed_is_final: true,
+    })
+}
+
 /// The search setting, as the run's first line records it: `off`, or `on:<cap>`.
 fn search_setting(search: Search) -> String {
     match search {
@@ -338,7 +416,7 @@ fn search_setting(search: Search) -> String {
 
 /// The manifest of a run that completed with `network`: what it was made with, what it spent, and the statuses its
 /// search-dependent stages reached. It records the models that answered its calls.
-fn manifest_of(
+pub(crate) fn manifest_of(
     run: &Run<'_>,
     key: &str,
     inventory: &Inventory,
@@ -661,7 +739,7 @@ impl<'a> Run<'a> {
     /// logged and indexed before its records are stored.
     pub(crate) fn stage(
         &mut self,
-        name: &'static str,
+        name: &str,
         state: &mut State,
         work: impl FnOnce(&mut Run<'a>, &State) -> Step<StageOut>,
     ) -> Step<()> {

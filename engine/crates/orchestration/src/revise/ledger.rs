@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::ports::IdSource;
 use crate::report::{Environment, environment_of};
-use crate::store::{NetworkManifest, Store};
+use crate::store::{NetworkManifest, RunManifest, Store};
 use hypertrial_contracts::{Digest, Network, Record, Revision};
 
 /// The store operations the loops use. [`Store`] implements it. A wrapper can fail one operation to simulate a crash.
@@ -39,6 +39,13 @@ pub trait Ledger: IdSource {
     /// and the run manifest's, for a build's head. `None` when it records none: a report from before the field was added,
     /// or a build whose run has not completed. Fails with [`Error::NoReport`] when the revision has no head.
     fn environment(&self, revision: &Revision) -> Result<Option<Environment>, Error>;
+
+    /// The engine report that the head of `revision` names, as stored, or `None` when the revision has no head or its head
+    /// names no report. The bytes are checked against the digest the head names.
+    fn head_report(&self, revision: &Revision) -> Result<Option<Vec<u8>>, Error>;
+
+    /// The manifest of the completed run that made `network`, or `None` when no run that made it has its `complete` entry.
+    fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, Error>;
 
     /// Moves the head of `revision` to `network` and records `report`, the digest of its engine report. This is the commit
     /// point.
@@ -90,6 +97,20 @@ impl Ledger for Store {
 
     fn successors(&self, network: &Digest) -> Result<Vec<Digest>, Error> {
         Store::successors(self, network)
+    }
+
+    fn head_report(&self, revision: &Revision) -> Result<Option<Vec<u8>>, Error> {
+        let Some(network) = Store::head(self, revision)? else {
+            return Ok(None);
+        };
+        match Store::head_report(self, revision)? {
+            Some(report) => Store::read_report_for(self, &report, &network, revision).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn completed_run(&self, network: &Digest) -> Result<Option<RunManifest>, Error> {
+        Store::run_manifest_of(self, network)
     }
 
     fn environment(&self, revision: &Revision) -> Result<Option<Environment>, Error> {
