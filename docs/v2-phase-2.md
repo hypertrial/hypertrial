@@ -264,9 +264,81 @@ When the totals were known, and before any engine report existed, the orchestrat
 
 **What it says about the gate.** On these cases one read by the cheap model confirms as many defects as one by the costly model, at a twentieth of the cost, with no false finding. The engine has to match that on defects, and it costs far more: $1.65 to $1.93 for a measured practice review, against about 10 cents for an Opus read and half a cent for a Haiku read.
 
-**Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
+**Left open here, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded in the next section, before the first engine run. They are chosen after the Opus count is known, which the results state.
 
 If the engine, the evaluator, the `claude` tool, a model, an image, a set, a budget or a plan above changes after the first comparison run, the change and its reason are recorded beside the result, and the owner decides whether set A still counts.
+
+### The engine half on GPT-6.1 Terra
+
+Written on 2026-12-24, before any engine run on set A.
+
+**Why the model changed.** What is left of the $60 cannot pay for the engine half on Opus (see the expected costs above). On 2026-12-24 the owner brought the deferred OpenAI provider forward, chose `gpt-6.1-terra` at effort `xhigh`, and approved four trial runs for at most $9.25, within a limit of $10. The provider is described in [the OpenAI provider spec](v2-openai-provider.md).
+
+**Measured on 2026-12-24, on the same practice changes, in no sealed set, not scored.** One run of each. The Opus figures are the second run of each pair above, with times taken from its output files. The two columns come from different engine builds: Opus from `c344ac3c`, before the last wording change of the new-checks prompts, and Terra from `9176dbe3`, whose prompts are those of the gate. So the columns differ in more than the model.
+
+| | Terra | Opus |
+| --- | --- | --- |
+| `revise`, waiting-queue, a defect: findings | 5 | 8 |
+| New checks kept, dropped, not expressible (of 28) | 20, 4, 4 | 21, 5, 2 |
+| Cost and time | $0.691247, 38 minutes | $1.787392, 21 minutes |
+| `revise`, waiting-queue, a harmless change: findings | 0 | 0 |
+| New checks kept, dropped, not expressible (of 31) | 23, 3, 5 | 20, 9, 2 |
+| Cost and time | $0.692654, 36 minutes | $1.932500, 18 minutes |
+| Base build, waiting-queue | $0.766252, 81 calls, 39 minutes | $1.925748, 59 calls |
+
+One tiny probe call came first ($0.000227). The base build stopped once. In `sources-disagree`, one answer about one pair of claims ran to the output limit of 32,768 tokens ($0.165947, 13 minutes); the 28 other answers of that stage finished. The build was resumed and completed. It is the only answer cut off in the 116 calls of these runs, the probe included. `verify` finds no fault in any of the three stores. OpenAI spend so far: $2.150380.
+
+**Decided 2026-12-24** (owner's answer: "Yes to all three", to three questions put together):
+
+1. The waiting-queue part of the engine half runs on Terra, for at most $25: three base builds and 21 `revise` runs. The ledger part waits for a separate decision, with its price.
+2. Set A still counts after the switch to Terra. The reasons put to the owner: the engine has not run on set A, and the switch was made for budget reasons, not because of a set A result.
+3. 36 one-shot reads by Terra are paid for, at most $9. They are reported beside the Opus read and set no bar.
+
+**What changes against the frozen table above.** The question named the switch to Terra. With it the owner was told that the engine stays the one whose key access they had just allowed (`fc3d87c1`), and that the evaluator's change would be finished and checked before any paid run. The question did not list the commits. They are listed here, so that the owner can object.
+
+| Item | Value for the engine half |
+| --- | --- |
+| Engine | `fc3d87c1` (full id and program digests below). Since the frozen `54b72737` it gains the OpenAI provider (O101 to O103), the key read in the engine's own name (O104) and the one-shot reader (O105). No prompt, reply schema, check, search or decision rule changed. Two things changed for every provider: a run records its provider, model and effort, and a resume that names others is refused (O102) |
+| Engine's model | `gpt-6.1-terra`, provider `openai`, effort `xhigh`: $1.00 in, $0.05 cached, $1.25 cache write and $5.00 out per million tokens, reasoning counted as output. Requests over 272,000 input tokens cost more. The largest call of the practice runs had 12,997. No read of ledger has run |
+| Evaluator | `7e09abc7e197434274fdb55b0cb3682f8a27c21b`: adds `--provider` to engine plans and the read by Terra |
+| Plans, SHA-256 | engine `5d5712cb59e8bf8f1e09803023cca3721b72cb88e51d804e25801bba2b541166`, read of waiting-queue `58277c10443ca8efaf1c9cdf1e2a639774771b28c144f33a709a0e37798d9b49`, read of ledger `20f174f2c97bd11210c5591f77361318bd8f386ddf18be5bea977d2e596b155a`; committed in `hypertrial-targets-eval` at `cebe728a0b2e973646aea190fd114078820ab0dc`, branch `phase-2a-gate-a-terra`, which is kept |
+| Images, set A manifests, marking rule, bars, Opus count (7) | Unchanged |
+
+| Program, signed with the hardened runtime | SHA-256 |
+| --- | --- |
+| `hypertrial` | `456175b280485cb6728705f825a8eef594ff2516ed313fabfe699d40f70c2226` |
+| `hypertrial-one-shot` | `ec9cb8f2f16f20b335ae6b6dfd02ab36a7cc92a5ed39f84d2b6b2b142f1dc8ce` |
+
+Both are built from `fc3d87c1b859e6dcc8e71471dbeee5271787d5c5`. OpenAI lists no dated version of the model, so it could change under the same name. The provider refuses a reply that names another model.
+
+**Budgets and limits** (**Assumed**, chosen on cost and time only):
+
+| Limit | waiting-queue | ledger |
+| --- | --- | --- |
+| Base builds | Three, as planned | Three in the plan. **Not approved, not run** |
+| One base build | $3.00 | $15.00 in the plan, an estimate. **Not approved** |
+| One `revise` run | $3.00, about four times a practice review on Terra | The same figure in the plan. **Not approved** |
+| One base build or `revise`, time | 43,200 seconds | The same |
+| Engine pool | $25.00, stopped attempts included | None |
+| One read by Terra | $0.50, 14,400 seconds | $0.60, 14,400 seconds |
+| Pool of the reads | $4.50 for 21 reads | $4.50 for 15 reads |
+
+The evaluator writes one engine plan for both targets, so the plan must hold figures for ledger. What keeps ledger from running is the command: the operator starts the engine runs case by case, with `--only` and the id of one waiting-queue case, and never without `--only`. Ledger needs the owner's yes and its own pool, and its budgets may change then, which is a change under the rule above.
+
+A run starts only when its whole budget still fits in the pool. For an engine run that is $3.00, or $6.00 for a run that must first build its base. So the engine runs stop when less than that is left of the $25.00, even if some of the 21 have not run. The same holds for the reads: the last one of a target starts only if the others cost about $0.20 each on waiting-queue, or $0.28 on ledger, on average, or less. The rest of one pool is not moved to another. When a pool or a base build's own limit is used up, that work waits for the owner.
+
+**Rules added for this half** (**Assumed**, fixed before its first run):
+
+- **A cut-off answer in a base build.** Some stages stop the build on one, as the practice build showed. A base build is not a scored run, so it is resumed under the same budget, at most three times for each base. Each resume is recorded and reported. A fourth stop waits for the owner.
+- **A scored `revise` run** keeps the rules it had. An end that is the engine's or the model's own is accepted as an error, with no retry. A run that stops at its budget or time limit is recorded as unfinished. An unfinished run detects nothing and is not clean, for the bars and for the early stop.
+- **The key.** The engine and the reader ask macOS for the OpenAI key in their own names. In a free check before the gate, each of the two programs above read the key twice; nothing was sent, and the second reads ended within about a second, too fast for someone to have answered. The owner was at the Mac and has not yet said what they saw. That is no condition for the first run: the owner approved the runs after being told this result, and if it is wrong, macOS asks again and the run stops unpaid, as below. The runs use these two files unchanged, because a rebuilt program is a new one to macOS. It is not known whether the permission outlasts a restart or a locked keychain. If macOS asks again and nobody answers, the program stops after 120 seconds with nothing sent. The runs then wait for the owner. No one else answers the question. The owner still has to look at the key's list of allowed programs, which should not hold `security`. That is about the key's safety and changes no result. This look at the list of allowed programs is no condition for the first run either: the owner was told, with the questions above, that it can wait until the morning after.
+- **The read by Terra** gets the same prompt, workspace and number of runs as the other one-shot reads. It differs in how it reads. It has no tools, so the whole text goes into one request: the change as a diff, every `.py`, `.md` and `.rst` file of revision 1 that is not empty, and those that the change adds or alters. Files that are not sent are listed by name. So it is close to the `claude` reads but not like for like, and the results say so.
+- **When a read is repeated.** Never after the model's own end (refused, cut off, malformed, another model or effort, no review), and never after its budget or time limit, which is recorded as unfinished. A stop that sent nothing and cost nothing is put right and started again. Any other stop is retried once, unless the kept output of the attempt already holds an answer or a model's own end: then the run is closed, and is recorded as an error. The evaluator holds these rules in its code, and its table of outcomes (`scoring/README.md`) is the exact form.
+- **Flagged reports.** The rule of the comparison half holds. For the engine, a report that describes a changed behaviour without presenting it as a break is not a detection. For the read by Terra, which sets no bar, both totals are given.
+- **Order.** The evaluator's instructions say to run one plan after another, never two at once, because the owner's total is split over the plans. This half departs from that: each plan has a fixed pool of its own, and the reads use no VM. So the reads may run while the engine does, from a separate checkout of the same evaluator commit. They start only when the first engine case is recorded, because both use one OpenAI account and a rate limit could stop a paid review. Engine runs go one at a time.
+- **Judging.** The waiting-queue engine reports are judged when all 21 `revise` runs are recorded. Two judges mark every row separately, so each mark that decides a bar is made twice, and a third settles what they differ on. None of them has seen a report or mark of the comparison half, and none is told the Opus count. The early stop is then applied, before any ledger engine run. The reads are judged by the same rule. No result is used to change a run that is still to come.
+
+**What is expected.** At about $0.69 a review, 21 waiting-queue reviews cost about $14.50. That is already above the $4.28 that all 36 runs could cost to meet the Recheck cost bar, so the engine is expected to miss that bar on Terra too. It triggers no fix round. A result on waiting-queue alone gives no verdict, unless it stops the gate early.
 
 ## Phase 2B: slim lifecycle and review page
 
