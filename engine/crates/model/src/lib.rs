@@ -14,6 +14,7 @@
 mod allow;
 mod budget;
 mod claude;
+mod common;
 mod credentials;
 mod gateway;
 mod pricing;
