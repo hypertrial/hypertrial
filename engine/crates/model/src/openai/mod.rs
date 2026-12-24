@@ -37,6 +37,8 @@ const MAX_REPLY_BYTES: u64 = 32 * 1024 * 1024;
 const REASONING_ALLOWANCE: u64 = 24_576;
 /// The reasoning effort of every request.
 const EFFORT: &str = "xhigh";
+/// The reasoning effort every OpenAI request asks for, as the one-shot reader states it in its output.
+pub const REASONING_EFFORT: &str = EFFORT;
 
 /// What the provider's last reply said about itself. Each text is under the identifier rule, or `invalid`. It is reset
 /// at the start of each attempt, so it describes the last reply read, whatever its result was.

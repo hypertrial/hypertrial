@@ -457,6 +457,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hypertrial-one-shot"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "hypertrial-contracts",
+ "hypertrial-model",
+ "proptest",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hypertrial-orchestration"
 version = "2.0.0-alpha.0"
 dependencies = [
