@@ -93,6 +93,7 @@ pub(crate) fn run(run: &mut Run<'_>, inventory: &Inventory, state: &mut State) -
             &inventory.revision,
             &key,
             vec![claim.subject().clone()],
+            Purpose::Base,
         )?;
         let delta = match run.checks.run_check(inventory.snapshot, &check, &inputs) {
             Ok(outcome) => judge(run, state, &target, &inputs, outcome)?,
@@ -121,6 +122,7 @@ pub(crate) fn begin(
     revision: &Revision,
     key: &str,
     subjects: Vec<Symbol>,
+    purpose: Purpose,
 ) -> Step<CheckInputs> {
     if let Some((result_id, nonce)) = run.index.begun(key) {
         return Ok(CheckInputs {
@@ -128,7 +130,7 @@ pub(crate) fn begin(
             revision: revision.clone(),
             nonce,
             subjects,
-            purpose: Purpose::Base,
+            purpose,
         });
     }
     let result_id = run
@@ -145,7 +147,7 @@ pub(crate) fn begin(
         revision: revision.clone(),
         nonce,
         subjects,
-        purpose: Purpose::Base,
+        purpose,
     })
 }
 
@@ -292,7 +294,7 @@ fn refusal(decision: Decision) -> Option<(&'static str, &'static str)> {
 
 /// Why a run's outcome does not match what it was given, or `None` when it matches. The reach rule is the one of the purpose the
 /// run was given (O92).
-pub(super) fn mismatch(
+pub(crate) fn mismatch(
     outcome: &CheckOutcome,
     check: &Check,
     inputs: &CheckInputs,

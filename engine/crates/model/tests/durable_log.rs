@@ -118,6 +118,43 @@ fn a_bound_violation_stays_exhausted_after_a_restart_until_the_cap_is_overridden
     assert!(gateway.call(&request_with("call-3")).is_ok());
 }
 
+/// The spend a log holds counts against the cap of a reopened gateway, to the micro-dollar: a call whose worst case is the
+/// remainder goes, and one a micro-dollar above it is refused.
+#[test]
+fn a_reopened_gateway_counts_the_spend_its_log_holds_against_the_cap() {
+    let _serial = serial();
+    let file = log_file("reopen-spend");
+    let gateway = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("open");
+    gateway
+        .call(&request_with("call-1"))
+        .expect("the first call");
+    let held = gateway.budget().spent().micro_dollars();
+    drop(gateway);
+    assert!(held > 0, "the first call spent something");
+    let probe = open(&file, 10 * ONE_DOLLAR, vec![answer(10)]).expect("reopen");
+    let worst = probe
+        .worst_case(&request_with("call-2"))
+        .expect("the worst case")
+        .micro_dollars();
+    drop(probe);
+
+    let short = open(&file, held + worst - 1, vec![answer(10)]).expect("reopen short");
+    assert!(
+        matches!(
+            short.call(&request_with("call-2")),
+            Err(CallError::OverBudget(_))
+        ),
+        "the log's spend leaves a micro-dollar less than the worst case"
+    );
+    drop(short);
+
+    let exact = open(&file, held + worst, vec![answer(10)]).expect("reopen exact");
+    assert!(
+        exact.call(&request_with("call-3")).is_ok(),
+        "the remainder is exactly the worst case"
+    );
+}
+
 #[test]
 fn a_log_with_an_attempt_above_the_retry_limit_is_refused_on_open() {
     let _serial = serial();

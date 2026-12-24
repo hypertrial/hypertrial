@@ -87,6 +87,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
             })?,
         error: None,
         limits: LIMITS,
+        new_checks: None,
     })
 }
 

@@ -1,6 +1,7 @@
 //! The errors of the check and revision loops.
 
 use crate::Error as StoreError;
+use crate::build::BuildError;
 use crate::report::Environment;
 use hypertrial_contracts::{Digest, RecordId, Revision};
 use hypertrial_decision::DecisionError;
@@ -68,6 +69,39 @@ pub enum ReviseError {
         check: RecordId,
         /// Why, as the runner reported it.
         reason: String,
+        /// The run of the new checks, when the step was running. It is resumed with `--resume`.
+        run: Option<RecordId>,
+    },
+    /// The new checks' step failed with a fault, not a stop. Nothing was committed, and the run is resumed with `--resume`.
+    Step {
+        /// The run of the step.
+        run: RecordId,
+        /// The fault of the build that made the step fail.
+        source: Box<BuildError>,
+    },
+    /// `--resume` names a run that is not a run of this change, or was started with another cap, or cannot be resumed here.
+    Resume {
+        /// What does not match.
+        reason: String,
+    },
+    /// The revision's head was made without the new checks, and the request asks for them. Nothing was run or written.
+    StepMissing {
+        /// The revision.
+        revision: Revision,
+    },
+    /// The revision's head was moved by `check` after the new checks were made, so a revise cannot repeat them. Nothing was
+    /// run or written.
+    RecheckedAfterStep {
+        /// The revision.
+        revision: Revision,
+    },
+    /// The revision's head was made with the new checks, and their run has no `complete` entry yet, so `check` is refused.
+    /// `--resume RUN` of the revise writes the entry.
+    StepIncomplete {
+        /// The revision.
+        revision: Revision,
+        /// The run whose `complete` entry is missing.
+        run: RecordId,
     },
     /// An internal invariant does not hold. This is a bug in the loop, and nothing was committed.
     Internal(String),
@@ -117,9 +151,32 @@ impl fmt::Display for ReviseError {
                     ),
                 }
             }
-            Self::Unavailable { check, reason } => write!(
+            Self::Unavailable { check, reason, run } => match run {
+                None => write!(
+                    f,
+                    "the check runner is unavailable at check {check}, so nothing was committed: {reason}"
+                ),
+                Some(run) => write!(
+                    f,
+                    "the check runner is unavailable at check {check}, so nothing was committed: {reason}; resume with --resume {run}"
+                ),
+            },
+            Self::Step { run, source } => write!(
                 f,
-                "the check runner is unavailable at check {check}, so nothing was committed: {reason}"
+                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run}"
+            ),
+            Self::Resume { reason } => write!(f, "cannot resume: {reason}"),
+            Self::StepMissing { revision } => write!(
+                f,
+                "revision {revision} has a head made without the new checks, so they cannot be added to it; revise the change into a new store"
+            ),
+            Self::RecheckedAfterStep { revision } => write!(
+                f,
+                "revision {revision} was checked after its new checks were made, so they cannot be repeated; `hypertrial report` shows the current head"
+            ),
+            Self::StepIncomplete { revision, run } => write!(
+                f,
+                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} before checking"
             ),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
@@ -133,6 +190,7 @@ impl std::error::Error for ReviseError {
             Self::Repository(error) => Some(error),
             Self::Decision(error) => Some(error),
             Self::Evidence(error) => Some(error),
+            Self::Step { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

@@ -26,7 +26,9 @@ use hypertrial_orchestration::ports::{
     RunEnvironment, Stub, StubKind, StubOutcome,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
-use hypertrial_orchestration::revise::{FindingEntry, Ports, ReviseError, check, revise};
+use hypertrial_orchestration::revise::{
+    FindingEntry, Ports, ReviseError, ReviseReport, Revised, check, revise,
+};
 use hypertrial_orchestration::store::{JournalEntry, Store};
 use hypertrial_repository::{ChangeSource, Language, Python, Repository, Snapshot};
 use serde_json::{Value, json};
@@ -679,7 +681,9 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         ChangeSource::Directory(&unchanged),
         &out,
         &ports,
+        None,
     )
+    .map(made)
     .expect("no-op revise");
     assert_eq!(noop.check_runs, 0);
     assert_eq!(noop.model_cost.micro_dollars(), 0, "no model call");
@@ -729,7 +733,9 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         ChangeSource::Directory(&comment),
         &work.join("out-unrelated"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("unrelated revise");
     assert_eq!(unrelated.check_runs, 1, "every check of the base runs once");
     assert_eq!(unrelated.identity.carried, unrelated.identity.previous);
@@ -773,7 +779,9 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         ChangeSource::Directory(&defect),
         &work.join("out-defect"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("defect revise");
     assert_eq!(defected.findings.len(), 1, "{:?}", defected.findings);
     assert!(matches!(
@@ -825,7 +833,9 @@ fn sequence() -> Vec<(&'static str, Vec<u8>)> {
         ChangeSource::Directory(&removed),
         &work.join("out-orphan"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("orphan revise");
     // The stated claim about enqueue, and the missing claim the search proposed for it.
     let orphans: Vec<&str> = orphaned
@@ -873,6 +883,14 @@ fn replace(path: &Path, from: &str, to: &str) {
         path.display()
     );
     fs::write(path, text.replacen(from, to, 1)).expect("file written");
+}
+
+/// The report of a revise that ran. These tests never ask for the new checks, so a stored report is a fault.
+fn made(revised: Revised) -> ReviseReport {
+    match revised {
+        Revised::Made(report) => *report,
+        Revised::Stored(_) => panic!("a revise without the new checks returned a stored report"),
+    }
 }
 
 #[test]
@@ -960,7 +978,9 @@ fn a_base_whose_head_is_a_build_is_refused_under_another_harness_with_the_builds
         ChangeSource::Directory(&changed),
         &work.join("out-comment"),
         &ports,
+        None,
     )
+    .map(made)
     .expect_err("refused under another harness");
     let ReviseError::Environment {
         base: named,
@@ -1035,7 +1055,9 @@ fn a_base_whose_head_is_a_build_is_revised_under_the_same_environment() {
         ChangeSource::Directory(&changed),
         &work.join("out-comment"),
         &ports,
+        None,
     )
+    .map(made)
     .expect("a revise under the environment the build recorded");
     assert_eq!(
         report.environment,

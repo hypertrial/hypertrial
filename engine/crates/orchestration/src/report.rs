@@ -6,7 +6,7 @@
 use crate::Error;
 use crate::build::{BuildReport, SearchReport, StageStatus, Stopped, Suspected};
 use crate::ports::RunEnvironment;
-use crate::revise::{CheckReport, FindingEntry, Identity, ReviseReport};
+use crate::revise::{CheckReport, FindingEntry, Identity, NewChecksReport, ReviseReport};
 use crate::store::Store;
 use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
 use serde::Serialize;
@@ -105,6 +105,9 @@ pub struct EngineReport {
     pub error: Option<Stopped>,
     /// The inherent limits, which every report states: what the model writes, and what a citation and a check prove.
     pub limits: [&'static str; 3],
+    /// The new checks of a revise that ran the step (O96). Absent otherwise, so a revise without the step keeps its bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_checks: Option<NewChecksReport>,
 }
 
 /// The inherent limits of every report, as `docs/v2-orchestration.md` section 2 states them.
@@ -134,6 +137,7 @@ impl EngineReport {
             gaps: entries(&report.gaps)?,
             error: report.stopped.clone(),
             limits: LIMITS,
+            new_checks: None,
         })
     }
 
@@ -155,6 +159,7 @@ impl EngineReport {
             gaps: entries(&report.gaps)?,
             error: None,
             limits: LIMITS,
+            new_checks: report.new_checks.clone(),
         })
     }
 
@@ -176,6 +181,7 @@ impl EngineReport {
             gaps: entries(&report.gaps)?,
             error: None,
             limits: LIMITS,
+            new_checks: None,
         })
     }
 

@@ -66,6 +66,7 @@ pub(super) fn run_all(
                 return Err(ReviseError::Unavailable {
                     check: check_id,
                     reason: error.reason,
+                    run: None,
                 });
             }
             Err(error) => {
