@@ -77,7 +77,7 @@ The last two are needed because ledger's public functions take a database connec
 
 *Scope of the sealed sets* (**Assumed**). A defect breaks behaviour that the healthy commit has, and shows when the package's public functions are called in one process and one thread. Timing, crash and network effects are out. The target's own tests still pass. Each set has 4 defects on each target, 2 healthy or sound changes on waiting-queue and 1 on ledger, and its weak requirement is on waiting-queue. The author is not told what traces can express.
 
-*Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out). The unscored ledger build came first, with its own $10 cap. It did not finish, and its estimate for a full ledger build is $26 to $35 (see the trial under Evaluation). The gate's expected cost is recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change on `claude-haiku-5-5`. The bar uses the read on `claude-opus-5-5` (see the owner's decision under Gate 2A), whose price is not measured yet. The Recheck cost bar may still be missed. It is recorded, and triggers no fix round.
+*Cost.* In the rerun, the base builds cost $1.42 to $3.78 each, stops included, and the calls behind the selected claims' checks cost $0.07 to $1.09 for each change. Ledger has about seven times the text of waiting-queue (79 KB against 11 KB of code and documents, tests left out). The unscored ledger build came first, with its own $10 cap. It did not finish, and its estimate for a full ledger build is $26 to $35 (see the trial under Evaluation). The gate's expected cost is recorded here before any gate run. If it does not fit in what is left of $60, the owner decides. The one-shot read costs about $0.01 a change on `claude-haiku-5-5`. The bar uses the read on `claude-opus-5-5` (see the owner's decision under Gate 2A), whose measured price is about $0.10 (see [Gate 2A in stages](#gate-2a-in-stages)). The Recheck cost bar is expected to be missed. It is recorded, and triggers no fix round.
 
 **Design.** `revise` gains a model step after the stored checks run. The change block above amends these steps:
 
@@ -169,9 +169,43 @@ Three runs per case, blind adjudication. Before the replay, only Detection and F
 | `claude-opus-5-5`, the engine's own model | Sets the two bars that name the one-shot read: Detection ("no fewer than the one-shot read") and Recheck cost |
 | `claude-haiku-5-5`, the cheap option | Reported beside it. Sets no bar |
 
-Both read the same cases, three runs each, and are judged blind with the rest. The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. Their price is not measured. From the sizes of the prompts and of the files a run may read, the evaluator estimates $17 to $71 for all 108 comparison runs (three conditions, 12 cases, three runs each), most of it Opus. The working is in `hypertrial-targets-eval`, `scoring/README.md`. One Opus read per target, on a change in no sealed set, is measured first.
+Both read the same cases, three runs each, and are judged blind with the rest. The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. Their price is not measured. From the sizes of the prompts and of the files a run may read, the evaluator estimates $17 to $71 for all 108 comparison runs (three conditions, 12 cases, three runs each), most of it Opus. The working is in `hypertrial-targets-eval`, `scoring/README.md`. One Opus read per target, on a change in no sealed set, was measured first, on 2026-12-24 (see below), and cost far less than that.
 
 **How Recheck cost is worked out** (**Assumed**, fixed before any scored run). For each condition, the model dollars of all its scored runs over both targets, healthy and unfinished runs included, are divided once by the number of defects it confirmed over both targets. A defect is confirmed when at least 2 of its 3 runs detect it, as in Detection. Ratios are never averaged. The engine's dollars are its `revise` runs. Base builds and superseded attempts are reported beside the figure, for each target. A condition that confirms no defect has no figure. If that is so for the engine or for the Opus read, the two cannot be compared: the bar is recorded as not met, and the record says which side had no figure.
+
+### Gate 2A in stages
+
+**Measured on 2026-12-24, on practice changes in no sealed set, not scored.**
+
+| One review of one change | Cost | Result |
+| --- | --- | --- |
+| Opus one-shot read, waiting-queue | $0.110 | Found the planted defect |
+| Opus one-shot read, ledger | $0.093 | Found the planted defect |
+| `revise` with new checks, waiting-queue, a defect | $1.65 and $1.79 | Found it, two runs |
+| `revise` with new checks, waiting-queue, a harmless change | $1.79 and $1.93 | No finding, two runs |
+
+A `revise` run on ledger is not measured. The second run of each pair used the ending rule of O96 before its last wording change. The prompt of the new-checks step was tuned on these two waiting-queue changes only.
+
+**Expected cost from here** (estimates; $13.89 of the $60 is spent). As planned: $150 to $210. With one ledger base build in place of three: $100 to $145. Waiting-queue only: $45 to $60, which gives no verdict, because the bars need both targets. None of these fits in the $46.11 that is left.
+
+**Decided 2026-12-24** (owner's answer: "Yes, comparison first"). The gate's comparison half runs first, for up to $10 of the $60, its two probes included. The engine half waits for the owner's decision on its cost.
+
+1. **Comparison half.** Set A, both targets, three runs a case: the Opus read, the Haiku read and the tool-using agent, 108 runs. These are the gate's own runs and are not repeated. They are judged blind when they are done.
+2. **Owner's decision** on the engine half, with the number of defects that the Opus read could have confirmed.
+3. **Engine half**, if approved: waiting-queue first, then ledger. It stops after waiting-queue when a bar can no longer be met: when the defects still open cannot bring the engine to 6 and to the Opus read's count, or when two healthy runs are already not clean. A gate stopped this way is recorded as not passed.
+
+**Frozen before the first comparison run**, so that no result of the comparison can shape the engine or the rules:
+
+| Item | Value |
+| --- | --- |
+| Engine | `54b7273770eb3ec8b2b09e3b82756a603aaf1284`, release binary SHA-256 `db7e11315c626b1dd2dd4d4e0b6d125d5beb5987d7dcea0d572fda9d3f573ebf` |
+| Evaluator | `30f0373196cc66a27e4cbeb41946e4ea21ad371b` |
+| Set A manifests | waiting-queue `a733ae5252d465f9dc4b2c127000e72d5d2ca46538e2304f48d351c1f8dd5bfc`, ledger `387dd5bedb83121c3b7553f10b3ff13226c5d30419d06cb49b1c570ef660a311` |
+| `claude` tool | 2.1.355, sign-in profile `default` |
+| Models | Engine and Opus read `claude-opus-5-5`; Haiku read and tool-using agent `claude-haiku-5-5` |
+| Limits of one comparison run | $2.50, 60 turns, 1,800 seconds |
+
+If the engine changes after the first comparison run, the gate's engine half on set A is no longer blind to the comparison. The change and its reason are then recorded beside the result, and the owner decides whether set A still counts.
 
 ## Phase 2B: slim lifecycle and review page
 
