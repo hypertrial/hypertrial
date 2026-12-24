@@ -85,6 +85,11 @@ pub struct NewChecksReport {
     pub downgraded: Vec<RecordId>,
     /// What the model calls of the step cost, in dollars.
     pub cost_usd: Cost,
+    /// The pairs of Sources Disagree whose judgement was kept (O97).
+    pub sources_judged: usize,
+    /// The pairs of Sources Disagree whose reply was refused as a whole, so they were not judged. A stop leaves its pairs as
+    /// `stopped.unfinished` instead.
+    pub sources_not_judged: usize,
     /// Set when a budget stop or a failed call ended the step.
     pub stopped: Option<StoppedEntry>,
 }
@@ -382,6 +387,8 @@ impl NewChecksReport {
                 })
                 .collect(),
             malformed: step.malformed.clone(),
+            sources_judged: 0,
+            sources_not_judged: 0,
             no_diff: step.no_diff.clone(),
             downgraded: downgraded.to_vec(),
             cost_usd: cost,

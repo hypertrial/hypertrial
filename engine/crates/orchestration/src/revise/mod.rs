@@ -544,8 +544,14 @@ pub fn revise(
     };
     // Sources Disagree (O97) judges the pairs at the changed revision, so it runs after the join and before the step's line.
     if let Some(stepped) = step.as_mut() {
-        // A stopped step skips Sources Disagree (O97).
-        let changed_inventory = if extension.report.stopped.is_none() {
+        // A stopped step skips Sources Disagree, unless the stop is in it: then its own log is replayed, and its kept pairs with
+        // it (O97).
+        let stopped_in_sources = extension
+            .report
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| stopped.stage == crate::prompt::sources_disagree::STAGE);
+        let changed_inventory = if extension.report.stopped.is_none() || stopped_in_sources {
             Some(inventory_of(
                 &revision,
                 &changed.changed,
@@ -579,17 +585,19 @@ pub fn revise(
             None => None,
         };
         if let Some(sources) = sources {
-            if let Some(stopped) = sources.stopped {
-                extension.report.stopped = Some(stopped);
-            } else {
-                extension.sources = true;
-                extension.suspected = sources.suspected;
-            }
-            if sources.malformed {
+            // Sources Disagree ran, with or without a stop: what it judged is kept, and its stop ends the step (O97).
+            extension.sources = true;
+            extension.suspected = sources.suspected;
+            extension.sources_judged = sources.judged;
+            extension.sources_not_judged = sources.not_judged;
+            if sources.not_judged > 0 {
                 extension
                     .report
                     .malformed
                     .push(crate::prompt::sources_disagree::STAGE.to_owned());
+            }
+            if let Some(stopped) = sources.stopped {
+                extension.report.stopped = Some(stopped);
             }
         }
         extend::record(&mut stepped.run, &extension)?;
@@ -632,6 +640,11 @@ pub fn revise(
             spent,
         );
         report.added_claims = claim_ids(&extension.base);
+        for check in &mut report.checks {
+            check.added_claim = report.added_claims.contains(&check.claim);
+        }
+        report.sources_judged = extension.sources_judged;
+        report.sources_not_judged = extension.sources_not_judged;
         report
     });
     let changed_inventory = match &step {

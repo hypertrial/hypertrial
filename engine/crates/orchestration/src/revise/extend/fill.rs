@@ -6,7 +6,7 @@ use super::{Ended, Stopped};
 use crate::build::claims;
 use crate::build::inventory::Inventory;
 use crate::build::state::{StageOut, State};
-use crate::build::{Halt, Run, obligations};
+use crate::build::{Halt, Refusal, Run, obligations};
 use crate::prompt;
 use hypertrial_contracts::{Record, RecordId, Symbol};
 use std::collections::BTreeSet;
@@ -32,8 +32,8 @@ enum Next {
 }
 
 /// Runs the fill over `symbols`, which the selection gave, with the base's `records`. A malformed reply of `claims-inferred`
-/// or `obligations` ends the fill; a malformed `fidelity` reply is counted by the build's judgement. A budget stop is reported in
-/// [`Filled::stopped`], and other faults end the step.
+/// or `obligations` ends the fill; a malformed `fidelity` reply, or one of its re-derivations, leaves only its claim uncovered
+/// (O97). A budget stop is reported in [`Filled::stopped`], and other faults end the step.
 pub(super) fn run(
     run: &mut Run<'_>,
     inventory: &Inventory,
@@ -73,14 +73,26 @@ pub(super) fn run(
             &mut state,
             &mut malformed,
             prompt::fidelity::STAGE,
-            |run, state| obligations::judge(run, inventory, state),
+            |run, state| obligations::judge_with(run, inventory, state, Refusal::Step),
         );
     }
     match next {
-        Ok(_) => Ok(Filled {
-            malformed,
-            ..kept(&state, &base)
-        }),
+        Ok(_) => {
+            // The claims whose judgement a refused reply left uncovered, by the stage that got the reply (the counts of the
+            // stage, which a resume replays too).
+            for (name, count) in &state.counts {
+                if let Some(stage) = name.strip_prefix("fill.malformed.") {
+                    malformed.extend(std::iter::repeat_n(
+                        stage.to_owned(),
+                        usize::try_from(*count).unwrap_or(usize::MAX),
+                    ));
+                }
+            }
+            Ok(Filled {
+                malformed,
+                ..kept(&state, &base)
+            })
+        }
         // A budget stop ends the step, and nothing of the fill is kept.
         Err(Ended::Stop { stage, reason }) => Ok(Filled {
             stopped: Some(Stopped {
@@ -114,7 +126,7 @@ fn stage(
 }
 
 /// The new records that have an obligation, and the symbols they fill.
-fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
+pub(super) fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
     let with_obligation: BTreeSet<&RecordId> = state
         .records
         .values()
@@ -151,6 +163,20 @@ fn kept(state: &State, base: &BTreeSet<RecordId>) -> Filled {
             _ => records.push(record.clone()),
         }
     }
+    // A source or an assumption that no kept edge names was written for a claim that is not kept, or for none: it is dropped
+    // with that claim, so it is neither stored nor reported missing (O97).
+    let named: BTreeSet<RecordId> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Cites(edge) => Some(edge.to.id().clone()),
+            Record::RestsOn(edge) => Some(edge.to.id().clone()),
+            _ => None,
+        })
+        .collect();
+    records.retain(|record| match record {
+        Record::Source(_) | Record::Assumption(_) => named.contains(record.id()),
+        _ => true,
+    });
     Filled {
         records,
         filled,

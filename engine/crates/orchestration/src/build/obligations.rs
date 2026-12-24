@@ -7,7 +7,7 @@ use super::claims::{common, model};
 use super::inventory::Inventory;
 use super::journal::CallInfo;
 use super::state::{StageOut, State};
-use super::{Run, Step};
+use super::{Halt, Refusal, Run, Step};
 use crate::ports::IdKind;
 use crate::prompt::{fidelity, obligations as prompt_obligations};
 use crate::validate::{array, exact_keys, integer, string, text};
@@ -98,42 +98,76 @@ pub(crate) fn derive(run: &mut Run<'_>, inventory: &Inventory, state: &State) ->
 /// Stage S3f. Judges each claim's obligations, re-derives once where they do not cover the claim, and writes the
 /// obligations judged `part_of_claim` with their edges.
 pub(crate) fn judge(run: &mut Run<'_>, inventory: &Inventory, state: &State) -> Step<StageOut> {
+    judge_with(run, inventory, state, Refusal::Build)
+}
+
+/// The fidelity judgement of every claim. In a step (`Refusal::Step`), a reply refused as a whole leaves only its claim
+/// uncovered: nothing of that claim is written, the claim is counted under `fill.malformed.<stage>`, and the others are
+/// judged (O97). In a build, the refusal ends the stage (O86).
+pub(crate) fn judge_with(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    refusal: Refusal,
+) -> Step<StageOut> {
     let mut out = StageOut::default();
     for claim in state.claims() {
-        let mut held = held_for(state, &claim.common.id);
-        let mut outcome = judge_claim(run, claim, &held, &mut out)?;
-        // Obligations judged in the first round and not kept are dropped, even when the re-derivation replaces them.
-        let mut dropped = 0;
-        if !is_covered(&outcome) {
-            dropped += held.len() - kept(&outcome).len();
-            let missing = match &outcome {
-                Some(judgement) => judgement.missing.clone(),
-                None => "the fidelity reply was refused".to_owned(),
-            };
-            held = rederive(run, inventory, claim, &missing, &mut out)?;
-            outcome = judge_claim(run, claim, &held, &mut out)?;
-        }
-        if outcome.is_none() {
-            out.count("fidelity.malformed", 1);
-        }
-        let keep = kept(&outcome);
-        dropped += held.len() - keep.len();
-        for index in keep {
-            let pair = &held[index];
-            out.written.push(pair.obligation.clone());
-            out.written.push(pair.derives.clone());
-        }
-        if dropped > 0 {
-            out.count(
-                "obligations.dropped",
-                u64::try_from(dropped).unwrap_or(u64::MAX),
-            );
-        }
-        if !is_covered(&outcome) {
-            out.uncovered.push(claim.common.id.to_string());
+        let (written, held) = (out.written.len(), out.held.len());
+        match judge_one(run, inventory, state, claim, &mut out) {
+            Ok(()) => {}
+            Err(Halt::Malformed { stage, .. }) if refusal == Refusal::Step => {
+                out.written.truncate(written);
+                out.held.truncate(held);
+                out.count(&format!("fill.malformed.{stage}"), 1);
+                out.uncovered.push(claim.common.id.to_string());
+            }
+            Err(halt) => return Err(halt),
         }
     }
     Ok(out)
+}
+
+/// The judgement of one claim: its held obligations are kept as the reply says, or derived again when it is not covered.
+fn judge_one(
+    run: &mut Run<'_>,
+    inventory: &Inventory,
+    state: &State,
+    claim: &Claim,
+    out: &mut StageOut,
+) -> Step<()> {
+    let mut held = held_for(state, &claim.common.id);
+    let mut outcome = judge_claim(run, claim, &held, out)?;
+    // Obligations judged in the first round and not kept are dropped, even when the re-derivation replaces them.
+    let mut dropped = 0;
+    if !is_covered(&outcome) {
+        dropped += held.len() - kept(&outcome).len();
+        let missing = match &outcome {
+            Some(judgement) => judgement.missing.clone(),
+            None => "the fidelity reply was refused".to_owned(),
+        };
+        held = rederive(run, inventory, claim, &missing, out)?;
+        outcome = judge_claim(run, claim, &held, out)?;
+    }
+    if outcome.is_none() {
+        out.count("fidelity.malformed", 1);
+    }
+    let keep = kept(&outcome);
+    dropped += held.len() - keep.len();
+    for index in keep {
+        let pair = &held[index];
+        out.written.push(pair.obligation.clone());
+        out.written.push(pair.derives.clone());
+    }
+    if dropped > 0 {
+        out.count(
+            "obligations.dropped",
+            u64::try_from(dropped).unwrap_or(u64::MAX),
+        );
+    }
+    if !is_covered(&outcome) {
+        out.uncovered.push(claim.common.id.to_string());
+    }
+    Ok(())
 }
 
 /// The positions of the obligations judged `part_of_claim`.

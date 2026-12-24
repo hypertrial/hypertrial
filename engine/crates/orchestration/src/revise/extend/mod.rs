@@ -21,7 +21,7 @@ use crate::Error as StoreError;
 use crate::build::disagree;
 use crate::build::inventory::{Inventory, role_of};
 use crate::build::state::{SearchStatus, StageStatus, State, Suspected};
-use crate::build::{self, BuildError, Halt, Run};
+use crate::build::{self, BuildError, Halt, Refusal, Run};
 use crate::ports::{CheckRunner, ModelCalls, NonceSource};
 use crate::prompt::{PromptError, sources_disagree};
 use crate::store::Store;
@@ -29,6 +29,7 @@ use hypertrial_contracts::{
     Digest, Network, Obligation, Record, RecordId, RelPath, Revision, Source, SourceRole, Symbol,
 };
 use hypertrial_repository::{Change, FileChange, Language, RepositoryError, Snapshot};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +87,10 @@ pub(super) struct Extension {
     pub(super) sources: bool,
     /// The pairs of Sources Disagree that disagree. They are questions, not findings, and the report lists them as `suspected`.
     pub(super) suspected: Vec<Suspected>,
+    /// The pairs of Sources Disagree whose judgement was kept (O97).
+    pub(super) sources_judged: usize,
+    /// The pairs of Sources Disagree whose reply was refused as a whole, so they were not judged (O97).
+    pub(super) sources_not_judged: usize,
 }
 
 /// The report's `new_checks` (O95 to O97), as the loop decides it.
@@ -244,11 +249,15 @@ pub(super) fn run(
     // is not resumed (O96).
     let limit = match logged {
         Some(logged) => {
-            // A complete run finished every group. A stopped one finished fewer than the groups it selected, since the stop is
-            // in one of them. Any other count is not this run, so nothing is replayed or asked (O96).
-            // A stop in the fill leaves no group selected for the run, and then none is finished.
+            // A complete run finished every group. A stop in a group stage finished fewer than the groups it selected, since the
+            // stop is in one of them. A stop in Sources Disagree (step 7) comes after every group (O97). Any other count is not
+            // this run, so nothing is replayed or asked (O96). A stop in the fill leaves no group selected for the run, and
+            // then none is finished.
             let fits = match &logged.stopped {
                 None => logged.groups == groups.len(),
+                Some(stopped) if stopped.stage == crate::prompt::sources_disagree::STAGE => {
+                    logged.groups == groups.len()
+                }
                 Some(_) if groups.is_empty() => logged.groups == 0,
                 Some(_) => logged.groups < groups.len(),
             };
@@ -614,7 +623,7 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
         "check_runs": extension.check_runs,
         "sources": extension.sources,
         "stopped": stopped,
-        "records": digests,
+        "records": digests.clone(),
     });
     let bytes = serde_json_canonicalizer::to_vec(&payload)
         .map_err(|error| ReviseError::Internal(format!("the step log: {error}")))?;
@@ -628,20 +637,34 @@ pub(super) fn record(run: &mut Run<'_>, extension: &Extension) -> Result<(), Rev
             .index
             .append(
                 &run.dir,
-                &json!({"kind": "stage", "stage": STEP, "log": log.to_string()}),
+                // The records are named by the index as well as by the log: `verify` reads a stage line's records to see them
+                // referenced (store/run.rs).
+                &json!({"kind": "stage", "stage": STEP, "log": log.to_string(), "records": digests}),
             )
             .map_err(|halt| ReviseError::Internal(describe(halt))),
     }
 }
 
-/// What Sources Disagree gave: its pairs that disagree, whether its reply was malformed, and a budget stop, which ends it.
+/// What Sources Disagree gave a step: the pairs that disagree, the pairs judged and not judged, and the stop that ended the stage.
 pub(super) struct Sources {
     /// The pairs that disagree.
     pub(super) suspected: Vec<Suspected>,
-    /// Whether the reply of the stage was malformed, so its pairs were not judged.
-    pub(super) malformed: bool,
-    /// The budget stop, when one ended the stage.
+    /// The pairs whose judgement was kept.
+    pub(super) judged: usize,
+    /// The pairs whose reply was refused as a whole, so they were not judged.
+    pub(super) not_judged: usize,
+    /// The budget stop or failed call that ended the stage, with the pairs it left unjudged as `unfinished`.
     pub(super) stopped: Option<Stopped>,
+}
+
+/// The stage's own log, which a resume replays: what the stage kept, before any stop.
+#[derive(Serialize, Deserialize)]
+struct SourcesLog {
+    suspected: Vec<Suspected>,
+    judged: usize,
+    not_judged: usize,
+    left: usize,
+    stopped: Option<(String, String)>,
 }
 
 /// Whether the change asks for Sources Disagree: a document or a test of it changed (O97).
@@ -674,40 +697,59 @@ pub(super) fn sources(
             && !missing.contains(&one.common.id)
             && !missing.contains(&two.common.id)
     };
-    let mut state = State {
+    let state = State {
         records: records
             .iter()
             .map(|record| (record.id().clone(), record.clone()))
             .collect(),
         ..State::default()
     };
-    match run.stage(sources_disagree::STAGE, &mut state, |run, state| {
-        disagree::run(run, changed, state, &keep)
-    }) {
-        Ok(()) => Ok(Some(Sources {
-            suspected: state.suspected,
-            malformed: false,
-            stopped: None,
-        })),
-        Err(Halt::Malformed { .. }) => Ok(Some(Sources {
-            suspected: Vec::new(),
-            malformed: true,
-            stopped: None,
-        })),
-        Err(Halt::Stop { stage, reason }) => Ok(Some(Sources {
-            suspected: Vec::new(),
-            malformed: false,
-            stopped: Some(Stopped {
-                stage: stage.to_owned(),
-                reason,
-                unfinished: 0,
-            }),
-        })),
-        Err(halt) => {
-            let run_id = run.dir.id().clone();
-            Err(failed(Ended::from(halt), &run_id))
+    // The stage's own log holds what it kept, so a resume replays it without a call, a stop included (O97). A refused pair
+    // and a stop are final, as in the run's other stages.
+    let log = match run.index.stage(sources_disagree::STAGE) {
+        Some(log) => {
+            let bytes = run.store.get_log(&log)?;
+            serde_json::from_slice::<SourcesLog>(&bytes)
+                .map_err(|error| ReviseError::Internal(format!("the sources log: {error}")))?
         }
-    }
+        None => {
+            let found = match disagree::pairs(run, changed, &state, &keep, Refusal::Step) {
+                Ok(found) => found,
+                Err(halt) => {
+                    let run_id = run.dir.id().clone();
+                    return Err(failed(Ended::from(halt), &run_id));
+                }
+            };
+            let log = SourcesLog {
+                suspected: found.out.suspected,
+                judged: found.judged,
+                not_judged: found.not_judged,
+                left: found.left,
+                stopped: found.stopped,
+            };
+            let bytes = serde_json_canonicalizer::to_vec(&log)
+                .map_err(|error| ReviseError::Internal(format!("the sources log: {error}")))?;
+            let stored = run.store.put_log(&bytes)?;
+            run.index
+                .append(
+                    &run.dir,
+                    &json!({"kind": "stage", "stage": sources_disagree::STAGE, "log": stored.to_string()}),
+                )
+                .map_err(|halt| ReviseError::Internal(describe(halt)))?;
+            log
+        }
+    };
+    let stopped = log.stopped.map(|(stage, reason)| Stopped {
+        stage,
+        reason,
+        unfinished: log.left,
+    });
+    Ok(Some(Sources {
+        suspected: log.suspected,
+        judged: log.judged,
+        not_judged: log.not_judged,
+        stopped,
+    }))
 }
 
 /// Completes the run of the step once the revise made `network` (O96): stores its manifest, then appends its `complete` entry.

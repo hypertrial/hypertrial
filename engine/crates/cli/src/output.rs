@@ -395,6 +395,8 @@ mod tests {
             dropped: Vec::new(),
             inexpressible: Vec::new(),
             malformed: Vec::new(),
+            sources_judged: 0,
+            sources_not_judged: 0,
             no_diff: Vec::new(),
             downgraded: Vec::new(),
             cost_usd: cost,

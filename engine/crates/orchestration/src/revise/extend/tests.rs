@@ -1411,3 +1411,118 @@ fn a_control_fault_sends_the_control_trace_in_the_second_request() {
     // The control trace runs a second enqueue of "b", which the body does not: only the control trace has it.
     assert!(text.contains("\"b\""), "{text}");
 }
+
+/// What the fill keeps (S3, and the fill's edges): a claim that is not kept takes its own sources, assumptions and edges with
+/// it, and a source or an assumption that no kept edge names is dropped. A base source is not among the new records.
+#[test]
+fn the_fill_drops_what_no_kept_claim_names() {
+    use super::fill::kept;
+    use crate::build::state::State;
+    use hypertrial_contracts::{
+        Assumption, AssumptionRef, AssumptionStatement, Basis, Cites, Claim, ClaimRef, ClaimStatus,
+        Derives, LineRange, ObligationRef, RelPath, RestsOn, Source, SourceRef, SourceRole, Symbol,
+        Text,
+    };
+    use std::collections::BTreeSet;
+    let revision = Revision::new(&Digest::of_bytes(b"fill").to_string()).expect("a revision");
+    let common = |id: &str| Common {
+        id: RecordId::new(id).expect("id"),
+        revision: revision.clone(),
+        provenance: Provenance::Engine,
+    };
+    let subject = Symbol::new("waiting_queue.queue.WaitingQueue.__init__").expect("symbol");
+    let statement = Statement {
+        subject: subject.clone(),
+        condition: Text::new("a queue is built").expect("text"),
+        guarantee: Text::new("the capacity is stored").expect("text"),
+    };
+    let source = |id: &str| {
+        Record::Source(Source {
+            common: common(id),
+            path: RelPath::new("waiting_queue/queue.py").expect("path"),
+            lines: LineRange::new(1, 1).expect("lines"),
+            role: SourceRole::Code,
+            content_digest: Digest::of_bytes(id.as_bytes()),
+        })
+    };
+    let assumption = |id: &str| {
+        Record::Assumption(Assumption::new(
+            common(id),
+            AssumptionStatement {
+                subject: subject.clone(),
+                condition: Text::new("callers wait").expect("text"),
+            },
+            Text::new("they do not").expect("text"),
+        ))
+    };
+    let claim = |id: &str| {
+        Record::Claim(
+            Claim::new(
+                common(id),
+                subject.clone(),
+                Basis::Stated,
+                ClaimStatus::Observed,
+                statement.clone(),
+            )
+            .expect("claim"),
+        )
+    };
+    let cites = |id: &str, from: &str, to: &str| {
+        Record::Cites(Cites {
+            common: common(id),
+            from: ClaimRef::new(RecordId::new(from).expect("id")),
+            to: SourceRef::new(RecordId::new(to).expect("id")),
+        })
+    };
+    let rests = |id: &str, from: &str, to: &str| {
+        Record::RestsOn(RestsOn {
+            common: common(id),
+            from: ClaimRef::new(RecordId::new(from).expect("id")),
+            to: AssumptionRef::new(RecordId::new(to).expect("id")),
+        })
+    };
+    let derives = |id: &str, from: &str, to: &str| {
+        Record::Derives(Derives {
+            common: common(id),
+            from: ClaimRef::new(RecordId::new(from).expect("id")),
+            to: ObligationRef::new(RecordId::new(to).expect("id")),
+        })
+    };
+    let base_source = "src-base";
+    let mut state = State::default();
+    for record in [
+        source(base_source),
+        claim("clm-kept"),
+        derives("drv-kept", "clm-kept", "obl-kept"),
+        cites("cts-kept", "clm-kept", "src-kept"),
+        cites("cts-base", "clm-kept", base_source),
+        rests("rst-kept", "clm-kept", "asm-kept"),
+        source("src-kept"),
+        assumption("asm-kept"),
+        claim("clm-dropped"),
+        cites("cts-dropped", "clm-dropped", "src-dropped"),
+        rests("rst-dropped", "clm-dropped", "asm-kept"),
+        rests("rst-dropped-own", "clm-dropped", "asm-dropped"),
+        source("src-dropped"),
+        assumption("asm-dropped"),
+    ] {
+        state.records.insert(record.id().clone(), record);
+    }
+    let base: BTreeSet<RecordId> = [RecordId::new(base_source).expect("id")].into();
+
+    let filled = kept(&state, &base);
+
+    let ids: BTreeSet<String> = filled
+        .records
+        .iter()
+        .map(|record| record.id().to_string())
+        .collect();
+    let expected: BTreeSet<String> = [
+        "clm-kept", "drv-kept", "cts-kept", "cts-base", "rst-kept", "src-kept", "asm-kept",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(ids, expected);
+    assert_eq!(filled.filled.len(), 1);
+}

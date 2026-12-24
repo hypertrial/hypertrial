@@ -261,6 +261,17 @@ pub(crate) enum Halt {
 /// A stage's result: the value, or the reason it stopped.
 pub(crate) type Step<T> = Result<T, Halt>;
 
+/// How a stage of a step treats a reply refused as a whole, or a stop (O97). A build ends the stage at either (S9), and its
+/// output is lost with it. A step judges what it can: a refused reply is not judged, and the stage goes on with the others.
+/// A stop ends the step's stage with what it judged before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// A build: a refused reply or a stop ends the stage.
+    Build,
+    /// A step: a refused reply is not judged, and the stage goes on; a stop keeps what was judged before it.
+    Step,
+}
+
 macro_rules! halt_from {
     ($($source:ty => $variant:expr),* $(,)?) => {
         $(impl From<$source> for Halt {
