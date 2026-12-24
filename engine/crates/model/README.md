@@ -307,8 +307,9 @@ nothing, so every failure here is charged its worst case, as Claude's are until 
 
 **Diagnostics.** `OpenAiProvider::diagnostics()` returns a `DiagnosticsHandle`. Take it before the provider moves into the
 gateway. Its `last()` gives the last attempt's `Diagnostics`: the reply's `model`, `service_tier`, `status`,
-`reasoning_tokens` and `content_type` (the media type without its parameters). Each attempt resets them, and whatever the
-result was, they hold what the final response said. A text that is not a plausible identifier, or that holds the key, is
+`reasoning_tokens` and `content_type` (the media type without its parameters). For an error reply they also hold the HTTP
+`http_status`, and the body's `error.type` and `error.code`, each under the identifier rule, so a failed call says why
+without its message. Each attempt resets them, and whatever the result was, they hold what the final response said. A text that is not a plausible identifier, or that holds the key, is
 recorded as `invalid`. The diagnostics are not in `Response`, `Usage` or the transfer log. The live probe prints them.
 
 **Request id.** The header `x-request-id`, under the identifier rule of "Request ids". The transfer log records it as the
@@ -637,8 +638,9 @@ On success it prints one JSON object on stdout with these fields and no others: 
 model echoed, the stop reason, the request id, the usage, the cost, the reserved worst case for one attempt, whether the
 structured answer validated, the attempts, and the log path. The request id is `null` when the reply has no `request-id`
 header, and `invalid` when the value does not match the pattern above. For `openai`, the object also has `provider` and
-`diagnostics`: the reply's model, service tier, status, reasoning tokens and content type. On a call error it prints one
-object with the error variant and its charge, and for `openai` the diagnostics too, then fails. It never prints the key,
+`diagnostics`: the reply's model, service tier, status, reasoning tokens and content type, and on an error reply the HTTP
+status, `error.type` and `error.code`. On a call error it prints one object with the error variant and its charge, and for
+`openai` the diagnostics too, then fails. It never prints the key,
 the token, the request body, the headers or the answer. Record the answers against the "Before the first live call" list.
 
 ## Models and prices

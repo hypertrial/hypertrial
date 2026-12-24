@@ -12,8 +12,9 @@ use std::fmt;
 
 /// The flags a resume of the new-checks step of an Anthropic run must give, with the values left to the operator: the
 /// engine does not know them. A resume must give the same base, change, package and `--max-new-obligations` as its run,
-/// and the model and the budget are checked against the run's provider, model and effort (O102). The live mode and the
-/// credential are needed for a call to be sent.
+/// and the provider, model and effort are checked against the run's (O102). The budget is not the run's: it is the target's
+/// cumulative budget, so a resume may give another `--max-dollars`. The live mode and the credential are needed for a call
+/// to be sent.
 pub const STEP_RESUME_FLAGS: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]";
 
 /// The flags of a resume of an OpenAI run's new-checks step: the same as [`STEP_RESUME_FLAGS`], with the provider, and the

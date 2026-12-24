@@ -119,9 +119,11 @@ Exit 4 has three cases:
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
   result is numbered before the runner is asked. A `revise` whose new-checks step lost the runner after its run started
   names the run and the flags its resume must give: `; resume with --resume <run> --model <id> --max-dollars <usd>
-  --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile NAME]`. A resume must give the
-  same base, change, package and `--max-new-obligations` as its run, or it is a usage error (exit 2). The model and the
-  budget may differ, and the resume runs the step under the same run identifier.
+  --max-new-obligations <n> --provider openai --model-mode live --credentials keychain` for an OpenAI run (the
+  `--provider openai` is omitted for a Claude run, and the Claude hint is unchanged). A resume must give the same base,
+  change, package and `--max-new-obligations` as its run, or it is a usage error (exit 2). Only the budget may differ: the
+  provider, model and effort must be the run's (O102), or the resume is refused with exit 2 before anything is written or
+  sent. The resume runs the step under the same run identifier.
 
 Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is a stop at a model call (the model refused, the budget
 ran out, the call failed, or the call could not be sent), and 4 is the runner. A call-time sign-in failure stays exit 3. The

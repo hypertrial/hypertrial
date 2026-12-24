@@ -109,7 +109,7 @@ In US dollars per million tokens, standard tier, from OpenAI's pricing page and 
 
 ## Runs record the provider and the model
 
-- The `run` line, the first of a run's index, gets a field `model`: `{"provider", "model", "effort"}`. `effort` is `xhigh` for OpenAI and null for Claude, whose request carries none. `ModelCalls` gets a method that states the three. Both `build` and the new-checks step write the field, in every model mode.
+- The `run` line, the first of a run's index, gets a field `model`: `{"provider", "model", "effort"}`. `effort` is `xhigh` for OpenAI and null for Claude, whose request carries none. A run line's `effort` may hold any other text or null, and `verify` and the readers accept it; a resume whose effort differs from the run's is refused as a usage error (exit 2), as for the provider and the model, so an effort change in the code does not make an existing store fault. `ModelCalls` gets a method that states the three. Both `build` and the new-checks step write the field, in every model mode.
 - A resume whose provider, model or effort differs is refused as a usage error (exit 2), naming what the run began with. Nothing is written or sent first. The one exception is the target's transfer log, which a live port may create empty, as today.
 - A run line without the field is from before this change. It counts as `anthropic` with no effort. Its model is the one its last transfer with the outcome `replied` names; other outcomes are journaled as `unknown` or `none` and do not count. With no such transfer, any Claude model may resume it. `verify` accepts such a line, and refuses a `model` field of another shape.
 - **This changes Claude in one way.** Until now a resume could name another model. The owner asked that it cannot.
