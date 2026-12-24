@@ -2,7 +2,9 @@
 //! the code file that defines the symbols, the obligations, and the bodies of the traces as numbered text. It names no
 //! change, so the reviewer judges each trace on its own.
 
-use super::{Prompt, PromptError, Repair, included, numbered_items, record_part};
+use super::{
+    LEADING_STEP_RULE, Prompt, PromptError, Repair, included, numbered_items, record_part,
+};
 use crate::build::call::{Checked, Keyed};
 use crate::ports::Part;
 use hypertrial_contracts::{Record, RelPath};
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 /// The stage's name, as the journal and the rejected list name it.
 pub const STAGE: &str = "check-review";
 /// The prompt's version.
-pub const PROMPT_VERSION: &str = "check-review/1";
+pub const PROMPT_VERSION: &str = "check-review/2";
 
 /// The schema of the reply: one review for each trace, with two answers and a reason.
 pub fn schema() -> Value {
@@ -60,7 +62,9 @@ pub fn prompt(
     Ok(Prompt {
         stage: STAGE,
         prompt_version: PROMPT_VERSION,
-        instruction: INSTRUCTION.replace("{package}", package),
+        instruction: INSTRUCTION
+            .replace("{leading}", LEADING_STEP_RULE)
+            .replace("{package}", package),
         parts,
         schema: schema(),
         repair: Repair::RefusalWins,
@@ -245,7 +249,7 @@ How to read a trace:
 
 Answer two questions about each trace.
 1. tests_obligation: does the trace set up the condition of its obligation, and then observe its guarantee? Answer false when the condition is never set up, when no expectation reads what the guarantee says, or when the trace is about something else.
-2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. Each call and assignment states how it ends. A call whose return value neither the obligation nor a later step needs expects `completes` with a `save`. This holds for the call under test too. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
+2. only_required: is every expectation in the trace required by the obligation, or by the setup that it needs? Look at each `expect` and each observation, in every step. Answer false when one of them fixes something that the obligation does not require, even if the code in the file does it: for example the wording of a message, an order that the obligation does not state, or an attribute that the obligation does not name, unless the guarantee is read through it. Each call and assignment states how it ends. A call whose return value neither the obligation nor a later step needs expects `completes` with a `save`. This holds for the call under test too. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing. {leading}
 
 Answer from the obligation's sentence and the trace. Use the code only to see what the names mean. Do not judge whether the code meets an expectation, and do not judge whether the obligation is a good one or whether another check would be better.
 
@@ -256,7 +260,7 @@ Reply with JSON only, matching the schema: `{"reviews": [{"check": n, "tests_obl
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{PROMPT_VERSION, STAGE, prompt, settle};
+    use super::{LEADING_STEP_RULE, PROMPT_VERSION, STAGE, prompt, settle};
     use crate::ports::Part;
     use hypertrial_contracts::{
         Common, Obligation, Provenance, Record, RecordId, RelPath, Revision, Statement, Symbol,
@@ -306,6 +310,23 @@ pub(crate) mod tests {
         assert!(
             text.contains("the traces, numbered 1 to n"),
             "the traces are numbered"
+        );
+    }
+
+    /// The review states the rule in the words the writing request uses, and fills its placeholder (O96).
+    #[test]
+    fn the_review_request_states_the_rule_the_writing_request_states() {
+        let (_dir, snapshot) = snapshot();
+        let file = RelPath::new("pkg/queue.py").expect("a path");
+        let traces = vec![r#"{"steps": []}"#.to_owned()];
+        let built = prompt(&snapshot, &file, &[], &traces, "pkg").expect("the prompt");
+        assert!(
+            built.instruction.contains(LEADING_STEP_RULE),
+            "the rule is stated"
+        );
+        assert!(
+            !built.instruction.contains("{leading}"),
+            "the placeholder is filled"
         );
     }
 
@@ -556,7 +577,7 @@ pub(crate) mod tests {
         let digest = hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "5bac61a10dc87d4a8fc9e919f7f03f57b48d6b949cd058141756ccda0dd5c70f"
+            "5c743527eff0f941cbf0d61de3143a2993c118aed7443cd4d931836b68628289"
         );
     }
 }

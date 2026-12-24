@@ -663,7 +663,7 @@ class WaitingQueue:
         };
         let prompt = Prompt {
             stage: "checks-change",
-            prompt_version: "checks-change/1",
+            prompt_version: "checks-change/2",
             instruction: "Write the checks.".to_owned(),
             parts: Vec::new(),
             schema: prompt_checks::schema(),
