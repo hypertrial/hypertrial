@@ -14,8 +14,10 @@
 mod allow;
 mod budget;
 mod claude;
+mod common;
 mod credentials;
 mod gateway;
+mod openai;
 mod pricing;
 mod provenance;
 mod provider;
@@ -30,10 +32,12 @@ pub mod fake;
 
 pub use allow::{AllowError, AllowRule};
 pub use budget::{Budget, BudgetError};
-pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider, ConfigError};
+pub use claude::{ANTHROPIC_BASE_URL, ClaudeProvider};
+pub use common::ConfigError;
 pub use credentials::{
     AntProfile, ApiKey, Credential, CredentialError, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE,
-    SecretSource, SecretStore, SystemStore, load_api_key, load_api_key_from_any,
+    OPENAI_KEYCHAIN_ACCOUNT, OPENAI_KEYCHAIN_SERVICE, OpenAiKey, SecretSource, SecretStore,
+    SystemStore, load_api_key, load_api_key_from_any, load_openai_key,
 };
 #[cfg(feature = "fake")]
 pub use gateway::take_synced_directories;
@@ -41,6 +45,7 @@ pub use gateway::{
     CallError, Completion, Gateway, MonotonicClock, OpenError, RetryPolicy, Sleeper, ThreadSleeper,
     create_dir_durably, sync_dir,
 };
+pub use openai::{Diagnostics, DiagnosticsHandle, OPENAI_BASE_URL, OpenAiProvider};
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
 pub use provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts, RequestId};

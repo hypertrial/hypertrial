@@ -250,6 +250,23 @@ fn kind_name(kind: hypertrial_repository::SymbolKind) -> &'static str {
     }
 }
 
+/// The reply schema of every stage that has one, by the name of its module. A test in the CLI crate sends each of them
+/// through the OpenAI provider's strict check, and a test here checks that no module with a schema is left out.
+pub fn all_schemas() -> Vec<(&'static str, Value)> {
+    vec![
+        ("check_review", check_review::schema()),
+        ("checks", checks::schema()),
+        ("checks_change", checks_change::schema()),
+        ("claims_inferred", claims_inferred::schema()),
+        ("claims_stated", claims_stated::schema()),
+        ("edges", edges::schema()),
+        ("fidelity", fidelity::schema()),
+        ("missing_claim", missing_claim::schema()),
+        ("obligations", obligations::schema()),
+        ("sources_disagree", sources_disagree::schema()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -258,6 +275,34 @@ mod tests {
         symbol_list,
     };
     use serde_json::Value;
+
+    /// Every module that defines a `schema` is listed by `all_schemas`, and nothing else is.
+    #[test]
+    fn all_schemas_lists_every_module_that_defines_a_schema() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/prompt");
+        let mut defined = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).expect("the prompt directory") {
+            let path = entry.expect("an entry").path();
+            // The module root is skipped: this file holds the text the test looks for.
+            let stage_module = path.file_name().is_some_and(|name| name != "mod.rs");
+            if stage_module && path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).expect("a module");
+                if text.contains("pub fn schema(") {
+                    defined.insert(
+                        path.file_stem()
+                            .expect("a name")
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        let listed: std::collections::BTreeSet<String> = super::all_schemas()
+            .into_iter()
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        assert_eq!(listed, defined);
+    }
 
     /// The bounds that would make the gateway refuse a whole reply. The engine refuses an out-of-bound item itself (O86).
     const BOUNDS: [&str; 6] = [

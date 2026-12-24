@@ -20,6 +20,13 @@ use zeroize::{Zeroize, Zeroizing};
 pub const KEYCHAIN_SERVICE: &str = "org.hypertrial.anthropic";
 /// The Keychain account name v1 stores the key under.
 pub const KEYCHAIN_ACCOUNT: &str = "api-key";
+/// The Keychain service name of the OpenAI key.
+pub const OPENAI_KEYCHAIN_SERVICE: &str = "hypertrial-openai";
+/// The Keychain account name of the OpenAI key.
+pub const OPENAI_KEYCHAIN_ACCOUNT: &str = "openai";
+/// The length the macOS prompt of `security add-generic-password -w` keeps. A longer value is cut to it, so a key of
+/// exactly this length was probably cut short.
+const PROMPT_KEPT: usize = 128;
 const SECURITY: &str = "/usr/bin/security";
 /// `security` exits with this status when the item does not exist. It is the expected answer, not a failure.
 const NOT_FOUND: i32 = 44;
@@ -86,6 +93,43 @@ impl fmt::Display for ApiKey {
     }
 }
 
+/// An OpenAI API key. It is the OpenAI provider's key and no other: an Anthropic key (`sk-ant-`) is refused, and an
+/// `ApiKey` cannot be given to the OpenAI provider, so neither key can be sent to the other provider. Its text is held as
+/// [`ApiKey`]'s is: `Debug` and `Display` print a placeholder, it is not `Clone`, and it is zeroed when dropped.
+#[derive(PartialEq, Eq)]
+pub struct OpenAiKey(Zeroizing<String>);
+
+impl OpenAiKey {
+    /// Accepts `value` if it has the OpenAI key shape: `sk-`, not `sk-ant-`, 20 to 300 characters in all, of letters,
+    /// digits, `-` and `_`. OpenAI does not publish this form, so the first live call checks it. The value is not echoed.
+    pub fn new(value: &str) -> Option<Self> {
+        let valid = value.starts_with("sk-")
+            && !value.starts_with("sk-ant-")
+            && (20..=300).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        valid.then(|| Self(Zeroizing::new(value.to_owned())))
+    }
+
+    /// The key text, for the request header and for scrubbing replies only.
+    pub(crate) fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for OpenAiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OpenAiKey(<redacted>)")
+    }
+}
+
+impl fmt::Display for OpenAiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// An `ant` access token, for one attempt. Like [`ApiKey`], its `Debug` prints a placeholder, it is not `Clone`, and its
 /// text is zeroed when it is dropped.
 pub(crate) struct AccessToken(Zeroizing<String>);
@@ -125,6 +169,14 @@ impl SecretSource {
             account: KEYCHAIN_ACCOUNT.to_owned(),
         }
     }
+
+    /// The Keychain item of the OpenAI key.
+    pub fn openai_keychain() -> Self {
+        Self::Keychain {
+            service: OPENAI_KEYCHAIN_SERVICE.to_owned(),
+            account: OPENAI_KEYCHAIN_ACCOUNT.to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for SecretSource {
@@ -145,6 +197,10 @@ pub enum CredentialError {
     Missing(SecretSource),
     /// The secret is set but is not shaped like an API key.
     Malformed(SecretSource),
+    /// The OpenAI key is set but is not shaped like an OpenAI key.
+    OpenAiMalformed(SecretSource),
+    /// The OpenAI key is exactly 128 characters, the length the macOS prompt keeps, so it was probably cut short.
+    OpenAiCutShort(SecretSource),
     /// The store could not be read. The reason is a fixed phrase.
     Store(&'static str),
     /// The `ant` sign-in cannot be used. The reason is a fixed phrase.
@@ -163,6 +219,14 @@ impl fmt::Display for CredentialError {
             Self::Malformed(source) => write!(
                 f,
                 "the API key in {source} is not in the expected form (sk-ant- followed by 20 to 300 letters, digits, - or _)"
+            ),
+            Self::OpenAiMalformed(source) => write!(
+                f,
+                "the OpenAI API key in {source} is not in the expected form (sk- followed by letters, digits, - or _, 20 to 300 characters in all, and not sk-ant-)"
+            ),
+            Self::OpenAiCutShort(source) => write!(
+                f,
+                "the OpenAI API key in {source} is {PROMPT_KEPT} characters long, the length the macOS prompt keeps, so it was probably cut short; save the full key as the model README describes"
             ),
             Self::Store(reason) => write!(f, "the secret store could not be read: {reason}"),
             Self::AntSignIn(reason) => write!(f, "the ant sign-in cannot be used: {reason}"),
@@ -486,6 +550,21 @@ pub fn load_api_key(
     source: &SecretSource,
 ) -> Result<ApiKey, CredentialError> {
     load_api_key_from_any(store, std::slice::from_ref(source))
+}
+
+/// Reads and checks the OpenAI API key from `source`. A value of exactly 128 characters is refused before its form is
+/// checked, because the macOS prompt keeps only that many characters and the key is then cut short.
+pub fn load_openai_key(
+    store: &dyn SecretStore,
+    source: &SecretSource,
+) -> Result<OpenAiKey, CredentialError> {
+    let value = store
+        .read(source)?
+        .ok_or_else(|| CredentialError::Missing(source.clone()))?;
+    if value.chars().count() == PROMPT_KEPT {
+        return Err(CredentialError::OpenAiCutShort(source.clone()));
+    }
+    OpenAiKey::new(&value).ok_or_else(|| CredentialError::OpenAiMalformed(source.clone()))
 }
 
 /// Reads the API key from the first of `sources` that holds one, so a later source is a fallback for an earlier one.

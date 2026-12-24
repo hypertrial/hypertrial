@@ -1,15 +1,14 @@
 //! Turns a Messages API reply into a [`Response`] or a [`ProviderError`]. These are pure functions over bytes, so they
 //! can be tested without a network. No input may panic: a reply that cannot be read is an error.
 
-use crate::provider::{INVALID, ProviderError, ReplyFacts, SECRET_PREFIX, identifier};
+use crate::common::scrub::{KEY_REASON, error_message, leaks, value_has_key};
+use crate::provider::{INVALID, ProviderError, ReplyFacts, identifier};
 use crate::response::{Response, StopReason, Usage};
 use crate::strict;
-use hypertrial_contracts::Digest;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
 const MESSAGE: &str = "message";
-const TEXT_LIMIT: usize = 500;
 
 /// Judges the message of a 200 reply: the whole message as JSON, which a streamed reply is assembled into (`stream`) before
 /// it gets here. `structured` says whether the request asked for JSON, which the answer must then parse as. The model the
@@ -146,27 +145,6 @@ pub(super) fn failure(
     }
 }
 
-/// Whether `text` contains the key. An empty key matches nothing.
-pub(super) fn leaks(text: &str, key: &str) -> bool {
-    !key.is_empty() && text.contains(key)
-}
-
-/// Whether any string in the value, or any object key, contains the key. Checks the decoded strings, so an escaped key
-/// is found as well as a literal one.
-pub(super) fn value_has_key(value: &Value, key: &str) -> bool {
-    match value {
-        Value::String(text) => leaks(text, key),
-        Value::Array(items) => items.iter().any(|item| value_has_key(item, key)),
-        Value::Object(map) => map
-            .iter()
-            .any(|(name, item)| leaks(name, key) || value_has_key(item, key)),
-        _ => false,
-    }
-}
-
-/// The phrase of a reply that contains the configured key.
-pub(super) const KEY_REASON: &str = "the reply contains the configured key";
-
 /// A reply that contains the configured key is refused, and its content is dropped. Its usage is still read, so the
 /// attempt is charged as an answered reply.
 pub(super) fn unsafe_reply(body: &[u8]) -> ProviderError {
@@ -186,17 +164,6 @@ fn malformed(reason: &'static str, usage: Option<Usage>, model: Option<String>) 
         usage,
         model,
     }
-}
-
-/// The value used in place of a provider-supplied string that does not match the strict pattern.
-/// Free text from a provider, such as an error message: scrubbed of the key, then kept only when it is printable ASCII
-/// with no key or key prefix left. Anything else is replaced by `invalid`.
-fn plain_text(text: &str, key: &str) -> String {
-    let scrubbed = scrub(text, key);
-    let strict = scrubbed.bytes().all(|b| (b' '..=b'~').contains(&b))
-        && !scrubbed.contains(SECRET_PREFIX)
-        && (key.is_empty() || !scrubbed.contains(key));
-    if strict { scrubbed } else { INVALID.to_owned() }
 }
 
 fn text_field(object: &Map<String, Value>, key: &str) -> Option<String> {
@@ -226,61 +193,10 @@ fn usage(value: Option<&Value>) -> Result<Usage, &'static str> {
     })
 }
 
-/// The message of an error reply. Provider text reaches the message only when the body parses strictly, and the parsed
-/// value holds no key in any decoded string or object key. Any other body gives a fixed phrase with the status, the
-/// length and the digest of the body, so no body text is echoed.
-fn error_message(status: u16, body: &[u8], key: &str) -> String {
-    let unreadable = || {
-        format!(
-            "the provider returned HTTP {status} with a body that cannot be read ({} bytes, digest {})",
-            body.len(),
-            Digest::of_bytes(body)
-        )
-    };
-    let Ok(value) = strict::parse(body) else {
-        return unreadable();
-    };
-    if value_has_key(&value, key) {
-        return INVALID.to_owned();
-    }
-    match value.pointer("/error/message").and_then(Value::as_str) {
-        Some(text) => plain_text(text, key),
-        None => format!("the provider returned HTTP {status} without an error message"),
-    }
-}
-
-/// Removes the key and anything shaped like one, then shortens the text.
-fn scrub(text: &str, key: &str) -> String {
-    let without_key = if key.is_empty() {
-        text.to_owned()
-    } else {
-        text.replace(key, "[redacted]")
-    };
-    let mut scrubbed = String::with_capacity(without_key.len());
-    let mut rest = without_key.as_str();
-    while let Some(at) = rest.find(SECRET_PREFIX) {
-        scrubbed.push_str(&rest[..at]);
-        scrubbed.push_str("[redacted]");
-        let after = &rest[at + SECRET_PREFIX.len()..];
-        let run = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            .count();
-        rest = &after[run..];
-    }
-    scrubbed.push_str(rest);
-    if scrubbed.chars().count() <= TEXT_LIMIT {
-        scrubbed
-    } else {
-        let mut short: String = scrubbed.chars().take(TEXT_LIMIT).collect();
-        short.push_str("...");
-        short
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::scrub::{TEXT_LIMIT, scrub};
     use proptest::prelude::*;
 
     const MODEL: &str = "claude-haiku-5-5";

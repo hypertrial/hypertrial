@@ -12,7 +12,7 @@ use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::fake::{CounterNonce, FakeModel};
 use hypertrial_orchestration::ports::{
     CheckInputs, CheckOutcome, CheckRunError, CheckRunner, IdKind, IdSource, ModelCallError,
-    ModelReply, Part, RunEnvironment,
+    ModelIdentity, ModelProvider, ModelReply, Part, RunEnvironment,
 };
 use hypertrial_orchestration::report::{EngineReport, Environment, stored_report};
 use hypertrial_orchestration::revise::{
@@ -1189,6 +1189,10 @@ impl IdSource for Crashing<'_> {
 }
 
 impl Ledger for Crashing<'_> {
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, StoreError> {
+        self.inner.run_provider(run)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
         self.inner.head(revision)
     }
@@ -1811,6 +1815,10 @@ impl IdSource for Unreadable<'_> {
 }
 
 impl Ledger for Unreadable<'_> {
+    fn run_provider(&self, run: &RecordId) -> Result<ModelProvider, StoreError> {
+        self.inner.run_provider(run)
+    }
+
     fn head(&self, revision: &Revision) -> Result<Option<Digest>, StoreError> {
         self.inner.head(revision)
     }
@@ -4624,7 +4632,7 @@ fn a_repeat_of_an_unfinished_run_names_the_run_and_a_resume_clears_it() {
         panic!("a repeat is stored");
     };
     assert_eq!(
-        repeat.unfinished.as_ref(),
+        repeat.unfinished.as_ref().map(|(run, _)| run),
         Some(&run),
         "the repeat names the run"
     );
@@ -6797,4 +6805,107 @@ fn sources_disagree_does_not_run_after_a_group_stops_a_step_whose_change_asks_fo
     );
     assert!(requests_of(&models, "sources-disagree").is_empty());
     assert!(ws.store.verify().ok());
+}
+
+/// The identity of a model port: its provider and its model, at the provider's default effort.
+fn step_identity(provider: ModelProvider, model: &str) -> ModelIdentity {
+    ModelIdentity::new(provider, Text::new(model).expect("a model name"))
+}
+
+/// A step that crashes after its first group's run line and calls, before its head moves, under `models`. Its run is
+/// `run-0001`, and a resume of it names that run.
+fn crashed_step(ws: &Workspace, models: &FakeModel) -> (Revision, Snapshot, PathBuf, RecordId) {
+    let (base_revision, base) = bootstrap(ws);
+    let change = healthy_tree(&ws.scratch("change"));
+    models.script("checks-change", model_reply(checks_change(&[1])));
+    models.script("check-review", model_reply(approve_all(&[1])));
+    let crashed = revise_unheaded(
+        ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        models,
+        None,
+    );
+    assert!(crashed.is_err(), "the head write fails");
+    (
+        base_revision,
+        base,
+        change,
+        RecordId::new("run-0001").expect("run"),
+    )
+}
+
+#[test]
+fn a_step_resumed_with_another_provider_or_model_than_its_run_began_with_is_refused_before_any_call()
+ {
+    let ws = Workspace::new();
+    let models = FakeModel::new();
+    models.set_identity(step_identity(ModelProvider::OpenAi, "gpt-6.1-terra"));
+    let (base_revision, base, change, run) = crashed_step(&ws, &models);
+
+    for other in [
+        step_identity(ModelProvider::Anthropic, "claude-haiku-5-5"),
+        step_identity(ModelProvider::Anthropic, "claude-sonnet-5-5"),
+    ] {
+        let resumer = FakeModel::new();
+        resumer.set_identity(other.clone());
+        let refused = revise_with_checks(
+            &ws,
+            &base_revision,
+            &base,
+            &change,
+            &Stepping::new(&[], &[]),
+            &resumer,
+            Some(&run),
+        );
+        let message = refused.expect_err("the resume is refused").to_string();
+        assert!(
+            message.contains(
+                "run run-0001 began with provider openai, model gpt-6.1-terra, effort xhigh; this resume names "
+            ),
+            "{other}: {message}"
+        );
+        assert!(resumer.requests().is_empty(), "{other}: no call was sent");
+    }
+}
+
+#[test]
+fn a_finished_step_is_returned_as_stored_whatever_identity_its_resume_names() {
+    let ws = Workspace::new();
+    let models = FakeModel::new();
+    models.set_identity(step_identity(ModelProvider::OpenAi, "gpt-6.1-terra"));
+    let (base_revision, base, change, run) = crashed_step(&ws, &models);
+    let finished = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect("the resume finishes the step");
+    assert!(
+        matches!(finished, Revised::Made(_)),
+        "the first resume commits it"
+    );
+    let paid = models.requests().len();
+
+    let other = FakeModel::new();
+    other.set_identity(step_identity(ModelProvider::Anthropic, "claude-haiku-5-5"));
+    let repeat = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &other,
+        Some(&run),
+    )
+    .expect("a finished step is returned as stored (O96, O102)");
+    assert!(matches!(repeat, Revised::Stored(_)), "{repeat:?}");
+    assert!(other.requests().is_empty(), "no call was sent");
+    assert_eq!(models.requests().len(), paid);
 }

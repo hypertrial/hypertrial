@@ -19,7 +19,7 @@ Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end o
 5. **Past fixes.** Use the fixes waiting-queue has, and report the count.
 6. **`actor`** is the GitHub login.
 7. **Seeded sets** live in `hypertrial-targets-eval`.
-8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. The phase limits of the 2026-12-22 plan, each approved by the owner before it is spent, replace the first part. The OpenAI call is deferred with the challenge (see [Deferred](#deferred)).
+8. **Phase cap and the supervised OpenAI call** are set when the offline end-to-end passes. The phase limits of the 2026-12-22 plan, each approved by the owner before it is spent, replace the first part. The OpenAI call was deferred with the challenge. On 2026-12-24 the owner brought the provider and its supervised call forward ([`v2-openai-provider.md`](v2-openai-provider.md)). The challenge stays [deferred](#deferred).
 9. **Proposed and rejected claims.** Acceptance makes a proposed claim `observed`. A rejected claim needs no status.
 
 ## The question
@@ -401,10 +401,10 @@ The schema freeze is not a 2B item (see [Deferred](#deferred)).
 
 ### Second-model challenge (V2-006)
 
-- **Scope.** OpenAI provider behind the `model` interface, with a planted-bad-claim set and its catch rate. Every claim challenged. Passing means `plausible` only.
+- **Scope.** The OpenAI provider is no longer deferred: see [`v2-openai-provider.md`](v2-openai-provider.md). Still deferred: a planted-bad-claim set and its catch rate. Every claim challenged. Passing means `plausible` only.
 - **Records.** `challenge` (`verdict` `plausible|refuted|inconclusive`, `counterexample` (trace); model provenance, with `provider` differing from the claim's). `refuted` needs a counterexample (**Assumed**). `challenges` edge (challenge → claim).
 - **Bars.** At least 80% of 20 planted bad claims `refuted` with a counterexample the harness reproduces; at most 10% of 20 sound claims refuted; 2 of 3 runs. The supervised OpenAI call and the phase cap are set when the offline end-to-end passes (decision 8).
-- **Work items.** M1 OpenAI provider (one supervised call), O3 challenge loop.
+- **Work items.** O3 challenge loop. M1, the OpenAI provider with one supervised call, was brought forward on 2026-12-24.
 
 ### Mutants and scoring (V2-008)
 

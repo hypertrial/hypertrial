@@ -5,10 +5,9 @@
 use crate::args::{Credentials, ModelMode};
 use crate::checks::DockerChecks;
 use crate::commands;
-use crate::model::{CredentialFailure, ReplayModels};
+use crate::model::{CredentialFailure, LiveCredential, ReplayModels};
 use hypertrial_contracts::Cost;
-use hypertrial_model::Credential;
-use hypertrial_orchestration::ports::{CheckRunner, ModelCalls};
+use hypertrial_orchestration::ports::{CheckRunner, ModelCalls, ModelProvider};
 use hypertrial_runner::{DockerRunner, Runner};
 use std::cell::RefCell;
 use std::path::Path;
@@ -18,6 +17,8 @@ use std::rc::Rc;
 pub struct ModelSetup<'a> {
     /// Live or replay.
     pub mode: ModelMode,
+    /// The provider the calls go to.
+    pub provider: ModelProvider,
     /// The model id, as given on the command line.
     pub model: &'a str,
     /// The budget: the cap on the spend recorded in the target's transfer log.
@@ -45,14 +46,14 @@ pub trait Environment {
     /// before the store is created, so a missing key leaves nothing behind. For `ant`, only the program is resolved here,
     /// on `PATH`: the token is fetched before each attempt, not here. The credential is returned for `models`, so the key
     /// is not looked up after anything is written. A build calls this after the runner gate.
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String>;
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<LiveCredential>, String>;
 
     /// The model port of a build, with the credential that `model_preflight` returned, if any. Called once the store is
     /// open, so a live transfer log can sit in the target directory. It reads no secret.
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        credential: Option<Credential>,
+        credential: Option<LiveCredential>,
     ) -> Result<Box<dyn ModelCalls>, String>;
 
     /// The check runner of a command, with the scratch directory it may use for work.
@@ -74,7 +75,7 @@ impl Environment for Production {
             .map_err(|error| error.to_string())
     }
 
-    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
+    fn model_preflight(&self, setup: &ModelSetup<'_>) -> Result<Option<LiveCredential>, String> {
         match setup.mode {
             ModelMode::Replay => Ok(None),
             ModelMode::Live => commands::live_preflight(setup),
@@ -84,10 +85,10 @@ impl Environment for Production {
     fn models(
         &self,
         setup: &ModelSetup<'_>,
-        credential: Option<Credential>,
+        credential: Option<LiveCredential>,
     ) -> Result<Box<dyn ModelCalls>, String> {
         match setup.mode {
-            ModelMode::Replay => Ok(Box::new(ReplayModels)),
+            ModelMode::Replay => Ok(Box::new(ReplayModels::new(commands::identity_of(setup)?))),
             ModelMode::Live => commands::live_models(setup, credential),
         }
     }

@@ -10,8 +10,8 @@ use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
-    CheckReport, FaultEntry, FindingEntry, ReviseReport, STEP_RESUME_FLAGS, StoppedEntry,
-    StoredRevise,
+    CheckReport, FaultEntry, FindingEntry, ReviseReport, StoppedEntry, StoredRevise,
+    step_resume_flags,
 };
 use hypertrial_orchestration::store::{Notice, StoreReport};
 use serde::Serialize;
@@ -325,9 +325,10 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
             stopped["reason"].as_str().unwrap_or_default(),
         ));
     }
-    if let Some(run) = &stored.unfinished {
+    if let Some((run, provider)) = &stored.unfinished {
         lines.push(format!(
-            "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run} {STEP_RESUME_FLAGS}"
+            "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run} {}",
+            step_resume_flags(*provider)
         ));
     }
     let downgraded = report
@@ -397,9 +398,10 @@ mod tests {
     };
     use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
     use hypertrial_orchestration::build::Stopped;
+    use hypertrial_orchestration::ports::ModelProvider;
     use hypertrial_orchestration::revise::{
         DroppedEntry, FindingEntry, Identity, InexpressibleEntry, KeptEntry, NewChecksReport,
-        ReviseReport, STEP_RESUME_FLAGS,
+        ReviseReport, STEP_RESUME_FLAGS, STEP_RESUME_FLAGS_OPENAI,
     };
     use serde_json::json;
 
@@ -415,7 +417,10 @@ mod tests {
             report: br#"{"format":"x"}"#.to_vec(),
             base_faults: Vec::new(),
             changed_faults: Vec::new(),
-            unfinished: Some(RecordId::new("run-0007").expect("a run")),
+            unfinished: Some((
+                RecordId::new("run-0007").expect("a run"),
+                ModelProvider::Anthropic,
+            )),
         };
         let (_, lines) = super::stored_revise(&stored).expect("the stored report");
         assert!(
@@ -627,7 +632,10 @@ mod tests {
         };
         let (_, lines) = stored_revise(&stored).expect("the stored report");
         assert!(lines.is_empty(), "a finished step is not a stop: {lines:?}");
-        stored.unfinished = Some(RecordId::new("run-0003").expect("an id"));
+        stored.unfinished = Some((
+            RecordId::new("run-0003").expect("an id"),
+            ModelProvider::Anthropic,
+        ));
         let (_, lines) = stored_revise(&stored).expect("the stored report");
         assert_eq!(
             lines,
@@ -636,6 +644,16 @@ mod tests {
             )]
         );
         assert!(lines[0].contains("--model-mode live --credentials keychain|ant"));
+        // An OpenAI run names its provider, and its hint keeps the keychain as the only credential.
+        stored.unfinished = Some((
+            RecordId::new("run-0003").expect("an id"),
+            ModelProvider::OpenAi,
+        ));
+        let (_, lines) = stored_revise(&stored).expect("the stored report");
+        assert!(
+            lines[0].ends_with(&format!("--resume run-0003 {STEP_RESUME_FLAGS_OPENAI}")),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -166,7 +166,7 @@ fn a_line_nested_past_the_bound_refuses_the_log() {
 fn table(model_extra: &str, top_extra: &str) -> String {
     let comma = if model_extra.is_empty() { "" } else { "," };
     format!(
-        r#"{{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test",{top_extra}"models":{{"claude-haiku-5-5":{{"standard":{{"input":100000,"output":500000,"cache_write":125000,"cache_read":10000}}{comma}{model_extra}}}}}}}"#
+        r#"{{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test",{top_extra}"models":{{"claude-haiku-5-5":{{"provider":"anthropic","standard":{{"input":100000,"output":500000,"cache_write":125000,"cache_read":10000}}{comma}{model_extra}}}}}}}"#
     )
 }
 
@@ -178,7 +178,7 @@ fn a_valid_table_and_the_builtin_table_load() {
 
 #[test]
 fn a_repeated_price_field_is_an_error_not_the_last_value() {
-    let text = r#"{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test","models":{"claude-haiku-5-5":{"standard":{"input":100000,"input":1,"output":500000,"cache_write":125000,"cache_read":10000}}}}"#;
+    let text = r#"{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test","models":{"claude-haiku-5-5":{"provider":"anthropic","standard":{"input":100000,"input":1,"output":500000,"cache_write":125000,"cache_read":10000}}}}"#;
     let error = PriceTable::from_json(text).expect_err("refused");
     assert!(
         error.to_string().ends_with("it repeats an object key"),
@@ -201,7 +201,7 @@ fn a_repeated_zero_status_flag_is_an_error_not_the_last_value() {
 
 #[test]
 fn a_repeated_model_or_top_level_key_is_an_error() {
-    let repeated_model = r#"{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test","models":{"claude-haiku-5-5":{"standard":{"input":1,"output":1,"cache_write":1,"cache_read":1}},"claude-haiku-5-5":{"standard":{"input":2,"output":2,"cache_write":2,"cache_read":2}}}}"#;
+    let repeated_model = r#"{"unit":"micro_usd_per_million_tokens","effective_date":"2026-12-11","source":"test","models":{"claude-haiku-5-5":{"provider":"anthropic","standard":{"input":1,"output":1,"cache_write":1,"cache_read":1}},"claude-haiku-5-5":{"provider":"anthropic","standard":{"input":2,"output":2,"cache_write":2,"cache_read":2}}}}"#;
     let repeated_top = table("", r#""unit":"micro_usd_per_million_tokens","#);
     for text in [repeated_model.to_owned(), repeated_top] {
         let error = PriceTable::from_json(&text).expect_err("refused");

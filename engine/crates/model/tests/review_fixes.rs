@@ -661,10 +661,10 @@ fn debug_output_of_a_request_shows_lengths_and_digests_not_text() {
 #[test]
 fn a_zero_rate_or_an_overflowing_price_is_refused_or_reported() {
     let zero = PriceTable::from_json(
-        r#"{"unit":"micro_usd_per_million_tokens","effective_date":"d","source":"s","models":{"m":{"standard":{"input":0,"output":1,"cache_write":1,"cache_read":1}}}}"#,
+        r#"{"unit":"micro_usd_per_million_tokens","effective_date":"d","source":"s","models":{"m":{"provider":"anthropic","standard":{"input":0,"output":1,"cache_write":1,"cache_read":1}}}}"#,
     );
     assert!(zero.is_err());
-    let huge = PriceTable::from_json(r#"{"unit":"micro_usd_per_million_tokens","effective_date":"d","source":"s","models":{"m":{"standard":{"input":18446744073709551615,"output":18446744073709551615,"cache_write":1,"cache_read":1}}}}"#)
+    let huge = PriceTable::from_json(r#"{"unit":"micro_usd_per_million_tokens","effective_date":"d","source":"s","models":{"m":{"provider":"anthropic","standard":{"input":18446744073709551615,"output":18446744073709551615,"cache_write":1,"cache_read":1}}}}"#)
         .expect("parses");
     let price = huge.price("m").expect("priced");
     let usage = hypertrial_model::Usage {

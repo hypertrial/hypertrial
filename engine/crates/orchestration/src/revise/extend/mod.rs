@@ -22,7 +22,7 @@ use crate::build::disagree;
 use crate::build::inventory::{Inventory, role_of};
 use crate::build::state::{SearchStatus, StageStatus, State, Suspected};
 use crate::build::{self, BuildError, Halt, Refusal, Run};
-use crate::ports::{CheckRunner, ModelCalls, NonceSource};
+use crate::ports::{CheckRunner, ModelCalls, ModelProvider, NonceSource};
 use crate::prompt::{PromptError, sources_disagree};
 use crate::store::Store;
 use hypertrial_contracts::{
@@ -445,7 +445,7 @@ fn describe(halt: Halt) -> String {
 }
 
 /// The error of a step that ended without a commit, named with its run.
-pub(super) fn failed(ended: Ended, run: &RecordId) -> ReviseError {
+pub(super) fn failed(ended: Ended, run: &RecordId, provider: ModelProvider) -> ReviseError {
     match ended {
         Ended::Unavailable { check, reason } => ReviseError::Unavailable {
             check,
@@ -457,6 +457,7 @@ pub(super) fn failed(ended: Ended, run: &RecordId) -> ReviseError {
         Ended::Failed(error) => ReviseError::Step {
             run: run.clone(),
             source: Box::new(error),
+            provider,
         },
         Ended::Stop { stage, reason } => ReviseError::Internal(format!(
             "stage {stage} stopped outside the groups: {reason}"
@@ -540,8 +541,9 @@ pub(super) fn plan(
     let wanted: BTreeSet<Symbol> = symbols.into_iter().collect();
     let unfinished = selection.obligations.len();
     let run_id = run.dir.id().clone();
+    let provider = run.models.identity().provider;
     let made = fill::run(run, base_inventory, base_records, &wanted, unfinished)
-        .map_err(|ended| failed(ended, &run_id))?;
+        .map_err(|ended| failed(ended, &run_id, provider))?;
     if made.stopped.is_some() {
         return Ok(Planned {
             selection,
@@ -717,7 +719,8 @@ pub(super) fn sources(
                 Ok(found) => found,
                 Err(halt) => {
                     let run_id = run.dir.id().clone();
-                    return Err(failed(Ended::from(halt), &run_id));
+                    let provider = run.models.identity().provider;
+                    return Err(failed(Ended::from(halt), &run_id, provider));
                 }
             };
             let log = SourcesLog {

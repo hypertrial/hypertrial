@@ -20,6 +20,8 @@ pub use commands::{Failure, Finish, Outcome};
 #[cfg(feature = "test-seam")]
 pub use commands::{live_port_for_tests, live_preflight_for_tests, replay_port_for_tests};
 pub use env::{Environment, ModelSetup, Production};
+#[cfg(feature = "test-seam")]
+pub use model::LiveCredential;
 
 use args::Command;
 use serde_json::json;

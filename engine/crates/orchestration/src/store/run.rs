@@ -652,6 +652,9 @@ impl IndexRules {
                     .map_err(|_| "a run identifier is not valid".to_owned())?;
                 text(entry, "build")?;
                 text(entry, "search")?;
+                if let Some(object) = entry.as_object() {
+                    crate::identity::model_field(object)?;
+                }
                 self.runs += 1;
                 if self.runs > 1 {
                     return Err("the index names two runs".to_owned());

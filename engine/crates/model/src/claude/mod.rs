@@ -5,19 +5,24 @@
 //! Python SDK. The request sets `"stream": true`, and the whole event stream is read before it is assembled into one
 //! message (`stream`), which `reply` then judges.
 
-mod endpoint;
 mod reply;
 mod stream;
 
+#[cfg(feature = "loopback-test")]
+use crate::common::ConfigError;
+use crate::common::endpoint::{Endpoint, Resolve, system_resolve};
+use crate::common::framing;
+use crate::common::transport::{
+    LOOKUP_LIMIT, agent, body_error, resolve_before_send, transport_error,
+};
 use crate::credentials::{ApiKey, Credential};
 use crate::provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts};
 use crate::request::{Message, Request, Role};
 use crate::response::Response;
 use crate::schema;
-use endpoint::{Endpoint, Lookup, Resolve, system_resolve};
 use serde_json::{Value, json};
 use std::fmt;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::time::Duration;
 
 /// The Anthropic API base URL. The production provider sends the key only here.
@@ -25,37 +30,8 @@ pub const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// The API version header, which Anthropic requires on every request.
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest reply read. A reply to the largest permitted output is far smaller.
 const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
-/// The fixed phrases of a transport failure. Each names the phase that failed. None holds a URL, a host, an address, an
-/// error's text or a secret. The model README lists which error each one comes from.
-const NAME_NOT_RESOLVED: &str = "the name could not be resolved";
-const NAME_LOOKUP_TIMED_OUT: &str = "the name lookup timed out";
-const REFUSED: &str = "the connection was refused";
-const UNREACHABLE: &str = "the host or network was unreachable";
-const TIMED_OUT: &str = "the connection timed out";
-const TLS_FAILED: &str = "the TLS handshake failed";
-const RESET_OR_CLOSED: &str = "the connection was reset or closed";
-const NOT_HTTP: &str = "the reply was not valid HTTP";
-const CONNECTION_FAILED: &str = "the connection failed";
-/// The longest the name lookup before a send may take. It is counted in the attempt's time limit.
-const LOOKUP_LIMIT: Duration = Duration::from_secs(30);
-
-/// A configuration the provider refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConfigError {
-    reason: &'static str,
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid Claude provider configuration: {}", self.reason)
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
 /// The Anthropic Messages API, over HTTPS.
 pub struct ClaudeProvider {
     credential: Credential,
@@ -101,10 +77,12 @@ impl ClaudeProvider {
         base_url: &str,
     ) -> Result<Self, ConfigError> {
         let endpoint = Endpoint::parse(base_url).map_err(|_| ConfigError {
+            provider: "Claude",
             reason: "the base URL is not an http or https origin",
         })?;
         if !endpoint.is_test_destination() {
             return Err(ConfigError {
+                provider: "Claude",
                 reason: "the test base URL must name 127.0.0.1, ::1, localhost or a name under .invalid",
             });
         }
@@ -118,39 +96,18 @@ impl ClaudeProvider {
     }
 
     fn build(credential: Credential, endpoint: Endpoint, timeout: Duration) -> Self {
-        let config = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .timeout_connect(Some(CONNECT_TIMEOUT.min(timeout)))
-            // Proxy variables (ALL_PROXY, HTTPS_PROXY, NO_PROXY) are not read: the key goes only to the endpoint.
-            .proxy(None)
-            // A redirect would resend the key elsewhere, so a redirect is returned as a status and not followed.
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            // Error statuses come back as replies, so their bodies can be read and classified.
-            .http_status_as_error(false)
-            .user_agent("hypertrial-model")
-            .build();
         Self {
             credential,
             endpoint,
             timeout,
-            agent: ureq::Agent::new_with_config(config),
+            agent: agent(timeout),
             resolve: system_resolve(),
         }
     }
 
-    /// The name lookup before a send, within `limit`. Nothing is sent before it ends, so a name without an address, or a
-    /// lookup that does not finish in time, ends the attempt with no sign-in read and no request byte written.
+    /// The name lookup before a send, within `limit`. See `common::transport::resolve_before_send`.
     fn resolve_before_send(&self, limit: Duration) -> Result<(), ProviderError> {
-        let message = match self.endpoint.lookup(limit, &self.resolve) {
-            Lookup::Found => return Ok(()),
-            Lookup::NotFound => NAME_NOT_RESOLVED,
-            Lookup::TimedOut => NAME_LOOKUP_TIMED_OUT,
-        };
-        Err(ProviderError::Transport {
-            before_send: true,
-            message,
-        })
+        resolve_before_send(&self.endpoint, &self.resolve, limit)
     }
 }
 
@@ -246,7 +203,7 @@ impl ClaudeProvider {
             .headers()
             .get("request-id")
             .map(|value| value.to_str().unwrap_or("").to_owned());
-        let event_stream = stream::is_event_stream(
+        let event_stream = framing::is_event_stream(
             response
                 .headers()
                 .get("content-type")
@@ -274,7 +231,7 @@ impl ClaudeProvider {
                 reply::success(&message, request.schema.is_some(), &facts, secret)
             }),
             (200, Ok(_)) => Err(ProviderError::Malformed {
-                reason: stream::NOT_EVENT_STREAM,
+                reason: framing::NOT_EVENT_STREAM,
                 usage: None,
                 model: None,
             }),
@@ -284,11 +241,11 @@ impl ClaudeProvider {
             (200, Err(error))
                 if event_stream && !matches!(error, ureq::Error::BodyExceedsLimit(_)) =>
             {
-                match stream::assemble(stream::read_prefix(&body), secret) {
+                match stream::assemble(framing::read_prefix(&body), secret) {
                     Ok(message) => {
                         reply::success(&message, request.schema.is_some(), &facts, secret)
                     }
-                    Err(reason) if stream::merely_unstopped(&reason) => Err(body_error(error)),
+                    Err(reason) if framing::merely_unstopped(&reason) => Err(body_error(error)),
                     Err(reason) => Err(reason),
                 }
             }
@@ -306,64 +263,11 @@ fn message_value(message: &Message) -> Value {
     json!({ "role": role, "content": message.content() })
 }
 
-/// Connection failures, each with its fixed phrase. `before_send` is true only where the failure is known to come before
-/// any request byte: a name that does not resolve, a lookup that times out, a refused connection, and `ConnectionFailed`.
-/// An unreachable host or network, and `AddrNotAvailable`, are not known to be before the send, because their error kinds
-/// do not say whether a request byte was written, so they are charged the worst case. Everything else is too.
-fn transport_error(error: ureq::Error) -> ProviderError {
-    let (before_send, message) = match error {
-        ureq::Error::Timeout(_) => return ProviderError::Timeout,
-        ureq::Error::HostNotFound => (true, NAME_NOT_RESOLVED),
-        ureq::Error::ConnectionFailed => (true, CONNECTION_FAILED),
-        ureq::Error::Io(io) => match io.kind() {
-            // ECONNREFUSED is set only while connecting (SYN_SENT), so a write or read on an established socket never
-            // returns it: a refused connection left no request byte.
-            ErrorKind::ConnectionRefused => (true, REFUSED),
-            // EADDRNOTAVAIL can come from a write (macOS returns it on output), so the phase is not known.
-            ErrorKind::AddrNotAvailable => (false, CONNECTION_FAILED),
-            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
-                (false, UNREACHABLE)
-            }
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => (false, TIMED_OUT),
-            ErrorKind::InvalidData => (false, TLS_FAILED),
-            ErrorKind::ConnectionReset
-            | ErrorKind::BrokenPipe
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::NotConnected => (false, RESET_OR_CLOSED),
-            _ => (false, CONNECTION_FAILED),
-        },
-        ureq::Error::Tls(_) | ureq::Error::Pem(_) | ureq::Error::Rustls(_) => (false, TLS_FAILED),
-        ureq::Error::Protocol(_) | ureq::Error::LargeResponseHeader(..) => (false, NOT_HTTP),
-        _ => (false, CONNECTION_FAILED),
-    };
-    ProviderError::Transport {
-        before_send,
-        message,
-    }
-}
-
-/// Failures while reading a 200 reply. A reply that stops early is malformed, and its cost is unknown.
-fn body_error(error: ureq::Error) -> ProviderError {
-    match error {
-        ureq::Error::Timeout(_) => ProviderError::Timeout,
-        ureq::Error::BodyExceedsLimit(_) => ProviderError::Malformed {
-            reason: "the reply is larger than the limit",
-            usage: None,
-            model: None,
-        },
-        _ => ProviderError::Malformed {
-            reason: "the reply was cut short",
-            usage: None,
-            model: None,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use crate::common::transport::{NAME_LOOKUP_TIMED_OUT, NAME_NOT_RESOLVED};
+    use std::io::{self, ErrorKind};
     use std::sync::{Arc, Mutex, mpsc};
 
     fn io_error(kind: ErrorKind) -> ureq::Error {

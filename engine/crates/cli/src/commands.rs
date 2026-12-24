@@ -9,17 +9,19 @@ use crate::args::{
 };
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
-use crate::model::{CredentialFailure, LiveModels, ReplayModels, allow_rule};
+use crate::model::{CredentialFailure, LiveCredential, LiveModels, allow_rule};
 use crate::output;
 use crate::ports::{OsNonce, SystemClock};
 use hypertrial_contracts::{Revision, Text};
 use hypertrial_model::{
-    AntProfile, ClaudeProvider, Credential, Gateway, PriceTable, Provider, SecretSource,
-    SecretStore, SystemStore, create_dir_durably, load_api_key, sync_dir,
+    AntProfile, ClaudeProvider, Credential, Gateway, OpenAiProvider, PriceTable, Provider,
+    RetryPolicy, SecretSource, SecretStore, SystemStore, create_dir_durably, load_api_key,
+    load_openai_key, sync_dir,
 };
 use hypertrial_orchestration::Error as StoreError;
 use hypertrial_orchestration::build::{BuildError, BuildInput, Search, build};
-use hypertrial_orchestration::ports::ModelCalls;
+use hypertrial_orchestration::identity::{self, ResumeModelError};
+use hypertrial_orchestration::ports::{ModelCalls, ModelIdentity, ModelProvider};
 use hypertrial_orchestration::report::stored_report;
 use hypertrial_orchestration::revise::{self, Extend, Ports, ReviseError, Revised};
 use hypertrial_orchestration::store::Store;
@@ -33,6 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What a command prints when it finishes: its exit code, its stdout object, and its stderr lines.
 #[derive(Debug, PartialEq)]
@@ -254,6 +257,7 @@ fn model_setup(
 ) -> ModelSetup<'_> {
     ModelSetup {
         mode: args.mode,
+        provider: args.provider,
         model: &args.model,
         max_cost: args.max_cost,
         state: &args.state,
@@ -267,7 +271,7 @@ fn model_setup(
 /// The live model's preflight: the prices load, and the credential is found before anything is written. A key is read from
 /// the Keychain here, once, and the credential is returned for the port, so the port never reads it again. An `ant`
 /// sign-in is found on `PATH` once. Nothing is sent.
-pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<Credential>, String> {
+pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<LiveCredential>, String> {
     live_preflight_with(&SystemStore::new(), setup)
 }
 
@@ -277,23 +281,41 @@ pub fn live_preflight(setup: &ModelSetup<'_>) -> Result<Option<Credential>, Stri
 pub fn live_preflight_for_tests(
     store: &dyn SecretStore,
     setup: &ModelSetup<'_>,
-) -> Result<Option<Credential>, String> {
+) -> Result<Option<LiveCredential>, String> {
     live_preflight_with(store, setup)
 }
 
 fn live_preflight_with(
     store: &dyn SecretStore,
     setup: &ModelSetup<'_>,
-) -> Result<Option<Credential>, String> {
+) -> Result<Option<LiveCredential>, String> {
     PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
-    match setup.credentials {
-        Some(Credentials::Keychain) => load_api_key(store, &SecretSource::anthropic_keychain())
-            .map(|key| Some(Credential::ApiKey(key)))
-            .map_err(|error| format!("the API key: {error}")),
-        Some(Credentials::Ant) => AntProfile::on_path(setup.ant_profile)
-            .map(|profile| Some(Credential::Ant(profile)))
-            .map_err(|error| error.to_string()),
-        None => Err("a live build needs --credentials keychain or ant".to_owned()),
+    match (setup.provider, setup.credentials) {
+        (ModelProvider::Anthropic, Some(Credentials::Keychain)) => {
+            load_api_key(store, &SecretSource::anthropic_keychain())
+                .map(|key| Some(LiveCredential::Claude(Credential::ApiKey(key))))
+                .map_err(|error| format!("the API key: {error}"))
+        }
+        (ModelProvider::Anthropic, Some(Credentials::Ant)) => {
+            AntProfile::on_path(setup.ant_profile)
+                .map(|profile| Some(LiveCredential::Claude(Credential::Ant(profile))))
+                .map_err(|error| error.to_string())
+        }
+        // The OpenAI key is read from its own Keychain item, and no other credential reaches the OpenAI provider (O101).
+        (ModelProvider::OpenAi, Some(Credentials::Keychain)) => {
+            load_openai_key(store, &SecretSource::openai_keychain())
+                .map(|key| Some(LiveCredential::OpenAi(key)))
+                .map_err(|error| format!("the OpenAI key: {error}"))
+        }
+        (ModelProvider::OpenAi, Some(Credentials::Ant)) => {
+            Err("--provider openai takes --credentials keychain only".to_owned())
+        }
+        (ModelProvider::Anthropic, None) => {
+            Err("a live build needs --credentials keychain or ant".to_owned())
+        }
+        (ModelProvider::OpenAi, None) => {
+            Err("a live build needs --credentials keychain".to_owned())
+        }
     }
 }
 
@@ -314,12 +336,33 @@ fn state_entry_holder(state: &Path) -> io::Result<Option<PathBuf>> {
 /// spend it records counts against `max_cost` on every run. It reads no secret.
 pub fn live_models(
     setup: &ModelSetup<'_>,
-    credential: Option<Credential>,
+    credential: Option<LiveCredential>,
 ) -> Result<Box<dyn ModelCalls>, String> {
     let credential = credential
         .ok_or_else(|| "the live model's credential was not resolved at preflight".to_owned())?;
-    live_port(setup, Box::new(ClaudeProvider::with_credential(credential)))
+    let provider: Box<dyn Provider> = match (setup.provider, credential) {
+        (ModelProvider::Anthropic, LiveCredential::Claude(credential)) => {
+            Box::new(ClaudeProvider::with_credential(credential))
+        }
+        (ModelProvider::OpenAi, LiveCredential::OpenAi(key)) => Box::new(OpenAiProvider::new(key)),
+        _ => {
+            return Err(
+                "the live model's credential is not the credential of its provider".to_owned(),
+            );
+        }
+    };
+    live_port(setup, provider)
 }
+
+/// The identity a call of `setup` carries: its provider and its model (O102).
+pub fn identity_of(setup: &ModelSetup<'_>) -> Result<ModelIdentity, String> {
+    let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
+    Ok(ModelIdentity::new(setup.provider, model))
+}
+
+/// The deadline of an OpenAI attempt, which may take 930 seconds and may be retried. The default of 1,200 seconds would leave
+/// no room for a retry of such an attempt (docs/v2-openai-provider.md, "The request").
+const OPENAI_DEADLINE: Duration = Duration::from_secs(3600);
 
 /// The live model port over `provider`, with the model, the budget, the transfer log and the clock of a build. The
 /// provider decides where calls go and how they are signed. Production passes the Anthropic provider for the credential,
@@ -328,7 +371,7 @@ fn live_port(
     setup: &ModelSetup<'_>,
     provider: Box<dyn Provider>,
 ) -> Result<Box<dyn ModelCalls>, String> {
-    let model = Text::new(setup.model).map_err(|error| format!("--model: {error}"))?;
+    let identity = identity_of(setup)?;
     let prices = PriceTable::builtin().map_err(|error| format!("the price table: {error}"))?;
     // Every entry on the path from the directory that holds the state directory's entry down to the transfer log is
     // synced before the first call, on every live build. An earlier build may have created one of these and failed
@@ -353,7 +396,7 @@ fn live_port(
     if let Some(dir) = log.parent() {
         create_dir_durably(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     }
-    let gateway = Gateway::open(
+    let mut gateway = Gateway::open(
         provider,
         Arc::new(prices),
         setup.max_cost,
@@ -361,9 +404,15 @@ fn live_port(
         &log,
     )
     .map_err(|error| format!("the transfer log {}: {error}", log.display()))?;
+    if setup.provider == ModelProvider::OpenAi {
+        gateway = gateway.with_retry(RetryPolicy {
+            deadline: OPENAI_DEADLINE,
+            ..RetryPolicy::default()
+        });
+    }
     Ok(Box::new(LiveModels::new(
         gateway,
-        model,
+        identity,
         Box::new(SystemClock),
         Rc::clone(&setup.sign_in_failed),
     )))
@@ -372,8 +421,8 @@ fn live_port(
 /// The replay port of a build or a revision: it makes no call, and refuses each one. The end-to-end tests use it to show what
 /// a replay run does. It is built only with the `test-seam` feature.
 #[cfg(feature = "test-seam")]
-pub fn replay_port_for_tests() -> Box<dyn ModelCalls> {
-    Box::new(ReplayModels)
+pub fn replay_port_for_tests(identity: ModelIdentity) -> Box<dyn ModelCalls> {
+    Box::new(crate::model::ReplayModels::new(identity))
 }
 
 /// The live port over a provider that a test chooses. The end-to-end tests use it to send an `ant` call to a loopback stub.
@@ -388,9 +437,63 @@ pub fn live_port_for_tests(
 }
 
 /// The flags a resume must give again. A run does not store the model mode or the credential, and a resume does not check
-/// them, so the advice names them. A replay build needs none.
-fn resume_flags(args: &Build) -> String {
-    credential_flags(args.credentials, args.ant_profile.as_deref())
+/// them, so the advice names them. A replay build needs none. The provider is the run's, from its `run` line (O102).
+fn resume_flags(args: &Build, provider: ModelProvider) -> String {
+    format!(
+        "{}{}",
+        provider_flag(provider),
+        credential_flags(args.credentials, args.ant_profile.as_deref())
+    )
+}
+
+/// The `--provider` a resume must give for a run of `provider`: nothing for Claude, which is the default, and
+/// `--provider openai` for an OpenAI run. A Claude hint does not change by a byte.
+fn provider_flag(provider: ModelProvider) -> &'static str {
+    match provider {
+        ModelProvider::Anthropic => "",
+        ModelProvider::OpenAi => " --provider openai",
+    }
+}
+
+/// Refuses a model that is not a model of `provider`, before anything is written (O101). A model the price table gives to
+/// the other provider is refused. An OpenAI model with no price is refused. A Claude model with no price is found when it is
+/// called, as it is today. The model's name is not echoed.
+fn check_provider_model(provider: ModelProvider, model: &str) -> Result<(), Failure> {
+    let prices =
+        PriceTable::builtin().map_err(|error| cannot_run(format!("the price table: {error}")))?;
+    match prices.provider(model) {
+        Some(name) if name == provider.name() => Ok(()),
+        Some(name) => Err(usage(format!(
+            "--model is a model of {name}, not of {}",
+            provider.name()
+        ))),
+        None if provider == ModelProvider::OpenAi => Err(usage(
+            "--model is not a model with a price, so it is not an OpenAI model",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The identity a command asks a resume to name: its provider and its model (O102).
+fn requested_identity(provider: ModelProvider, model: &str) -> Result<ModelIdentity, Failure> {
+    let model = Text::new(model).map_err(|error| usage(format!("--model: {error}")))?;
+    Ok(ModelIdentity::new(provider, model))
+}
+
+/// Refuses a resume that names another provider, model or effort than its run began with. Nothing is written or sent: the
+/// store is read under a shared lock, and the lock is released before the command writes anything. A finished run is not
+/// checked, since it is returned as stored (O96).
+fn check_resume(
+    state: &Path,
+    target: &str,
+    run: &hypertrial_contracts::RecordId,
+    requested: &ModelIdentity,
+) -> Result<(), Failure> {
+    let store = Store::open_read_only(state, target).map_err(store_failure)?;
+    identity::check_resume(&store, run, requested).map_err(|error| match error {
+        ResumeModelError::Changed(reason) => usage(reason),
+        ResumeModelError::Store(error) => store_failure(error),
+    })
 }
 
 /// The credential flags a resume must give again, with a leading space, or nothing for a replay.
@@ -418,33 +521,49 @@ fn build_failure(error: BuildError) -> Failure {
 
 /// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed. A
 /// `--resume` of another change, cap, package or revision is a usage error (spec section 7). `step` is the new-checks flags,
-/// which the resume must give again, because the run does not store them.
-fn revise_failure(error: ReviseError, stage: &str, step: Option<&NewChecks>) -> Failure {
+/// which the resume must give again, because the run does not store them. The provider of the step's run comes from its
+/// `run` line.
+fn revise_failure(
+    error: ReviseError,
+    stage: &str,
+    step: Option<&NewChecks>,
+    store: &Store,
+) -> Failure {
     match error {
-        ReviseError::Unavailable { reason, run, .. } => Failure {
-            code: UNAVAILABLE,
-            message: match run {
-                Some(run) => format!(
-                    "runner unavailable: {reason}; nothing was committed; resume with --resume {run}{}",
-                    step.map_or_else(String::new, revise_resume_flags)
-                ),
-                None => format!("runner unavailable: {reason}; nothing was committed"),
-            },
-            notices: Vec::new(),
-        },
+        ReviseError::Unavailable { reason, run, .. } => {
+            let flags = match (&run, step) {
+                (Some(run), Some(step)) => match identity::recorded_provider(store, run) {
+                    Ok(provider) => revise_resume_flags(step, provider),
+                    Err(error) => return store_failure(error),
+                },
+                _ => String::new(),
+            };
+            Failure {
+                code: UNAVAILABLE,
+                message: match run {
+                    Some(run) => format!(
+                        "runner unavailable: {reason}; nothing was committed; resume with --resume {run}{flags}"
+                    ),
+                    None => format!("runner unavailable: {reason}; nothing was committed"),
+                },
+                notices: Vec::new(),
+            }
+        }
         ReviseError::Store(error) => store_failure(error),
         other @ ReviseError::Resume { .. } => usage(format!("{stage}: {other}")),
         other => cannot_run(format!("{stage}: {other}")),
     }
 }
 
-/// The flags a revision's resume must give again: the model flags the step takes, the cap it ran with, and the credential.
-fn revise_resume_flags(step: &NewChecks) -> String {
+/// The flags a revision's resume must give again: the model flags the step takes, the cap it ran with, the provider of its
+/// run, and the credential.
+fn revise_resume_flags(step: &NewChecks, provider: ModelProvider) -> String {
     format!(
-        " --model {} --max-dollars {} --max-new-obligations {}{}",
+        " --model {} --max-dollars {} --max-new-obligations {}{}{}",
         shell_word(&step.model),
         step.max_cost,
         step.max_new_obligations,
+        provider_flag(provider),
         credential_flags(step.credentials, step.ant_profile.as_deref())
     )
 }
@@ -468,6 +587,7 @@ fn shell_word(value: &str) -> String {
 pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
     valid_target(&args.target)?;
     Text::new(&args.model).map_err(|error| usage(format!("--model: {error}")))?;
+    check_provider_model(args.provider, &args.model)?;
     let repository = Repository::open(&args.repo).map_err(repository_failure)?;
     repository.pin(&args.revision).map_err(repository_failure)?;
     if let Some(run) = args
@@ -480,6 +600,10 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             args.target,
             args.state.display()
         )));
+    }
+    if let Some(run) = &args.resume {
+        let requested = requested_identity(args.provider, &args.model)?;
+        check_resume(&args.state, &args.target, run, &requested)?;
     }
     env.runner_gate().map_err(unavailable)?;
     let sign_in_failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
@@ -543,6 +667,8 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
         failure.notices = output::build_notice_lines(&store.take_repairs());
         failure
     })?;
+    // The hints name the provider the run began with, from its `run` line (O102).
+    let provider = identity::recorded_provider(&store, &report.run).map_err(store_failure)?;
     let notices = output::build_notice_lines(&report.notices);
     if let Some(reason) = unavailable.borrow().clone() {
         return Err(Failure {
@@ -550,7 +676,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             message: format!(
                 "runner unavailable: {reason}; resume with --resume {}{}",
                 report.run,
-                resume_flags(args)
+                resume_flags(args, provider)
             ),
             notices,
         });
@@ -565,7 +691,7 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
             let mut stderr = vec![output::build_stop_line(
                 stopped,
                 &report.run,
-                &resume_flags(args),
+                &resume_flags(args, provider),
             )];
             let failure = sign_in_failed.borrow().clone();
             if let Some(failure) = failure {
@@ -604,6 +730,7 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
     valid_target(&args.target)?;
     if let Some(step) = &args.new_checks {
         Text::new(&step.model).map_err(|error| usage(format!("--model: {error}")))?;
+        check_provider_model(step.provider, &step.model)?;
     }
     let repository = Repository::open(&args.repo).map_err(repository_failure)?;
     let base_revision = repository.pin(&args.base).map_err(repository_failure)?;
@@ -651,10 +778,17 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
             args.state.display()
         )));
     }
+    if let Some(step) = &args.new_checks
+        && let Some(run) = &step.resume
+    {
+        let requested = requested_identity(step.provider, &step.model)?;
+        check_resume(&args.state, &args.target, run, &requested)?;
+    }
     env.runner_gate().map_err(unavailable)?;
     let sign_in_failed: Rc<RefCell<Option<CredentialFailure>>> = Rc::default();
     let setup = args.new_checks.as_ref().map(|step| ModelSetup {
         mode: step.mode,
+        provider: step.provider,
         model: &step.model,
         max_cost: step.max_cost,
         state: &args.state,
@@ -711,7 +845,7 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         &ports,
         extend.as_ref(),
     )
-    .map_err(|error| revise_failure(error, "revise", args.new_checks.as_ref()))?;
+    .map_err(|error| revise_failure(error, "revise", args.new_checks.as_ref(), &store))?;
     let (stdout, mut stderr) = match &revised {
         Revised::Made(report) => output::revise(report),
         Revised::Stored(stored) => output::stored_revise(stored),
@@ -774,7 +908,7 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
         languages: &languages,
     };
     let report = revise::check(&store, &revision, &snapshot, &ports)
-        .map_err(|error| revise_failure(error, "check", None))?;
+        .map_err(|error| revise_failure(error, "check", None, &store))?;
     let (stdout, stderr) = output::check(&report)
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
@@ -823,12 +957,14 @@ mod tests {
     };
     use crate::args::{Credentials, ModelMode, NewChecks};
     use crate::env::ModelSetup;
+    use crate::model::LiveCredential;
     use hypertrial_contracts::{Cost, RecordId, Revision};
     use hypertrial_model::fake::FakeStore;
     use hypertrial_model::{AntProfile, Credential};
     use hypertrial_orchestration::Error as StoreError;
-    use hypertrial_orchestration::ports::IdKind;
+    use hypertrial_orchestration::ports::{IdKind, ModelProvider};
     use hypertrial_orchestration::revise::ReviseError;
+    use hypertrial_orchestration::store::Store;
     use std::cell::RefCell;
     use std::io;
     use std::path::PathBuf;
@@ -847,6 +983,7 @@ mod tests {
             .expect("an absolute path and a valid profile");
         let setup = ModelSetup {
             mode: ModelMode::Live,
+            provider: ModelProvider::Anthropic,
             model: "claude-haiku-5-5",
             max_cost: Cost::from_micro_dollars(1_000_000),
             state: state.path(),
@@ -855,13 +992,20 @@ mod tests {
             ant_profile: Some("console"),
             sign_in_failed: Rc::default(),
         };
-        assert!(live_models(&setup, Some(Credential::Ant(profile))).is_ok());
+        assert!(
+            live_models(
+                &setup,
+                Some(LiveCredential::Claude(Credential::Ant(profile)))
+            )
+            .is_ok()
+        );
     }
 
     /// A live keychain setup for a fresh state directory. The state holds nothing, so a test can see what was written.
     fn keychain_setup(state: &std::path::Path) -> ModelSetup<'_> {
         ModelSetup {
             mode: ModelMode::Live,
+            provider: ModelProvider::Anthropic,
             model: "claude-haiku-5-5",
             max_cost: Cost::from_micro_dollars(1_000_000),
             state,
@@ -880,7 +1024,10 @@ mod tests {
         let credential = live_preflight_with(&store, &setup)
             .expect("the key is found")
             .expect("a keychain build carries the key");
-        assert!(matches!(credential, Credential::ApiKey(_)));
+        assert!(matches!(
+            credential,
+            LiveCredential::Claude(Credential::ApiKey(_))
+        ));
         assert_eq!(store.reads(), 1, "the key is read once, at preflight");
         // The port takes the credential as an argument and has no store to read, so it cannot read the key again.
         assert!(live_models(&setup, Some(credential)).is_ok());
@@ -981,6 +1128,8 @@ mod tests {
             harness_sha256: Digest::of_bytes(harness),
             image_id: image.to_owned(),
         };
+        let store_state = tempfile::TempDir::new().expect("temp dir");
+        let store = Store::create(store_state.path(), "waiting-queue").expect("a store");
         let failure = revise_failure(
             ReviseError::Environment {
                 base: Revision::new(&"0".repeat(40)).expect("revision"),
@@ -990,6 +1139,7 @@ mod tests {
             },
             "revise",
             None,
+            &store,
         );
         assert_eq!(failure.code, 1);
         assert!(
@@ -1149,6 +1299,7 @@ mod tests {
         assert_eq!(shell_word("it's"), "'it'\\''s'");
         assert_eq!(shell_word(""), "''");
         let step = NewChecks {
+            provider: ModelProvider::Anthropic,
             model: "claude haiku".to_owned(),
             max_cost: Cost::from_micro_dollars(1_000_000),
             mode: ModelMode::Live,
@@ -1158,7 +1309,7 @@ mod tests {
             resume: None,
         };
         assert_eq!(
-            revise_resume_flags(&step),
+            revise_resume_flags(&step, ModelProvider::Anthropic),
             " --model 'claude haiku' --max-dollars 1.000000 --max-new-obligations 40 --model-mode live --credentials ant --ant-profile work"
         );
     }

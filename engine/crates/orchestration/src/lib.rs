@@ -13,6 +13,7 @@
 
 pub mod bars;
 pub mod build;
+pub mod identity;
 pub mod ports;
 pub mod prompt;
 pub mod report;

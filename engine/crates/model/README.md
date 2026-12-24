@@ -1,6 +1,7 @@
 # hypertrial-model
 
-The model side of the v2 engine: a provider interface, the Claude provider over the Anthropic Messages API, the
+The model side of the v2 engine: a provider interface, the Claude provider over the Anthropic Messages API, the OpenAI
+provider over the Responses API (see "The OpenAI provider"), the
 credential (an API key from the macOS Keychain or a named environment variable, or the owner's `ant` sign-in), a price
 table with integer cost, a shared budget, a transfer log, and the gateway that joins them (V2-020, V2-023; `docs/v2-plan.md` Phase 1).
 
@@ -28,6 +29,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   and only `RequestId::new` makes one, so the identifier rule applies on every path. `ReplyFacts` has private fields:
   `ReplyFacts::new` computes the digest and length of a body the provider read, and `ReplyFacts::of_response` takes
   them from an accepted `Response`, which the provider states. The gateway records what it is given.
+- `Provider::max_output_tokens` gives the most output tokens an attempt may bill. Its default is the request's own
+  limit. The gateway reserves and checks the reply against it, so a provider that bills more states it here. The OpenAI
+  provider adds 24,576 tokens for reasoning.
 - `Gateway::open` takes the cap, the allow rule and a log path. It reads the log with the strict reader, builds the
   budget from the spend the log records, refuses every call id it holds, and appends every event to the same file. It
   is the only durable constructor. Before `open` returns, it syncs the log's directory to disk, so the entry of a log that `open` created is synced. The directory must already exist, and `open` does not create it. The open does not sync the directories above it: the caller syncs them before it opens the log. The CLI does, with `create_dir_durably` and `sync_dir`, on every live build. The log file is locked for the gateway's life, so a second open of it fails with `OpenError::Locked` and makes no call; the cap therefore holds per log file. The cap is enforced against the ledger at the log path, and it holds only while that path is left alone by everything except the gateway: whoever can move or delete the log while a gateway runs can start a second ledger at the old path, and the two ledgers together can exceed the cap. The holder's next call is refused, but that does not bound the spend of the new ledger. The log directory should be writable only by the user who runs the engine. `Gateway::new`, which takes an in-memory sink and prior events, exists only with the
@@ -50,6 +54,9 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - `fake` (feature `fake`) is a scripted provider for other crates' tests. It still goes through `Gateway`.
 
 ## What the crate enforces
+
+A rule marked (Claude) applies to the Claude provider only. The other rules apply to both providers. The OpenAI
+provider's own rules are under "The OpenAI provider".
 
 - **Declared sources are the encoded sources.** The allow rule checks the `Source` parts of a request, and each one is
   written into the log.
@@ -95,7 +102,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   each attempt at the provider's time limit and each wait. The crate reads no wall clock, so the deadline is an accounted
   bound from the time limits, not a measurement. The transfer log's `elapsed_ms` is measured by a monotonic clock, and no
   deadline reads it.
-- **Streamed replies.** The request sets `"stream": true`, so the reply is an event stream. The whole stream is read, up to
+- **Streamed replies (Claude).** The request sets `"stream": true`, so the reply is an event stream. The whole stream is read, up to
   8 MiB, before anything is judged, and no part of it is returned. A 200 whose `Content-Type` is not `text/event-stream` is
   malformed (`the reply is not an event stream`). The stream is framed by its public format: a line ends with LF, CRLF or CR;
   `event:` and `data:` fields are read, and several `data:` lines are joined with a newline; a line starting with `:` is a
@@ -120,7 +127,7 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
   through the same code. The key check covers the raw stream, every decoded string of every event, and the assembled text,
   so a key split over two deltas is refused. A complete stream that holds the key is charged its usage, as an unstreamed reply
   is. A stream that is cut short is charged the worst case, whether or not it holds the key.
-- **Replies.** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
+- **Replies (Claude).** A reply is accepted only with `stop_reason` `end_turn`, with readable usage, within the tokens budgeted,
   and, for structured output, with JSON that is valid against the requested schema. `max_tokens` and `refusal` are typed
   errors. Their usage and `model` are read and checked as a successful reply's are, but their text is not read. No input
   panics the parser. A content block of type `thinking` or `redacted_thinking` is accepted and skipped: it does not
@@ -183,17 +190,17 @@ the one `#[ignore]`d live probe is the supervised exception (see "Live probe").
 - **Model echo.** A reply's `model` must equal the requested id, or an id the price table lists for that model in
   `accepted_model_ids`. Any other echo is a malformed reply, charged the worst case, since its usage has another price.
 - **Request ids.** A request id is kept only if it is at most 128 characters of letters, digits, `_`, `-`, `.` and `:`, and does
-  not contain `sk-ant-` or the key. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. For a streamed reply, the body is the raw stream, and the check covers it as described under "Streamed replies". It is charged from its usage, and its content is not returned. Three response headers are read: `request-id`, checked as an identifier as above, `retry-after`, parsed as whole
+  not contain the key or any text the redaction rule under "The OpenAI provider" removes. Any other value is recorded as `invalid`. Error messages are scrubbed of the key. An error body is replaced by `invalid` when its raw bytes contain the key, or when it parses strictly and a decoded string or object key contains it. Any other body that does not parse strictly is replaced by a fixed phrase with no body text. A 2xx reply whose body contains the key (the raw bytes, or any decoded string, including the answer) is refused as malformed. For a streamed reply, the body is the raw stream, and the check covers it as described under "Streamed replies". It is charged from its usage, and its content is not returned. Three response headers are read: `request-id`, checked as an identifier as above, `retry-after`, parsed as whole
 seconds, and `content-type`, whose media type decides whether a 200 is an event stream. A `retry-after` that is not a whole
 number is ignored. No other header is read, so a key echoed in another header is not checked. An encoded or transformed key, such as base64, in a reply is not detected.
-- **The schema.** A schema outside the supported subset is refused before sending. The subset is `type` (string,
+- **The schema (Claude).** A schema outside the supported subset is refused before sending. The subset is `type` (string,
   integer, boolean, object, array), `properties`, `required`, `additionalProperties`, `items`, `enum`, the constraints
   `minLength`, `maxLength`, `minItems`, `maxItems`, `minimum`, `maximum` and `multipleOf`, and annotations. A constraint of
   the wrong type, or a `multipleOf` that is not positive, is refused. Integer bounds are compared exactly, so values above
   2^53 are not rounded together. Non-integer `multipleOf` checks use a tolerance of 1e-9. The constraints are removed from
   the request, because the API rejects them, and checked against the reply here. Keywords are removed only where a schema
   is expected, so a property named `minimum` is kept.
-- **Endpoint.** `ClaudeProvider::new` and `ClaudeProvider::with_credential` send only to `https://api.anthropic.com`. The
+- **Endpoint (Claude).** `ClaudeProvider::new` and `ClaudeProvider::with_credential` send only to `https://api.anthropic.com`. The
   constructors that send to a loopback stub, `with_loopback_base_url_for_tests` and
   `with_loopback_credential_for_tests`, exist only with the `loopback-test` feature. The feature trees show the
   following. `cargo tree -p hypertrial-cli --edges normal -e features` lists only the `default` feature on
@@ -204,7 +211,7 @@ number is ignored. No other header is read, so a key echoed in another header is
   `127.0.0.1`, `::1` and `localhost`, and a name under the reserved `.invalid` domain, which should not resolve (RFC 2606),
   so a test can exercise the name lookup without reaching a host. Nothing else. A URL with userinfo, a path, a query, a fragment or a trailing-dot
   host is refused.
-- **One credential header per request.** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
+- **One credential header per request (Claude).** An API key is sent as `x-api-key`. The `ant` sign-in is sent as
   `authorization: Bearer <token>`. A request never carries both, and the crate sends no beta header. The `ant` token is
   fetched before each attempt, so a retry after a rate limit or an overload sends a fresh one. A token that expires
   during a call gives a 401, which is `Auth`, and auth is never retried, so that call ends with the error; the next call
@@ -222,6 +229,118 @@ number is ignored. No other header is read, so a key echoed in another header is
   body, which carries the prompt. No trace-level logger may be enabled in a process that holds a credential. The crate
   installs no logger. `Debug` for a request prints lengths and digests, never the prompt, the system text or the schema.
 
+## The OpenAI provider
+
+`OpenAiProvider` sends one Responses API request per attempt, for the price table's OpenAI model, `gpt-6.1-terra`, at
+reasoning effort `xhigh`. The design is in `docs/v2-openai-provider.md`. The rules of this crate apply to it except where
+this section says otherwise.
+
+**Request.** `POST https://api.openai.com/v1/responses`, with `authorization: Bearer <key>` and
+`content-type: application/json`. The body has these fields and no others, with sorted keys:
+
+- `model`: the request's model.
+- `input`: the messages, each `{"role", "content"}`. A non-empty system text is a first message with the role `developer`.
+- `text`: `{"format": {"type": "json_schema", "name": "answer", "strict": true, "schema": ...}}` when the request has a
+  schema. Without a schema, `text` is absent.
+- `reasoning`: `{"effort": "xhigh"}`. No summary is asked for.
+- `max_output_tokens`: the request's limit plus 24,576, so the engine's 8,192 becomes 32,768. Reasoning tokens count toward
+  it. The gateway reserves and checks against this figure.
+- `store`: `false`. `stream`: `true`. `service_tier`: `"default"`. `prompt_cache_options`: `{"mode": "explicit"}`, with no
+  breakpoint, so nothing is written to or read from a cache.
+
+**Strict schema check.** Before any send, `encode` takes the schema after the constraints the Claude request removes
+(`strip_unsupported`), and refuses it unless OpenAI's strict mode accepts it. The root must be an object. Each object must
+have `additionalProperties: false`, a `properties` map and a `required` list, and `required` names each property once and
+no other name. Every schema node must have a `type`. An array must have `items`. No node may have an empty `enum`, `default`
+or `examples`. A boolean schema is refused, `false` included: only `additionalProperties` may be `false`. Nesting is at most
+10 levels, with the root as level 1. A refused schema is `InvalidRequest`, with no status, and nothing is sent. The ten
+reply schemas of the engine pass this check (`engine/crates/cli/tests/openai_schemas.rs`).
+
+**Reply.** A 200 must be an event stream: a `content-type` whose media type is `text/event-stream`. Any other 200 is
+malformed (`the reply is not an event stream`). The body is read whole, up to 32 MiB, and a larger body is malformed.
+Framing, UTF-8, the strict JSON parser and the agreement of each `event:` name with its data's `type` are the same as for
+Claude's stream. Then:
+
+- The stream ends with one terminal event: `response.completed`, `response.incomplete` or `response.failed`. Only its
+  `response` is used. Other events are parsed and otherwise ignored, so an event type this crate does not know is accepted.
+- An `error` event is malformed (`the stream reported an error`). The data `[DONE]` is allowed once, after the terminal
+  event. Before it, `[DONE]` is malformed (`the stream's end marker came before its final event`).
+- An event after the terminal one is malformed (`a stream event follows the final one`), and the attempt is charged the
+  terminal event's usage.
+- A stream with no terminal event was cut short, and is charged the worst case, as Claude's is.
+- The response's `status` must agree with the terminal event.
+- The key in the raw bytes, in any decoded string, or in the answer is malformed, and the attempt is charged its usage when
+  the stream is complete.
+
+Two checks come first, for every terminal event. The `service_tier` must be `default`, and any other value, or none, is
+malformed with no usage, so the attempt is charged its worst case. The reply must name a model. The gateway then checks
+that the name is the requested id or one the price table lists for it, as it does for Claude.
+
+| Response | Result |
+| --- | --- |
+| `completed` | The answer, when the rules below hold |
+| `incomplete`, reason `max_output_tokens` | `Truncated`, with usage |
+| `incomplete`, reason `content_filter`, or a refusal part in the answer | `Refused`, with usage |
+| `incomplete` with any other reason, or `failed` | `Malformed`, with usage when the reply has it |
+
+**The answer.** `output` holds exactly one `message` item, and its `content` holds only `output_text` parts, joined in
+order. `reasoning` items are skipped. Any other item or part is malformed, and so is an empty answer. With a schema, the
+text is parsed strictly and checked against the schema.
+
+**Usage.** `input_tokens` includes cached input, so uncached input is `input_tokens` less the cached and cache-write counts
+in `input_tokens_details`. An absent or null count is zero, and a count above the total is malformed. `output_tokens`
+already includes the reasoning tokens. Cost uses the table's four rates for the model.
+
+**Errors.** A status and its error, with the body's `error.message` scrubbed as Claude's is:
+
+| Status | Error | Tried again |
+| --- | --- | --- |
+| 400, 404, 413, 422 | `InvalidRequest` | no |
+| 401, 403 | `Auth` | no |
+| 429 with `error.type` `insufficient_quota`, or `error.code` `credit_balance_exhausted`, or a code ending in `_limit_exceeded` other than `rate_limit_exceeded` | `SpendLimit`, "the provider account is out of credit or at a spending limit" | no |
+| other 429 | `RateLimited`, after `retry-after-ms`, else `retry-after` | yes |
+| 503, unless `x-should-retry` is `false` | `Overloaded` | yes |
+| any other | `Api` | no |
+
+`SpendLimit` is logged under the class `api`, so the log format does not change. No OpenAI status is confirmed to cost
+nothing, so every failure here is charged its worst case, as Claude's are until their statuses are confirmed.
+
+**Diagnostics.** `OpenAiProvider::diagnostics()` returns a `DiagnosticsHandle`. Take it before the provider moves into the
+gateway. Its `last()` gives the last attempt's `Diagnostics`: the reply's `model`, `service_tier`, `status`,
+`reasoning_tokens` and `content_type` (the media type without its parameters). For an error reply they also hold the HTTP
+`http_status`, and the body's `error.type` and `error.code`, each under the identifier rule, so a failed call says why
+without its message. Each attempt resets them, and whatever the result was, they hold what the final response said. A text that is not a plausible identifier, or that holds the key, is
+recorded as `invalid`. The diagnostics are not in `Response`, `Usage` or the transfer log. The live probe prints them.
+
+**Request id.** The header `x-request-id`, under the identifier rule of "Request ids". The transfer log records it as the
+provider request id.
+
+**Redaction, for both providers.** Text from a provider is scrubbed of the key in use, of every `sk-ant-` text, and of
+every `sk-` text that does not follow a letter or digit and is followed by at least 16 letters, digits, `-` or `_`. An
+identifier that holds one of these is recorded as `invalid`. Error messages are scrubbed the same way.
+
+**Key.** The key is read from the macOS Keychain item `hypertrial-openai` / `openai` (`SecretSource::openai_keychain()`),
+through `/usr/bin/security` as Claude's key is. There is no environment variable and no other source. `OpenAiKey::new`
+accepts text that starts with `sk-` but not `sk-ant-`, is 20 to 300 bytes long, and has only letters, digits, `-` and `_`.
+OpenAI does not publish this form, so it is unconfirmed, and the first live call checks it. A Claude key is refused for
+OpenAI, and an OpenAI key for Claude, before anything is sent. `load_openai_key` refuses a value of exactly 128 characters
+first (`CredentialError::OpenAiCutShort`). The macOS prompt of `security add-generic-password -w` keeps only 128 characters,
+so a longer key saved that way is cut short, and the API then answers 401. `OpenAiKey` prints `<redacted>` in `Debug` and
+`Display`, is not `Clone`, and is zeroed when dropped.
+
+To save the key, run this in zsh. It reads the key without echo, and passes it to `security -i` on standard input, so the
+key is in neither an argument list nor the shell history. `-U` replaces an existing item.
+
+```zsh
+read -rs "k?Paste the OpenAI key, then press Return: "; printf 'add-generic-password -U -s hypertrial-openai -a openai -w %s\n' "$k" | security -i; unset k; echo
+```
+
+To check that the item exists without printing the key:
+
+```zsh
+security find-generic-password -s hypertrial-openai -a openai >/dev/null && echo present
+```
+
 ## Secret handling
 
 - The API key is read from the macOS Keychain (`org.hypertrial.anthropic` / `api-key`, the names v1 uses), through
@@ -229,6 +348,7 @@ number is ignored. No other header is read, so a key echoed in another header is
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
   the limits below, and it also scans for `security:` the stderr read within the grace window (see below), because a diagnostic on stderr is a failure
   even with exit status zero.
+- The OpenAI key is read the same way, from `hypertrial-openai` / `openai`. Its rules are under "The OpenAI provider".
 - Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
   pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
@@ -347,7 +467,7 @@ An outcome records the fields of `TransferEntry`. Three are optional, and a line
   `response_digest` is the SHA-256 of the body bytes received, and `response_bytes` is their number. For a streamed reply, those bytes are the raw event stream as read, whether or not it was cut short. A body that could
   not be read whole gives the digest and length of the bytes received, so the whole body's length is then not known: a
   body cut short, a read that timed out after the headers, and a body over the read limit, for which the digest and
-  length cover the first bytes up to the limit (8 MiB), and the outcome is `malformed` as before. A streamed reply whose read failed after `message_stop` can be an accepted
+  length cover the first bytes up to the limit (8 MiB for Claude, 32 MiB for OpenAI), and the outcome is `malformed` as before. A streamed reply whose read failed after `message_stop` can be an accepted
   answer, so its digest and length then cover only the bytes read. Nothing is set when no
   HTTP reply arrived: a transport failure before a response, a timed-out lookup, a refused connection, or a credential
   that could not be read. A refused call (attempt 0) and a budget stop have none. The raw body is not kept: the log holds
@@ -377,16 +497,22 @@ that wrote them. The reply facts for each outcome kind are tested in `tests/clau
   produces more tokens than there are bytes. That assumption is not verified here. A reply above the bound is a bound
   violation (see above).
 - **Output cap.** A request may ask for at most 16,384 output tokens (`MAX_OUTPUT_TOKENS`). This is a cap
-  the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation.
+  the crate sets so that one attempt stays within its time limit. It is not a figure taken from the API documentation. For OpenAI, the reservation adds 24,576 tokens to the
+  request's limit (see "The OpenAI provider").
 - **Deadline.** The default overall deadline is 1,200 seconds. It is accounted, not measured. The name lookup before
   each send is in the accounted time, at its 30-second limit (see "Transport failures").
-- **Streaming.** The request sends `"stream": true`, and no thinking or effort field and no tools. The reply is judged only
+- **Streaming (Claude).** The request sends `"stream": true`, and no thinking or effort field and no tools. The reply is judged only
   once its stream has ended, and a stream that stops before `message_stop` is an error, never a partial answer. The 8 MiB reply limit applies
   to the raw stream, and the 300-second limit on an attempt covers the whole read, so a stream that goes quiet is not
   cut by its silence, only by that total time.
 - **Log failure after a billed reply.** If the outcome cannot be written after a reply arrived, the reply is discarded and
   `CallError::Log` carries the cost. The intent for that attempt stays in the log, so `spend_so_far` charges it its
   reserved worst case, which is at least what was billed.
+- **Deadline for OpenAI.** An OpenAI attempt may take 930 seconds: 900 for the attempt and 30 for the name lookup,
+  which `time_limit` reports. The default deadline of 1,200 seconds would not allow a retry of such an attempt, so a
+  caller that retries OpenAI must set a longer deadline in its `RetryPolicy`. `OpenAiProvider::with_timeout` replaces the
+  900 seconds.
+- **Reply limit.** 8 MiB for Claude and 32 MiB for OpenAI.
 - **Allow rule.** It is lexical. It reads path text and does not resolve symbolic links, so a link inside an allowed
   directory can name a file outside it. Callers must open declared sources without following symbolic links. A `*` or
   `**` does not match a component that starts with `.` unless the pattern writes the dot.
@@ -398,7 +524,7 @@ that wrote them. The reply facts for each outcome kind are tested in `tests/clau
 
 ## Before the first live call
 
-One supervised live call is needed before the provider is trusted. It must confirm each of these, and record the answers
+One supervised live call is needed before the Claude provider is trusted. It must confirm each of these, and record the answers
 in the phase notes:
 
 1. The structured-output request field, `output_config.format` with `type` `json_schema`, is accepted over raw HTTP for
@@ -431,21 +557,48 @@ in the phase notes:
    that failed (for example, `the reply was cut short`), so a `malformed` result is read from the log, and no second call is
    needed to learn the reason. The stream's bytes are not kept.
 
+### OpenAI
+
+One supervised call to `gpt-6.1-terra`, with a cap of $0.25 and only after the owner's yes, must confirm the following.
+$0.25 is the most the probe accepts for `openai`; the probe's one call reserves $0.174765 at its worst case, measured by
+`the_probes_one_openai_call_reserves_less_than_its_cap`, so the cap does not stop the call. Record the answers in the phase notes.
+
+1. The request is accepted, `gpt-6.1-terra` is open to the account, and the structured answer matches the schema.
+2. The reply's `model` names the requested id. If it names another id, the call fails as malformed and is charged. The id
+   is then listed under `accepted_model_ids` by a reviewed change.
+3. The reply's `service_tier` is `default`, and its cached and cache-write counts are zero.
+4. The measured input tokens are no more than the body's byte length plus 8,192.
+5. The `x-request-id` header arrives, and it reads as an identifier.
+6. The stream ends with a terminal event, and its content type is `text/event-stream`. The probe's diagnostics show both.
+7. The key the owner uses has the form in "The OpenAI provider" (unconfirmed).
+8. Reasoning tokens are part of `output_tokens`, and 32,768 output tokens leave room for the answer at `xhigh`. One short
+   call does not show that. The cut-off answers of the first practice run do.
+
+No OpenAI status is confirmed to cost nothing. Until a reviewed change sets `zero_status_confirmed`, every rejected,
+rate-limited and overloaded attempt is charged its worst case, and the probe does not change that.
+
 ## Live probe
 
 `tests/live_probe.rs` holds the one supervised live call. It is an `#[ignore]` test, so `cargo test` does not run it. It
-sends one structured-output request through `Gateway`, with the production `ClaudeProvider::with_credential`, so it reaches
-`https://api.anthropic.com`. `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` chooses the credential: `keychain` reads the key from the
-Keychain item `org.hypertrial.anthropic` / `api-key`, never from an environment variable, and `ant` runs
-`ant auth print-credentials --access-token` for the owner's sign-in. It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's
-retry policy allows one attempt. `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` is the gateway's cap. It bounds reservations, and a
-reply that reports more tokens than were reserved can spend past it (see the budget rule above).
+sends one structured-output request through `Gateway`, with the production provider that
+`HYPERTRIAL_LIVE_PROBE_PROVIDER` names: `anthropic` (the default) or `openai`.
+
+- `anthropic` reaches `https://api.anthropic.com` through `ClaudeProvider::with_credential`. `HYPERTRIAL_LIVE_PROBE_CREDENTIALS`
+  chooses its credential: `keychain` reads the key from the Keychain item `org.hypertrial.anthropic` / `api-key`, never
+  from an environment variable, and `ant` runs `ant auth print-credentials --access-token` for the owner's sign-in.
+- `openai` reaches `https://api.openai.com` through `OpenAiProvider::new`, with the key from the Keychain item
+  `hypertrial-openai` / `openai`. Its only credential source is `keychain`, and `ant` is refused.
+
+It spends real money. The probe makes one attempt, so it sends one HTTP request: its gateway's retry policy allows one
+attempt. `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` is the gateway's cap. It bounds reservations, and a reply that reports more
+tokens than were reserved can spend past it (see the budget rule above).
 
 The probe panics with its reason, before it reads any credential, unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`,
-`HYPERTRIAL_LIVE_PROBE_MODEL` (an id in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00,
-with at most six digits after the point), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory,
-which does not exist yet), and `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` (`keychain` or `ant`, with no default). The gateway
-creates the log, and it records what was sent and charged. `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE` is optional. It may be set
+`HYPERTRIAL_LIVE_PROBE_PROVIDER` (`anthropic` or `openai`; `anthropic` when it is not set), `HYPERTRIAL_LIVE_PROBE_MODEL`
+(an id of that provider in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00 for `anthropic` or at most 0.25 for `openai`, with at most
+six digits after the point; the probe refuses a larger amount before it reads any credential), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory, which does not exist
+yet), and `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` (`keychain` or `ant`, with no default; `ant` only with `anthropic`).
+The gateway creates the log, and it records what was sent and charged. `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE` is optional. It may be set
 only with `ant`, and it must be a valid profile name. Before anything is sent, the probe panics with its reason on a failure of the Keychain read, of the log, or of the
 worst-case check, and on an `ant` that is not found on `PATH`, or a profile that is not valid. `ant` is found on `PATH`
 before the call. A sign-in that fails in the first attempt is not caught by the guard. It happens after the intent is
@@ -456,10 +609,10 @@ only when the first attempt needs its token.
 The request has one free-text part and names no source, so the allow rule is the default rule, which allows a request
 that declares none. Its schema is an object with `answer` (`yes` or `no`) and `n` (an integer from 0 to 10). Its output
 limit is 8,192 tokens, the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the live call answers whether that limit leaves
-room for an answer at the default effort. Thinking tokens count toward it. One call on a short prompt is one observation,
-not a measure of every call.
+room for an answer at the default effort. Thinking tokens count toward it. For `openai` the reservation is 32,768 tokens,
+because the provider adds 24,576 for reasoning. One call on a short prompt is one observation, not a measure of every call.
 
-Run it once, from `engine/`:
+Run it once, from `engine/`, and only after the owner's yes. For `anthropic`:
 
 ```text
 HYPERTRIAL_LIVE_PROBE=1 \
@@ -470,26 +623,50 @@ HYPERTRIAL_LIVE_PROBE_CREDENTIALS=keychain \
 cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
 ```
 
+For `openai`, with a cap of $0.25:
+
+```text
+HYPERTRIAL_LIVE_PROBE=1 \
+HYPERTRIAL_LIVE_PROBE_PROVIDER=openai \
+HYPERTRIAL_LIVE_PROBE_MODEL=gpt-6.1-terra \
+HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS=0.25 \
+HYPERTRIAL_LIVE_PROBE_LOG=/absolute/path/to/new-probe-log.jsonl \
+HYPERTRIAL_LIVE_PROBE_CREDENTIALS=keychain \
+cargo test --locked -p hypertrial-model --test live_probe -- --ignored --nocapture
+```
+
 On success it prints one JSON object on stdout with these fields and no others: the outcome, the model requested and the
 model echoed, the stop reason, the request id, the usage, the cost, the reserved worst case for one attempt, whether the
 structured answer validated, the attempts, and the log path. The request id is `null` when the reply has no `request-id`
-header, and `invalid` when the value does not match the pattern above. On a call error it prints one object with the error
-variant and its charge, then fails. It never prints the key, the token, the request body, the headers or the answer. Record the
-answers against the "Before the first live call" list.
+header, and `invalid` when the value does not match the pattern above. For `openai`, the object also has `provider` and
+`diagnostics`: the reply's model, service tier, status, reasoning tokens and content type, and on an error reply the HTTP
+status, `error.type` and `error.code`. On a call error it prints one object with the error variant and its charge, and for
+`openai` the diagnostics too, then fails. It never prints the key,
+the token, the request body, the headers or the answer. Record the answers against the "Before the first live call" list.
 
 ## Models and prices
 
 Model ids are configuration. The crate hard-codes no model logic: a `Request` names its model, and that model must
 have a price in the table.
 
-`data/prices.json` lists `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`. Those are the ids v1 used
-(`src/hypertrial/agent_claude.py`, `pricing.py`). **They are not confirmed against Anthropic's published model list**,
-which could not be checked offline for this change. Confirm each id, and its prices, before a run.
+`data/prices.json` lists `claude-haiku-5-5`, `claude-sonnet-5-5` and `claude-opus-5-5`, each with `"provider": "anthropic"`,
+and `gpt-6.1-terra`, with `"provider": "openai"`. Every model names its provider, which is required, and
+`PriceTable::provider` returns it. The Claude ids are the ones v1 used (`src/hypertrial/agent_claude.py`, `pricing.py`).
+**They are not confirmed against Anthropic's published model list**, which could not be checked offline for this change.
+Confirm each id, and its prices, before a run.
 
 The table records an effective date (`2026-12-11`) and a source. Input and output prices come from v1, which cites the
 claude-api skill model table. **Cache prices are not in v1.** They are set at 1.25 times input for writes and 0.1 times
-input for reads, and are unconfirmed, so every model's `cache_confirmed` is false. A caller may load another table with
-`PriceTable::from_json`, may set `cache_confirmed` to true for a model whose cache prices it has checked, and may list
-accepted echo ids in `accepted_model_ids`. Rates are micro-dollars per million tokens, and every rate must be positive.
-`PriceTable::from_json` reads the table strictly. A key repeated at any depth, an unknown field, or nesting past 64 levels
-is an error, so a duplicated rate or flag is never the one that counts.
+input for reads, and are unconfirmed, so each Claude model's `cache_confirmed` is false.
+
+`gpt-6.1-terra` has its own `source` and `effective_date` (`2026-12-24`), read from OpenAI's pricing page and the model's
+page, standard tier. Its cache prices are published, so `cache_confirmed` is true. Its `zero_status_confirmed` is not set.
+Per million tokens, standard rates are 1.00 input, 0.05 cached input, 1.25 cache write and 5.00 output, reasoning included.
+When the input is above 272,000 tokens, the whole request is priced at 2.00, 0.10, 2.50 and 7.50. The regional endpoints
+cost 10% more and are not used. OpenAI lists no dated version of this model, so its behaviour could change under the same
+name. The transfer log holds the model that was asked for, and the reply's model is in the diagnostics.
+
+A caller may load another table with `PriceTable::from_json`, may set `cache_confirmed` to true for a model whose cache
+prices it has checked, and may list accepted echo ids in `accepted_model_ids`. Rates are micro-dollars per million tokens,
+and every rate must be positive. `PriceTable::from_json` reads the table strictly. A key repeated at any depth, an unknown
+field, or nesting past 64 levels is an error, so a duplicated rate or flag is never the one that counts.

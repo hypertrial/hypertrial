@@ -28,6 +28,13 @@ pub trait Provider: Send + Sync {
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
+    /// The most output tokens one attempt of `request` may bill. The gateway reserves for this many, and it checks each
+    /// reply against it. The default is the request's own limit, which is what the provider bills, so a provider whose
+    /// output counts more than the limit (such as reasoning tokens) gives a larger figure here.
+    fn max_output_tokens(&self, request: &Request) -> u64 {
+        u64::from(request.max_output_tokens)
+    }
+
     /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. A failure says what the HTTP
     /// reply carried, if one arrived, in its [`Failure::reply`], so the transfer log keeps it whatever the outcome.
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>>;
@@ -120,19 +127,26 @@ impl ReplyFacts {
 
 /// The value used in place of a provider-supplied string that does not match the strict pattern.
 pub(crate) const INVALID: &str = "invalid";
-/// The prefix every API key starts with. A provider-supplied identifier must not contain it.
+/// The prefix every Anthropic API key starts with. Text from a provider is redacted from it, as it is from the key in use.
 pub(crate) const SECRET_PREFIX: &str = "sk-ant-";
 const IDENTIFIER_LIMIT: usize = 128;
 
 /// Accepts a provider-supplied identifier (request id, message id, model) only when it is short, made of ASCII letters,
-/// digits and `_ - . :`, and free of the key and the key prefix. Anything else is replaced by `invalid`.
+/// digits and `_ - . :`, and free of the key and of anything shaped like one. Anything else is replaced by `invalid`.
 pub(crate) fn identifier(text: &str, key: &str) -> String {
+    identifier_with(text, key, b"")
+}
+
+/// [`identifier`], with `extra` allowed as well, such as `/` and `+` in a media type.
+pub(crate) fn identifier_with(text: &str, key: &str, extra: &[u8]) -> String {
     let strict = !text.is_empty()
         && text.len() <= IDENTIFIER_LIMIT
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
-        && !text.contains(SECRET_PREFIX)
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b':')
+                || extra.contains(&b)
+        })
+        && crate::common::scrub::redact_shapes(text) == text
         && (key.is_empty() || !text.contains(key));
     if strict {
         text.to_owned()
@@ -208,6 +222,12 @@ pub enum ProviderError {
     Auth {
         /// The HTTP status.
         status: u16,
+        /// The provider's message, scrubbed of the API key and shortened.
+        message: String,
+    },
+    /// The account is out of credit or at a spending limit (HTTP 429 with a quota code). It is not retried, and it is
+    /// charged the worst case, as any other status is until its zero charge is confirmed.
+    SpendLimit {
         /// The provider's message, scrubbed of the API key and shortened.
         message: String,
     },
@@ -288,6 +308,7 @@ impl ProviderError {
                 | Self::RateLimited { .. }
                 | Self::Overloaded { .. }
                 | Self::Api { .. }
+                | Self::SpendLimit { .. }
         )
     }
 
@@ -309,6 +330,9 @@ impl ProviderError {
             Self::InvalidRequest { .. } => "the provider rejected the request",
             Self::CredentialUnreadable { .. } => "the credential could not be read",
             Self::Auth { .. } => "the provider refused the credential",
+            Self::SpendLimit { .. } => {
+                "the provider account is out of credit or at a spending limit"
+            }
             Self::RateLimited { .. } => "the provider's rate limit was reached",
             Self::Overloaded { .. } => "the provider was overloaded",
             Self::Api { .. } => "the provider returned an error status",
@@ -327,6 +351,7 @@ impl ProviderError {
             Self::InvalidRequest { .. } => C::InvalidRequest,
             Self::CredentialUnreadable { .. } => C::CredentialUnreadable,
             Self::Auth { .. } => C::Auth,
+            Self::SpendLimit { .. } => C::Api,
             Self::RateLimited { .. } => C::RateLimited,
             Self::Overloaded { .. } => C::Overloaded,
             Self::Api { .. } => C::Api,
@@ -357,6 +382,7 @@ impl ProviderError {
             | Self::Truncated { usage, .. }
             | Self::Malformed { usage, .. } => usage.map_or(Billing::WorstCase, Billing::Reported),
             Self::Api { .. }
+            | Self::SpendLimit { .. }
             | Self::Timeout
             | Self::Transport {
                 before_send: false, ..
@@ -423,6 +449,10 @@ impl fmt::Display for ProviderError {
                     "the provider refused the credential (HTTP {status}): {message}"
                 )
             }
+            Self::SpendLimit { message } => write!(
+                f,
+                "the provider account is out of credit or at a spending limit: {message}"
+            ),
             Self::RateLimited { message, .. } => {
                 write!(f, "the provider's rate limit was reached: {message}")
             }

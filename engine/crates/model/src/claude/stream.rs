@@ -3,19 +3,17 @@
 //! unstreamed reply has. That object is then judged by `reply::success`, which keeps every other rule.
 
 use super::reply;
+use crate::common::framing::{CUT_SHORT, NOT_UTF8, for_each_event, malformed};
+use crate::common::scrub::{KEY_REASON, leaks, value_has_key};
 use crate::provider::ProviderError;
 use crate::strict;
 use serde_json::{Map, Value, json};
 
-/// The fixed phrases of a stream that cannot be assembled. None holds provider text.
-pub(super) const NOT_EVENT_STREAM: &str = "the reply is not an event stream";
-const NOT_UTF8: &str = "the reply is not valid UTF-8";
 const EVENT_SHAPE: &str = "a stream event lacks a field it needs";
 const EVENT_TYPE: &str = "a stream event's type does not match its event field";
 const OUT_OF_ORDER: &str = "a stream event is out of order";
 const DELTA: &str = "a stream delta does not fit its content block";
 const STREAM_ERROR: &str = "the stream reported an error";
-const CUT_SHORT: &str = "the reply was cut short";
 const NO_OUTPUT_COUNT: &str = "the stream gives no output count";
 
 /// The usage counts that the reply rules read. They are cumulative, so each one is the largest seen.
@@ -26,14 +24,6 @@ const COUNTS: [&str; 4] = [
     "cache_read_input_tokens",
 ];
 
-/// Whether a 200 reply's content type names an event stream. Parameters after the media type, such as a charset, are
-/// ignored.
-pub(super) fn is_event_stream(content_type: Option<&str>) -> bool {
-    content_type
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
-}
-
 /// The message object of the stream `raw`, as JSON bytes for `reply::success`. `key` is the secret the attempt was signed
 /// with. A stream that is not valid UTF-8, is not framed as events, holds an event out of order or one that does not
 /// parse, reports an error, gives no output count, or ends before `message_stop` is malformed, with a fixed phrase that
@@ -41,28 +31,13 @@ pub(super) fn is_event_stream(content_type: Option<&str>) -> bool {
 pub(super) fn assemble(raw: &[u8], key: &str) -> Result<Vec<u8>, ProviderError> {
     let text = std::str::from_utf8(raw).map_err(|_| malformed(NOT_UTF8))?;
     let mut assembly = Assembly::new(key);
-    assembly.leaked = reply::leaks(text, key);
-    let mut event = Event::default();
-    for line in lines(text) {
-        if line.is_empty() {
-            if let Some((name, data)) = event.dispatch() {
-                assembly.event(name.as_deref(), &data)?;
-            }
-        } else if line.starts_with(':') {
-            // A comment is skipped. Its text is still in the raw bytes, which the key check covers.
-        } else {
-            let (field, value) = match line.split_once(':') {
-                Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-                None => (line, ""),
-            };
-            event.field(field, value);
-        }
-    }
-    // A pending event that the body ends inside was not received, so it is dropped with `event`.
+    assembly.leaked = leaks(text, key);
+    for_each_event(text, |name, data| assembly.event(name, data))?;
+    // A pending event that the body ends inside was not received, so the walk does not see it.
     let leaked = assembly.leaked;
     if leaked && assembly.phase != Phase::Stopped {
         // Without a stop no usage is final, so this refusal reads none, as the cut stream it is would be charged.
-        return Err(malformed(reply::KEY_REASON));
+        return Err(malformed(KEY_REASON));
     }
     let message = assembly.finish()?;
     let bytes = serde_json::to_vec(&message).map_err(|_| malformed(EVENT_SHAPE))?;
@@ -70,76 +45,6 @@ pub(super) fn assemble(raw: &[u8], key: &str) -> Result<Vec<u8>, ProviderError> 
         return Err(reply::unsafe_reply(&bytes));
     }
     Ok(bytes)
-}
-
-/// Whether an assembly error only says that the stream had not stopped. A failed read keeps its own error for such a
-/// stream, and reports any other reason the bytes hold.
-pub(super) fn merely_unstopped(error: &ProviderError) -> bool {
-    matches!(error, ProviderError::Malformed { reason, .. } if *reason == CUT_SHORT)
-}
-
-/// The bytes of `raw` without a last character that the read did not finish. A read that failed can stop inside a
-/// character, which says nothing about the stream.
-pub(super) fn read_prefix(raw: &[u8]) -> &[u8] {
-    match std::str::from_utf8(raw) {
-        Err(error) if error.error_len().is_none() => &raw[..error.valid_up_to()],
-        _ => raw,
-    }
-}
-
-fn malformed(reason: &'static str) -> ProviderError {
-    ProviderError::Malformed {
-        reason,
-        usage: None,
-        model: None,
-    }
-}
-
-/// The complete lines of `text`, each ended by LF, CRLF or CR. A last piece with no terminator is not a line, and an
-/// event cannot end on it, so it is left out.
-fn lines(text: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(['\r', '\n']) {
-        lines.push(&rest[..at]);
-        let end = if rest[at..].starts_with("\r\n") {
-            at + 2
-        } else {
-            at + 1
-        };
-        rest = &rest[end..];
-    }
-    lines
-}
-
-/// The fields of the event being read. Its data lines are joined with a newline.
-#[derive(Default)]
-struct Event {
-    name: Option<String>,
-    data: Option<String>,
-}
-
-impl Event {
-    fn field(&mut self, field: &str, value: &str) {
-        match field {
-            "event" => self.name = Some(value.to_owned()),
-            "data" => {
-                let data = self.data.get_or_insert_with(String::new);
-                data.push_str(value);
-                data.push('\n');
-            }
-            // `id`, `retry` and any other field are not used by this client.
-            _ => {}
-        }
-    }
-
-    /// The event at a blank line, if it has data. The fields are reset either way.
-    fn dispatch(&mut self) -> Option<(Option<String>, String)> {
-        let name = self.name.take();
-        let mut data = self.data.take()?;
-        data.pop();
-        Some((name, data))
-    }
 }
 
 /// Where the stream is in the order the API sends it.
@@ -236,7 +141,7 @@ impl<'a> Assembly<'a> {
             (None, Some(type_name)) => type_name,
             (None, None) => return Err(malformed(EVENT_TYPE)),
         };
-        if reply::value_has_key(&value, self.key) {
+        if value_has_key(&value, self.key) {
             self.leaked = true;
         }
         match kind {
@@ -436,6 +341,7 @@ fn string_field(object: &Map<String, Value>, name: &str) -> Result<String, Provi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::framing::{is_event_stream, merely_unstopped, read_prefix};
     use crate::provider::ReplyFacts;
     use proptest::prelude::*;
 
@@ -836,7 +742,7 @@ mod tests {
         assert!(matches!(
             refused(&stream, KEY),
             ProviderError::Malformed {
-                reason: reply::KEY_REASON,
+                reason: KEY_REASON,
                 usage: None,
                 model: None
             }

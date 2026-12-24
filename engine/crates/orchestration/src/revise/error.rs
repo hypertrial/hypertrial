@@ -2,6 +2,7 @@
 
 use crate::Error as StoreError;
 use crate::build::BuildError;
+use crate::ports::ModelProvider;
 use crate::report::Environment;
 use hypertrial_contracts::{Digest, RecordId, Revision};
 use hypertrial_decision::DecisionError;
@@ -9,10 +10,24 @@ use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
 use std::fmt;
 
-/// The flags a resume of the new-checks step must give, with the values left to the operator: the engine does not know them.
-/// A resume must give the same base, change, package and `--max-new-obligations` as its run, and the model and the budget
-/// may differ; the live mode and the credential are needed for a call to be sent.
+/// The flags a resume of the new-checks step of an Anthropic run must give, with the values left to the operator: the
+/// engine does not know them. A resume must give the same base, change, package and `--max-new-obligations` as its run,
+/// and the provider, model and effort are checked against the run's (O102). The budget is not the run's: it is the target's
+/// cumulative budget, so a resume may give another `--max-dollars`. The live mode and the credential are needed for a call
+/// to be sent.
 pub const STEP_RESUME_FLAGS: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]";
+
+/// The flags of a resume of an OpenAI run's new-checks step: the same as [`STEP_RESUME_FLAGS`], with the provider, and the
+/// keychain as the only credential (O102).
+pub const STEP_RESUME_FLAGS_OPENAI: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --provider openai --model-mode live --credentials keychain";
+
+/// The flags a resume of a run of `provider` must give for its new-checks step. The Anthropic flags are unchanged.
+pub fn step_resume_flags(provider: ModelProvider) -> &'static str {
+    match provider {
+        ModelProvider::Anthropic => STEP_RESUME_FLAGS,
+        ModelProvider::OpenAi => STEP_RESUME_FLAGS_OPENAI,
+    }
+}
 
 /// An error from the check or revision loop. A loop that fails before it commits writes no head, so the base head stays
 /// in force. Objects it stored before the failure are unnamed by any network and are harmless.
@@ -83,6 +98,8 @@ pub enum ReviseError {
         run: RecordId,
         /// The fault of the build that made the step fail.
         source: Box<BuildError>,
+        /// The provider of the run, which its resume must name.
+        provider: ModelProvider,
     },
     /// `--resume` names a run that is not a run of this change, or was started with another cap, or cannot be resumed here.
     Resume {
@@ -107,6 +124,8 @@ pub enum ReviseError {
         revision: Revision,
         /// The run whose `complete` entry is missing.
         run: RecordId,
+        /// The provider of the run, which its resume must name.
+        provider: ModelProvider,
     },
     /// An internal invariant does not hold. This is a bug in the loop, and nothing was committed.
     Internal(String),
@@ -166,9 +185,14 @@ impl fmt::Display for ReviseError {
                     "the check runner is unavailable at check {check}, so nothing was committed: {reason}; resume with --resume {run}"
                 ),
             },
-            Self::Step { run, source } => write!(
+            Self::Step {
+                run,
+                source,
+                provider,
+            } => write!(
                 f,
-                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run} {STEP_RESUME_FLAGS}"
+                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run} {}",
+                step_resume_flags(*provider)
             ),
             Self::Resume { reason } => write!(f, "cannot resume: {reason}"),
             Self::StepMissing { revision } => write!(
@@ -179,9 +203,14 @@ impl fmt::Display for ReviseError {
                 f,
                 "revision {revision} was checked after its new checks were made, so they cannot be repeated; `hypertrial report` shows the current head"
             ),
-            Self::StepIncomplete { revision, run } => write!(
+            Self::StepIncomplete {
+                revision,
+                run,
+                provider,
+            } => write!(
                 f,
-                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} {STEP_RESUME_FLAGS} before checking"
+                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} {} before checking",
+                step_resume_flags(*provider)
             ),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
@@ -229,6 +258,7 @@ impl From<EvidenceError> for ReviseError {
 mod tests {
     use super::{ReviseError, STEP_RESUME_FLAGS};
     use crate::build::BuildError;
+    use crate::ports::ModelProvider;
     use hypertrial_contracts::RecordId;
 
     #[test]
@@ -237,6 +267,7 @@ mod tests {
         let failed = ReviseError::Step {
             run,
             source: Box::new(BuildError::Input("a line that is not JSON".to_owned())),
+            provider: ModelProvider::Anthropic,
         };
         let message = failed.to_string();
         assert!(
