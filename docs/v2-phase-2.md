@@ -204,6 +204,11 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 | `claude` tool | 2.1.355, sign-in profile `default` |
 | Models | Engine and Opus read `claude-opus-5-5`; Haiku read and tool-using agent `claude-haiku-5-5` |
 | Limits of one comparison run | $2.50, 60 turns, 1,800 seconds |
+| Comparison plans, SHA-256 | waiting-queue (63 runs) `da383274f5d589b95af69462b71186e2228ea9a875e419ae14c7ead25f7dfd72`, ledger (45 runs) `ef4903cc9370ef05bbf4d8579c14553f994d549e7adcce5ca97a719cd9ede392` |
+
+The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e6477fe4f2dd9c57878317e19ffbfc97`. That repository is private, because it holds the sealed answer keys, so their digests are published here.
+
+**Order of the comparison runs.** The probes, then the Opus reads on both targets, then the Haiku reads on both, then the tool-using agent on both. The Opus reads set two bars, so they come before anything else can use up the $10. If the $10 runs out, the runs that are left are of a condition with no bar. They are reported as not run until the owner allows more.
 
 If the engine changes after the first comparison run, the gate's engine half on set A is no longer blind to the comparison. The change and its reason are then recorded beside the result, and the owner decides whether set A still counts.
 
