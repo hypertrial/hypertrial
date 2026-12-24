@@ -4949,3 +4949,55 @@ fn an_old_run_line_with_one_model_or_two_or_none_counts_as_anthropic_with_the_la
         assert_ne!(any.code, 2, "{:?}", any.stderr);
     }
 }
+
+#[test]
+fn a_recorded_effort_other_than_the_providers_is_read_and_only_a_resume_that_names_another_is_refused()
+ {
+    // The finished run is returned as stored, with its effort changed to another text: verify reads it, and a resume with
+    // the default effort does not check it, since the run is complete (O96).
+    {
+        let finished = Sandbox::new();
+        let network = built(&finished);
+        edit_index(&finished, "run-0001", |line| {
+            line.contains("\"kind\":\"run\"")
+                .then(|| line.replace("\"effort\":null", "\"effort\":\"medium\""))
+        });
+        assert_eq!(finished.verify().code, 0, "any text effort is read");
+        let again = call(
+            &finished.build_args(&["--resume", "run-0001"]),
+            &Fakes::default(),
+        );
+        assert_eq!(again.code, 0, "{:?}", again.stderr);
+        assert_eq!(stdout_of(&again)["report"]["network"], network);
+    }
+
+    // A run that has not finished is refused for a resume that names the default effort, before anything is written.
+    let stopped = Sandbox::new();
+    let down = Fakes {
+        outage_at: Some(1),
+        ..Fakes::complete_run()
+    };
+    let first = call(
+        &stopped.build_args_in_mode("live", &["--credentials", "keychain"]),
+        &down,
+    );
+    assert_eq!(first.code, 4, "{:?}", first.stderr);
+    edit_index(&stopped, "run-0001", |line| {
+        line.contains("\"kind\":\"run\"")
+            .then(|| line.replace("\"effort\":null", "\"effort\":\"medium\""))
+    });
+    let before = tree(&stopped.state);
+    let refused = call(
+        &stopped.build_args_in_mode(
+            "live",
+            &["--credentials", "keychain", "--resume", "run-0001"],
+        ),
+        &Fakes::complete_run(),
+    );
+    assert_eq!(refused.code, 2, "{:?}", refused.stderr);
+    assert_eq!(
+        refused.stderr[0],
+        "error: run run-0001 began with provider anthropic, model claude-haiku-5-5, effort medium; this resume names provider anthropic, model claude-haiku-5-5, effort none, and a resume must name the same provider, model and effort; nothing was written or sent",
+    );
+    assert_eq!(tree(&stopped.state), before, "nothing was written");
+}
