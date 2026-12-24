@@ -81,9 +81,29 @@ pub(crate) const EXAMPLE_REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"c
 pub(crate) const EXAMPLE_KEPT: &str = r#"{"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"returns": 2}, "observations": []}]}"#;
 /// A step that keeps the exception it expects, and reads one field of it.
 pub(crate) const EXAMPLE_EXCEPTION: &str = r#"{"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": [{"saved": "err.limit", "value": 5}], "save": "err"}"#;
-/// An observation that compares with a value kept earlier.
-pub(crate) const EXAMPLE_COMPARE: &str =
-    r#"{"name": "Counter.total", "value": {"$saved": "start"}}"#;
+/// The build's comparison line: an observation that compares with the value that a step before it saves as `start`.
+const BUILD_COMPARE: &str = r#"Compare with a value kept earlier, after a step that saves `start`: {"name": "Counter.total", "value": {"$saved": "start"}}"#;
+
+/// The examples a trace-forms text shows, each as a whole line or value. The build shows its own; the writing request of a
+/// change shows its own, so that its examples can set up a comparison without a null that nothing needs (O96).
+pub(crate) struct Examples<'a> {
+    pub(crate) call: &'a str,
+    pub(crate) assign: &'a str,
+    pub(crate) repeat: &'a str,
+    pub(crate) kept: &'a str,
+    pub(crate) exception: &'a str,
+    pub(crate) compare: &'a str,
+}
+
+/// The examples of the build's instruction.
+pub(crate) const BUILD_EXAMPLES: Examples<'static> = Examples {
+    call: EXAMPLE_CALL,
+    assign: EXAMPLE_ASSIGN,
+    repeat: EXAMPLE_REPEAT,
+    kept: EXAMPLE_KEPT,
+    exception: EXAMPLE_EXCEPTION,
+    compare: BUILD_COMPARE,
+};
 
 /// The instruction, with the package and the examples filled in. Every example is a value the contracts parser reads.
 fn instruction(package: &str) -> String {
@@ -93,12 +113,17 @@ fn instruction(package: &str) -> String {
 /// Fills the examples and the package in an instruction text. The package is filled last, so that the examples' names are
 /// filled as well.
 pub(crate) fn fill(text: &str, package: &str) -> String {
-    text.replace("{call}", EXAMPLE_CALL)
-        .replace("{assign}", EXAMPLE_ASSIGN)
-        .replace("{repeat}", EXAMPLE_REPEAT)
-        .replace("{kept}", EXAMPLE_KEPT)
-        .replace("{exception}", EXAMPLE_EXCEPTION)
-        .replace("{compare}", EXAMPLE_COMPARE)
+    fill_with(text, package, &BUILD_EXAMPLES)
+}
+
+/// Fills the examples and the package in an instruction text with the given examples.
+pub(crate) fn fill_with(text: &str, package: &str, examples: &Examples) -> String {
+    text.replace("{call}", examples.call)
+        .replace("{assign}", examples.assign)
+        .replace("{repeat}", examples.repeat)
+        .replace("{kept}", examples.kept)
+        .replace("{exception}", examples.exception)
+        .replace("{compare}", examples.compare)
         .replace("{package}", package)
 }
 
@@ -128,7 +153,7 @@ A value is null, true, false, an integer within ±(2^53 − 1), a string, a list
 Examples:
 - Keep an object and pass it on: {kept}
 - Keep an exception and read one of its fields: {exception}
-- Compare with a value kept earlier, after a step that saves `start`: {compare}
+- {compare}
 
 Rules:
 - Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a property, a trace reads it in an observation or sets it by an assignment; it is never called. A call of a plain property that is the subject is refused, and a call of any other property gives no verdict.
@@ -147,8 +172,7 @@ Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"
 #[cfg(test)]
 mod tests {
     use super::{
-        EXAMPLE_ASSIGN, EXAMPLE_CALL, EXAMPLE_COMPARE, EXAMPLE_EXCEPTION, EXAMPLE_KEPT,
-        EXAMPLE_REPEAT, instruction,
+        EXAMPLE_ASSIGN, EXAMPLE_CALL, EXAMPLE_EXCEPTION, EXAMPLE_KEPT, EXAMPLE_REPEAT, instruction,
     };
     use crate::validate::traces::parse_check;
     use hypertrial_contracts::{Provenance, Revision};
@@ -157,8 +181,9 @@ mod tests {
     #[test]
     fn every_example_is_a_trace_the_contracts_parser_reads() {
         // The comparison reads the value a step keeps, so that step comes first.
+        let observation = r#"{"name": "Counter.total", "value": {"$saved": "start"}}"#;
         let observed = format!(
-            r#"{{"steps": [{{"call": {{"operation": "Counter.add", "args": [0]}}, "expect": {{"completes": true}}, "observations": [], "save": "start"}}, {{"call": {{"operation": "Counter.add", "args": [1]}}, "expect": {{"returns": null}}, "observations": [{EXAMPLE_COMPARE}]}}]}}"#
+            r#"{{"steps": [{{"call": {{"operation": "Counter.add", "args": [0]}}, "expect": {{"completes": true}}, "observations": [], "save": "start"}}, {{"call": {{"operation": "Counter.add", "args": [1]}}, "expect": {{"returns": null}}, "observations": [{observation}]}}]}}"#
         );
         let examples = [
             format!(r#"{{"steps": [{EXAMPLE_CALL}]}}"#),

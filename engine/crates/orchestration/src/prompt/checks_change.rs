@@ -2,7 +2,9 @@
 //! is at the base, the unified diff of each changed file of the package, and the obligations. The diff shows where the two
 //! versions could behave differently; it does not say that they do.
 
-use super::checks::{EXAMPLE_ASSIGN, EXAMPLE_COMPARE, EXAMPLE_EXCEPTION, EXAMPLE_KEPT};
+use super::checks::{
+    EXAMPLE_ASSIGN, EXAMPLE_EXCEPTION, EXAMPLE_KEPT, Examples, TRACE_FORMS, fill_with,
+};
 use super::{LEADING_STEP_RULE, Prompt, PromptError, Repair, included, record_part};
 use crate::ports::{Included, Part};
 use hypertrial_contracts::{Record, RelPath};
@@ -26,6 +28,19 @@ const CALL: &str = r#"{"call": {"operation": "Counter.add", "args": [1]}, "expec
 const REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"assign": {"name": "Counter.step", "value": {"$round": {"plus": 1, "times": 2}}}, "expect": {"returns": null}, "observations": []}]}}"#;
 /// A setup step that only leads to the tested situation, and keeps what it leaves for the comparison.
 const START: &str = r#"{"call": {"operation": "Counter.add", "args": [0]}, "expect": {"completes": true}, "observations": [], "save": "start"}"#;
+/// The comparison, as one line: a call returns a value that a later step needs, so it is kept with `completes` and a `save`; a
+/// further step changes something; the last step compares with the value kept. Its trace is the text after the colon.
+const COMPARE: &str = r#"Compare with a value kept earlier. A call returns a value that a later step needs, so it keeps it with `completes` and a `save`; a further step changes something; then a last step compares: {"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [], "save": "start"}, {"call": {"operation": "Counter.add", "args": [1]}, "expect": {"completes": true}, "observations": [], "save": "changed"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [{"name": "Counter.total", "value": {"$saved": "start"}}], "save": "end"}]}"#;
+/// The writing request's examples: its own, in the build's places.
+const EXAMPLES: Examples<'static> = Examples {
+    call: CALL,
+    assign: EXAMPLE_ASSIGN,
+    repeat: REPEAT,
+    kept: EXAMPLE_KEPT,
+    exception: EXAMPLE_EXCEPTION,
+    compare: COMPARE,
+};
+
 /// A step that only leads to the tested situation and raises, with no observation on it.
 const LEAD_RAISES: &str = r#"{"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": []}"#;
 
@@ -47,25 +62,18 @@ pub fn prompt(
     Ok(Prompt {
         stage: STAGE,
         prompt_version: PROMPT_VERSION,
-        instruction: fill(&format!("{INTRO}\n{CHANGE_TRACE_FORMS}"), package),
+        instruction: fill_with(
+            &format!("{INTRO}\n{TRACE_FORMS}")
+                .replace("{leading}", LEADING_STEP_RULE)
+                .replace("{start}", START)
+                .replace("{lead_raises}", LEAD_RAISES),
+            package,
+            &EXAMPLES,
+        ),
         parts,
         schema: schema(),
         repair: Repair::Complete,
     })
-}
-
-/// Fills the examples and the package of the writing request. Its examples are its own, so the build's text does not change.
-fn fill(text: &str, package: &str) -> String {
-    text.replace("{leading}", LEADING_STEP_RULE)
-        .replace("{call}", CALL)
-        .replace("{assign}", EXAMPLE_ASSIGN)
-        .replace("{repeat}", REPEAT)
-        .replace("{kept}", EXAMPLE_KEPT)
-        .replace("{exception}", EXAMPLE_EXCEPTION)
-        .replace("{start}", START)
-        .replace("{lead_raises}", LEAD_RAISES)
-        .replace("{compare}", EXAMPLE_COMPARE)
-        .replace("{package}", package)
 }
 
 /// The start of the instruction: the two versions, the diff, the obligations and the way each check is written.
@@ -97,46 +105,12 @@ If you see no input within the obligation on which the versions could differ, wr
 Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, in one short sentence. The obligation then stays unchecked.
 "#;
 
-/// The trace forms of the writing request: the build's text, with its own examples and the step's setup. Its rules are the
-/// build's, word for word; the tests read them from both.
-const CHANGE_TRACE_FORMS: &str = "A trace is `{\"steps\": [...]}` with 1 to 200 written steps. A step is one of:
-- a call, such as {call}. Add `\"save\": \"name\"` to keep what the call returns: for `Class.__init__` the instance, for an expected raise the exception. A constructor step may carry its own observations.
-- an assignment, such as {assign}. It sets a public attribute of an instance the trace constructed; the attribute must already exist on it, or the run is refused. It expects returns null or a raise.
-- a repeat, such as {repeat}. Its steps are calls and assignments, run in order in each round; `$round` is the round number, counted from 0.
-
-`expect` is `{\"returns\": value}`, `{\"raises\": \"name\"}`, or `{\"completes\": true}`, which needs a `save`. An instance or other object has no form to compare, so `returns` on it gives no verdict: keep it with `completes` and a `save`, then pass it on or read one field. A constructor that raises leaves no instance, and constructing a class again replaces its instance. An observation is `{\"name\": \"Class.attribute\", \"value\": v}`, `{\"length\": \"Class\", \"value\": n}` (the `len()` of the instance, which needs a `__len__` the package defines), or `{\"saved\": \"name\", \"value\": v}` or `{\"saved\": \"name.field\", \"value\": v}` (one public field of a kept result). A call and an assignment each have `expect` and `observations`; a call may also have `save`. A repeat has only `repeat`. A save name is a lowercase letter, then lowercase letters, digits or `_`.
-
-A value is null, true, false, an integer within ±(2^53 − 1), a string, a list, or a map whose keys are text and do not start with `$`. It can also be `{\"$bytes\": \"...\"}`, each character one byte from U+0000 to U+00FF; `{\"$saved\": \"name\"}` or `{\"$saved\": \"name.field\"}`, the kept value; or `{\"$round\": {\"plus\": p, \"times\": t}}`, which is t × round + p, only inside a repeat.
-
-Examples:
-- Keep an object and pass it on: {kept}
-- Keep an exception and read one of its fields: {exception}
-- Compare with a value kept earlier, after a step that completes and saves `start`, such as {start}: {compare}
-
-Rules:
-- Each trace calls the obligation's subject or a member of it, by its defining module or through the package. For a property, a trace reads it in an observation or sets it by an assignment; it is never called. A call of a plain property that is the subject is refused, and a call of any other property gives no verdict.
-- Write each operation and observation relative to the package: `Counter.add` names `{package}.Counter.add`. Every operation is defined in the package. Use public names: no part starts with an underscore, and no dunder such as `__len__` is called, except `Class.__init__` as a constructor.
-- Construct a class with `Class.__init__` earlier in the trace, before a step calls its method, reads its observation, assigns its attribute or takes its length. A class is never called by its name alone. An exception cannot be constructed by a step: keep the exception from the step that raises it. Nor can a class whose `__init__` or `__new__` comes from outside the package, other than `object`, such as a subclass of `list` or `dict`, an enum, a named tuple or a protocol.
-- An observation with `name` reads a property or an instance attribute, never a method.
-- Name a package exception by its dotted name, such as `{package}.errors.TooBig`. Name a builtin exception by its bare name, such as `ValueError`.
-- A file can be written only in the working directory, by a relative name such as `data.db`. Arguments are positional, never by keyword. A kept result can be passed on or have one field read; its methods cannot be called.
-- A `length` observation of a class reaches its `__len__`, so a check of `Class.__len__` can be written with one.
-- A kept list or map is the object itself, not a copy: a later step that changes it changes the kept value too, so a comparison with that list or map, taken after that step, shows nothing.
-- A trace runs at most 10,000 steps.
-
-Reply with JSON only, matching the schema: `{\"checks\": [{\"obligation\": n, \"body\": \"...\", \"failing_control\": \"...\", \"witness\": \"...\"}], \"inexpressible\": [{\"obligation\": n, \"reason\": \"...\"}]}`, with obligation given as the number above.
-";
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        CHANGE_TRACE_FORMS, LEAD_RAISES, LEADING_STEP_RULE, PROMPT_VERSION, STAGE, START, prompt,
-    };
+    use super::{COMPARE, LEAD_RAISES, LEADING_STEP_RULE, PROMPT_VERSION, STAGE, START, prompt};
     use crate::ports::{Included, Part};
     use crate::prompt::check_review::tests::obligation;
-    use crate::prompt::checks::{
-        EXAMPLE_ASSIGN, EXAMPLE_COMPARE, EXAMPLE_EXCEPTION, EXAMPLE_KEPT, TRACE_FORMS,
-    };
+    use crate::prompt::checks::{EXAMPLE_ASSIGN, EXAMPLE_EXCEPTION, EXAMPLE_KEPT};
     use crate::validate::traces::parse_check;
     use hypertrial_contracts::{Digest, Provenance, RecordId, RelPath, Revision};
     use hypertrial_repository::Snapshot;
@@ -196,16 +170,14 @@ mod tests {
         let digest = Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "034d6c822bdc3d75419939d3da3be0fe8ef914ce7c1ffa060ea9b8ff965e7371"
+            "34dc60efecec5fdff9c024bceb2ab47bf196a41268e92fe6d05de5f1f963ecdd"
         );
     }
 
     /// The examples of the writing request, each as a whole trace for the package `pkg`, as the instruction shows them (O96).
     fn examples() -> Vec<String> {
         let trace = |step: &str| format!(r#"{{"steps": [{step}]}}"#);
-        let compare = format!(
-            r#"{{"steps": [{START}, {{"call": {{"operation": "Counter.add", "args": [1]}}, "expect": {{"completes": true}}, "observations": [{EXAMPLE_COMPARE}], "save": "after"}}]}}"#
-        );
+        let compare = &COMPARE[COMPARE.find(r#"{"steps""#).expect("the trace")..];
         vec![
             trace(super::CALL),
             trace(super::REPEAT),
@@ -214,7 +186,7 @@ mod tests {
             trace(&LEAD_RAISES.replace("{package}", "pkg")),
             EXAMPLE_KEPT.to_owned(),
             trace(&EXAMPLE_EXCEPTION.replace("{package}", "pkg")),
-            compare,
+            compare.to_owned(),
         ]
     }
 
@@ -268,15 +240,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The rules of the writing request are the build's, word for word: only its examples and its setup differ (O96).
-    #[test]
-    fn the_rules_are_the_builds_word_for_word() {
-        fn rules(text: &str) -> &str {
-            &text[text.find("Rules:").expect("the rules")..]
-        }
-        assert_eq!(rules(CHANGE_TRACE_FORMS), rules(TRACE_FORMS));
     }
 
     /// The writing request states the rule in the words the review uses, and fills every placeholder (O96).
