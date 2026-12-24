@@ -319,8 +319,12 @@ provider request id.
 every `sk-` text that does not follow a letter or digit and is followed by at least 16 letters, digits, `-` or `_`. An
 identifier that holds one of these is recorded as `invalid`. Error messages are scrubbed the same way.
 
-**Key.** The key is read from the macOS Keychain item `hypertrial-openai` / `openai` (`SecretSource::openai_keychain()`),
-through `/usr/bin/security` as Claude's key is. There is no environment variable and no other source. `OpenAiKey::new`
+**Key.** The key is read from the macOS Keychain item `hypertrial-openai` / `openai` (`SecretSource::openai_keychain()`).
+The engine reads it itself, through the Security framework's generic-password read (`security-framework`, its safe
+functions only, built for macOS only), and not through `/usr/bin/security`. That is decision O104. With `security`, an
+"Always Allow" would open the key to every program that can run `security`. Given to the engine's own read, the answer is
+meant to hold for this program alone. Claude's key is still read through `security`, with the same arguments and limits
+as before. There is no environment variable and no other source. `OpenAiKey::new`
 accepts text that starts with `sk-` but not `sk-ant-`, is 20 to 300 bytes long, and has only letters, digits, `-` and `_`.
 OpenAI does not publish this form, so it is unconfirmed, and the first live call checks it. A Claude key is refused for
 OpenAI, and an OpenAI key for Claude, before anything is sent. `load_openai_key` refuses a value of exactly 128 characters
@@ -328,18 +332,79 @@ first (`CredentialError::OpenAiCutShort`). The macOS prompt of `security add-gen
 so a longer key saved that way is cut short, and the API then answers 401. `OpenAiKey` prints `<redacted>` in `Debug` and
 `Display`, is not `Clone`, and is zeroed when dropped.
 
+**Keychain prompt.** The first read of this item makes macOS ask whether the program that is asking may read it. The
+question names the program. "Always Allow" lets that program read the item without asking again. "Allow" is for this read
+only. "Deny" fails at once with `macOS Keychain access failed; unlock your login keychain`. A rebuild makes a new file, and
+it is expected to ask again, because macOS is expected to tie an answer to the exact file it was given. How long an answer
+lasts is **unconfirmed**; the check in [`v2-openai-provider.md`](../../../docs/v2-openai-provider.md#the-key) settles it
+before the gate.
+
+**Signing before "Always Allow".** Each program that reads the key is a separate file with its own "Always Allow": the
+engine, `hypertrial`, and the reader, `hypertrial-one-shot`. Each is first signed, once, ad hoc, with the hardened runtime.
+Signing changes the identity that macOS remembers, so it comes first:
+
+```zsh
+codesign -f -s - --options runtime <path to the hypertrial file>
+codesign -f -s - --options runtime <path to the hypertrial-one-shot file>
+codesign -dv <path to the hypertrial file> 2>&1 | grep flags
+codesign -dv <path to the hypertrial-one-shot file> 2>&1 | grep flags
+```
+
+Each `codesign -dv` line must show `runtime` in the flags, as in `flags=0x10002(adhoc,runtime)`. A file is not changed afterwards.
+Any change to it, including another signing, is a new identity, so sign again and expect the question again. A build that
+only the linker signed carries `flags=0x20002(adhoc,linker-signed)`, which has no hardened runtime. That is the limit in
+the next paragraph.
+
+Measured on a scratch copy of the CLI binary of this branch's debug build, with `hypertrial version`, which reads no key:
+the linker-signed copy loaded a library given in `DYLD_INSERT_LIBRARIES`, and the library printed its line. The copy signed
+with `--options runtime` ran normally and loaded no library. This is a one-time check, not a test in the suite. The read waits at most 120 seconds for the answer. The system call cannot be stopped, so it
+runs on a thread of its own. When the time is up the read fails with `the Keychain did not answer in time`, the thread is
+left behind, and the command ends with its usual error. Nothing has been written or sent by then. The engine clears the
+copies it owns after use. The framework's own copy of the bytes is released, not cleared.
+
+**What this does not protect against.** Any program that runs as the owner can start the allowed engine. The engine then
+sends to OpenAI what its rule for files allows, and spends within the `--max-dollars` it is given. That limit counts for
+one state directory, so another directory starts another budget. The engine does not hand the key to such a program, but
+the key's use is not protected either. A program with the rights to read the engine's memory could get the key. The limit
+set on the OpenAI account is the last guard.
+
+**A build without the signing above.** A build that only the linker signed has no hardened runtime. Any program that runs
+as the owner can start it with `DYLD_INSERT_LIBRARIES` set and run its own code inside it. Such a program runs inside the
+allowed engine, so it is expected to be able to get the key, whatever the answer given to the prompt.
+
+**Keychain answers and the messages they keep.** The OpenAI read maps each answer as follows. The messages are the ones
+Claude's `security` read gives today.
+
+| Answer from the Keychain | Result |
+| --- | --- |
+| The item does not exist (`errSecItemNotFound`, -25300) | Missing: `no API key is set in the macOS Keychain item hypertrial-openai / openai` |
+| The item exists but is empty | Missing, as above |
+| Any other status: the owner denies (`errSecUserCanceled`, -128), authentication fails (`errSecAuthFailed`, -25293), user interaction is not allowed (a locked keychain in a non-interactive context, `errSecInteractionNotAllowed`, -25308), interaction is required (`errSecInteractionRequired`, -25315), no keychain is available (`errSecNotAvailable`, -25291), or any other | `macOS Keychain access failed; unlock your login keychain` |
+| No answer within 120 seconds | `the Keychain did not answer in time` |
+| The read thread ends without an answer | `the Keychain did not finish` |
+| The item is not text | `the Keychain item is not text` |
+| Exactly 128 characters | `OpenAiCutShort`, as below |
+| macOS is not the system | `the OpenAI key needs the macOS Keychain, which this system does not have` |
+
+The statuses are from the macOS SDK's `SecBase.h`. The fake-based tests in `credentials.rs` check each row, and none of them
+reaches the real Keychain.
+
 To save the key, run this in zsh. It reads the key without echo, and passes it to `security -i` on standard input, so the
-key is in neither an argument list nor the shell history. `-U` replaces an existing item.
+key is in neither an argument list nor the shell history. The item is deleted and added again, rather than updated with
+`-U`, because it is not known whether an update keeps the old access list. `-T ""` names no application, and `man security`
+says that the program which creates an item is trusted to read it without a question. With `-T ""` no program is trusted,
+so `security` is not either. On a first save the delete reports that no item exists, which is expected. The command refuses
+an empty paste before it deletes the old item, so an empty paste leaves the item as it was.
 
 ```zsh
-read -rs "k?Paste the OpenAI key, then press Return: "; printf 'add-generic-password -U -s hypertrial-openai -a openai -w %s\n' "$k" | security -i; unset k; echo
+read -rs "k?Paste the OpenAI key, then press Return: "; if [[ -n "$k" ]]; then printf 'delete-generic-password -s hypertrial-openai -a openai\nadd-generic-password -s hypertrial-openai -a openai -T "" -w %s\n' "$k" | security -i; else echo "No key was pasted; the item is unchanged." >&2; fi; unset k; echo
 ```
 
-To check that the item exists without printing the key:
-
-```zsh
-security find-generic-password -s hypertrial-openai -a openai >/dev/null && echo present
-```
+To check the item without seeing the key, open Keychain Access, search for `hypertrial-openai`, open the item, and open its
+Access Control tab. The list of applications should hold no program, or only the signed programs that were each given their own "Always
+Allow": the engine's (`hypertrial`) and the reader's (`hypertrial-one-shot`). It must not hold `security`, and "Allow all
+applications to access this item" must be unchecked. If `security` is in the list, or all applications are allowed, delete
+the item and save it again as above. Never click "Always Allow" when the question names `security`.
 
 ## Secret handling
 
@@ -348,7 +413,8 @@ security find-generic-password -s hypertrial-openai -a openai >/dev/null && echo
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
   the limits below, and it also scans for `security:` the stderr read within the grace window (see below), because a diagnostic on stderr is a failure
   even with exit status zero.
-- The OpenAI key is read the same way, from `hypertrial-openai` / `openai`. Its rules are under "The OpenAI provider".
+- The OpenAI key is read from `hypertrial-openai` / `openai` by the engine itself, through the Security framework, not
+  through `security`, so the Keychain's answer to the prompt is for this program. Its rules are under "The OpenAI provider".
 - Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
   pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
@@ -612,7 +678,8 @@ limit is 8,192 tokens, the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the li
 room for an answer at the default effort. Thinking tokens count toward it. For `openai` the reservation is 32,768 tokens,
 because the provider adds 24,576 for reasoning. One call on a short prompt is one observation, not a measure of every call.
 
-Run it once, from `engine/`, and only after the owner's yes. For `anthropic`:
+Its test binary is another program, so the owner is expected to be asked for it too, and an answer given to the engine does
+not cover it. Run it once, from `engine/`, and only after the owner's yes. For `anthropic`:
 
 ```text
 HYPERTRIAL_LIVE_PROBE=1 \

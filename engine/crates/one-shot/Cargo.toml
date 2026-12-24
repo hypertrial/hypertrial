@@ -1,0 +1,25 @@
+[package]
+name = "hypertrial-one-shot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hypertrial-one-shot"
+path = "src/main.rs"
+
+[dependencies]
+hypertrial-contracts.workspace = true
+hypertrial-model.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The fake secret store and the loopback provider of the model crate. Enabled only by this dev-dependency, so a normal
+# build has neither, as hypertrial-cli does.
+hypertrial-model = { workspace = true, features = ["fake", "loopback-test"] }
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

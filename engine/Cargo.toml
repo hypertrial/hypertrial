@@ -10,6 +10,7 @@ members = [
     "crates/cli",
     "crates/publication",
     "crates/model",
+    "crates/one-shot",
 ]
 resolver = "3"
 
@@ -54,6 +55,8 @@ ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 glob = "0.3"
 # Zeroes secret strings on drop, on the key and the Keychain read.
 zeroize = "1"
+# The macOS Keychain through its safe functions only. Used on macOS alone, by the OpenAI key read. Default features off.
+security-framework = { version = "3.7", default-features = false }
 # Line diffs of the code that a change touches, for the checks-change request. Pinned exactly: the diff's text is part of the
 # request's key. Only the text diff is built, with no default features.
 similar = { version = "=3.3.0", default-features = false, features = ["text"] }

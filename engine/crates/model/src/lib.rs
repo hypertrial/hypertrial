@@ -45,7 +45,9 @@ pub use gateway::{
     CallError, Completion, Gateway, MonotonicClock, OpenError, RetryPolicy, Sleeper, ThreadSleeper,
     create_dir_durably, sync_dir,
 };
-pub use openai::{Diagnostics, DiagnosticsHandle, OPENAI_BASE_URL, OpenAiProvider};
+pub use openai::{
+    Diagnostics, DiagnosticsHandle, OPENAI_BASE_URL, OpenAiProvider, REASONING_EFFORT,
+};
 pub use pricing::{Price, PriceError, PriceTable};
 pub use provenance::{AttributionError, total_cost};
 pub use provider::{Attempt, Failure, Provider, ProviderError, ReplyFacts, RequestId};
