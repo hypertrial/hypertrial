@@ -69,3 +69,28 @@ fn ambiguity(reason: AmbiguityReason) -> &'static str {
         _ => "bound more than once",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::subject;
+    use hypertrial_repository::{Python, Snapshot, SymbolIndex};
+
+    /// A module whose `except` clause names two types without parentheses (Python 3.14, PEP 758), then a function. The
+    /// function is a subject only if the clause does not make the module a fault.
+    #[test]
+    fn a_function_after_a_bare_except_clause_resolves() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
+        std::fs::write(
+            source.join("pkg/clauses.py"),
+            "try:\n    pass\nexcept ValueError, KeyError:\n    pass\n\n\ndef after():\n    return 1\n",
+        )
+        .expect("clauses.py");
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
+        let resolved = subject(&index, "pkg.clauses.after").expect("the function resolves");
+        assert_eq!(resolved.to_string(), "pkg.clauses.after");
+    }
+}
