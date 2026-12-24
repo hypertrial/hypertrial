@@ -267,7 +267,9 @@ run, which the search records as an error.
 - `live` sends calls to the provider over the network. It needs `--model-mode live`, `--credentials`, `--model`, and
   `--max-dollars` above zero. With `--credentials keychain`, the key is read only through the model crate's Keychain source
   (`SecretSource::anthropic_keychain()` for `anthropic`, `SecretSource::openai_keychain()` for `openai`), and the CLI
-  passes no other source. With `--credentials ant`, only the `ant`
+  passes no other source. The OpenAI key is read by the engine itself, not through `security`, so macOS's Keychain prompt
+  asks about this program. The owner answers it once, with "Always Allow"; a rebuild asks again, and the read gives up
+  after 120 seconds. The model README, "Keychain prompt", says what this does and does not protect against. With `--credentials ant`, only the `ant`
   program's path is resolved at preflight, on `PATH`, once. The token is not fetched at preflight: the model crate runs
   `ant auth print-credentials --access-token` before each attempt, and the token is sent as the `authorization` header. The
   key is read at preflight, before the store is created, and the `ant` program is looked up there too, so a missing key or

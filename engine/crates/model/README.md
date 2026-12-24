@@ -319,14 +319,51 @@ provider request id.
 every `sk-` text that does not follow a letter or digit and is followed by at least 16 letters, digits, `-` or `_`. An
 identifier that holds one of these is recorded as `invalid`. Error messages are scrubbed the same way.
 
-**Key.** The key is read from the macOS Keychain item `hypertrial-openai` / `openai` (`SecretSource::openai_keychain()`),
-through `/usr/bin/security` as Claude's key is. There is no environment variable and no other source. `OpenAiKey::new`
+**Key.** The key is read from the macOS Keychain item `hypertrial-openai` / `openai` (`SecretSource::openai_keychain()`).
+The engine reads it itself, through the Security framework's generic-password read (`security-framework`, its safe
+functions only, built for macOS only), and not through `/usr/bin/security`. That is decision O104. With `security`, an
+"Always Allow" would open the key to every program that can run `security`. Given to the engine's own read, the answer is
+meant to hold for this program alone. Claude's key is still read through `security`, with the same arguments and limits
+as before. There is no environment variable and no other source. `OpenAiKey::new`
 accepts text that starts with `sk-` but not `sk-ant-`, is 20 to 300 bytes long, and has only letters, digits, `-` and `_`.
 OpenAI does not publish this form, so it is unconfirmed, and the first live call checks it. A Claude key is refused for
 OpenAI, and an OpenAI key for Claude, before anything is sent. `load_openai_key` refuses a value of exactly 128 characters
 first (`CredentialError::OpenAiCutShort`). The macOS prompt of `security add-generic-password -w` keeps only 128 characters,
 so a longer key saved that way is cut short, and the API then answers 401. `OpenAiKey` prints `<redacted>` in `Debug` and
 `Display`, is not `Clone`, and is zeroed when dropped.
+
+**Keychain prompt.** The first read of this item makes macOS ask whether the program that is asking may read it. The
+question names the program. "Always Allow" lets that program read the item without asking again. "Allow" is for this read
+only. "Deny" fails at once with `macOS Keychain access failed; unlock your login keychain`. A rebuild is expected to ask
+again, because the build has no developer signature, so macOS is expected to tie the answer to the exact build. How long
+an answer lasts is **unconfirmed**; the check in [`v2-openai-provider.md`](../../../docs/v2-openai-provider.md#the-key)
+settles it before the gate. The read waits at most 120 seconds for the answer. The system call cannot be stopped, so it
+runs on a thread of its own. When the time is up the read fails with `the Keychain did not answer in time`, the thread is
+left behind, and the command ends with its usual error. Nothing has been written or sent by then. The engine clears the
+copies it owns after use. The framework's own copy of the bytes is released, not cleared.
+
+**What this does not protect against.** Any program that runs as the owner can start the allowed engine. The engine then
+sends to OpenAI what its rule for files allows, and spends within the `--max-dollars` it is given. That limit counts for
+one state directory, so another directory starts another budget. The engine does not hand the key to such a program, but
+the key's use is not protected either. A program with the rights to read the engine's memory could get the key. The limit
+set on the OpenAI account is the last guard.
+
+**Keychain answers and the messages they keep.** The OpenAI read maps each answer as follows. The messages are the ones
+Claude's `security` read gives today.
+
+| Answer from the Keychain | Result |
+| --- | --- |
+| The item does not exist (`errSecItemNotFound`, -25300) | Missing: `no API key is set in the macOS Keychain item hypertrial-openai / openai` |
+| The item exists but is empty | Missing, as above |
+| Any other status: the owner denies (`errSecUserCanceled`, -128), authentication fails (`errSecAuthFailed`, -25293), user interaction is not allowed (a locked keychain in a non-interactive context, `errSecInteractionNotAllowed`, -25308), interaction is required (`errSecInteractionRequired`, -25315), no keychain is available (`errSecNotAvailable`, -25291), or any other | `macOS Keychain access failed; unlock your login keychain` |
+| No answer within 120 seconds | `the Keychain did not answer in time` |
+| The read thread ends without an answer | `the Keychain did not finish` |
+| The item is not text | `the Keychain item is not text` |
+| Exactly 128 characters | `OpenAiCutShort`, as below |
+| macOS is not the system | `the OpenAI key needs the macOS Keychain, which this system does not have` |
+
+The statuses are from the macOS SDK's `SecBase.h`. The fake-based tests in `credentials.rs` check each row, and none of them
+reaches the real Keychain.
 
 To save the key, run this in zsh. It reads the key without echo, and passes it to `security -i` on standard input, so the
 key is in neither an argument list nor the shell history. `-U` replaces an existing item.
@@ -348,7 +385,8 @@ security find-generic-password -s hypertrial-openai -a openai >/dev/null && echo
   names. Nothing is read from a file in the repository, and no variable is read unless named. The Keychain command has
   the limits below, and it also scans for `security:` the stderr read within the grace window (see below), because a diagnostic on stderr is a failure
   even with exit status zero.
-- The OpenAI key is read the same way, from `hypertrial-openai` / `openai`. Its rules are under "The OpenAI provider".
+- The OpenAI key is read from `hypertrial-openai` / `openai` by the engine itself, through the Security framework, not
+  through `security`, so the Keychain's answer to the prompt is for this program. Its rules are under "The OpenAI provider".
 - Both credential commands run through one runner. Each starts in the engine's foreground process group. A terminal
   Ctrl-C signals that whole group, so it reaches the command and its descendants. A signal sent only to the engine's own
   pid does not reach the command. It reaches any descendant that stays in that group. Stdout is read on a thread into a buffer allocated at 64 KiB + 1 byte. Stdout over
