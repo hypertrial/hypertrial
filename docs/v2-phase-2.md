@@ -325,7 +325,7 @@ Both are built from `fc3d87c1b859e6dcc8e71471dbeee5271787d5c5`. OpenAI lists no 
 
 The evaluator writes one engine plan for both targets, so the plan must hold figures for ledger. What keeps ledger from running is the command: the operator starts the engine runs case by case, with `--only` and the id of one waiting-queue case, and never without `--only`. Ledger needs the owner's yes and its own pool, and its budgets may change then, which is a change under the rule above.
 
-A run starts only when its whole budget still fits in the pool. So the engine runs stop when less than $3.00 of the $25.00 is left, even if some of the 21 have not run. The rest of one pool is not moved to another. When a pool or a base build's own limit is used up, that work waits for the owner.
+A run starts only when its whole budget still fits in the pool. For an engine run that is $3.00, or $6.00 for a run that must first build its base. So the engine runs stop when less than that is left of the $25.00, even if some of the 21 have not run. The same holds for the reads: the last one of a target starts only if the others cost about $0.20 each on waiting-queue, or $0.28 on ledger, on average, or less. The rest of one pool is not moved to another. When a pool or a base build's own limit is used up, that work waits for the owner.
 
 **Rules added for this half** (**Assumed**, fixed before its first run):
 
