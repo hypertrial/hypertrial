@@ -60,7 +60,7 @@ Two checks come first, for every terminal event and before the table below: the 
 
 **Usage.** `input_tokens` includes the cached ones, so uncached input is `input_tokens` less `input_tokens_details.cached_tokens` and `cache_write_tokens`. A detail that is absent or null is zero, and details above the total are malformed. `output_tokens` already includes the reasoning tokens, so nothing is added. No count is taken from a stream that has no terminal event.
 
-**Diagnostics.** The provider keeps the last reply's model, tier, status, reasoning-token count and content type, whatever the result was, and a caller can read them. Each text is under the identifier rule, or `invalid`. They are not in `Response`, `Usage` or the transfer log, whose formats do not change. The live probe prints them.
+**Diagnostics.** The provider keeps the last reply's model, tier, status, reasoning-token count and content type, whatever the result was. A caller takes a shared handle to them from the provider before it makes the gateway, so the `Provider` trait does not change for this. Each text is under the identifier rule, or `invalid`. The content type is its media type without parameters, and for it `/` and `+` are allowed too. They are not in `Response`, `Usage` or the transfer log, whose formats do not change. The live probe prints them.
 
 **Request id.** The header `x-request-id`, under the same identifier rule as Claude's.
 
@@ -114,7 +114,7 @@ In US dollars per million tokens, standard tier, from OpenAI's pricing page and 
 - A run line without the field is from before this change. It counts as `anthropic` with no effort. Its model is the one its last transfer with the outcome `replied` names; other outcomes are journaled as `unknown` or `none` and do not count. With no such transfer, any Claude model may resume it. `verify` accepts such a line, and refuses a `model` field of another shape.
 - **This changes Claude in one way.** Until now a resume could name another model. The owner asked that it cannot.
 - A new run may use another provider than the build it starts from: a `revise` with OpenAI may start from a base that Claude built. The budget is still one per target, over both providers.
-- The build key and the request key do not change, so a finished run stays valid. Repeating a finished `revise` without `--resume` returns the stored report without a call, whatever the flags say. With `--resume`, a run that still has to be finished follows the rule above.
+- The build key and the request key do not change, so a finished run stays valid. Repeating a finished `revise` without `--resume` returns the stored report without a call, whatever the flags say. The same holds with `--resume` when its run is already finished, as today. A run that still has to be finished follows the rule above.
 
 ## The first live call
 
@@ -133,7 +133,7 @@ One short call does not show whether 32,768 tokens are enough. In the first prac
 
 ## Verification
 
-- Loopback tests with fake keys for every row of the tables above, for a stream cut at each stage, for another tier or model on each terminal event, for a connection that stays open after the terminal event, for a key in the raw bytes and in an escaped string, for the time limit, and for a call the budget cannot cover, which is not sent.
+- Loopback tests with fake keys for every row of the tables above, for a stream cut at each stage, for another tier or model on each terminal event, for the diagnostics on a success and on a reply from another model, for a connection that stays open after the terminal event, for a key in the raw bytes and in an escaped string, for the time limit, and for a call the budget cannot cover, which is not sent.
 - The reservation is `(bytes + 8,192)` at the dearest input rate plus 32,768 at the output rate, with the long-prompt rates when the bound is above 272,000 tokens.
 - Claude's golden request bytes, reservations and wire tests pass unchanged.
 - End to end, over a loopback stub: a build and a `revise` with OpenAI; a resume with each of the three changed, which writes nothing; a resume of a run line without the field, with one model in its journal, with two, and with no reply; a repeat's hint for an OpenAI run; and a `revise` with OpenAI from a Claude base.
