@@ -6760,3 +6760,34 @@ fn a_step_line_stopped_in_the_fill_with_a_finished_group_is_refused() {
         "{error}"
     );
 }
+
+/// S4 on a change that asks for Sources Disagree: a step stopped in its first group does not run it, although the change would
+/// start it (its test file and its code changed).
+#[test]
+fn sources_disagree_does_not_run_after_a_group_stops_a_step_whose_change_asks_for_it() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_and_code_change(&ws.scratch("change"));
+    let models = FakeModel::new();
+    script_stop(&models, 0);
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert_eq!(
+        new_checks
+            .stopped
+            .as_ref()
+            .map(|stopped| stopped.stage.as_str()),
+        Some("checks-change"),
+        "{new_checks:?}"
+    );
+    assert!(requests_of(&models, "sources-disagree").is_empty());
+    assert!(ws.store.verify().ok());
+}

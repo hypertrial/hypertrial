@@ -80,11 +80,11 @@ pub(super) fn run(
         Ok(_) => {
             // The claims whose judgement a refused reply left uncovered, by the stage that got the reply (the counts of the
             // stage, which a resume replays too).
-            // A stage is listed once, however many claims its refused reply left uncovered.
+            // A stage is listed once: a stage that halts is named by `stage`, and only the fidelity judgement is counted here, one
+            // key per stage, and it never halts (a refused reply leaves its claim uncovered).
             for (name, count) in &state.counts {
                 if let Some(stage) = name.strip_prefix("fill.malformed.")
                     && *count > 0
-                    && !malformed.iter().any(|named| named == stage)
                 {
                     malformed.push(stage.to_owned());
                 }
