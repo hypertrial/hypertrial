@@ -8,6 +8,8 @@
 mod reply;
 mod stream;
 
+#[cfg(feature = "loopback-test")]
+use crate::common::ConfigError;
 use crate::common::endpoint::{Endpoint, Resolve, system_resolve};
 use crate::common::framing;
 use crate::common::transport::{
@@ -30,20 +32,6 @@ const API_VERSION: &str = "2023-06-01";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// The largest reply read. A reply to the largest permitted output is far smaller.
 const MAX_REPLY_BYTES: u64 = 8 * 1024 * 1024;
-/// A configuration the provider refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConfigError {
-    reason: &'static str,
-}
-
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid Claude provider configuration: {}", self.reason)
-    }
-}
-
-impl std::error::Error for ConfigError {}
-
 /// The Anthropic Messages API, over HTTPS.
 pub struct ClaudeProvider {
     credential: Credential,
@@ -89,10 +77,12 @@ impl ClaudeProvider {
         base_url: &str,
     ) -> Result<Self, ConfigError> {
         let endpoint = Endpoint::parse(base_url).map_err(|_| ConfigError {
+            provider: "Claude",
             reason: "the base URL is not an http or https origin",
         })?;
         if !endpoint.is_test_destination() {
             return Err(ConfigError {
+                provider: "Claude",
                 reason: "the test base URL must name 127.0.0.1, ::1, localhost or a name under .invalid",
             });
         }
