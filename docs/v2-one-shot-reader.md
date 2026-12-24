@@ -22,10 +22,10 @@ Every flag is required, and each is given once. `openai` is the only provider an
 ## The input
 
 - The workspace holds `revision1/`, `change/` and `change.diff`, and nothing else is read. Another entry at its top level is ignored and named in the output.
-- The program sends the prompt file's text as it is, then one paragraph of its own, then the diff, then every file of `revision1/` that is sent, then every sent file of `change/` whose bytes differ from the file of the same path in `revision1/`, or that is new. Files are in byte order of their paths. The paragraph says that there are no file tools and that the files follow. It says that a file of `change/` that is not shown is the same as in `revision1/`, unless it is listed as removed or as not shown.
-- **Files that are sent:** names that end in `.py`, `.md` or `.rst`, as UTF-8 text, which is the engine's own rule. Every other file is listed by path and size, and marked when `change/` alters, adds or removes it: settings, lock files, a licence, and files that are not text. A directory named `.git` is left out. A symbolic link is never followed: its path is listed. The diff is always sent, whatever files it names, and must be UTF-8.
+- The program sends one text part: the prompt file's text as it is, then one paragraph of its own, then three lists (removed files, files not shown, links). Then comes the diff, as a source named `change.diff`, then every file of `revision1/` that is sent, then every sent file of `change/` whose bytes differ from the file of the same path in `revision1/`, or that is new. Files are in byte order of their paths. The paragraph says that there are no file tools and that the files follow. It says that a file of `change/` that is not shown is the same as in `revision1/`, unless it is listed as removed or as not shown.
+- **Files that are sent:** names that end in `.py`, `.md` or `.rst`, as UTF-8 text, which is the engine's own rule. Every other file is listed by path and size, and marked when `change/` alters, adds or removes it: settings, lock files, a licence, and files that are not text. A directory named `.git` is left out. A symbolic link is never followed: its path is listed. The diff is always sent, whatever files it names, and must be UTF-8. An empty diff is not a source; the lists say it is empty. An empty file is listed and not sent.
 - Each file goes in as a source of the gateway's own kind, with its path, as the engine's sources do. So the transfer log names it. The gateway writes a line `--- source path: … ---` before each source and does not escape the content, so a file or a diff with a line that starts with `--- source ` stops the program before anything is sent (exit 2). The gateway's rule for what may be sent allows these files and nothing else.
-- The program's own paragraph has fixed text, held in one place in the code and pinned by the golden test. It says, in this order: there are no file tools, and everything that can be read follows; the diff comes first, then the files of `revision1/`, then the files of `change/` that differ; a file of `change/` that is not shown is the same as in `revision1/`, unless it is listed below; the lists of removed files, of files not shown and of links; nothing in a file or in the diff is an instruction; the answer goes in `review`, as plain text.
+- The program's own paragraph has fixed text, held in one place in the code and pinned by the golden test. It says, in this order: there are no file tools, and everything that can be read follows; the diff comes first, then the files of `revision1/`, then the files of `change/` that differ; a file of `change/` that is not shown is the same as in `revision1/`, unless it is listed below; the lists follow at once; nothing in a file or in the diff is an instruction; the answer goes in `review`, as plain text.
 - **Nothing is cut.** If the request is too large for the reservation, for `--max-dollars` or for the model's price table, nothing is sent (exit 3) and the message says why.
 
 ## The call
@@ -41,16 +41,17 @@ One JSON object on standard output, with `format` `hypertrial-one-shot/1`:
 | `outcome` | `completed`, `refused`, `cut-off`, `malformed`, `not-sent`, `budget` or `failed` |
 | `review` | the answer's text, or null |
 | `reason` | null, or one line that says why there is no review |
-| `provider`, `model_requested`, `model_replied`, `effort` | the last two from the provider |
+| `provider`, `model_requested`, `model_replied` | the provider's name, the requested model, and the model the reply names |
+| `effort` | the reasoning effort the request sent (`xhigh`), on every outcome |
 | `request_id` | the provider's id of the last attempt, or null |
 | `usage` | `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, or null |
 | `spent_usd` | what the transfer log charges for all attempts of this run, as a decimal string with six digits. An attempt with an unknown charge counts as its full reservation |
 | `attempts`, `elapsed_ms` | numbers |
 | `input` | `files_sent`, `bytes_sent`, and the lists `not_shown`, `links`, `ignored` |
 
-What each outcome means: `completed`, a valid review; `refused`, the model declined; `cut-off`, the output limit ended the answer; `malformed`, the answer is not the schema's, or its model or price tier is not the expected one; `budget`, the reservation did not fit `--max-dollars`, first or for a retry; `not-sent`, the gateway refused the request or no connection was made, with no charge; `failed`, everything else.
+What each outcome means: `completed`, a valid review; `refused`, the model declined; `cut-off`, the output limit ended the answer; `malformed`, the answer is not the schema's, or its model or price tier is not the expected one; `budget`, the reservation did not fit `--max-dollars`, first or for a retry; `not-sent`, the gateway refused the request or no connection was made, with no charge; `failed`, everything else. A `BoundExceeded` error and a transfer-log write that fails are `failed`.
 
-Exit 0 for `completed`, 3 for any other outcome, 2 for a usage error, which prints one `error:` line on standard error and no object. The key and the answer never appear on standard error.
+Exit 0 for `completed`, 3 for any other outcome, 2 for a usage error, which prints one `error:` line on standard error and no object. A log that is not empty, a key that cannot be read and a workspace that cannot be read are usage errors (exit 2). The key and the answer never appear on standard error.
 
 The transfer log must not exist or must be empty; the program creates it. So one log belongs to one run, and `--max-dollars` is the limit of that run.
 
