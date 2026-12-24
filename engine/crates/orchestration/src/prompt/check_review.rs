@@ -577,7 +577,7 @@ pub(crate) mod tests {
         let digest = hypertrial_contracts::Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "a4e82aef91940812de87f5664ca5b3cfaf35a176608e354129e2afc94bc742ec"
+            "4dd2ada93fa873474fbad9023ae93d31064711249f1c3f777b51058cd96ce06b"
         );
     }
 }

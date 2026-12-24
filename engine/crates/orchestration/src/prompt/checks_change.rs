@@ -24,7 +24,7 @@ pub fn schema() -> Value {
 /// The examples of the writing request. Each is a value the contracts parser reads. None asks for a null that nothing needs: a
 /// call whose return value nobody needs completes and keeps a `save`, and a setup step of the comparison completes too.
 const CALL: &str = r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"completes": true}, "observations": [{"name": "Counter.total", "value": 1}], "save": "done"}"#;
-/// A repeat whose round number is in an assignment, which expects null because an assignment always gives it.
+/// A repeat whose round number is in a call, which completes with a save in each round.
 const REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"call": {"operation": "Counter.add", "args": [{"$round": {"plus": 1, "times": 1}}]}, "expect": {"completes": true}, "observations": [], "save": "step"}]}}"#;
 /// A setup step that only leads to the tested situation, and keeps what it returns, as the object, for the later steps.
 const START: &str = r#"{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}"#;
@@ -96,13 +96,13 @@ Choose the inputs of the body so that it would tell the two versions apart if th
 - other types that the obligation allows;
 - the constants and conditions in the lines that differ: values just below, at and just above each of them.
 
-Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Read an attribute only when the obligation names it, or when the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
+Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
 
-{leading} For example, {start} for one that returns, and {lead_raises} for one that raises. If the diff adds, removes or changes what a step raises, do not use that step to lead to the situation unless the obligation names the exception: the check could then fail for a reason that its obligation does not state.
+These rules are for the body; the failing control and the witness have their own purpose, given above. {leading} For example, {start} for one that returns, and {lead_raises} for one that raises. If the diff changes which exception a step raises, and the obligation does not name the exception, do not use that step in the body: the check could then fail for a reason that its obligation does not state. If the obligation cannot be tested without that step, list it under `inexpressible`. A raise that the diff adds or removes is no reason to avoid a step.
 
 If you see no input within the obligation on which the versions could differ, write the check that goes furthest from the usual case. That is not a reason to list the obligation under `inexpressible`.
 
-Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, in one short sentence. The obligation then stays unchecked.
+Do not write a substitute that tests something else. Give a reason under `inexpressible` only when these forms cannot set up the condition or read the guarantee, or when the obligation cannot be tested without a step that the diff rule above excludes, in one short sentence. The obligation then stays unchecked.
 "#;
 
 #[cfg(test)]
@@ -204,7 +204,7 @@ mod tests {
         let digest = Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "c5ec3112c0b4c8e6a748e5ffaf043fa12ee0730650ae8c43dfc682cca11a7ac8"
+            "89a6263fe083762b1edad922967650af33220edc7cee72fe8751f04d43e6c325"
         );
     }
 
@@ -242,7 +242,7 @@ mod tests {
     }
 
     /// Each example runs on the repository's Python harness against the counter package: every expectation and observation
-    /// holds, so the examples say what the package does (O96).
+    /// holds, so the examples say what the package does (O96). It needs `python3` on PATH, as the adapters' host tests do.
     #[test]
     fn every_example_passes_on_the_python_harness() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -363,7 +363,9 @@ mod tests {
     /// Both requests state the one ending rule, the same text; the diff rule is the writing request's alone (O96).
     #[test]
     fn the_writing_request_and_the_review_state_one_ending_rule() {
-        const DIFF_RULE: &str = "If the diff adds, removes or changes what a step raises, do not use that step to lead to the situation unless the obligation names the exception: the check could then fail for a reason that its obligation does not state.";
+        const DIFF_RULE: &str = "If the diff changes which exception a step raises, and the obligation does not name the exception, do not use that step in the body: the check could then fail for a reason that its obligation does not state.";
+        const BODY_RULE: &str = "These rules are for the body; the failing control and the witness have their own purpose, given above.";
+        const INEXPRESSIBLE_RULE: &str = "or when the obligation cannot be tested without a step that the diff rule above excludes";
         let (_dir, snapshot) = snapshot();
         let file = RelPath::new("pkg/queue.py").expect("a path");
         let writing = prompt(&snapshot, &file, Vec::new(), &[], "pkg")
@@ -388,6 +390,18 @@ mod tests {
         assert!(
             !review.contains(DIFF_RULE),
             "the review does not state the diff rule"
+        );
+        assert!(
+            writing.contains(BODY_RULE),
+            "the writing request limits the rule to the body"
+        );
+        assert!(
+            !review.contains(BODY_RULE),
+            "the review does not limit the rule to the body"
+        );
+        assert!(
+            writing.contains(INEXPRESSIBLE_RULE),
+            "the inexpressible reason is allowed"
         );
     }
 
