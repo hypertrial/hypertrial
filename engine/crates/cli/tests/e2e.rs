@@ -89,6 +89,9 @@ enum Scripted {
     BudgetStop { stage: &'static str },
 }
 
+/// The mode and the `ant` profile of one model port a command asked for.
+type PortSetup = (ModelMode, Option<String>);
+
 /// The fake environment of a test.
 #[derive(Clone, Default)]
 struct Fakes {
@@ -120,6 +123,8 @@ struct Fakes {
     scratches: Arc<Mutex<Vec<PathBuf>>>,
     /// Whether a replay command gets the production replay port, which refuses every call, rather than the scripted model.
     replay_refuses: bool,
+    /// The mode and the `ant` profile of each model port the commands asked for, in order, so a test sees what reached it.
+    setups: Arc<Mutex<Vec<PortSetup>>>,
 }
 
 /// A fake API key of the shape the model crate accepts. No test reads a real key.
@@ -313,6 +318,10 @@ impl Environment for Fakes {
         setup: &ModelSetup<'_>,
         credential: Option<Credential>,
     ) -> Result<Box<dyn ModelCalls>, String> {
+        self.setups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((setup.mode, setup.ant_profile.map(str::to_owned)));
         match credential {
             // An `ant` sign-in is the live port over a loopback provider, so its calls go to the stub and never to the
             // Anthropic endpoint. The production provider is built only by a unit test in commands.rs, which sends nothing.
@@ -4006,7 +4015,7 @@ fn a_revision_that_is_already_applied_is_returned_as_stored_with_its_step() {
 }
 
 #[test]
-fn a_resume_that_names_a_run_of_another_kind_exits_1_and_changes_nothing() {
+fn a_resume_that_names_a_run_of_another_kind_exits_2_and_changes_nothing() {
     let sandbox = Sandbox::new();
     built(&sandbox);
     let defect = sandbox.root.join("defect");
@@ -4017,11 +4026,12 @@ fn a_resume_that_names_a_run_of_another_kind_exits_1_and_changes_nothing() {
 
     let run = call(&revise_with(&sandbox, &defect, &resume), &guard_step());
 
-    assert_eq!(run.code, 1, "{:?}", run.stderr);
+    // A resume of another revision, change, cap or package is a usage error (spec section 7; design 5.2).
+    assert_eq!(run.code, 2, "{:?}", run.stderr);
     assert!(
         run.stderr
             .iter()
-            .any(|line| line.starts_with("error: revise: ")),
+            .any(|line| line.starts_with("error: revise: cannot resume")),
         "{:?}",
         run.stderr
     );
@@ -4056,15 +4066,12 @@ fn a_resume_of_an_unknown_run_exits_1_before_anything_is_asked() {
 }
 
 #[test]
-fn a_replay_step_makes_no_call_and_stops_at_its_first_call() {
+fn a_fresh_replay_step_is_a_usage_error_and_writes_nothing() {
     let sandbox = Sandbox::new();
     built(&sandbox);
     let defect = sandbox.root.join("defect");
     write_tree(&defect, &defective_files());
-    let replay = Fakes {
-        replay_refuses: true,
-        ..Fakes::default()
-    };
+    let before = tree(&sandbox.state);
     let flags = [
         "--model",
         MODEL,
@@ -4073,28 +4080,201 @@ fn a_replay_step_makes_no_call_and_stops_at_its_first_call() {
         "--model-mode",
         "replay",
     ];
+    let setups = Fakes::default();
 
-    let run = call(&revise_with(&sandbox, &defect, &flags), &replay);
+    let run = call(&revise_with(&sandbox, &defect, &flags), &setups);
 
-    assert_eq!(
-        run.code, 0,
-        "a stopped step is committed, not a failed revise: {:?}",
-        run.stderr
-    );
-    let checks = &stdout_of(&run)["report"]["new_checks"];
-    assert_eq!(checks["cost_usd"], "0.000000", "{checks}");
-    assert!(
-        checks["checks"].as_array().is_some_and(Vec::is_empty),
-        "{checks}"
-    );
+    // A replay step has no call to make, so it runs only as the resume of a live step (S1). The message says what to add.
+    assert_eq!(run.code, 2, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
     assert!(
         run.stderr
             .iter()
-            .any(|line| line.starts_with("stopped checks-change: ")
-                && line.ends_with("the new checks of this revision are not resumed")),
+            .any(|line| line.contains("--model-mode live") && line.contains("--no-new-checks")),
         "{:?}",
         run.stderr
     );
+    assert!(
+        setups.setups.lock().unwrap().is_empty(),
+        "no port was asked for"
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
+}
+
+/// The step's flags with a replay mode, which a resume may name.
+#[test]
+fn a_replay_resume_reaches_the_port_in_replay_mode() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let down = Fakes {
+        outage_at: Some(2),
+        ..guard_step()
+    };
+    let stopped = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &down);
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    let replay = Fakes {
+        replay_refuses: true,
+        ..Fakes::default()
+    };
+    let resume = [
+        "--model",
+        MODEL,
+        "--max-dollars",
+        "1",
+        "--max-new-obligations",
+        "40",
+        "--model-mode",
+        "replay",
+        "--resume",
+        "run-0002",
+    ];
+
+    call(&revise_with(&sandbox, &defect, &resume), &replay);
+
+    assert_eq!(
+        *replay.setups.lock().unwrap(),
+        vec![(ModelMode::Replay, None)],
+        "the resume asks for the replay port, with no ant profile"
+    );
+}
+
+/// S5 and S6: a live step that loses the runner exits 4 and names the run, with the flags its resume must give; the resume
+/// given those flags completes the run, and the port is asked for live.
+#[test]
+fn a_step_that_loses_the_runner_resumes_with_the_flags_its_message_names() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let down = Fakes {
+        outage_at: Some(2),
+        ..guard_step()
+    };
+
+    let stopped = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &down);
+
+    assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
+    assert!(stopped.stdout.is_none());
+    assert_eq!(
+        stopped.stderr[0],
+        format!(
+            "error: runner unavailable: the fixture runner is down; nothing was committed; resume with --resume run-0002 --model {MODEL} --max-dollars 1.000000 --max-new-obligations 40 --model-mode live --credentials keychain"
+        ),
+        "{:?}",
+        stopped.stderr
+    );
+    let resume = [
+        "--model",
+        MODEL,
+        "--max-dollars",
+        "1",
+        "--max-new-obligations",
+        "40",
+        "--model-mode",
+        "live",
+        "--credentials",
+        "keychain",
+        "--resume",
+        "run-0002",
+    ];
+    let live = Fakes {
+        script: guard_step().script,
+        ..Fakes::default()
+    };
+
+    let resumed = call(&revise_with(&sandbox, &defect, &resume), &live);
+
+    assert_eq!(resumed.code, 0, "{:?}", resumed.stderr);
+    let checks = &stdout_of(&resumed)["report"]["new_checks"];
+    assert_eq!(checks["run"], "run-0002", "{checks}");
+    assert!(checks["stopped"].is_null(), "{checks}");
+    assert_eq!(
+        *live.setups.lock().unwrap(),
+        vec![(ModelMode::Live, None)],
+        "the resume asks for the live port"
+    );
+}
+
+/// S6: a live step whose `ant` sign-in the provider refuses stops with the cause, is committed, and a repeat says so on
+/// stderr (S2). The ant profile reaches the port.
+#[test]
+fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_its_repeat_says_so() {
+    let sandbox = Sandbox::new();
+    built(&sandbox);
+    // The stub refuses the first request with 401.
+    let stub = StubAnthropic::start(&stated_reply(), &[401]);
+    let ant = stand_in_token(&sandbox.root, TOKEN);
+    let defect = sandbox.root.join("defect");
+    write_tree(&defect, &defective_files());
+    let env = Fakes {
+        ant: Ant::At(ant),
+        stub_url: Some(stub.url.clone()),
+        ..Fakes::default()
+    };
+    let flags = [
+        "--model",
+        MODEL,
+        "--max-dollars",
+        "1",
+        "--model-mode",
+        "live",
+        "--credentials",
+        "ant",
+        "--ant-profile",
+        "console",
+    ];
+
+    let run = call(&revise_with(&sandbox, &defect, &flags), &env);
+
+    assert_eq!(run.code, 0, "a stopped step is committed: {:?}", run.stderr);
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line == "cause: the API rejected the sign-in (status 401)"),
+        "{:?}",
+        run.stderr
+    );
+    assert_eq!(
+        *env.setups.lock().unwrap(),
+        vec![(ModelMode::Live, Some("console".to_owned()))],
+        "the ant profile reaches the port"
+    );
+
+    let repeat = call(&revise_with(&sandbox, &defect, &flags), &env);
+
+    assert_eq!(repeat.code, 0, "{:?}", repeat.stderr);
+    assert_eq!(stdout_of(&repeat)["already_applied"], true);
+    assert!(
+        repeat
+            .stderr
+            .iter()
+            .any(|line| line.starts_with("stopped ") && line.ends_with("are not resumed")),
+        "a repeat of a stopped revision says so: {:?}",
+        repeat.stderr
+    );
+}
+
+/// The flags of a live step with the `ant` sign-in and the profile `console`, at the cap `max` in dollars.
+fn ant_step_flags(max: &str) -> Vec<&str> {
+    vec![
+        "--model",
+        MODEL,
+        "--max-dollars",
+        max,
+        "--model-mode",
+        "live",
+        "--credentials",
+        "ant",
+        "--ant-profile",
+        "console",
+    ]
+}
+
+/// A dollar amount as the flags take it, from micro-dollars.
+fn dollars(micro: u64) -> String {
+    format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000)
 }
 
 #[test]
@@ -4103,45 +4283,43 @@ fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
     built(&sandbox);
     let defect = sandbox.root.join("defect");
     write_tree(&defect, &defective_files());
-    let dequeue = sandbox.root.join("dequeue");
-    write_tree(&dequeue, &dequeue_defective_files());
+    let changes: Vec<PathBuf> = ["dequeue", "again", "last"]
+        .iter()
+        .map(|name| {
+            let dir = sandbox.root.join(name);
+            write_tree(&dir, &dequeue_defective_files());
+            dir
+        })
+        .collect();
     let stub = StubAnthropic::start(&step_checks_reply(&[1]), &[]);
     let live = Fakes {
         ant: Ant::At(stand_in_token(&sandbox.root, TOKEN)),
         stub_url: Some(stub.url.clone()),
         ..Fakes::default()
     };
-    let flags = |max: &'static str| {
-        [
-            "--model",
-            MODEL,
-            "--max-dollars",
-            max,
-            "--model-mode",
-            "live",
-            "--credentials",
-            "ant",
-            "--ant-profile",
-            "console",
-        ]
-    };
 
-    // The first step spends through the gateway, which writes the target's transfer log, and then stops on its failed check
-    // review. The head of that change is committed.
-    let first = call(&revise_with(&sandbox, &defect, &flags("1")), &live);
-    assert_eq!(first.code, 0, "{:?}", first.stderr);
-    let log = sandbox
-        .state
-        .join("transfer-logs")
-        .join(format!("{TARGET}.jsonl"));
-    assert!(log.is_file(), "the first step wrote the transfer log");
+    // The steps spend through the gateway, which writes the target's transfer log: the cap is on the whole log. Their spend
+    // is what the log holds. The boundary of a reopened budget, to the micro-dollar, is tested in the model crate.
+    let mut held = dollars_micro(
+        stdout_of(&call(
+            &revise_with(&sandbox, &defect, &ant_step_flags("1")),
+            &live,
+        ))["report"]["new_checks"]["cost_usd"]
+            .as_str(),
+    );
+    for change in &changes[..2] {
+        let run = call(&revise_with(&sandbox, change, &ant_step_flags("1")), &live);
+        assert_eq!(run.code, 0, "{:?}", run.stderr);
+        held += dollars_micro(stdout_of(&run)["report"]["new_checks"]["cost_usd"].as_str());
+    }
+    assert!(held > 0, "the steps spent something");
+
+    // The same cap as the log holds is spent before the first call: nothing is sent, and the step stops.
     let sent = stub.authorizations().len();
-    assert!(sent > 0, "the first step sent calls to the stub");
-
-    // A second change, on the same store, with a cap below what the log already holds: its first call is refused by the
-    // budget, so nothing is sent and the step stops with nothing kept.
-    let capped = call(&revise_with(&sandbox, &dequeue, &flags("0.000001")), &live);
-
+    let capped = call(
+        &revise_with(&sandbox, &changes[2], &ant_step_flags(&dollars(held))),
+        &live,
+    );
     assert_eq!(capped.code, 0, "{:?}", capped.stderr);
     let checks = &stdout_of(&capped)["report"]["new_checks"];
     assert!(checks["stopped"].is_object(), "{checks}");
@@ -4152,8 +4330,15 @@ fn a_step_counts_the_spend_the_transfer_log_already_holds_against_its_cap() {
     assert_eq!(
         stub.authorizations().len(),
         sent,
-        "no request reached the stub once the cap was spent"
+        "the spend the log holds counts against the cap: no request reached the stub"
     );
+}
+
+/// The micro-dollars of a dollar amount such as `0.004000`, as a report writes it.
+fn dollars_micro(text: Option<&str>) -> u64 {
+    let text = text.expect("a dollar amount");
+    let (whole, fraction) = text.split_once('.').expect("a decimal amount");
+    whole.parse::<u64>().expect("whole") * 1_000_000 + fraction.parse::<u64>().expect("fraction")
 }
 
 #[test]

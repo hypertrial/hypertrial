@@ -4,7 +4,9 @@
 //! (including a revision with no report yet), 2 usage, 3 a build that stopped and can be resumed, 4 the runner is
 //! unavailable, and 5 a store fault the command reads: `verify` reads the whole store, and `report` the files on its path.
 
-use crate::args::{Build, Change, Check, Credentials, ModelMode, Report, Revise, Verify};
+use crate::args::{
+    Build, Change, Check, Credentials, ModelMode, NewChecks, Report, Revise, Verify,
+};
 use crate::checks::{UnavailableFlag, Watched};
 use crate::env::{Environment, ModelSetup};
 use crate::model::{CredentialFailure, LiveModels, ReplayModels, allow_rule};
@@ -414,22 +416,37 @@ fn build_failure(error: BuildError) -> Failure {
     }
 }
 
-/// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed.
-fn revise_failure(error: ReviseError, stage: &str) -> Failure {
+/// The failure of a revision or a check that the loop refused. An unavailable runner is exit 4, and nothing is committed. A
+/// `--resume` of another change, cap, package or revision is a usage error (spec section 7). `step` is the new-checks flags,
+/// which the resume must give again, because the run does not store them.
+fn revise_failure(error: ReviseError, stage: &str, step: Option<&NewChecks>) -> Failure {
     match error {
         ReviseError::Unavailable { reason, run, .. } => Failure {
             code: UNAVAILABLE,
             message: match run {
                 Some(run) => format!(
-                    "runner unavailable: {reason}; nothing was committed; resume with --resume {run}"
+                    "runner unavailable: {reason}; nothing was committed; resume with --resume {run}{}",
+                    step.map_or_else(String::new, revise_resume_flags)
                 ),
                 None => format!("runner unavailable: {reason}; nothing was committed"),
             },
             notices: Vec::new(),
         },
         ReviseError::Store(error) => store_failure(error),
+        other @ ReviseError::Resume { .. } => usage(format!("{stage}: {other}")),
         other => cannot_run(format!("{stage}: {other}")),
     }
+}
+
+/// The flags a revision's resume must give again: the model flags the step takes, the cap it ran with, and the credential.
+fn revise_resume_flags(step: &NewChecks) -> String {
+    format!(
+        " --model {} --max-dollars {} --max-new-obligations {}{}",
+        step.model,
+        step.max_cost,
+        step.max_new_obligations,
+        credential_flags(step.credentials, step.ant_profile.as_deref())
+    )
 }
 
 /// `build`: runs stages S0 to S9 for one revision and package, in a new run or in the run named by `--resume`. A runner
@@ -680,7 +697,7 @@ pub fn revise_command(env: &dyn Environment, args: &Revise) -> Outcome {
         &ports,
         extend.as_ref(),
     )
-    .map_err(|error| revise_failure(error, "revise"))?;
+    .map_err(|error| revise_failure(error, "revise", args.new_checks.as_ref()))?;
     let (stdout, mut stderr) = match &revised {
         Revised::Made(report) => output::revise(report),
         Revised::Stored(stored) => output::stored_revise(stored),
@@ -743,7 +760,7 @@ pub fn check_command(env: &dyn Environment, args: &Check) -> Outcome {
         languages: &languages,
     };
     let report = revise::check(&store, &revision, &snapshot, &ports)
-        .map_err(|error| revise_failure(error, "check"))?;
+        .map_err(|error| revise_failure(error, "check", None))?;
     let (stdout, stderr) = output::check(&report)
         .map_err(|error| cannot_run(format!("the engine report: {error}")))?;
     Ok(Finish {
@@ -958,6 +975,7 @@ mod tests {
                 successor: None,
             },
             "revise",
+            None,
         );
         assert_eq!(failure.code, 1);
         assert!(

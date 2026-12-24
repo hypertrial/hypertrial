@@ -6415,7 +6415,21 @@ fn a_step_judges_the_pairs_it_can_and_counts_what_a_stop_leaves() {
             spent: Cost::from_micro_dollars(1_000),
         })
     };
-    let cases: [Row; 3] = [
+    // A pair whose quote is not in its file, refused as a whole reply does not lose its content.
+    let wrong = || {
+        let mut reply = disagreement(CHANGED_SPEC_LINE, "def test_enqueue_rejects_when_full():");
+        reply["first"]["quote"] = json!("words that are not there at all");
+        model_reply(reply)
+    };
+    let cases: [Row; 4] = [
+        (
+            "second refused in content",
+            vec![yes(), wrong(), wrong()],
+            1,
+            1,
+            1,
+            None,
+        ),
         ("second malformed", vec![yes(), bad(), bad()], 1, 1, 1, None),
         ("second stopped", vec![yes(), budget()], 1, 1, 0, Some(1)),
         ("first malformed", vec![bad(), bad(), yes()], 1, 1, 1, None),
@@ -6445,6 +6459,16 @@ fn a_step_judges_the_pairs_it_can_and_counts_what_a_stop_leaves() {
         assert_eq!(report.suspected.len(), suspected, "{case}");
         assert_eq!(new_checks.sources_judged, judged, "{case}");
         assert_eq!(new_checks.sources_not_judged, not_judged, "{case}");
+        // Every pair ends in exactly one of judged, not judged, or left by the stop: the two pairs of the base.
+        let unfinished = new_checks
+            .stopped
+            .as_ref()
+            .map_or(0, |stopped| stopped.unfinished);
+        assert_eq!(
+            judged + not_judged + unfinished,
+            2,
+            "{case}: every pair ends in one state"
+        );
         assert_eq!(
             new_checks
                 .stopped
@@ -6612,4 +6636,127 @@ fn sources_disagree_does_not_run_after_a_group_stops_the_step() {
     );
     assert!(requests_of(&models, "sources-disagree").is_empty());
     assert!(ws.store.verify().ok());
+}
+
+/// S4 and the money rule: a change to a test file alone starts Sources Disagree, so its pairs are judged again.
+#[test]
+fn a_test_file_change_alone_starts_sources_disagree() {
+    let ws = Workspace::new();
+    let (base_revision, base) = two_pairs_bootstrap(&ws);
+    let change = pair_tree(&ws.scratch("change"), ORIGINAL_SPEC_LINE, true);
+    fs::write(
+        change.join(QUEUE_TEST),
+        "def test_enqueue_rejects_when_full():\n    assert 1 == 1\n",
+    )
+    .expect("write the changed queue test");
+    let models = FakeModel::new();
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    models.script(
+        "sources-disagree",
+        model_reply(agreement(
+            CHANGED_SPEC_LINE,
+            "def test_enqueue_rejects_when_full():",
+        )),
+    );
+    let report = committed(revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        None,
+    ));
+    let new_checks = report.new_checks.as_ref().expect("the step ran");
+    assert!(
+        !requests_of(&models, "sources-disagree").is_empty(),
+        "a test-file change alone starts Sources Disagree: {new_checks:?}"
+    );
+    assert!(ws.store.verify().ok());
+}
+
+/// The fit rule (O96, O97): a step line stopped in Sources Disagree fits only when every group finished, so a group count of
+/// zero is refused, although the stop is later than the groups.
+#[test]
+fn a_step_line_stopped_in_sources_disagree_with_a_group_count_that_is_not_all_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = pair_bootstrap(&ws);
+    let change = pair_and_code_change(&ws.scratch("change"));
+    let models = FakeModel::new();
+    sources_stop_script(&models);
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS, PASS], &[]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let run = RecordId::new("run-0001").expect("run");
+    forge_step_line(&ws, &run, |payload| payload["groups"] = json!(0));
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect_err("the forged step line is refused");
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
+}
+
+/// The fit rule: a step line stopped in the fill, which selected no group, fits only with no group finished.
+#[test]
+fn a_step_line_stopped_in_the_fill_with_a_finished_group_is_refused() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "init");
+    let models = FakeModel::new();
+    models.script(
+        "claims-inferred",
+        Err(ModelCallError::BudgetStop {
+            spent: Cost::from_micro_dollars(1_000),
+        }),
+    );
+    let error = revise_unheaded(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[PASS], &[FAIL]),
+        &models,
+        None,
+    )
+    .expect_err("the head write fails");
+    assert!(matches!(error, ReviseError::Store(_)), "got {error}");
+    let run = RecordId::new("run-0001").expect("run");
+    forge_step_line(&ws, &run, |payload| payload["groups"] = json!(1));
+    let error = revise_with_checks(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &Stepping::new(&[], &[]),
+        &models,
+        Some(&run),
+    )
+    .expect_err("the forged step line is refused");
+    assert!(
+        matches!(&error, ReviseError::Resume { reason } if reason.contains("does not fit")),
+        "{error}"
+    );
 }

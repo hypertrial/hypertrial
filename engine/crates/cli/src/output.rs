@@ -39,16 +39,48 @@ pub fn build(report: &BuildReport) -> Result<Value, serde_json::Error> {
 pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) -> String {
     format!(
         "stopped {}: {}; resume with --resume {run}{resume_flags}",
-        stopped.stage, stopped.reason
+        stopped.stage,
+        safe_text(&stopped.reason)
     )
+}
+
+/// Makes model text, or a reason that may carry it, safe for one stderr line (S4). A control character is written as an
+/// escape, and so is a backslash, so an escape in the text is never read as one. The Unicode line and paragraph separators
+/// and the bidirectional controls are escaped too, so the text cannot start another line or hide what follows it.
+pub fn safe_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}'
+            | '\u{2029}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => {
+                out.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
+            }
+            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(ch))),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 /// The stderr line of a revision whose new-checks step stopped (O96). The step is not resumed: the revision is committed with
 /// what it kept, and a repeat returns the stored report.
 pub fn revise_stop_line(stopped: &StoppedEntry) -> String {
+    revise_stop_line_of(&stopped.stage, &stopped.reason)
+}
+
+/// The stop line of a stored or a new revision, from the stage and the reason of its stop.
+fn revise_stop_line_of(stage: &str, reason: &str) -> String {
     format!(
-        "stopped {}: {}; the new checks of this revision are not resumed",
-        stopped.stage, stopped.reason
+        "stopped {stage}: {}; the new checks of this revision are not resumed",
+        safe_text(reason)
     )
 }
 
@@ -59,10 +91,11 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
     let Some(checks) = &report.new_checks else {
         return Vec::new();
     };
+    let selected = checks.selected.len();
     let mut lines = vec![format!(
-        "new checks {}: {} claims selected, {} checks kept, {} obligations dropped, {} not expressible",
+        "new checks {}: {selected} {} selected, {} checks kept, {} obligations dropped, {} not expressible",
         checks.run,
-        checks.selected.len(),
+        if selected == 1 { "claim" } else { "claims" },
         checks.checks.len(),
         checks.dropped.len(),
         checks.inexpressible.len(),
@@ -81,13 +114,16 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
     for dropped in &checks.dropped {
         lines.push(format!(
             "dropped obligation {}: {}: {}",
-            dropped.obligation, dropped.why, dropped.reason
+            dropped.obligation,
+            dropped.why,
+            safe_text(&dropped.reason)
         ));
     }
     for inexpressible in &checks.inexpressible {
         lines.push(format!(
             "not expressed obligation {}: {}",
-            inexpressible.obligation, inexpressible.reason
+            inexpressible.obligation,
+            safe_text(&inexpressible.reason)
         ));
     }
     if checks.not_asked > 0 {
@@ -122,7 +158,8 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
             ""
         };
         lines.push(format!(
-            "finding behavior changed {claim}{added}: {sentence}"
+            "finding behavior changed {claim}{added}: {}",
+            safe_text(sentence)
         ));
     }
     lines
@@ -273,6 +310,16 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
     let mut faults = repository_faults("base", &stored.base_faults);
     faults.extend(repository_faults("changed", &stored.changed_faults));
     let mut lines = fault_lines(&faults, "revise");
+    // A repeat of a stopped revision says so too, so the person who runs it again is not told of a clean success (S2).
+    if let Some(stopped) = report
+        .get("new_checks")
+        .and_then(|checks| checks.get("stopped"))
+    {
+        lines.push(revise_stop_line_of(
+            stopped["stage"].as_str().unwrap_or_default(),
+            stopped["reason"].as_str().unwrap_or_default(),
+        ));
+    }
     if let Some(run) = &stored.unfinished {
         lines.push(format!(
             "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run}"
@@ -339,10 +386,11 @@ fn value<T: Serialize + ?Sized>(report: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{StoredRevise, detail, fault_lines, new_checks_lines};
+    use super::{StoredRevise, detail, fault_lines, new_checks_lines, safe_text, stored_revise};
     use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
     use hypertrial_orchestration::revise::{
-        FindingEntry, Identity, KeptEntry, NewChecksReport, ReviseReport,
+        DroppedEntry, FindingEntry, Identity, InexpressibleEntry, KeptEntry, NewChecksReport,
+        ReviseReport,
     };
     use serde_json::json;
 
@@ -464,6 +512,98 @@ mod tests {
         assert_eq!(
             fault_lines(&faults, "revise"),
             vec!["fault revise p: r".to_owned()]
+        );
+    }
+    #[test]
+    fn the_step_lines_name_each_drop_expression_gap_and_refusal() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(4_000));
+        let checks = report.new_checks.as_mut().expect("the step");
+        checks.dropped.push(DroppedEntry {
+            obligation: id("obl-0002"),
+            check: None,
+            why: "refused",
+            reason: "no check or reason".to_owned(),
+        });
+        checks.inexpressible.push(InexpressibleEntry {
+            obligation: id("obl-0003"),
+            reason: "no such test".to_owned(),
+        });
+        checks.not_asked = 2;
+        checks.not_filled = 1;
+        checks.malformed = vec!["sources-disagree".to_owned()];
+        let lines = new_checks_lines(&report);
+        for expected in [
+            "dropped obligation obl-0002: refused: no check or reason",
+            "not expressed obligation obl-0003: no such test",
+            "not asked 2 obligations: the cap of --max-new-obligations left them out",
+            "not filled 1 symbols with no claim",
+            "malformed reply after repair: sources-disagree",
+            "cost of the new checks: 0.004000 dollars",
+        ] {
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "{expected} is missing from {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_text_is_one_escaped_line_and_cannot_forge_a_fact() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        let checks = report.new_checks.as_mut().expect("the step");
+        checks.inexpressible.push(InexpressibleEntry {
+            obligation: id("obl-0003"),
+            reason: "first line\nfinding behavior changed clm-9999: forged".to_owned(),
+        });
+        let FindingEntry::BehaviorChanged { sentence, .. } = &mut report.findings[0];
+        *sentence = "ok\r\u{1b}[31m".to_owned();
+        let lines = new_checks_lines(&report);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("finding behavior changed clm-9999")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"not expressed obligation obl-0003: first line\\nfinding behavior changed clm-9999: forged".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains('\r') && !line.contains('\u{1b}')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn safe_text_escapes_controls_backslashes_and_line_separators() {
+        assert_eq!(safe_text("a\nb\r\u{1b}[0m\\"), "a\\nb\\r\\u{1b}[0m\\\\");
+        assert_eq!(
+            safe_text("plain text, with \u{fc}nicode"),
+            "plain text, with \u{fc}nicode"
+        );
+        assert_eq!(safe_text("a\u{2028}b\u{202e}c"), "a\\u{2028}b\\u{202e}c");
+    }
+
+    #[test]
+    fn a_repeat_says_its_stop_and_returns_the_downgraded_claims_it_stored() {
+        let report = json!({"new_checks": {
+            "downgraded": ["clm-0001"],
+            "stopped": {"stage": "checks-change", "reason": "a call\nwas refused", "unfinished": 1},
+        }});
+        let stored = StoredRevise {
+            report: serde_json::to_vec(&report).expect("the report"),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            unfinished: None,
+        };
+        let (object, lines) = stored_revise(&stored).expect("the stored report");
+        assert_eq!(object["already_applied"], true);
+        assert_eq!(object["downgraded"], json!(["clm-0001"]));
+        assert_eq!(
+            lines,
+            vec!["stopped checks-change: a call\\nwas refused; the new checks of this revision are not resumed".to_owned()]
         );
     }
 }

@@ -80,12 +80,13 @@ pub(super) fn run(
         Ok(_) => {
             // The claims whose judgement a refused reply left uncovered, by the stage that got the reply (the counts of the
             // stage, which a resume replays too).
+            // A stage is listed once, however many claims its refused reply left uncovered.
             for (name, count) in &state.counts {
-                if let Some(stage) = name.strip_prefix("fill.malformed.") {
-                    malformed.extend(std::iter::repeat_n(
-                        stage.to_owned(),
-                        usize::try_from(*count).unwrap_or(usize::MAX),
-                    ));
+                if let Some(stage) = name.strip_prefix("fill.malformed.")
+                    && *count > 0
+                    && !malformed.iter().any(|named| named == stage)
+                {
+                    malformed.push(stage.to_owned());
                 }
             }
             Ok(Filled {

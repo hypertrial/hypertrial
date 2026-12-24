@@ -1,7 +1,7 @@
 //! The command line. Every flag takes its value after it (`--state <dir>`), and each flag may appear once. A problem with
 //! the command line is a usage error, which exits 2 before anything runs.
 
-use hypertrial_contracts::{Cost, RecordId};
+use hypertrial_contracts::{Cost, RecordId, Text};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -429,12 +429,29 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
     } else {
         None
     };
+    // The model name is checked whether or not the step runs, as `build` checks it (O96).
+    if let Some(models) = &models {
+        Text::new(&models.model).map_err(|error| format!("--model: {error}; {USAGE_REVISE}"))?;
+    }
+    // A replay step has no call to make and runs only as the resume of a run that a live step started. A revise that
+    // names the model flags for a fresh step must say how its calls are made, before anything is written (S1).
+    if let Some(models) = &models
+        && !no_new_checks
+        && models.mode == ModelMode::Replay
+        && flags.optional("--resume").is_none()
+    {
+        return Err(format!(
+            "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain or ant, or add --no-new-checks; a replay step runs only with --resume; {USAGE_REVISE}"
+        ));
+    }
     let new_checks = match models {
         Some(models) if !no_new_checks => {
             let max_new_obligations = match flags.optional("--max-new-obligations") {
                 None => DEFAULT_MAX_NEW_OBLIGATIONS,
                 Some(text) => match text.parse::<usize>() {
-                    Ok(count) if count > 0 => count,
+                    Ok(count) if count > 0 && text.bytes().all(|byte| byte.is_ascii_digit()) => {
+                        count
+                    }
                     _ => {
                         return Err(format!(
                             "--max-new-obligations is a whole number above zero, not {text:?}; {USAGE_REVISE}"
@@ -936,6 +953,29 @@ mod tests {
     }
 
     #[test]
+    fn a_count_with_a_sign_and_a_model_name_that_is_not_text_are_refused() {
+        let live = ["--model-mode", "live", "--credentials", "keychain"];
+        let mut signed = vec![
+            "--model",
+            "m",
+            "--max-dollars",
+            "1",
+            "--max-new-obligations",
+            "+3",
+        ];
+        signed.extend(live);
+        assert!(
+            parse(&revise_words(&signed)).is_err(),
+            "a count with a sign is refused"
+        );
+        // The model name is checked whether or not the step runs, as `build` checks it.
+        let mut bad = vec!["--model", "m.", "--max-dollars", "1", "--no-new-checks"];
+        bad.extend(live);
+        let refused = parse(&revise_words(&bad)).expect_err("a model name that is not text");
+        assert!(refused.starts_with("--model: "), "{refused}");
+    }
+
+    #[test]
     fn revise_takes_the_model_flags_and_runs_the_step_with_the_default_cap() {
         assert!(matches!(
             parse(&revise_words(&[])),
@@ -944,20 +984,42 @@ mod tests {
                 ..
             }))
         ));
-        let step = revise_step(&[
+        // A replay step is the resume of a run that a live step started; a fresh one is refused (S1).
+        let resumed = revise_step(&[
             "--model",
             "m",
             "--max-dollars",
             "2",
             "--model-mode",
             "replay",
+            "--resume",
+            "run-0001",
         ]);
-        assert_eq!(step.model, "m");
-        assert_eq!(step.max_cost, Cost::from_micro_dollars(2_000_000));
-        assert_eq!(step.mode, ModelMode::Replay);
-        assert_eq!(step.max_new_obligations, 40, "the default cap (O95)");
+        assert_eq!(resumed.model, "m");
+        assert_eq!(resumed.max_cost, Cost::from_micro_dollars(2_000_000));
+        assert_eq!(resumed.mode, ModelMode::Replay);
+        assert_eq!(resumed.max_new_obligations, 40, "the default cap (O95)");
         assert_eq!(DEFAULT_MAX_NEW_OBLIGATIONS, 40);
-        assert_eq!(step.resume, None);
+        assert_eq!(
+            resumed.resume,
+            Some(RecordId::new("run-0001").expect("an id"))
+        );
+        for fresh in [
+            vec![
+                "--model",
+                "m",
+                "--max-dollars",
+                "2",
+                "--model-mode",
+                "replay",
+            ],
+            vec!["--model", "m", "--max-dollars", "2"],
+        ] {
+            let words = revise_words(&fresh);
+            let refused = parse(&words).expect_err("a fresh replay step is refused");
+            assert!(refused.contains("--model-mode live"), "{refused}");
+            assert!(refused.contains("--no-new-checks"), "{refused}");
+        }
         let live = revise_step(&[
             "--model",
             "m",

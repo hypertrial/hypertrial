@@ -127,6 +127,11 @@ pub(crate) fn pairs(
             Err(halt) => return Err(halt),
         };
         let judged = match gathered {
+            // Both replies were refused in their content, so no item is kept: the pair is not judged (O97).
+            Gathered::Items(items) if items.is_empty() && refusal == Refusal::Step => {
+                found.not_judged += 1;
+                continue;
+            }
             Gathered::Items(items) => items,
             Gathered::Cut | Gathered::Malformed(_) if refusal == Refusal::Step => {
                 found.not_judged += 1;
