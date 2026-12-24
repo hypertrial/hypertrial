@@ -1055,7 +1055,7 @@ pub(crate) mod tests {
         assert_eq!(
             out.counts.get("check-review.repair_malformed"),
             Some(&1),
-            "the caller is told that the repair was malformed (SF2)"
+            "the caller is told that the repair was malformed"
         );
         assert!(
             out.rejected

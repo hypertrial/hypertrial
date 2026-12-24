@@ -62,11 +62,11 @@ only calls it.
   `--model-mode`, `--credentials` and `--ant-profile`. They are checked as `build` checks them, and a bad combination is a
   usage error. `--no-new-checks` turns the step off, and then the model flags are checked and not used. Without the model
   flags, `revise` prints what it printed before the step existed, and its report has no `new_checks` key.
-- A step that is not resumed needs `--model-mode live`. A replay step makes no call, so `revise` with the model flags and
-  the default `--model-mode replay` is a usage error (exit 2), before anything is written, unless `--resume` is given. Its
-  message says to add `--model-mode live --credentials keychain` or `ant`, or `--no-new-checks`. This holds for a repeat
-  too: a repeat with replay flags is refused rather than answered from the stored report, and a repeat with live flags
-  returns the stored report and needs a working credential for the sign-in, though it pays nothing.
+- The step needs `--model-mode live`, with or without `--resume`. A replay step makes no call, so `revise` with the model
+  flags and the default `--model-mode replay` (or any other mode but live) is a usage error (exit 2), before anything is
+  written, unless `--no-new-checks` is given. Its message says to add `--model-mode live --credentials keychain` or `ant`,
+  or `--no-new-checks`. This holds for a repeat too: a repeat with replay flags is refused rather than answered from the
+  stored report, and a repeat with live flags returns the stored report and pays nothing.
 - `--max-new-obligations <n>` caps the obligations the step asks for. It is a whole number above zero, and its default is
   40 (O95). It is refused without the model flags, and with `--no-new-checks`.
 - `--resume <run>` on `revise` is refused without the model flags, and with `--no-new-checks`. It names the run of a step
@@ -97,7 +97,7 @@ head. The refusal comes before a run is allocated, so nothing is written.
 | --- | --- | --- | --- |
 | 0 | The command finished. | One JSON object; a build's has `notices`, one `{path, reason}` for each repair its appends made (empty when none). | Fault lines for `revise` and `check`; notice lines for `verify`, and for `build` a notice line for each notice of its run's index or journal, such as a torn last line it removed (`notice build <path>: <reason>`). |
 | 1 | The command cannot run: no store for the target, a store held open elsewhere, an I/O, key, `ant` sign-in, log, repository or encoding error, a live build whose `ant` program is not found on `PATH` or whose `--ant-profile` is not a valid name (both at preflight, after the runner gate), a `--resume` run that does not exist, a build over a head it may not replace (`HeadMoved`), a resume that would run a check under another harness or image than the run recorded, a resume of a run whose index has no complete line over an empty journal (`Unstarted`: no call was made, and a new build starts over the revision), a resume of a run that records no environment (`LegacyRun`), a `revise` whose base was checked under another harness or image than this runner's, or whose base records no environment (`ReviseError::Environment`, nothing written; the message says to run `check` on the base first, or to build it in a new state directory when the base has a successor), or a `report` of a revision with no report yet (`NoReport`): no head, or a head whose build has not completed; or a `report` whose non-empty `--revision` is not 40 or 64 lowercase hexadecimal digits. | Nothing, apart from the notice lines of a repair a build made before it failed. | One `error: <message>` line, then those notice lines. |
-| 2 | Usage error: a bad or missing argument, a refused target name, a `--state` of `build`, `revise` or `check` that cannot be made absolute (the working directory cannot be read), a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another change, cap, package or revision (or of a run that is not the step's), a `revise` with the model flags in the replay mode and no `--resume`, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
+| 2 | Usage error: a bad or missing argument, a refused target name, a `--state` of `build`, `revise` or `check` that cannot be made absolute (the working directory cannot be read), a `--change-dir` that overlaps the state, `--grow`, a resume with another search setting, a `--resume` of another change, cap, package or revision (or of a run that is not the step's), a `revise` with the model flags in a mode other than live, with or without `--resume`, or a credential flag outside its combination (live mode without `--credentials`, `--credentials` in another mode, `--ant-profile` without `--credentials ant`, or an empty `--ant-profile`). | Nothing. | One `error: <message>` line. |
 | 3 | A stop at a model call, which can be resumed: the budget, a call that was refused, failed or not sent, or a reply that is still malformed after its repair. | The build's JSON object, with `report.error` set. | One line: `stopped <stage>: <reason>; resume with --resume <run>`, with ` --model-mode live --credentials keychain|ant[ --ant-profile NAME]` after the run for a live build. After it, for an `ant` sign-in that fails on a call's last attempt (it could not be read, or the API rejected it with 401 or 403), one `cause:` line with the credential error's message or the status, then one `hint:` line that says to run `ant auth login` and gives the same resume flags. A keychain key that the API rejects gets the `cause:` line only. Last, the build's notice lines, if any. |
 | 4 | The runner is unavailable, which can be resumed. | Nothing. | See below; a build's notice lines follow the error line. |
 | 5 | The store holds a fault: a file that is corrupt, missing, in conflict or a symbolic link, or a counter behind the records it has issued. `verify` reads the whole store and exits 5 for any of these, and for a run index that is not valid: a line that is not a JSON object or that `build --resume` refuses (an unknown kind, a field missing or of the wrong type, a repeated run, stage, check, reply or stub, a check begun twice, a second `complete` entry), an index with entries and no run line, a journal with entries over an index with no run line, a run line that names another run than its directory, and a run manifest that names another revision than its network's. `report` reads only the files on its path, so it exits 5 only for those: a head that names a network that is missing or of another revision; a head whose stored report is missing, or that names no report although a check or a revise made its network; a record or log a build's report needs that is missing; a run manifest that names another revision, network or run, or the complete entry that names the head's network with no manifest digest; a stage log or the run manifest that does not parse or does not hold what the report needs; and, for a head that a build made (one with no stored report), the run indexes, read in run order, each in full, up to and including the run whose complete entry names the head's network (all runs if none does): a fault in any run read is exit 5, such as a line that is not a JSON object; and in the head's run a stage named twice or a stage line that names no stage or no log. A torn last line is skipped, as `verify` skips it. So `verify` can pass a store that `report` refuses. `build --resume` exits 5 for an index line that is not a JSON object, or that its reader cannot read, for an index with entries and no run line, for a journal with entries over an index with no run line, and for a run line that names another run, and leaves the store unchanged, apart from temp files its open sweeps. A torn last line is not a fault for it: the next append removes it, and a resume that appends nothing leaves it in place with no notice. `report` does not read `ids.json` or the journals. | `verify` only, once the store opens: one JSON object with `"ok": false`. | `verify`, once the store opens: `fault verify ...` lines, then `notice verify ...` lines. Other commands, and a `verify` whose store cannot open: one `error: <message>` line, then any notice lines of a build that repaired its run before it failed. |
@@ -112,8 +112,9 @@ Exit 4 has three cases:
   committed`. No network or head is written. The identifier counters in `ids.json` may still move, because a check's
   result is numbered before the runner is asked. A `revise` whose new-checks step lost the runner after its run started
   names the run and the flags its resume must give: `; resume with --resume <run> --model <id> --max-dollars <usd>
-  --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile NAME]`. The same flags are needed
-  for the resume to be accepted, and the resume runs the step under the same run identifier.
+  --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile NAME]`. A resume must give the
+  same base, change, package and `--max-new-obligations` as its run, or it is a usage error (exit 2). The model and the
+  budget may differ, and the resume runs the step under the same run identifier.
 
 Exit 3 and exit 4 are both resumable, and they differ in cause: 3 is a stop at a model call (the model refused, the budget
 ran out, the call failed, or the call could not be sent), and 4 is the runner. A call-time sign-in failure stays exit 3. The
@@ -184,7 +185,7 @@ With the model flags, `revise` runs the step after the stored checks. Its engine
 claims selected, the checks kept with their results at the base and at the changed revision, the obligations dropped and
 not expressed, the count not asked and not filled, the claims added, the stages whose reply was malformed after repair
 (each stage once), `sources_judged` and `sources_not_judged` (the pairs of Sources Disagree that were judged, and those
-whose reply was refused as a whole), `no_diff`, `downgraded`, `cost_usd`, and `stopped` when the step stopped. A stop's
+whose reply was refused as a whole or in its content), `no_diff`, `downgraded`, `cost_usd`, and `stopped` when the step stopped. A stop's
 `unfinished` counts what it left: the asked obligations of the groups not finished, or the pairs of Sources Disagree not
 yet judged. Each pair of Sources Disagree ends in exactly one of judged, not judged, or left by a stop. The rest of the
 stdout object is as it is for any revise.
@@ -200,6 +201,10 @@ On stderr, a step prints one line per fact, and a revise without the step prints
 - `cost of the new checks: <usd> dollars`
 - `finding behavior changed <claim>: <sentence>` for each finding of the revision, with ` (on a claim added by the new
   checks)` for a finding on an added claim. A finding is a result, and it exits 0, as it does without the step.
+- `cause: <message>`, after a stop whose `ant` sign-in the provider refused (401 or 403) or could not read, or a keychain key
+  the provider refused: the credential error's message, such as `the API rejected the sign-in (status 401)`. A step prints
+  no `hint:` line, since a stop of the step is final, and no hint names a resume that would finish it.
+- `the new checks of this revision are not complete: run <run> has no complete entry; finish it with --resume <run> --model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]`, when a head made with the step has a run with no complete entry. The values are the operator's to give.
 - `stopped <stage>: <reason>; the new checks of this revision are not resumed`, when the step stopped, and again on a
   repeat of the stopped revision.
 
@@ -217,7 +222,7 @@ Exit codes for the step:
 | A finding from a new check | 0 | The finding in `report.findings`, and its stderr line. |
 | A call that the budget stops or that fails | 0 | As above. The step is not resumed: a repeat of the same command returns the stored report, with the stop line on stderr again. |
 | A repeat of a committed revision, with the live flags or without the step | 0 | `already_applied: true`, `check_runs: 0`, and no model call. A repeat with the replay flags is refused, exit 2, as a fresh step is. |
-| A `revise` with the model flags in the replay mode, and no `--resume` | 2 | `error: revise with --model ... add --model-mode live --credentials keychain or ant, or add --no-new-checks`, and nothing written. |
+| A `revise` with the model flags in a mode other than live, with or without `--resume` | 2 | `error: revise with --model ... add --model-mode live --credentials keychain or ant, or add --no-new-checks`, and nothing written. |
 | `--resume` of a run that is not this revision's step, or of another change, cap, package or revision | 2 | `error: revise: cannot resume: ...`, and nothing written to the revisions or runs. |
 | `--resume` of a run that does not exist | 1 | `error: no run ...`, and nothing written to the revisions or runs. |
 | The runner is unavailable before the commit | 4 | `error: runner unavailable: ...; nothing was committed; resume with --resume <run> --model ... --max-dollars ... --max-new-obligations ... --model-mode live --credentials ...`. The run is resumed with those flags. |
@@ -226,7 +231,8 @@ A step that stops is final for its revision in its store. The spec's "Stop, resu
 only finishes a run that ended before its commit. A failed call, a sign-in that the provider refuses or cannot read, and a
 lost connection all stop the step, and the revision is committed as it stopped. A repeat says so on stderr, and does not
 run the step again. To run the step again on the same change, the store must be new. A better rule for a lost connection
-or an expired sign-in is a follow-up, not part of this change.
+or an expired sign-in is a follow-up, not part of this change. A resume that forgets `--model-mode live` is refused before the
+commit, so a replay resume cannot commit the stop of a step that was live.
 
 ### Scratch
 

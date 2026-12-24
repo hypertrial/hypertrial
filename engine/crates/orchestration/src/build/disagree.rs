@@ -36,7 +36,7 @@ pub(crate) struct Pairs {
     pub(crate) out: StageOut,
     /// The pairs whose judgement was kept.
     pub(crate) judged: usize,
-    /// The pairs whose reply was refused as a whole, so they were not judged.
+    /// The pairs whose reply was refused as a whole or in its content, so they were not judged.
     pub(crate) not_judged: usize,
     /// The pairs a stop left unjudged, the stopped one included.
     pub(crate) left: usize,

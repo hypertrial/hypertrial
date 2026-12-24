@@ -9,6 +9,11 @@ use hypertrial_evidence::EvidenceError;
 use hypertrial_repository::RepositoryError;
 use std::fmt;
 
+/// The flags a resume of the new-checks step must give, with the values left to the operator: the engine does not know them.
+/// A resume must give the same base, change, package and `--max-new-obligations` as its run, and the model and the budget
+/// may differ; the live mode and the credential are needed for a call to be sent.
+pub const STEP_RESUME_FLAGS: &str = "--model <id> --max-dollars <usd> --max-new-obligations <n> --model-mode live --credentials keychain|ant[ --ant-profile <name>]";
+
 /// An error from the check or revision loop. A loop that fails before it commits writes no head, so the base head stays
 /// in force. Objects it stored before the failure are unnamed by any network and are harmless.
 #[derive(Debug)]
@@ -163,7 +168,7 @@ impl fmt::Display for ReviseError {
             },
             Self::Step { run, source } => write!(
                 f,
-                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run}"
+                "the new checks of run {run} failed, so nothing was committed: {source}; resume with --resume {run} {STEP_RESUME_FLAGS}"
             ),
             Self::Resume { reason } => write!(f, "cannot resume: {reason}"),
             Self::StepMissing { revision } => write!(
@@ -176,7 +181,7 @@ impl fmt::Display for ReviseError {
             ),
             Self::StepIncomplete { revision, run } => write!(
                 f,
-                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} before checking"
+                "revision {revision} has the new checks of run {run}, which has no complete entry yet; resume it with --resume {run} {STEP_RESUME_FLAGS} before checking"
             ),
             Self::Internal(reason) => write!(f, "internal: {reason}"),
         }
@@ -217,5 +222,29 @@ impl From<DecisionError> for ReviseError {
 impl From<EvidenceError> for ReviseError {
     fn from(error: EvidenceError) -> Self {
         Self::Evidence(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReviseError, STEP_RESUME_FLAGS};
+    use crate::build::BuildError;
+    use hypertrial_contracts::RecordId;
+
+    #[test]
+    fn a_failed_step_names_the_flags_its_resume_needs() {
+        let run = RecordId::new("run-0002").expect("an id");
+        let failed = ReviseError::Step {
+            run,
+            source: Box::new(BuildError::Input("a line that is not JSON".to_owned())),
+        };
+        let message = failed.to_string();
+        assert!(
+            message.ends_with(&format!(
+                "; resume with --resume run-0002 {STEP_RESUME_FLAGS}"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("--model-mode live"), "{message}");
     }
 }

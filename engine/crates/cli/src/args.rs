@@ -433,15 +433,14 @@ fn parse_revise(rest: &[&OsStr]) -> Result<Command, String> {
     if let Some(models) = &models {
         Text::new(&models.model).map_err(|error| format!("--model: {error}; {USAGE_REVISE}"))?;
     }
-    // A replay step has no call to make and runs only as the resume of a run that a live step started. A revise that
-    // names the model flags for a fresh step must say how its calls are made, before anything is written (S1).
+    // A replay step has no call to make, so a revise that names the model flags, with or without `--resume`, must say how its
+    // calls are made before anything is written. A resume that forgot the live mode would commit the stop of a replay.
     if let Some(models) = &models
         && !no_new_checks
         && models.mode == ModelMode::Replay
-        && flags.optional("--resume").is_none()
     {
         return Err(format!(
-            "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain or ant, or add --no-new-checks; a replay step runs only with --resume; {USAGE_REVISE}"
+            "revise with --model and --max-dollars runs its new checks live: add --model-mode live and --credentials keychain or ant, or add --no-new-checks; {USAGE_REVISE}"
         ));
     }
     let new_checks = match models {
@@ -984,20 +983,22 @@ mod tests {
                 ..
             }))
         ));
-        // A replay step is the resume of a run that a live step started; a fresh one is refused (S1).
+        // A replay step is refused, fresh or resumed: a revise with the model flags needs the live mode.
         let resumed = revise_step(&[
             "--model",
             "m",
             "--max-dollars",
             "2",
             "--model-mode",
-            "replay",
+            "live",
+            "--credentials",
+            "keychain",
             "--resume",
             "run-0001",
         ]);
         assert_eq!(resumed.model, "m");
         assert_eq!(resumed.max_cost, Cost::from_micro_dollars(2_000_000));
-        assert_eq!(resumed.mode, ModelMode::Replay);
+        assert_eq!(resumed.mode, ModelMode::Live);
         assert_eq!(resumed.max_new_obligations, 40, "the default cap (O95)");
         assert_eq!(DEFAULT_MAX_NEW_OBLIGATIONS, 40);
         assert_eq!(
@@ -1014,9 +1015,20 @@ mod tests {
                 "replay",
             ],
             vec!["--model", "m", "--max-dollars", "2"],
+            vec![
+                "--model",
+                "m",
+                "--max-dollars",
+                "2",
+                "--model-mode",
+                "replay",
+                "--resume",
+                "run-0001",
+            ],
+            vec!["--model", "m", "--max-dollars", "2", "--resume", "run-0001"],
         ] {
             let words = revise_words(&fresh);
-            let refused = parse(&words).expect_err("a fresh replay step is refused");
+            let refused = parse(&words).expect_err("a replay step is refused, fresh or resumed");
             assert!(refused.contains("--model-mode live"), "{refused}");
             assert!(refused.contains("--no-new-checks"), "{refused}");
         }

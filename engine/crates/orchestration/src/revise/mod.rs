@@ -49,7 +49,7 @@ mod restamp;
 mod select;
 mod symbols;
 
-pub use error::ReviseError;
+pub use error::{ReviseError, STEP_RESUME_FLAGS};
 pub use extend::Extend;
 pub use ledger::Ledger;
 pub use report::{

@@ -442,11 +442,25 @@ fn revise_failure(error: ReviseError, stage: &str, step: Option<&NewChecks>) -> 
 fn revise_resume_flags(step: &NewChecks) -> String {
     format!(
         " --model {} --max-dollars {} --max-new-obligations {}{}",
-        step.model,
+        shell_word(&step.model),
         step.max_cost,
         step.max_new_obligations,
         credential_flags(step.credentials, step.ant_profile.as_deref())
     )
+}
+
+/// A value as one shell word, so the flags the message prints can be pasted: bare when a shell reads it as it is, otherwise in
+/// single quotes.
+fn shell_word(value: &str) -> String {
+    let bare = !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/:@+=,-".contains(&byte));
+    if bare {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 /// `build`: runs stages S0 to S9 for one revision and package, in a new run or in the run named by `--resume`. A runner
@@ -805,9 +819,9 @@ pub fn verify(args: &Verify) -> Outcome {
 mod tests {
     use super::{
         Failure, cannot_run, live_models, live_preflight_with, resolve, revise_failure,
-        state_entry_holder, store_failure, usage, valid_target,
+        revise_resume_flags, shell_word, state_entry_holder, store_failure, usage, valid_target,
     };
-    use crate::args::{Credentials, ModelMode};
+    use crate::args::{Credentials, ModelMode, NewChecks};
     use crate::env::ModelSetup;
     use hypertrial_contracts::{Cost, RecordId, Revision};
     use hypertrial_model::fake::FakeStore;
@@ -1125,6 +1139,27 @@ mod tests {
             cwd.join("relative-state")
                 .join("transfer-logs")
                 .join("t.jsonl")
+        );
+    }
+
+    #[test]
+    fn the_flags_a_step_prints_paste_as_the_words_they_are() {
+        assert_eq!(shell_word("claude-haiku-5-5"), "claude-haiku-5-5");
+        assert_eq!(shell_word("claude haiku"), "'claude haiku'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
+        let step = NewChecks {
+            model: "claude haiku".to_owned(),
+            max_cost: Cost::from_micro_dollars(1_000_000),
+            mode: ModelMode::Live,
+            credentials: Some(Credentials::Ant),
+            ant_profile: Some("work".to_owned()),
+            max_new_obligations: 40,
+            resume: None,
+        };
+        assert_eq!(
+            revise_resume_flags(&step),
+            " --model 'claude haiku' --max-dollars 1.000000 --max-new-obligations 40 --model-mode live --credentials ant --ant-profile work"
         );
     }
 }

@@ -10,7 +10,8 @@ use hypertrial_contracts::RecordId;
 use hypertrial_orchestration::build::{BuildReport, Stopped};
 use hypertrial_orchestration::report::EngineReport;
 use hypertrial_orchestration::revise::{
-    CheckReport, FaultEntry, FindingEntry, ReviseReport, StoppedEntry, StoredRevise,
+    CheckReport, FaultEntry, FindingEntry, ReviseReport, STEP_RESUME_FLAGS, StoppedEntry,
+    StoredRevise,
 };
 use hypertrial_orchestration::store::{Notice, StoreReport};
 use serde::Serialize;
@@ -44,9 +45,10 @@ pub fn build_stop_line(stopped: &Stopped, run: &RecordId, resume_flags: &str) ->
     )
 }
 
-/// Makes model text, or a reason that may carry it, safe for one stderr line (S4). A control character is written as an
+/// Makes model text, or a reason that may carry it, safe for one stderr line. A control character is written as an
 /// escape, and so is a backslash, so an escape in the text is never read as one. The Unicode line and paragraph separators
-/// and the bidirectional controls are escaped too, so the text cannot start another line or hide what follows it.
+/// and the bidirectional controls (the marks U+061C, U+200E and U+200F, the embeddings and overrides U+202A to U+202E, and the
+/// isolates U+2066 to U+2069) are escaped too, so the text cannot start another line or hide what follows it.
 pub fn safe_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -57,6 +59,7 @@ pub fn safe_text(text: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\u{2028}'
             | '\u{2029}'
+            | '\u{61c}'
             | '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
@@ -310,10 +313,12 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
     let mut faults = repository_faults("base", &stored.base_faults);
     faults.extend(repository_faults("changed", &stored.changed_faults));
     let mut lines = fault_lines(&faults, "revise");
-    // A repeat of a stopped revision says so too, so the person who runs it again is not told of a clean success (S2).
+    // A repeat of a stopped revision says so too, so the person who runs it again is not told of a clean success. The report
+    // holds `stopped: null` for a step that finished, which is not a stop.
     if let Some(stopped) = report
         .get("new_checks")
         .and_then(|checks| checks.get("stopped"))
+        .filter(|stopped| !stopped.is_null())
     {
         lines.push(revise_stop_line_of(
             stopped["stage"].as_str().unwrap_or_default(),
@@ -322,7 +327,7 @@ pub fn stored_revise(stored: &StoredRevise) -> Result<(Value, Vec<String>), serd
     }
     if let Some(run) = &stored.unfinished {
         lines.push(format!(
-            "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run}"
+            "the new checks of this revision are not complete: run {run} has no complete entry; finish it with --resume {run} {STEP_RESUME_FLAGS}"
         ));
     }
     let downgraded = report
@@ -386,11 +391,15 @@ fn value<T: Serialize + ?Sized>(report: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{StoredRevise, detail, fault_lines, new_checks_lines, safe_text, stored_revise};
+    use super::{
+        StoredRevise, build_stop_line, detail, fault_lines, new_checks_lines, safe_text,
+        stored_revise,
+    };
     use hypertrial_contracts::{Cost, Digest, RecordId, Revision};
+    use hypertrial_orchestration::build::Stopped;
     use hypertrial_orchestration::revise::{
         DroppedEntry, FindingEntry, Identity, InexpressibleEntry, KeptEntry, NewChecksReport,
-        ReviseReport,
+        ReviseReport, STEP_RESUME_FLAGS,
     };
     use serde_json::json;
 
@@ -605,5 +614,55 @@ mod tests {
             lines,
             vec!["stopped checks-change: a call\\nwas refused; the new checks of this revision are not resumed".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_finished_step_repeats_with_no_stop_line_and_an_unfinished_head_names_its_flags() {
+        let report = json!({"new_checks": {"downgraded": [], "stopped": null}});
+        let mut stored = StoredRevise {
+            report: serde_json::to_vec(&report).expect("the report"),
+            base_faults: Vec::new(),
+            changed_faults: Vec::new(),
+            unfinished: None,
+        };
+        let (_, lines) = stored_revise(&stored).expect("the stored report");
+        assert!(lines.is_empty(), "a finished step is not a stop: {lines:?}");
+        stored.unfinished = Some(RecordId::new("run-0003").expect("an id"));
+        let (_, lines) = stored_revise(&stored).expect("the stored report");
+        assert_eq!(
+            lines,
+            vec![format!(
+                "the new checks of this revision are not complete: run run-0003 has no complete entry; finish it with --resume run-0003 {STEP_RESUME_FLAGS}"
+            )]
+        );
+        assert!(lines[0].contains("--model-mode live --credentials keychain|ant"));
+    }
+
+    #[test]
+    fn a_build_stop_line_escapes_the_reason_it_carries() {
+        let stopped = Stopped {
+            stage: "checks".to_owned(),
+            spent: Cost::from_micro_dollars(0),
+            reason: "a call\nwas\\refused\u{2066}".to_owned(),
+        };
+        let run = RecordId::new("run-0001").expect("an id");
+        assert_eq!(
+            build_stop_line(&stopped, &run, ""),
+            "stopped checks: a call\\nwas\\\\refused\\u{2066}; resume with --resume run-0001"
+        );
+    }
+
+    #[test]
+    fn every_bidirectional_control_is_escaped_and_the_arabic_letter_mark_too() {
+        for ch in [
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}',
+        ] {
+            assert_eq!(
+                safe_text(&format!("a{ch}b")),
+                format!("a\\u{{{:x}}}b", u32::from(ch)),
+                "{ch:?}"
+            );
+        }
     }
 }

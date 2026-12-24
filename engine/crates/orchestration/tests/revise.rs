@@ -4118,6 +4118,13 @@ fn a_check_is_refused_while_the_steps_run_is_not_complete() {
     let runner = all_pass();
     let ports = ports_for(&runner, &nonces, &languages);
     let error = check(&ws.store, &first.revision, &snapshot, &ports).expect_err("refused");
+    let flags = hypertrial_orchestration::revise::STEP_RESUME_FLAGS;
+    assert!(
+        error.to_string().ends_with(&format!(
+            "resume it with --resume {run} {flags} before checking"
+        )),
+        "{error}"
+    );
     match error {
         ReviseError::StepIncomplete { run: named, .. } => assert_eq!(named, run),
         other => panic!("refused while incomplete: {other:?}"),
@@ -6261,7 +6268,7 @@ fn sources_stop_script(models: &FakeModel) {
     );
 }
 
-/// M1: a step that stopped in Sources Disagree after every group finished is resumed after a crash of the head write, and
+/// A step that stopped in Sources Disagree after every group finished is resumed after a crash of the head write, and
 /// asks nothing more. A stop in a group stage is still refused when its count is wrong (the test above).
 #[test]
 fn a_stop_in_sources_disagree_after_every_group_resumes_without_a_call_after_a_crash() {
@@ -6397,7 +6404,7 @@ fn two_pairs_bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
     (revision, base)
 }
 
-/// M3 and S2: a refused pair is not judged and the loop goes on; a stop keeps the pairs judged before it and counts the rest.
+/// A refused pair is not judged and the loop goes on; a stop keeps the pairs judged before it and counts the rest.
 #[test]
 fn a_step_judges_the_pairs_it_can_and_counts_what_a_stop_leaves() {
     type Reply = Result<ModelReply, ModelCallError>;
@@ -6529,7 +6536,7 @@ fn three_claim_fill(models: &FakeModel, refused_obligations: bool) {
     }
 }
 
-/// M4: a refused fidelity reply leaves only its claim uncovered, and the fill goes on with the others.
+/// A refused fidelity reply leaves only its claim uncovered, and the fill goes on with the others.
 #[test]
 fn a_refused_fidelity_reply_leaves_only_its_claim_uncovered() {
     let ws = Workspace::new();
@@ -6550,7 +6557,7 @@ fn a_refused_fidelity_reply_leaves_only_its_claim_uncovered() {
     assert!(new_checks.stopped.is_none(), "{new_checks:?}");
     assert_eq!(new_checks.malformed, ["fidelity"], "{new_checks:?}");
     assert_eq!(new_checks.added_claims.len(), 2, "{report:?}");
-    // S1: a kept check is marked as added exactly when its claim is one the fill added.
+    // A kept check is marked as added exactly when its claim is one the fill added.
     assert!(
         new_checks.checks.iter().any(|check| check.added_claim),
         "{new_checks:?}"
@@ -6565,7 +6572,7 @@ fn a_refused_fidelity_reply_leaves_only_its_claim_uncovered() {
     assert!(ws.store.verify().ok());
 }
 
-/// M4: a re-derivation whose reply is refused as a whole is named by its own stage, `obligations`.
+/// A re-derivation whose reply is refused as a whole is named by its own stage, `obligations`.
 #[test]
 fn a_refused_rederivation_is_named_by_its_own_stage() {
     let ws = Workspace::new();
@@ -6595,7 +6602,7 @@ fn a_refused_rederivation_is_named_by_its_own_stage() {
     assert!(ws.store.verify().ok());
 }
 
-/// S4: a step stopped in a group does not run Sources Disagree, even when a reply for it is scripted.
+/// A step stopped in a group does not run Sources Disagree, even when a reply for it is scripted.
 #[test]
 fn sources_disagree_does_not_run_after_a_group_stops_the_step() {
     let ws = Workspace::new();
@@ -6638,7 +6645,7 @@ fn sources_disagree_does_not_run_after_a_group_stops_the_step() {
     assert!(ws.store.verify().ok());
 }
 
-/// S4 and the money rule: a change to a test file alone starts Sources Disagree, so its pairs are judged again.
+/// A change to a test file alone starts Sources Disagree, so its pairs are judged again.
 #[test]
 fn a_test_file_change_alone_starts_sources_disagree() {
     let ws = Workspace::new();
@@ -6761,7 +6768,7 @@ fn a_step_line_stopped_in_the_fill_with_a_finished_group_is_refused() {
     );
 }
 
-/// S4 on a change that asks for Sources Disagree: a step stopped in its first group does not run it, although the change would
+/// On a change that asks for Sources Disagree: a step stopped in its first group does not run it, although the change would
 /// start it (its test file and its code changed).
 #[test]
 fn sources_disagree_does_not_run_after_a_group_stops_a_step_whose_change_asks_for_it() {

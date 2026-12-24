@@ -4012,6 +4012,26 @@ fn a_revision_that_is_already_applied_is_returned_as_stored_with_its_step() {
     assert_eq!(envelope["already_applied"], true);
     assert_eq!(envelope["check_runs"], 0);
     assert_eq!(envelope["report"]["new_checks"]["run"], "run-0002");
+    assert!(
+        again.stderr.is_empty(),
+        "a repeat of a step that finished says nothing on stderr: {:?}",
+        again.stderr
+    );
+
+    // The same holds with `--no-new-checks` and with no model flag: a finished step is not a stop.
+    let live: &[&str] = &STEP_FLAGS;
+    let off: &[&str] = &["--no-new-checks"];
+    let none: &[&str] = &[];
+    for flags in [live, off, none] {
+        let repeat = call(&revise_with(&sandbox, &defect, flags), &Fakes::default());
+        assert_eq!(repeat.code, 0, "{flags:?}: {:?}", repeat.stderr);
+        assert_eq!(stdout_of(&repeat)["already_applied"], true, "{flags:?}");
+        assert!(
+            repeat.stderr.is_empty(),
+            "{flags:?}: a clean repeat says nothing on stderr: {:?}",
+            repeat.stderr
+        );
+    }
 }
 
 #[test]
@@ -4084,7 +4104,7 @@ fn a_fresh_replay_step_is_a_usage_error_and_writes_nothing() {
 
     let run = call(&revise_with(&sandbox, &defect, &flags), &setups);
 
-    // A replay step has no call to make, so it runs only as the resume of a live step (S1). The message says what to add.
+    // A replay step has no call to make, so it is refused, fresh or resumed. The message says what to add.
     assert_eq!(run.code, 2, "{:?}", run.stderr);
     assert!(run.stdout.is_none());
     assert!(
@@ -4101,9 +4121,10 @@ fn a_fresh_replay_step_is_a_usage_error_and_writes_nothing() {
     assert_eq!(tree(&sandbox.state), before, "nothing was written");
 }
 
-/// The step's flags with a replay mode, which a resume may name.
+/// A replay resume is refused as a fresh replay is: the step needs the live mode, so a resume that forgets it commits nothing and
+/// asks no port.
 #[test]
-fn a_replay_resume_reaches_the_port_in_replay_mode() {
+fn a_replay_resume_is_a_usage_error_and_writes_nothing() {
     let sandbox = Sandbox::new();
     built(&sandbox);
     let defect = sandbox.root.join("defect");
@@ -4114,10 +4135,8 @@ fn a_replay_resume_reaches_the_port_in_replay_mode() {
     };
     let stopped = call(&revise_with(&sandbox, &defect, &STEP_FLAGS), &down);
     assert_eq!(stopped.code, 4, "{:?}", stopped.stderr);
-    let replay = Fakes {
-        replay_refuses: true,
-        ..Fakes::default()
-    };
+    let before = tree(&sandbox.state);
+    let replay = Fakes::default();
     let resume = [
         "--model",
         MODEL,
@@ -4131,16 +4150,25 @@ fn a_replay_resume_reaches_the_port_in_replay_mode() {
         "run-0002",
     ];
 
-    call(&revise_with(&sandbox, &defect, &resume), &replay);
+    let run = call(&revise_with(&sandbox, &defect, &resume), &replay);
 
-    assert_eq!(
-        *replay.setups.lock().unwrap(),
-        vec![(ModelMode::Replay, None)],
-        "the resume asks for the replay port, with no ant profile"
+    assert_eq!(run.code, 2, "{:?}", run.stderr);
+    assert!(run.stdout.is_none());
+    assert!(
+        run.stderr
+            .iter()
+            .any(|line| line.contains("--model-mode live")),
+        "{:?}",
+        run.stderr
     );
+    assert!(
+        replay.setups.lock().unwrap().is_empty(),
+        "no port was asked for"
+    );
+    assert_eq!(tree(&sandbox.state), before, "nothing was written");
 }
 
-/// S5 and S6: a live step that loses the runner exits 4 and names the run, with the flags its resume must give; the resume
+/// A live step that loses the runner exits 4 and names the run, with the flags its resume must give; the resume
 /// given those flags completes the run, and the port is asked for live.
 #[test]
 fn a_step_that_loses_the_runner_resumes_with_the_flags_its_message_names() {
@@ -4197,8 +4225,8 @@ fn a_step_that_loses_the_runner_resumes_with_the_flags_its_message_names() {
     );
 }
 
-/// S6: a live step whose `ant` sign-in the provider refuses stops with the cause, is committed, and a repeat says so on
-/// stderr (S2). The ant profile reaches the port.
+/// A live step whose `ant` sign-in the provider refuses stops with the cause, is committed, and a repeat says so on
+/// stderr. The ant profile reaches the port.
 #[test]
 fn a_live_step_whose_sign_in_is_refused_names_its_cause_and_its_repeat_says_so() {
     let sandbox = Sandbox::new();

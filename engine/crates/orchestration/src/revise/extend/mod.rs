@@ -1,7 +1,7 @@
 //! The new checks of `revise` (O95 to O97): steps 3 to 6 of the step. The obligations the selection asked for are put in
-//! groups of one subject, and each group goes through the build's stages and runs. A check is kept only when it passes on the
-//! base with its control and witness, its review approves it, and it fails on the changed revision twice, with the base
-//! passing in between. Nothing a group wrote is kept until the group is finished, so a stop loses only that group.
+//! groups of one subject, and each group goes through the build's stages and runs. A check is kept when it passes on the
+//! base with its control and witness and its review approves it. One that passes on the changed revision is kept; one that
+//! fails there is run once more on both revisions, and kept only when the base passes and the change fails again. Nothing a group wrote is kept until the group is finished, so a stop loses only that group.
 //!
 //! The step makes model calls through the build's stages, so it runs in a [`Run`] of its own. It reads the base revision
 //! for every stage, and the changed revision only for the runs made at it.
@@ -83,13 +83,13 @@ pub(super) struct Extension {
     pub(super) groups: usize,
     /// Whether the fill ran (O95).
     pub(super) filled: bool,
-    /// Whether Sources Disagree ran to its end (O97).
+    /// Whether Sources Disagree ran, whether it finished or a stop ended it (O97).
     pub(super) sources: bool,
     /// The pairs of Sources Disagree that disagree. They are questions, not findings, and the report lists them as `suspected`.
     pub(super) suspected: Vec<Suspected>,
     /// The pairs of Sources Disagree whose judgement was kept (O97).
     pub(super) sources_judged: usize,
-    /// The pairs of Sources Disagree whose reply was refused as a whole, so they were not judged (O97).
+    /// The pairs of Sources Disagree whose reply was refused as a whole or in its content, so they were not judged (O97).
     pub(super) sources_not_judged: usize,
 }
 
@@ -651,7 +651,7 @@ pub(super) struct Sources {
     pub(super) suspected: Vec<Suspected>,
     /// The pairs whose judgement was kept.
     pub(super) judged: usize,
-    /// The pairs whose reply was refused as a whole, so they were not judged.
+    /// The pairs whose reply was refused as a whole or in its content, so they were not judged.
     pub(super) not_judged: usize,
     /// The budget stop or failed call that ended the stage, with the pairs it left unjudged as `unfinished`.
     pub(super) stopped: Option<Stopped>,

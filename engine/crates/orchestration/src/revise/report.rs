@@ -87,7 +87,7 @@ pub struct NewChecksReport {
     pub cost_usd: Cost,
     /// The pairs of Sources Disagree whose judgement was kept (O97).
     pub sources_judged: usize,
-    /// The pairs of Sources Disagree whose reply was refused as a whole, so they were not judged. A stop leaves its pairs as
+    /// The pairs of Sources Disagree whose reply was refused as a whole or in its content, so they were not judged. A stop leaves its pairs as
     /// `stopped.unfinished` instead.
     pub sources_not_judged: usize,
     /// Set when a budget stop or a failed call ended the step.

@@ -27,7 +27,7 @@ pub(super) const NOT_REVIEWED: &str = "the review gave no accepted answer for th
 const CUT: &str = "the answer reached the output limit";
 /// The stage's suffix for a check with no accepted review, which tells it from a refused one.
 const MISSING: &str = "not-reviewed";
-/// The stage's suffix for the obligations of a part of a request whose reply is malformed after its repair (O96, S1).
+/// The stage's suffix for the obligations of a part of a request whose reply is malformed after its repair (O96).
 const MALFORMED: &str = "malformed";
 /// The stage's suffix for a check that `settle` refuses. Only `settle`'s refusals carry it, so a reading that is refused as a
 /// label (a duplicate, say) never drops a check that was approved.
@@ -229,7 +229,7 @@ pub(super) fn finish(
                     let id = &obligation.common.id;
                     let failure = &failing[id];
                     let Some(check) = checks2.get(id) else {
-                        // Why the second request gave no check: its own reason, beside the first check's fault (O96, S2).
+                        // Why the second request gave no check: its own reason, beside the first check's fault (O96).
                         let first_fault = Some(failure.check.common.id.clone());
                         match unanswered2.get(id) {
                             Some(Unanswered::Inexpressible(reason)) => {
@@ -535,7 +535,7 @@ fn staged(
     let mut state = State::default();
     match run.stage(name, &mut state, work) {
         Ok(()) => {
-            // A repair that was malformed in final mode keeps the first reply's accepted items, and is named here (SF2).
+            // A repair that was malformed in final mode keeps the first reply's accepted items, and is named here.
             let repaired = [checks_change::STAGE, check_review::STAGE]
                 .iter()
                 .any(|stage| {
@@ -543,7 +543,7 @@ fn staged(
                         .counts
                         .contains_key(&format!("{stage}.repair_malformed"))
                 });
-            // A part of the request that was malformed names the stage too (S1).
+            // A part of the request that was malformed names the stage too.
             let halved = state
                 .rejected
                 .iter()
@@ -705,7 +705,7 @@ fn checks_stage(
             for (name, count) in local.counts {
                 out.count(&name, count);
             }
-            // A malformed part of the request drops its own obligations, and the other parts of a cut-off group go on (O96, S1).
+            // A malformed part of the request drops its own obligations, and the other parts of a cut-off group go on (O96).
             Ok(match answer {
                 Gathered::Malformed(reason) => {
                     for obligation in group {
