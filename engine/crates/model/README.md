@@ -560,7 +560,8 @@ in the phase notes:
 ### OpenAI
 
 One supervised call to `gpt-6.1-terra`, with a cap of $0.25 and only after the owner's yes, must confirm the following.
-Record the answers in the phase notes.
+$0.25 is the most the probe accepts for `openai`; the probe's one call reserves $0.174765 at its worst case, measured by
+`the_probes_one_openai_call_reserves_less_than_its_cap`, so the cap does not stop the call. Record the answers in the phase notes.
 
 1. The request is accepted, `gpt-6.1-terra` is open to the account, and the structured answer matches the schema.
 2. The reply's `model` names the requested id. If it names another id, the call fails as malformed and is charged. The id
@@ -594,8 +595,8 @@ tokens than were reserved can spend past it (see the budget rule above).
 
 The probe panics with its reason, before it reads any credential, unless all of these are set and valid: `HYPERTRIAL_LIVE_PROBE=1`,
 `HYPERTRIAL_LIVE_PROBE_PROVIDER` (`anthropic` or `openai`; `anthropic` when it is not set), `HYPERTRIAL_LIVE_PROBE_MODEL`
-(an id of that provider in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00, with at most
-six digits after the point), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory, which does not exist
+(an id of that provider in `data/prices.json`), `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS` (above 0, at most 1.00 for `anthropic` or at most 0.25 for `openai`, with at most
+six digits after the point; the probe refuses a larger amount before it reads any credential), `HYPERTRIAL_LIVE_PROBE_LOG` (an absolute path in an existing directory, which does not exist
 yet), and `HYPERTRIAL_LIVE_PROBE_CREDENTIALS` (`keychain` or `ant`, with no default; `ant` only with `anthropic`).
 The gateway creates the log, and it records what was sent and charged. `HYPERTRIAL_LIVE_PROBE_ANT_PROFILE` is optional. It may be set
 only with `ant`, and it must be a valid profile name. Before anything is sent, the probe panics with its reason on a failure of the Keychain read, of the log, or of the

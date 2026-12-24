@@ -118,7 +118,7 @@ In US dollars per million tokens, standard tier, from OpenAI's pricing page and 
 
 ## The first live call
 
-The live probe (`engine/crates/model/tests/live_probe.rs`) takes `HYPERTRIAL_LIVE_PROBE_PROVIDER`, `anthropic` when it is not set. One supervised call, with a cap of $0.25 and only after the owner's yes, must show:
+The live probe (`engine/crates/model/tests/live_probe.rs`) takes `HYPERTRIAL_LIVE_PROBE_PROVIDER`, `anthropic` when it is not set. One supervised call, with a cap of $0.25 and only after the owner's yes, must show. The probe's cap is at most $1.00 for `anthropic` and at most $0.25 for `openai`, and a larger amount is refused before any credential is read:
 
 1. The request is accepted, the answer matches the schema, and `gpt-6.1-terra` is open to the account.
 2. The model name the reply gives. If it is another id, the call fails as malformed and is charged. The id is then added to the price table by a reviewed change.

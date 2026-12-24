@@ -10,8 +10,8 @@
 //!   Keychain item only, and it prints the provider's diagnostics beside its report.
 //! - `HYPERTRIAL_LIVE_PROBE_MODEL`: one of the price table's ids for that provider, such as `claude-haiku-5-5` or
 //!   `gpt-6.1-terra`.
-//! - `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS`: a decimal dollar amount above 0 and at most 1.00, with at most six digits
-//!   after the point. It is the gateway's cap. Each attempt's worst case is reserved from it before anything is sent,
+//! - `HYPERTRIAL_LIVE_PROBE_MAX_DOLLARS`: a decimal dollar amount above 0 and at most 1.00 for `anthropic` or at most 0.25
+//!   for `openai`, with at most six digits after the point. It is the gateway's cap. Each attempt's worst case is reserved from it before anything is sent,
 //!   and a call whose worst case is above what remains is refused before anything is sent. The cap bounds reservations,
 //!   not bills: a reply that reports more tokens than were reserved can spend past it (see the README's budget rule).
 //! - `HYPERTRIAL_LIVE_PROBE_LOG`: an absolute path to a transfer log that does not exist yet, in a directory that does.
@@ -44,8 +44,8 @@ mod support;
 use hypertrial_contracts::{Cost, RecordId, Text};
 use hypertrial_model::{
     AllowRule, AntProfile, CallError, ClaudeProvider, Completion, Credential, Diagnostics,
-    DiagnosticsHandle, Gateway, MemorySink, Message, OpenAiProvider, Part, PriceTable, Provider,
-    ProviderError, Request, RetryPolicy, Role, SecretSource, SystemStore, load_api_key,
+    DiagnosticsHandle, Gateway, MemorySink, Message, OpenAiKey, OpenAiProvider, Part, PriceTable,
+    Provider, ProviderError, Request, RetryPolicy, Role, SecretSource, SystemStore, load_api_key,
     load_openai_key,
 };
 use serde_json::{Value, json};
@@ -66,8 +66,10 @@ const ANT_PROFILE: &str = "HYPERTRIAL_LIVE_PROBE_ANT_PROFILE";
 /// The output limit for the probe's one call: the orchestration prompt's `MAX_OUTPUT_TOKENS`, so the live call answers
 /// whether that limit leaves room for an answer at the default effort. Thinking tokens count toward it.
 const PROBE_MAX_OUTPUT_TOKENS: u32 = 8192;
-/// The most the probe may be allowed to spend, in micro-dollars: one dollar.
-const MAX_CAP_MICRO_DOLLARS: u64 = 1_000_000;
+/// The most the probe may be allowed to spend, in micro-dollars, for each provider: one dollar for Anthropic, and a quarter
+/// of a dollar for OpenAI. The OpenAI probe's one call reserves less than that (see the test of its reservation).
+const MAX_CAP_MICRO_DOLLARS_ANTHROPIC: u64 = 1_000_000;
+const MAX_CAP_MICRO_DOLLARS_OPENAI: u64 = 250_000;
 const PROMPT: &str =
     "Reply with the JSON object only. Is the Earth round? Set answer to yes or no, and set n to 7.";
 
@@ -91,6 +93,22 @@ impl ProbeProvider {
         match self {
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
+        }
+    }
+
+    /// The most this provider's probe may be capped at, in micro-dollars.
+    fn max_cap_micro_dollars(self) -> u64 {
+        match self {
+            Self::Anthropic => MAX_CAP_MICRO_DOLLARS_ANTHROPIC,
+            Self::OpenAi => MAX_CAP_MICRO_DOLLARS_OPENAI,
+        }
+    }
+
+    /// The same limit as the operator reads it, in dollars.
+    fn max_cap_dollars(self) -> &'static str {
+        match self {
+            Self::Anthropic => "1.00",
+            Self::OpenAi => "0.25",
         }
     }
 }
@@ -140,9 +158,12 @@ fn read_settings(
     let dollars =
         lookup(MAX_DOLLARS).ok_or_else(|| format!("{MAX_DOLLARS} is not set; nothing was sent"))?;
     let cap = micro_dollars(&dollars)
-        .filter(|micro| (1..=MAX_CAP_MICRO_DOLLARS).contains(micro))
+        .filter(|micro| (1..=provider.max_cap_micro_dollars()).contains(micro))
         .ok_or_else(|| {
-            format!("{MAX_DOLLARS} must be a decimal above 0 and at most 1.00, with at most six digits after the point; nothing was sent")
+            format!(
+                "{MAX_DOLLARS} must be a decimal above 0 and at most {}, with at most six digits after the point; nothing was sent",
+                provider.max_cap_dollars()
+            )
         })?;
     let log =
         PathBuf::from(lookup(LOG).ok_or_else(|| format!("{LOG} is not set; nothing was sent"))?);
@@ -562,6 +583,21 @@ fn the_guard_takes_openai_only_with_its_own_model_and_keychain() {
     let settled = run(&base()).expect("openai with its model and keychain is valid");
     assert_eq!(settled.provider, ProbeProvider::OpenAi);
     assert_eq!(settled.credentials, ProbeCredentials::Keychain);
+    // The OpenAI cap is a quarter of a dollar: 0.25 is the most, and a sixth of a micro-dollar more is refused.
+    assert_eq!(settled.cap.micro_dollars(), 250_000);
+    let mut above = base();
+    above[3].1 = "0.250001".to_owned();
+    let reason = run(&above).expect_err("above the OpenAI cap");
+    assert!(
+        reason.contains("at most 0.25") && !reason.contains("1.00"),
+        "{reason}"
+    );
+    let mut one_dollar = base();
+    one_dollar[3].1 = "1".to_owned();
+    assert!(
+        run(&one_dollar).is_err(),
+        "one dollar is above the OpenAI cap"
+    );
 
     let mut with_ant = base();
     with_ant[5].1 = "ant".to_owned();
@@ -590,6 +626,89 @@ fn the_guard_takes_openai_only_with_its_own_model_and_keychain() {
     assert_eq!(
         run(&unset).expect("unset is anthropic").provider,
         ProbeProvider::Anthropic
+    );
+}
+
+#[test]
+fn the_cap_limit_is_one_dollar_for_anthropic_and_a_quarter_for_openai() {
+    let prices = PriceTable::builtin().expect("the builtin price table");
+    let absent = concat!(env!("CARGO_MANIFEST_DIR"), "/data/no-such-probe-log.jsonl");
+    let settings = |provider: &str, model: &str, dollars: &str| {
+        vec![
+            (ENABLE, "1".to_owned()),
+            (PROVIDER, provider.to_owned()),
+            (MODEL, model.to_owned()),
+            (MAX_DOLLARS, dollars.to_owned()),
+            (LOG, absent.to_owned()),
+            (CREDENTIALS, "keychain".to_owned()),
+        ]
+    };
+    let run = |pairs: &[(&str, String)]| {
+        read_settings(
+            |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            },
+            &prices,
+        )
+    };
+    let anthropic = run(&settings("anthropic", "claude-haiku-5-5", "1.00"))
+        .expect("anthropic at one dollar is accepted");
+    assert_eq!(anthropic.cap.micro_dollars(), 1_000_000);
+    let reason = run(&settings("anthropic", "claude-haiku-5-5", "1.000001"))
+        .expect_err("above the anthropic cap");
+    assert!(
+        reason.contains("at most 1.00") && !reason.contains("0.25"),
+        "{reason}"
+    );
+    let openai = run(&settings("openai", "gpt-6.1-terra", "0.25")).expect("openai at a quarter");
+    assert_eq!(openai.cap.micro_dollars(), 250_000);
+    let reason =
+        run(&settings("openai", "gpt-6.1-terra", "0.250001")).expect_err("above the openai cap");
+    assert!(
+        reason.contains("at most 0.25") && !reason.contains("1.00"),
+        "{reason}"
+    );
+}
+
+/// The worst case the probe's one OpenAI call would reserve, from the gateway the probe makes, with a fake key and no
+/// network: `worst_case` sends nothing. The probe's cap is a quarter of a dollar, and this shows the call fits under it.
+#[test]
+fn the_probes_one_openai_call_reserves_less_than_its_cap() {
+    let log = std::env::temp_dir().join(format!(
+        "hypertrial-probe-reservation-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&log);
+    let key = OpenAiKey::new("sk-FAKE-OPENAI-PROBE-RESERVATION-0123456789")
+        .expect("the fake key has the shape");
+    let gateway = Gateway::open(
+        Box::new(OpenAiProvider::new(key)),
+        Arc::new(PriceTable::builtin().expect("the builtin price table")),
+        Cost::from_micro_dollars(250_000),
+        AllowRule::default(),
+        &log,
+    )
+    .expect("a new log");
+    let reserved = gateway
+        .worst_case(&probe_request(
+            "gpt-6.1-terra",
+            "2026-12-24T10:00:00Z".to_owned(),
+        ))
+        .expect("the probe's call is within the OpenAI cap");
+    drop(gateway);
+    let _ = std::fs::remove_file(&log);
+    assert!(reserved.micro_dollars() > 0);
+    assert!(
+        reserved.micro_dollars() <= 250_000,
+        "the reservation {} micro-dollars is above the cap",
+        reserved.micro_dollars()
+    );
+    eprintln!(
+        "probe reservation for gpt-6.1-terra: {} micro-dollars",
+        reserved.micro_dollars()
     );
 }
 
