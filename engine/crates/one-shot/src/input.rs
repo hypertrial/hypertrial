@@ -14,6 +14,8 @@ const SENT_SUFFIXES: [&str; 3] = [".py", ".md", ".rst"];
 const SOURCE_LINE: &str = "--- source ";
 /// The output limit the request asks for. The provider adds its reasoning tokens to it.
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
+/// The source name of the diff: the workspace's `change.diff`, sent like a file.
+pub const DIFF_PATH: &str = "change.diff";
 /// The call id of the one call a run makes.
 const CALL_ID: &str = "one-shot-1";
 /// The prompt version recorded in the transfer log.
@@ -95,6 +97,11 @@ type Tree = BTreeMap<String, Node>;
 /// Whether a path is one the program sends, by its name.
 pub fn is_sent_path(path: &str) -> bool {
     SENT_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
+}
+
+/// Whether the gateway may take `path` as a source: a sent file, or the diff, which is sent under its own name.
+pub fn is_allowed_source(path: &str) -> bool {
+    is_sent_path(path) || path == DIFF_PATH
 }
 
 /// The text of `node` when it is sent: a non-empty UTF-8 file with a sent name. Empty files are not sent, because the gateway
@@ -304,11 +311,19 @@ fn request(
 ) -> Result<Request, String> {
     let prompt = std::str::from_utf8(prompt)
         .map_err(|_| "the prompt file is not UTF-8 text; nothing was sent".to_owned())?;
-    let diff = std::str::from_utf8(diff)
+    let diff_text = std::str::from_utf8(diff)
         .map_err(|_| "change.diff is not UTF-8 text; nothing was sent".to_owned())?;
     let mut parts = vec![Part::Text(format!(
-        "{prompt}\n\n{PARAGRAPH}\n\nDiff (change.diff):\n{diff}\n\n"
+        "{prompt}\n\n{PARAGRAPH}\n\n{}",
+        lists(summary, diff_text)
     ))];
+    // An empty diff cannot be a source, so it is named by the lists and not sent.
+    if !diff_text.is_empty() {
+        parts.push(Part::Source {
+            source: Included::Path(DIFF_PATH.to_owned()),
+            bytes: diff_text.to_owned(),
+        });
+    }
     for (tree, files) in [("revision1", sent_before), ("change", sent_after)] {
         for (path, text) in files {
             parts.push(Part::Source {
@@ -317,7 +332,6 @@ fn request(
             });
         }
     }
-    parts.push(Part::Text(lists(summary)));
     Ok(Request {
         call_id: RecordId::new(CALL_ID).map_err(|_| "the call id is not usable".to_owned())?,
         model: Text::new(model).map_err(|_| "the model id is not usable text".to_owned())?,
@@ -334,9 +348,16 @@ fn request(
     })
 }
 
-/// The three lists at the end of the request: removed files, files not shown, and links.
-fn lists(summary: &Summary) -> String {
+/// The text after the paragraph: the diff's line, then the three lists of removed files, files not shown, and links.
+fn lists(summary: &Summary, diff: &str) -> String {
     let mut out = String::new();
+    if diff.is_empty() {
+        out.push_str(
+            "Diff (change.diff): empty, so nothing changed and no source follows for it.\n\n",
+        );
+    } else {
+        out.push_str("Diff (change.diff): the first source below.\n\n");
+    }
     let removed = summary
         .not_shown
         .iter()

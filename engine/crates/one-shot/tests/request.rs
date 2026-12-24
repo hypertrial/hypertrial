@@ -147,6 +147,7 @@ fn the_golden_request_holds_the_files_the_lists_and_the_paragraph_in_order() {
     assert_eq!(
         sources,
         vec![
+            "change.diff",
             "revision1/docs/guide.md",
             "revision1/src/a.py",
             "revision1/src/gone.py",
@@ -224,4 +225,66 @@ fn only_the_engines_source_names_are_sent() {
     assert!(!input::is_sent_path("change/settings.toml"));
     assert!(!input::is_sent_path("change/uv.lock"));
     assert!(!input::is_sent_path("change/x.MD"));
+}
+
+#[test]
+fn an_empty_diff_is_not_a_source_and_the_lists_say_so() {
+    let root = golden_workspace();
+    write(&root.path().join("ws"), "change.diff", b"");
+    let request = request_of(build_in(root.path(), MODEL).expect("a readable workspace"));
+    let parts = &request.messages[0].parts;
+    let sources: Vec<String> = parts
+        .iter()
+        .filter_map(|part| match part {
+            hypertrial_model::Part::Source {
+                source: hypertrial_model::Included::Path(path),
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(!sources.iter().any(|path| path == "change.diff"));
+    let first = match &parts[0] {
+        hypertrial_model::Part::Text(text) => text.clone(),
+        hypertrial_model::Part::Source { .. } => panic!("the first part is the text"),
+    };
+    assert!(
+        first.contains("Diff (change.diff): empty, so nothing changed"),
+        "{first}"
+    );
+}
+
+#[test]
+fn the_request_text_holds_the_paragraph_and_the_lists_before_the_diff_and_the_files() {
+    let root = golden_workspace();
+    let request = request_of(build_in(root.path(), MODEL).expect("a readable workspace"));
+    let parts = &request.messages[0].parts;
+    let text = match &parts[0] {
+        hypertrial_model::Part::Text(text) => text.clone(),
+        hypertrial_model::Part::Source { .. } => panic!("the first part is the text"),
+    };
+    let paragraph = text.find("There are no file tools").expect("the paragraph");
+    let lists = text.find("Listed as removed:").expect("the lists");
+    assert!(paragraph < lists, "the lists follow the paragraph");
+    assert!(
+        text.starts_with("Review this change"),
+        "the prompt is first"
+    );
+    assert!(
+        matches!(parts[1], hypertrial_model::Part::Source { .. }),
+        "the diff is the next source"
+    );
+}
+
+#[test]
+fn the_effort_the_output_names_is_the_effort_of_the_request_body() {
+    let root = golden_workspace();
+    let request = request_of(build_in(root.path(), MODEL).expect("a readable workspace"));
+    let body: serde_json::Value =
+        serde_json::from_slice(&fake_provider().encode(&request).expect("encodes")).expect("JSON");
+    assert_eq!(
+        body["reasoning"]["effort"],
+        hypertrial_model::REASONING_EFFORT
+    );
+    assert_eq!(hypertrial_model::REASONING_EFFORT, "xhigh");
 }

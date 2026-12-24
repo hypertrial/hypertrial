@@ -228,7 +228,7 @@ fn fresh_log(path: &Path) -> Result<(), String> {
 /// The source allowed by the gateway: a sent file of the workspace, by its name. Every other source is refused.
 fn allow_rule() -> AllowRule {
     AllowRule::default().with_predicate(
-        |inclusion| matches!(inclusion, Included::Path(path) if input::is_sent_path(path)),
+        |inclusion| matches!(inclusion, Included::Path(path) if input::is_allowed_source(path)),
     )
 }
 
