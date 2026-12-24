@@ -339,15 +339,18 @@ it is expected to ask again, because macOS is expected to tie an answer to the e
 lasts is **unconfirmed**; the check in [`v2-openai-provider.md`](../../../docs/v2-openai-provider.md#the-key) settles it
 before the gate.
 
-**Signing before "Always Allow".** A build that will be given "Always Allow" is first signed, once, ad hoc, with the
-hardened runtime. Signing changes the identity that macOS remembers, so it comes first:
+**Signing before "Always Allow".** Each program that reads the key is a separate file with its own "Always Allow": the
+engine, `hypertrial`, and the reader, `hypertrial-one-shot`. Each is first signed, once, ad hoc, with the hardened runtime.
+Signing changes the identity that macOS remembers, so it comes first:
 
 ```zsh
 codesign -f -s - --options runtime <path to the hypertrial file>
+codesign -f -s - --options runtime <path to the hypertrial-one-shot file>
 codesign -dv <path to the hypertrial file> 2>&1 | grep flags
+codesign -dv <path to the hypertrial-one-shot file> 2>&1 | grep flags
 ```
 
-The second line must show `runtime` in the flags, as in `flags=0x10002(adhoc,runtime)`. The file is not changed afterwards.
+Each `codesign -dv` line must show `runtime` in the flags, as in `flags=0x10002(adhoc,runtime)`. A file is not changed afterwards.
 Any change to it, including another signing, is a new identity, so sign again and expect the question again. A build that
 only the linker signed carries `flags=0x20002(adhoc,linker-signed)`, which has no hardened runtime. That is the limit in
 the next paragraph.
@@ -390,17 +393,18 @@ To save the key, run this in zsh. It reads the key without echo, and passes it t
 key is in neither an argument list nor the shell history. The item is deleted and added again, rather than updated with
 `-U`, because it is not known whether an update keeps the old access list. `-T ""` names no application, and `man security`
 says that the program which creates an item is trusted to read it without a question. With `-T ""` no program is trusted,
-so `security` is not either. On a first save the delete reports that no item exists, which is expected.
+so `security` is not either. On a first save the delete reports that no item exists, which is expected. The command refuses
+an empty paste before it deletes the old item, so an empty paste leaves the item as it was.
 
 ```zsh
-read -rs "k?Paste the OpenAI key, then press Return: "; printf 'delete-generic-password -s hypertrial-openai -a openai\nadd-generic-password -s hypertrial-openai -a openai -T "" -w %s\n' "$k" | security -i; unset k; echo
+read -rs "k?Paste the OpenAI key, then press Return: "; if [[ -n "$k" ]]; then printf 'delete-generic-password -s hypertrial-openai -a openai\nadd-generic-password -s hypertrial-openai -a openai -T "" -w %s\n' "$k" | security -i; else echo "No key was pasted; the item is unchanged." >&2; fi; unset k; echo
 ```
 
 To check the item without seeing the key, open Keychain Access, search for `hypertrial-openai`, open the item, and open its
-Access Control tab. The list of applications should hold no program, or only the engine's signed program after an
-"Always Allow" for it. It must not hold `security`, and "Allow all applications to access this item" must be unchecked. If
-`security` is in the list, or all applications are allowed, delete the item and save it again as above. Never click
-"Always Allow" when the question names `security`.
+Access Control tab. The list of applications should hold no program, or only the signed programs that were each given their own "Always
+Allow": the engine's (`hypertrial`) and the reader's (`hypertrial-one-shot`). It must not hold `security`, and "Allow all
+applications to access this item" must be unchecked. If `security` is in the list, or all applications are allowed, delete
+the item and save it again as above. Never click "Always Allow" when the question names `security`.
 
 ## Secret handling
 
