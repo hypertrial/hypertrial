@@ -25,12 +25,12 @@ pub fn schema() -> Value {
 /// call whose return value nobody needs completes and keeps a `save`, and a setup step of the comparison completes too.
 const CALL: &str = r#"{"call": {"operation": "Counter.add", "args": [1]}, "expect": {"completes": true}, "observations": [{"name": "Counter.total", "value": 1}], "save": "done"}"#;
 /// A repeat whose round number is in an assignment, which expects null because an assignment always gives it.
-const REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"assign": {"name": "Counter.step", "value": {"$round": {"plus": 1, "times": 2}}}, "expect": {"returns": null}, "observations": []}]}}"#;
-/// A setup step that only leads to the tested situation, and keeps what it leaves for the comparison.
-const START: &str = r#"{"call": {"operation": "Counter.add", "args": [0]}, "expect": {"completes": true}, "observations": [], "save": "start"}"#;
+const REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"call": {"operation": "Counter.add", "args": [{"$round": {"plus": 1, "times": 1}}]}, "expect": {"completes": true}, "observations": [], "save": "step"}]}}"#;
+/// A setup step that only leads to the tested situation, and keeps what it returns, as the object, for the later steps.
+const START: &str = r#"{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}"#;
 /// The comparison, as one line: the total is kept as `start`, a step is refused, and the observation after the refusal reads
 /// the kept total. Its trace starts at `{"steps"`; `{package}` is filled as the rest of the instruction is.
-const COMPARE: &str = r#"Compare with a value kept earlier: a call keeps what a later step needs with `completes` and a `save`, then a step that is refused with `raises` observes the kept value after the refusal: {"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [], "save": "start"}, {"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": [{"name": "Counter.total", "value": {"$saved": "start"}}]}]}"#;
+const COMPARE: &str = r#"Compare with a value kept earlier: the constructor keeps the instance, a call keeps the value that a later step needs with `completes` and a `save`, and a step that is refused with `raises` observes the kept value after the refusal: {"steps": [{"call": {"operation": "Counter.__init__", "args": [2]}, "expect": {"returns": null}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [], "save": "start"}, {"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": [{"name": "Counter.total", "value": {"$saved": "start"}}]}]}"#;
 /// The writing request's examples: its own, in the build's places.
 const EXAMPLES: Examples<'static> = Examples {
     call: CALL,
@@ -96,9 +96,9 @@ Choose the inputs of the body so that it would tell the two versions apart if th
 - other types that the obligation allows;
 - the constants and conditions in the lines that differ: values just below, at and just above each of them.
 
-Work out from the code of version A what each step gives, and expect that where the obligation or a later step needs it. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Do not expect a detail that the obligation does not require, such as the wording of a message or the order of items it does not order. Read an attribute only when the obligation names it, or when the guarantee is read through it. A call whose return value neither the obligation nor a later step needs expects `completes` with a `save`. This holds for the call under test too. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
+Work out from the code of version A what each step gives. Each expectation in the body must be required by the obligation, or by the setup the obligation needs. Read an attribute only when the obligation names it, or when the guarantee is read through it. A constructor and an assignment that succeed always give null, so `returns: null` on them is right and fixes nothing.
 
-{leading} For example, {start} for one that returns, and {lead_raises} for one that raises.
+{leading} For example, {start} for one that returns, and {lead_raises} for one that raises. If the diff adds, removes or changes what a step raises, do not use that step to lead to the situation unless the obligation names the exception: the check could then fail for a reason that its obligation does not state.
 
 If you see no input within the obligation on which the versions could differ, write the check that goes furthest from the usual case. That is not a reason to list the obligation under `inexpressible`.
 
@@ -111,12 +111,45 @@ mod tests {
     use crate::ports::{Included, Part};
     use crate::prompt::check_review::tests::obligation;
     use crate::prompt::checks::{EXAMPLE_ASSIGN, EXAMPLE_EXCEPTION, EXAMPLE_KEPT};
+    use crate::validate::contract::harness_contract;
     use crate::validate::traces::parse_check;
+    use hypertrial_adapters::{Harness, PythonHarness};
     use hypertrial_contracts::{Digest, Provenance, RecordId, RelPath, Revision};
-    use hypertrial_repository::Snapshot;
-    use serde_json::Value;
-    use std::collections::HashMap;
+    use hypertrial_repository::{Python, Snapshot, SymbolIndex};
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use tempfile::TempDir;
+
+    /// The nonce the harness reads from standard input, as the adapters' host tests send it.
+    const NONCE: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The counter package of the examples: `Counter` with `add` (refused above 5, the total unchanged), `total`, `step`,
+    /// and the functions `make_counter` and `total_of`.
+    const COUNTER_INIT: &str =
+        "from .counter import Counter, make_counter, total_of\nfrom .errors import TooBig\n";
+    const COUNTER: &str = "from .errors import TooBig\n\nLIMIT = 5\n\n\nclass Counter:\n    def __init__(self, start):\n        self._total = start\n        self.step = 0\n\n    @property\n    def total(self):\n        return self._total\n\n    def add(self, amount):\n        if amount > LIMIT:\n            raise TooBig(LIMIT)\n        self._total += amount\n        return None\n\n\ndef make_counter(start):\n    return Counter(start)\n\n\ndef total_of(counter):\n    return counter.total\n";
+    const ERRORS: &str = "class TooBig(Exception):\n    def __init__(self, limit):\n        super().__init__(limit)\n        self.limit = limit\n";
+
+    /// Writes the package `pkg` under `root`.
+    fn write_counter_package(root: &Path) {
+        std::fs::create_dir_all(root).expect("the package directory");
+        std::fs::write(root.join("__init__.py"), COUNTER_INIT).expect("__init__.py");
+        std::fs::write(root.join("counter.py"), COUNTER).expect("counter.py");
+        std::fs::write(root.join("errors.py"), ERRORS).expect("errors.py");
+    }
+
+    /// The symbol index of the counter package, built as the engine builds it for a check.
+    fn counter_index() -> (TempDir, SymbolIndex) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        write_counter_package(&dir.path().join("source").join("pkg"));
+        let snapshot =
+            Snapshot::copy_directory(&dir.path().join("source"), &dir.path().join("snapshot"))
+                .expect("the snapshot");
+        let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
+        (dir, index)
+    }
 
     /// A snapshot of one code file, which the change request sends whole.
     fn snapshot() -> (TempDir, Snapshot) {
@@ -171,13 +204,15 @@ mod tests {
         let digest = Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "b184d7322aaf33ba44c93c8a2e6d3fd805aabb3f93d49d13c80eaf252c36bb28"
+            "c5ec3112c0b4c8e6a748e5ffaf043fa12ee0730650ae8c43dfc682cca11a7ac8"
         );
     }
 
-    /// The examples of the writing request, each as a whole trace for the package `pkg`, as the instruction shows them (O96).
+    /// The examples of the writing request, each as a trace for the package `pkg`, as the instruction shows them (O96). A step
+    /// example runs after a constructor, since a step that calls a class needs one before it; the comparison is a whole trace.
     fn examples() -> Vec<String> {
-        let trace = |step: &str| format!(r#"{{"steps": [{step}]}}"#);
+        let construct = r#"{"call": {"operation": "Counter.__init__", "args": [0]}, "expect": {"returns": null}, "observations": []}"#;
+        let trace = |step: &str| format!(r#"{{"steps": [{construct}, {step}]}}"#);
         let compare =
             COMPARE[COMPARE.find(r#"{"steps""#).expect("the trace")..].replace("{package}", "pkg");
         vec![
@@ -192,13 +227,65 @@ mod tests {
         ]
     }
 
-    /// Each example of the writing request is a trace the contracts parser and the build's validator read (O96).
+    /// Each example is a body that the engine's validator reads: the parser, then the harness contract that refuses a call
+    /// before a construction (O96).
     #[test]
     fn every_example_of_the_change_request_is_a_trace_the_validator_reads() {
+        let (_dir, index) = counter_index();
         let revision = Revision::new(&"a".repeat(40)).expect("a revision");
         for example in examples() {
-            parse_check(&revision, &Provenance::Engine, &example, &example, &example)
+            let check = parse_check(&revision, &Provenance::Engine, &example, &example, &example)
                 .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+            harness_contract(&index, "pkg", "body", &check.body)
+                .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+        }
+    }
+
+    /// Each example runs on the repository's Python harness against the counter package: every expectation and observation
+    /// holds, so the examples say what the package does (O96).
+    #[test]
+    fn every_example_passes_on_the_python_harness() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let snapshot = dir.path().join("snapshot");
+        write_counter_package(&snapshot.join("src").join("pkg"));
+        let harness = dir.path().join("harness.py");
+        std::fs::write(&harness, PythonHarness.source()).expect("the harness");
+        for example in examples() {
+            let mut trace: Value = serde_json::from_str(&example).expect(&example);
+            trace["format"] = json!("hypertrial-trace/2");
+            trace["purpose"] = json!("base");
+            trace["package"] = json!("pkg");
+            let trace_path = dir.path().join("trace.json");
+            std::fs::write(&trace_path, trace.to_string()).expect("the trace");
+            let mut child = Command::new("python3")
+                .args(["-I", "-B"])
+                .arg(&harness)
+                .arg("--no-isolation")
+                .arg("--snapshot")
+                .arg(&snapshot)
+                .arg("--step-seconds")
+                .arg("10")
+                .arg(&trace_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("python3 starts");
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(NONCE.as_bytes())
+                .expect("the nonce");
+            let output = child.wait_with_output().expect("the harness ends");
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let report: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|reason| {
+                panic!(
+                    "{example}: {reason}\n{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            assert_eq!(report["outcome"], "passed", "{example}: {report}");
         }
     }
 
@@ -244,68 +331,6 @@ mod tests {
         }
     }
 
-    /// The comparison example holds on a small counter written here: `make_counter` sets the total, `total_of` returns it,
-    /// and `Counter.add` raises `pkg.errors.TooBig` above 5 and leaves the total as it was. The example is run, so a false
-    /// example cannot come back (O96).
-    #[test]
-    fn the_comparison_example_holds_on_a_small_counter() {
-        fn resolve(value: &Value, saved: &HashMap<String, Value>) -> Value {
-            match value.get("$saved") {
-                Some(name) => saved[name.as_str().expect("a name")].clone(),
-                None => value.clone(),
-            }
-        }
-        let example = examples().pop().expect("the comparison");
-        let trace: Value = serde_json::from_str(&example).expect(&example);
-        let mut total = 0_i64;
-        let mut saved: HashMap<String, Value> = HashMap::new();
-        for step in trace["steps"].as_array().expect("steps") {
-            let call = &step["call"];
-            let args: Vec<Value> = call["args"]
-                .as_array()
-                .expect("args")
-                .iter()
-                .map(|arg| resolve(arg, &saved))
-                .collect();
-            let outcome: Result<Value, String> =
-                match call["operation"].as_str().expect("operation") {
-                    "make_counter" => {
-                        total = args[0].as_i64().expect("an integer");
-                        Ok(Value::String("counter".to_owned()))
-                    }
-                    "total_of" => Ok(Value::from(total)),
-                    "Counter.add" => {
-                        let n = args[0].as_i64().expect("an integer");
-                        if n > 5 {
-                            Err("pkg.errors.TooBig".to_owned())
-                        } else {
-                            total += n;
-                            Ok(Value::Null)
-                        }
-                    }
-                    other => panic!("an operation the counter does not have: {other}"),
-                };
-            let expect = &step["expect"];
-            match (expect.get("raises"), &outcome) {
-                (Some(name), Err(raised)) => assert_eq!(name, raised, "{example}"),
-                (None, Ok(_)) => {}
-                _ => panic!("a step does not do what it expects: {example}"),
-            }
-            if let Some(name) = step.get("save") {
-                let returned = outcome.unwrap_or(Value::Null);
-                saved.insert(name.as_str().expect("a name").to_owned(), returned);
-            }
-            for observation in step["observations"].as_array().expect("observations") {
-                assert_eq!(observation["name"], "Counter.total", "{example}");
-                assert_eq!(
-                    resolve(&observation["value"], &saved),
-                    Value::from(total),
-                    "{example}"
-                );
-            }
-        }
-    }
-
     /// The writing request states the rule in the words the review uses, and fills every placeholder (O96).
     #[test]
     fn the_change_request_states_the_rule_and_fills_its_examples() {
@@ -333,6 +358,37 @@ mod tests {
                 "{placeholder} is filled"
             );
         }
+    }
+
+    /// Both requests state the one ending rule, the same text; the diff rule is the writing request's alone (O96).
+    #[test]
+    fn the_writing_request_and_the_review_state_one_ending_rule() {
+        const DIFF_RULE: &str = "If the diff adds, removes or changes what a step raises, do not use that step to lead to the situation unless the obligation names the exception: the check could then fail for a reason that its obligation does not state.";
+        let (_dir, snapshot) = snapshot();
+        let file = RelPath::new("pkg/queue.py").expect("a path");
+        let writing = prompt(&snapshot, &file, Vec::new(), &[], "pkg")
+            .expect("the prompt")
+            .instruction;
+        let traces = vec![r#"{"steps": []}"#.to_owned()];
+        let review = crate::prompt::check_review::prompt(&snapshot, &file, &[], &traces, "pkg")
+            .expect("the review")
+            .instruction;
+        assert!(
+            writing.contains(LEADING_STEP_RULE),
+            "the writing request states the rule"
+        );
+        assert!(
+            review.contains(LEADING_STEP_RULE),
+            "the review states the rule"
+        );
+        assert!(
+            writing.contains(DIFF_RULE),
+            "the writing request states the diff rule"
+        );
+        assert!(
+            !review.contains(DIFF_RULE),
+            "the review does not state the diff rule"
+        );
     }
 
     /// The writing request names no part of the stage under test, and no other stage's: only the package's own names (O96).

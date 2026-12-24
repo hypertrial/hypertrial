@@ -29,9 +29,9 @@ use std::fmt::Write as _;
 /// (O99).
 pub const MAX_OUTPUT_TOKENS: u32 = 8_192;
 
-/// The rule for a `raises`, and for the least form of a step that leads to the tested situation. The writing request and the
-/// review state it in these same words (O96).
-pub const LEADING_STEP_RULE: &str = "A step that leads to the tested situation, or that the trace needs after it to read the guarantee, states the least its form allows: `completes` with a `save` when it returns, and `raises` with the exception's name when it raises. A `raises` is allowed on such a step even when the obligation does not name the exception, and not on a step that the trace does not need.";
+/// The ending rule of a step in a new check, in the writing request and in the review, in these same words, so that the one
+/// that writes a step and the one that judges it read the same rule (O96).
+pub const LEADING_STEP_RULE: &str = "A step that reads the guarantee, through its return value, its exception or an observation, states what the obligation says. Every other step states only how it ended, including the call under test when the guarantee is read elsewhere: `completes` with a `save` when it returns, or `raises` with the exception's name when it raises. That `raises` is allowed even when the obligation does not name the exception, since a trace has no weaker form for it. An observation reads only the guarantee. A step belongs in the trace only when the guarantee is read at it or after it, so a refusal after the last reading is not allowed.";
 
 /// How a repair request asks for corrections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
