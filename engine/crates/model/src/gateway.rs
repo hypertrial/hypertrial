@@ -700,7 +700,7 @@ impl Gateway {
         };
         let request_bytes = u64::try_from(body.len()).unwrap_or(u64::MAX);
         let input_bound = request_bytes.saturating_add(TOKEN_MARGIN);
-        let max_output = u64::from(request.max_output_tokens);
+        let max_output = self.provider.max_output_tokens(request);
         let worst = match price.worst_case(input_bound, max_output) {
             Ok(worst) => worst.micro_dollars(),
             Err(error) => {

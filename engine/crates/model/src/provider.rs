@@ -28,6 +28,13 @@ pub trait Provider: Send + Sync {
     /// The exact bytes that sending `request` would transmit. Equal requests must give equal bytes.
     fn encode(&self, request: &Request) -> Result<Vec<u8>, ProviderError>;
 
+    /// The most output tokens one attempt of `request` may bill. The gateway reserves for this many, and it checks each
+    /// reply against it. The default is the request's own limit, which is what the provider bills, so a provider whose
+    /// output counts more than the limit (such as reasoning tokens) gives a larger figure here.
+    fn max_output_tokens(&self, request: &Request) -> u64 {
+        u64::from(request.max_output_tokens)
+    }
+
     /// Makes one attempt at sending `attempt.body()` and parses the reply. It must not retry. A failure says what the HTTP
     /// reply carried, if one arrived, in its [`Failure::reply`], so the transfer log keeps it whatever the outcome.
     fn exchange(&self, attempt: Attempt<'_>) -> Result<Response, Box<Failure>>;
