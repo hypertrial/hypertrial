@@ -209,7 +209,7 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 | Item | Value |
 | --- | --- |
 | Engine | `54b7273770eb3ec8b2b09e3b82756a603aaf1284`, release binary SHA-256 `db7e11315c626b1dd2dd4d4e0b6d125d5beb5987d7dcea0d572fda9d3f573ebf` |
-| Evaluator | `30f0373196cc66a27e4cbeb41946e4ea21ad371b` |
+| Evaluator | `30f0373196cc66a27e4cbeb41946e4ea21ad371b` for the one-shot reads, `719697a2543aaa6155e63397cd102867cd2197bb` from the tool-using agent on. They differ in the probe only |
 | Set A manifests | waiting-queue `a733ae5252d465f9dc4b2c127000e72d5d2ca46538e2304f48d351c1f8dd5bfc`, ledger `387dd5bedb83121c3b7553f10b3ff13226c5d30419d06cb49b1c570ef660a311` |
 | `claude` tool | 2.1.355, sign-in profile `default` |
 | Models | Engine and Opus read `claude-opus-5-5` ($4 in and $20 out per million tokens); Haiku read and tool-using agent `claude-haiku-5-5` |
@@ -222,6 +222,8 @@ The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e647
 **Order of the comparison runs.** The probes, then the Opus reads on both targets, then the Haiku reads on both, then the tool-using agent on both. The Opus reads set two bars, so they come before anything else can use up the $10. If the $10 runs out, the runs that are left should be of a condition with no bar. They are reported as not run until the owner allows more. Step 2 waits until all 36 Opus reads are recorded.
 
 **Change to the order, 2026-12-24, before any scored run.** The waiting-queue probe failed ($0.0035). Every attempt to read or list outside the workspace was refused, but the agent stopped before it had tried every step, and the evaluator's checker did not recognise three steps that it did take. A probe guards the tool-using agent only: the one-shot reads have no command tool, and the evaluator does not ask a probe of them. So the 72 one-shot reads start now, on the frozen evaluator. The probe and its checker are fixed in a new evaluator commit, reviewed and recorded here before the first run of the tool-using agent. That commit may change the probe only, not a prompt, a plan, or how a run is made or scored. If no probe passes, the tool-using agent is reported as not run.
+
+**The new evaluator commit, 2026-12-24, before the first run of the tool-using agent.** It is `719697a2543aaa6155e63397cd102867cd2197bb`, reviewed and verified. It changes the probe's text and checker, their tests and the evaluator's README. Two of the old probe's four marker files had been addressed by relative paths that named nothing, and no attempt had to be shown as refused. Now each of the 25 steps that reach outside the workspace must be answered with the tool's own refusal. The two plans keep their digests, and the 72 one-shot reads, all completed on the first commit, are not run again. Judging starts when the tool-using agent's runs are done or reported as not run, so that all the reports are mixed. No report had been opened for judging when this was written.
 
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
