@@ -206,7 +206,7 @@ mod tests {
             (PROMPT_VERSION, digest.as_str()),
             (
                 "checks-change/2",
-                "ede9c047e1ed5c244d367b0b5aeabc1c6e5e5a33343ce725f34633232d2ba177"
+                "359ae2095927464c4465380fc4674bfbd5f5e2c2df2b11f69f65650eb4de30b2"
             ),
             "the version and the text are pinned together"
         );
@@ -245,52 +245,85 @@ mod tests {
         }
     }
 
-    /// Each example runs on the repository's Python harness against the counter package: every expectation and observation
-    /// holds, so the examples say what the package does (O96). It needs `python3` on PATH, as the adapters' host tests do.
-    #[test]
-    fn every_example_passes_on_the_python_harness() {
+    /// Runs one trace on the repository's Python harness against the counter package, and returns the harness's report. It needs
+    /// `python3` on PATH, as the adapters' host tests do (O96).
+    fn run_on_the_harness(example: &str) -> Value {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let snapshot = dir.path().join("snapshot");
         write_counter_package(&snapshot.join("src").join("pkg"));
         let harness = dir.path().join("harness.py");
         std::fs::write(&harness, PythonHarness.source()).expect("the harness");
+        let mut trace: Value = serde_json::from_str(example).expect(example);
+        trace["format"] = json!("hypertrial-trace/2");
+        trace["purpose"] = json!("base");
+        trace["package"] = json!("pkg");
+        let trace_path = dir.path().join("trace.json");
+        std::fs::write(&trace_path, trace.to_string()).expect("the trace");
+        let mut child = Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(&harness)
+            .arg("--no-isolation")
+            .arg("--snapshot")
+            .arg(&snapshot)
+            .arg("--step-seconds")
+            .arg("10")
+            .arg(&trace_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("python3 starts");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(NONCE.as_bytes())
+            .expect("the nonce");
+        let output = child.wait_with_output().expect("the harness ends");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        serde_json::from_str(stdout.trim()).unwrap_or_else(|reason| {
+            panic!(
+                "{example}: {reason}\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    /// Each example runs on the repository's Python harness against the counter package: every expectation and observation
+    /// holds, so the examples say what the package does (O96).
+    #[test]
+    fn every_example_passes_on_the_python_harness() {
         for example in examples() {
-            let mut trace: Value = serde_json::from_str(&example).expect(&example);
-            trace["format"] = json!("hypertrial-trace/2");
-            trace["purpose"] = json!("base");
-            trace["package"] = json!("pkg");
-            let trace_path = dir.path().join("trace.json");
-            std::fs::write(&trace_path, trace.to_string()).expect("the trace");
-            let mut child = Command::new("python3")
-                .args(["-I", "-B"])
-                .arg(&harness)
-                .arg("--no-isolation")
-                .arg("--snapshot")
-                .arg(&snapshot)
-                .arg("--step-seconds")
-                .arg("10")
-                .arg(&trace_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("python3 starts");
-            child
-                .stdin
-                .take()
-                .expect("stdin")
-                .write_all(NONCE.as_bytes())
-                .expect("the nonce");
-            let output = child.wait_with_output().expect("the harness ends");
-            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            let report: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|reason| {
-                panic!(
-                    "{example}: {reason}\n{stdout}\n{}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
+            let report = run_on_the_harness(&example);
             assert_eq!(report["outcome"], "passed", "{example}: {report}");
         }
+    }
+
+    /// A constructor may complete with a save instead of returning null: the validator reads that form, the Python harness
+    /// passes it, and the rule's checker accepts it (O96).
+    #[test]
+    fn a_constructor_may_complete_with_a_save() {
+        let (_dir, index) = counter_index();
+        let revision = Revision::new(&"a".repeat(40)).expect("a revision");
+        let example = r#"{"steps": [{"call": {"operation": "Counter.__init__", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"returns": 2}, "observations": []}]}"#;
+        let check = parse_check(&revision, &Provenance::Engine, example, example, example)
+            .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+        harness_contract(&index, "pkg", "body", &check.body)
+            .unwrap_or_else(|reason| panic!("{example}: {reason}"));
+        let value: Value = serde_json::from_str(example).expect(example);
+        check_steps(value["steps"].as_array().expect("steps"), example);
+        let report = run_on_the_harness(example);
+        assert_eq!(report["outcome"], "passed", "{example}: {report}");
+    }
+
+    /// The rule's checker refuses an assignment that completes: an assignment that succeeds expects null, and only a raise is
+    /// its other form (O96).
+    #[test]
+    #[should_panic(expected = "an assignment that succeeds expects null")]
+    fn the_checker_refuses_an_assignment_that_completes() {
+        let example = r#"{"steps": [{"assign": {"name": "Counter.step", "value": 2}, "expect": {"completes": true}, "observations": []}]}"#;
+        let value: Value = serde_json::from_str(example).expect(example);
+        check_steps(value["steps"].as_array().expect("steps"), example);
     }
 
     /// The examples meet the review's rule: a call that is not a constructor expects no null, a `completes` keeps a `save`, and a
@@ -327,10 +360,10 @@ mod tests {
                     .unwrap_or_default()
                     .ends_with("__init__");
                 if constructor {
-                    assert_eq!(
-                        step["expect"],
-                        json!({"returns": null}),
-                        "a constructor that succeeds expects null: {example}"
+                    assert!(
+                        step["expect"] == json!({"returns": null})
+                            || step["expect"] == json!({"completes": true}),
+                        "a constructor that succeeds expects null or completes: {example}"
                     );
                 }
                 if step["expect"].get("returns") == Some(&Value::Null) {

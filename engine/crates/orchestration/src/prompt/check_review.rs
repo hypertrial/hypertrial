@@ -580,7 +580,7 @@ pub(crate) mod tests {
             (PROMPT_VERSION, digest.as_str()),
             (
                 "check-review/2",
-                "5175ab29cd0f803208244965b4bdba4bd6fbec0a3923ab85ef5f36a9b6a27951"
+                "f792398916c9c202ab432e81c6bb9e5b63cb7b96881f4a643a4d48172411627b"
             ),
             "the version and the text are pinned together"
         );
