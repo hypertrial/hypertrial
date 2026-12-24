@@ -29,7 +29,7 @@ The facts about OpenAI's API are from its documentation, read 2026-12-24 (`devel
 
 Encoding is deterministic, with sorted keys, and a golden test pins the bytes.
 
-**Schema.** The schema sent is the caller's with the constraints removed that the Claude request also removes, and the reply is checked here against the full schema. Before any send, `encode` refuses a schema that strict mode does not take: a root that is not an object, an object without `additionalProperties: false`, a property that is not in `required`, or more than 10 levels of nesting. A test runs every reply schema of the engine through this check.
+**Schema.** The schema sent is the caller's with the constraints removed that the Claude request also removes, and the reply is checked here against the full schema. Before any send, `encode` refuses a schema that strict mode does not take: a root that is not an object, an object without `additionalProperties: false`, a property that is not in `required`, a node without a `type`, a boolean in place of a schema (other than that `false`), a `default` or `examples`, or more than 10 levels of nesting. The root is level 1, and each `properties` value and each `items` is one level deeper. A test runs every reply schema of the engine through this check.
 
 **Output limit.** Reasoning tokens are billed as output and count toward `max_output_tokens`, and OpenAI suggests at least 25,000 for a start. The provider sends the request's limit plus 24,576, so the engine's 8,192 becomes 32,768. `Provider` gets a method that gives the most output tokens an attempt may bill. Its default is the request's own limit, so Claude is unchanged. The gateway uses it for the reservation and for the check of the reply, so the budget covers the reasoning.
 
@@ -37,11 +37,17 @@ Encoding is deterministic, with sorted keys, and a golden test pins the bytes.
 
 ## The reply
 
-A 200 must be an event stream (`text/event-stream`). It is framed and parsed by the rules the Claude stream has: the public framing, UTF-8, the strict JSON parser, and an `event:` name that agrees with the data's `type`. The whole stream is read before anything is judged.
+A 200 must be an event stream (`text/event-stream`). It is framed and parsed by the rules the Claude stream has: the public framing, UTF-8, the strict JSON parser, and an `event:` name that agrees with the data's `type`. The whole stream is read before anything is judged, up to its end, to the size limit or to a failed read. As for Claude (O98), a terminal event that arrived whole stands even if the connection then fails or stays open until the time limit.
 
 - The stream ends with one terminal event, `response.completed`, `response.incomplete` or `response.failed`. It carries the whole response, and only that response is used. The other events must parse and are otherwise ignored, so an event type this crate does not know is accepted.
-- An event after the terminal one is malformed. The data `[DONE]` is allowed after it, and nowhere else. An `error` event is malformed. A stream with no terminal event was cut short.
+- An event after the terminal one is malformed, and it is charged the terminal event's usage. The data `[DONE]` is allowed after it, and nowhere else. An `error` event is malformed. A stream with no terminal event was cut short.
 - `status` must agree with the terminal event.
+- A reply that holds the key in use, in its raw bytes or in any decoded string, is refused as malformed, as for Claude.
+
+Two checks come first, for every terminal event and before the table below: the price tier and the model. Whatever the event is, a reply that fails either one is malformed with no usage, so the attempt is charged its worst case, and the run stops at the call.
+
+- **Price tier.** `service_tier` must be `default`. Any other value, or none, fails, because the prices here are not that tier's. At a tier of twice the price that charge could be below the bill only if the reply used more than half of what was reserved. The budget cannot rule that out, so the first live call checks the value.
+- **Model.** `model` must be the requested id or one the price table lists for it.
 
 | Response | Result |
 |---|---|
@@ -50,11 +56,11 @@ A 200 must be an event stream (`text/event-stream`). It is framed and parsed by 
 | `incomplete`, reason `content_filter`, or a `refusal` in the answer | `Refused`, with its usage |
 | `incomplete` with any other reason, or `failed` | `Malformed`, with its usage when it has one |
 
-**The answer.** `output` holds exactly one item of type `message`, and its `content` holds only `output_text` parts, joined in order. Items of type `reasoning` are skipped. Any other item or part is malformed, and so is an empty text. With a schema, the text goes through the strict parser and the schema check. The reply's `model` must be the requested id or one the price table lists for it.
-
-**Price tier.** The response's `service_tier` must be `default`. Any other value, or none, is malformed, and the attempt is charged its worst case, because the prices here are not that tier's. The run stops at the call. For a tier at twice the price that charge could be below the bill only if the reply used more than half of what was reserved; the budget cannot rule that out, so the live call checks the value.
+**The answer.** `output` holds exactly one item of type `message`, and its `content` holds only `output_text` parts, joined in order. Items of type `reasoning` are skipped. Any other item or part is malformed, and so is an empty text. With a schema, the text goes through the strict parser and the schema check. `Refused`, `Truncated` and `Malformed` name the reply's model, so the gateway checks it too.
 
 **Usage.** `input_tokens` includes the cached ones, so uncached input is `input_tokens` less `input_tokens_details.cached_tokens` and `cache_write_tokens`. A detail that is absent or null is zero, and details above the total are malformed. `output_tokens` already includes the reasoning tokens, so nothing is added. No count is taken from a stream that has no terminal event.
+
+**Diagnostics.** The provider keeps the last reply's model, tier, status, reasoning-token count and content type, whatever the result was, and a caller can read them. Each text is under the identifier rule, or `invalid`. They are not in `Response`, `Usage` or the transfer log, whose formats do not change. The live probe prints them.
 
 **Request id.** The header `x-request-id`, under the same identifier rule as Claude's.
 
@@ -82,33 +88,33 @@ In US dollars per million tokens, standard tier, from OpenAI's pricing page and 
 
 - The higher rates apply to the whole request. The regional endpoints cost 10% more and are not used.
 - The price table gets a `source` and an `effective_date` for a model, beside the table's own, which stay for the Claude entries. The cache prices are published, so `cache_confirmed` is true. `zero_status_confirmed` is not.
-- OpenAI lists no dated version of this model, so its behaviour could change under the same name. The transfer log and the run manifest hold the model each reply names.
+- OpenAI lists no dated version of this model, so its behaviour could change under the same name. The run's journal and its manifest hold the model that each accepted reply names. The transfer log holds the model that was asked for.
 - Input is still bounded by the request's bytes plus 8,192. That a token is never less than a byte is an inference for this tokenizer, and a reply above the bound stops the run, as before.
 
 ## The key
 
 - Keychain service `hypertrial-openai`, account `openai`, read once at preflight through `/usr/bin/security`, as Claude's key is. There is no environment variable and no other source on the command line.
-- An OpenAI key is `sk-` and 20 to 300 letters, digits, `-` or `_` in all, and does not start with `sk-ant-`. OpenAI does not publish the form (**unconfirmed**). A Claude key is refused for this provider, and an OpenAI key for Claude, before anything is sent.
+- An OpenAI key starts with `sk-`, not with `sk-ant-`, is 20 to 300 characters long with that prefix, and has only letters, digits, `-` and `_`. OpenAI does not publish the form (**unconfirmed**). A Claude key is refused for this provider, and an OpenAI key for Claude, before anything is sent. The message for a key of the wrong form names the form of its provider, and never the key.
 - **Redaction.** For both providers, text from a provider is cleared of the key in use, of anything that starts with `sk-ant-` (as today), and of any `sk-` that does not follow a letter or digit and is followed by at least 16 letters, digits, `-` or `_`. An identifier that holds one is recorded as `invalid`.
-- The macOS prompt of `security add-generic-password -w` keeps only 128 characters, which cuts an OpenAI key short, and the API then answers 401. The README gives a way to save a longer key.
+- The macOS prompt of `security add-generic-password -w` keeps only 128 characters, which cuts an OpenAI key short, and the API then answers 401. A key of exactly 128 characters is therefore refused at preflight, with a message that says so. The README gives a way to save a longer key that keeps it out of command arguments and shell history.
 
 ## Command line
 
 - `--provider anthropic|openai`, for `build` and for the new-checks step of `revise`, with the default `anthropic`. Any other value is a usage error.
 - `openai` takes `--credentials keychain`. With `ant`, or with `--ant-profile`, it is a usage error.
 - `--provider` alone does not turn on the new checks of `revise`: like the other model flags, it needs `--model` and `--max-dollars`.
-- `--model` must be a model of the provider. A model of the other provider, or one without a price, is refused at preflight in live mode, before anything is written. The price table names the provider of each model.
-- The hints that name the flags of a resume name `--provider openai` when it was given. For Claude they do not change.
+- `--model` must be a model of the provider. A model of the other provider, or one without a price, is a usage error in every model mode, before anything is written. For Claude, a model without a price is found when it is found today. The price table names the provider of each model.
+- The hints that name the flags of a resume name `--provider openai` when the run began with it, as its `run` line says, and not from the flags of the command that prints the hint. For Claude they do not change.
 - A key that OpenAI refuses prints `the API rejected the key (status N)`, as for Claude.
 
 ## Runs record the provider and the model
 
 - The `run` line, the first of a run's index, gets a field `model`: `{"provider", "model", "effort"}`. `effort` is `xhigh` for OpenAI and null for Claude, whose request carries none. `ModelCalls` gets a method that states the three. Both `build` and the new-checks step write the field, in every model mode.
 - A resume whose provider, model or effort differs is refused as a usage error (exit 2), naming what the run began with. Nothing is written or sent first. The one exception is the target's transfer log, which a live port may create empty, as today.
-- A run line without the field is from before this change. It counts as `anthropic` with no effort. Its model is the one its journal's transfers name. When they name none, any Claude model may resume it. `verify` accepts such a line, and refuses a `model` field of another shape.
+- A run line without the field is from before this change. It counts as `anthropic` with no effort. Its model is the one its last transfer with the outcome `replied` names; other outcomes are journaled as `unknown` or `none` and do not count. With no such transfer, any Claude model may resume it. `verify` accepts such a line, and refuses a `model` field of another shape.
 - **This changes Claude in one way.** Until now a resume could name another model. The owner asked that it cannot.
 - A new run may use another provider than the build it starts from: a `revise` with OpenAI may start from a base that Claude built. The budget is still one per target, over both providers.
-- The build key and the request key do not change, so a finished run stays valid. Repeating a finished `revise` returns the stored report without a call, whatever the flags say.
+- The build key and the request key do not change, so a finished run stays valid. Repeating a finished `revise` without `--resume` returns the stored report without a call, whatever the flags say. With `--resume`, a run that still has to be finished follows the rule above.
 
 ## The first live call
 
@@ -121,13 +127,15 @@ The live probe (`engine/crates/model/tests/live_probe.rs`) takes `HYPERTRIAL_LIV
 5. The request id arrives in `x-request-id` and is readable.
 6. The stream ends as described, and the reply's content type is `text/event-stream`.
 
-The probe also prints the reasoning tokens, when the reply gives them. They are part of `output_tokens`, so the log's format does not need them.
+The probe prints the provider's diagnostics beside its report, on success and on failure, so one call is enough to learn the model name, the tier and the reasoning tokens. Reasoning tokens are part of `output_tokens`.
+
+One short call does not show whether 32,768 tokens are enough. In the first practice run the number of cut-off answers is read before the rest of the budget is used.
 
 ## Verification
 
-- Loopback tests with fake keys for every row of the tables above, for a stream cut at each stage, for a key in the raw bytes and in an escaped string, for the time limit, and for a call the budget cannot cover, which is not sent.
+- Loopback tests with fake keys for every row of the tables above, for a stream cut at each stage, for another tier or model on each terminal event, for a connection that stays open after the terminal event, for a key in the raw bytes and in an escaped string, for the time limit, and for a call the budget cannot cover, which is not sent.
 - The reservation is `(bytes + 8,192)` at the dearest input rate plus 32,768 at the output rate, with the long-prompt rates when the bound is above 272,000 tokens.
 - Claude's golden request bytes, reservations and wire tests pass unchanged.
-- End to end, over a loopback stub: a build and a `revise` with OpenAI; a resume with each of the three changed, which writes nothing; a resume of a run line without the field; and a `revise` with OpenAI from a Claude base.
+- End to end, over a loopback stub: a build and a `revise` with OpenAI; a resume with each of the three changed, which writes nothing; a resume of a run line without the field, with one model in its journal, with two, and with no reply; a repeat's hint for an OpenAI run; and a `revise` with OpenAI from a Claude base.
 - A fake OpenAI key is in no output, error, log or stored file of any of these.
 - `make check` passes on the exact tip.
