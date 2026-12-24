@@ -28,9 +28,9 @@ const CALL: &str = r#"{"call": {"operation": "Counter.add", "args": [1]}, "expec
 const REPEAT: &str = r#"{"repeat": {"times": 3, "steps": [{"assign": {"name": "Counter.step", "value": {"$round": {"plus": 1, "times": 2}}}, "expect": {"returns": null}, "observations": []}]}}"#;
 /// A setup step that only leads to the tested situation, and keeps what it leaves for the comparison.
 const START: &str = r#"{"call": {"operation": "Counter.add", "args": [0]}, "expect": {"completes": true}, "observations": [], "save": "start"}"#;
-/// The comparison, as one line: a call returns a value that a later step needs, so it is kept with `completes` and a `save`; a
-/// further step changes something; the last step compares with the value kept. Its trace is the text after the colon.
-const COMPARE: &str = r#"Compare with a value kept earlier. A call returns a value that a later step needs, so it keeps it with `completes` and a `save`; a further step changes something; then a last step compares: {"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [], "save": "start"}, {"call": {"operation": "Counter.add", "args": [1]}, "expect": {"completes": true}, "observations": [], "save": "changed"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [{"name": "Counter.total", "value": {"$saved": "start"}}], "save": "end"}]}"#;
+/// The comparison, as one line: the total is kept as `start`, a step is refused, and the observation after the refusal reads
+/// the kept total. Its trace starts at `{"steps"`; `{package}` is filled as the rest of the instruction is.
+const COMPARE: &str = r#"Compare with a value kept earlier: a call keeps what a later step needs with `completes` and a `save`, then a step that is refused with `raises` observes the kept value after the refusal: {"steps": [{"call": {"operation": "make_counter", "args": [2]}, "expect": {"completes": true}, "observations": [], "save": "c"}, {"call": {"operation": "total_of", "args": [{"$saved": "c"}]}, "expect": {"completes": true}, "observations": [], "save": "start"}, {"call": {"operation": "Counter.add", "args": [9]}, "expect": {"raises": "{package}.errors.TooBig"}, "observations": [{"name": "Counter.total", "value": {"$saved": "start"}}]}]}"#;
 /// The writing request's examples: its own, in the build's places.
 const EXAMPLES: Examples<'static> = Examples {
     call: CALL,
@@ -115,6 +115,7 @@ mod tests {
     use hypertrial_contracts::{Digest, Provenance, RecordId, RelPath, Revision};
     use hypertrial_repository::Snapshot;
     use serde_json::Value;
+    use std::collections::HashMap;
     use tempfile::TempDir;
 
     /// A snapshot of one code file, which the change request sends whole.
@@ -170,14 +171,15 @@ mod tests {
         let digest = Digest::of_bytes(built.instruction.as_bytes());
         assert_eq!(
             digest.to_string(),
-            "34dc60efecec5fdff9c024bceb2ab47bf196a41268e92fe6d05de5f1f963ecdd"
+            "b184d7322aaf33ba44c93c8a2e6d3fd805aabb3f93d49d13c80eaf252c36bb28"
         );
     }
 
     /// The examples of the writing request, each as a whole trace for the package `pkg`, as the instruction shows them (O96).
     fn examples() -> Vec<String> {
         let trace = |step: &str| format!(r#"{{"steps": [{step}]}}"#);
-        let compare = &COMPARE[COMPARE.find(r#"{"steps""#).expect("the trace")..];
+        let compare =
+            COMPARE[COMPARE.find(r#"{"steps""#).expect("the trace")..].replace("{package}", "pkg");
         vec![
             trace(super::CALL),
             trace(super::REPEAT),
@@ -186,7 +188,7 @@ mod tests {
             trace(&LEAD_RAISES.replace("{package}", "pkg")),
             EXAMPLE_KEPT.to_owned(),
             trace(&EXAMPLE_EXCEPTION.replace("{package}", "pkg")),
-            compare.to_owned(),
+            compare,
         ]
     }
 
@@ -237,6 +239,68 @@ mod tests {
                 assert!(
                     step.get("save").is_some(),
                     "completes keeps a save: {example}"
+                );
+            }
+        }
+    }
+
+    /// The comparison example holds on a small counter written here: `make_counter` sets the total, `total_of` returns it,
+    /// and `Counter.add` raises `pkg.errors.TooBig` above 5 and leaves the total as it was. The example is run, so a false
+    /// example cannot come back (O96).
+    #[test]
+    fn the_comparison_example_holds_on_a_small_counter() {
+        fn resolve(value: &Value, saved: &HashMap<String, Value>) -> Value {
+            match value.get("$saved") {
+                Some(name) => saved[name.as_str().expect("a name")].clone(),
+                None => value.clone(),
+            }
+        }
+        let example = examples().pop().expect("the comparison");
+        let trace: Value = serde_json::from_str(&example).expect(&example);
+        let mut total = 0_i64;
+        let mut saved: HashMap<String, Value> = HashMap::new();
+        for step in trace["steps"].as_array().expect("steps") {
+            let call = &step["call"];
+            let args: Vec<Value> = call["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .map(|arg| resolve(arg, &saved))
+                .collect();
+            let outcome: Result<Value, String> =
+                match call["operation"].as_str().expect("operation") {
+                    "make_counter" => {
+                        total = args[0].as_i64().expect("an integer");
+                        Ok(Value::String("counter".to_owned()))
+                    }
+                    "total_of" => Ok(Value::from(total)),
+                    "Counter.add" => {
+                        let n = args[0].as_i64().expect("an integer");
+                        if n > 5 {
+                            Err("pkg.errors.TooBig".to_owned())
+                        } else {
+                            total += n;
+                            Ok(Value::Null)
+                        }
+                    }
+                    other => panic!("an operation the counter does not have: {other}"),
+                };
+            let expect = &step["expect"];
+            match (expect.get("raises"), &outcome) {
+                (Some(name), Err(raised)) => assert_eq!(name, raised, "{example}"),
+                (None, Ok(_)) => {}
+                _ => panic!("a step does not do what it expects: {example}"),
+            }
+            if let Some(name) = step.get("save") {
+                let returned = outcome.unwrap_or(Value::Null);
+                saved.insert(name.as_str().expect("a name").to_owned(), returned);
+            }
+            for observation in step["observations"].as_array().expect("observations") {
+                assert_eq!(observation["name"], "Counter.total", "{example}");
+                assert_eq!(
+                    resolve(&observation["value"], &saved),
+                    Value::from(total),
+                    "{example}"
                 );
             }
         }
