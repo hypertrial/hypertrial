@@ -169,7 +169,7 @@ Three runs per case, blind adjudication. Before the replay, only Detection and F
 | `claude-opus-5-5`, the engine's own model | Sets the two bars that name the one-shot read: Detection ("no fewer than the one-shot read") and Recheck cost |
 | `claude-haiku-5-5`, the cheap option | Reported beside it. Sets no bar |
 
-Both read the same cases, three runs each, and are judged blind (in two batches, see [Gate 2A in stages](#gate-2a-in-stages)). The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. Before any was measured, from the sizes of the prompts and of the files a run may read, the evaluator estimates $17 to $71 for all 108 comparison runs (three conditions, 12 cases, three runs each), most of it Opus. The working is in `hypertrial-targets-eval`, `scoring/README.md`. One Opus read per target, on a change in no sealed set, was measured first, on 2026-12-24 (see below), and cost far less than that.
+Both read the same cases, three runs each, and are judged blind (in two batches, see [Gate 2A in stages](#gate-2a-in-stages)). The tool-using agent stays on `claude-haiku-5-5`, the evaluator's setting, reported with no bar. The Opus runs are paid from Phase 2A's $60. Before any was measured, from the sizes of the prompts and of the files a run may read, the evaluator estimated $17 to $71 for all 108 comparison runs (three conditions, 12 cases, three runs each), most of it Opus. The working is in `hypertrial-targets-eval`, `scoring/README.md`. One Opus read per target, on a change in no sealed set, was measured first, on 2026-12-24 (see below), and cost far less than that.
 
 **How Recheck cost is worked out** (**Assumed**, fixed before any scored run). For each condition, the model dollars of all its scored runs over both targets, healthy and unfinished runs included, are divided once by the number of defects it confirmed over both targets. A defect is confirmed when at least 2 of its 3 runs detect it, as in Detection. Ratios are never averaged. The engine's dollars are its `revise` runs. Base builds and superseded attempts are reported beside the figure, for each target. A condition that confirms no defect has no figure. If that is so for the engine or for the Opus read, the two cannot be compared: the bar is recorded as not met, and the record says which side had no figure.
 
@@ -196,11 +196,11 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 
 **The Opus count.** A defect counts for the Opus read when its detections plus its unfinished runs reach 2 of 3, so an unfinished read never helps the engine. This one count is used for the Detection bar ("no fewer than the one-shot read"), in step 2 and for the early stop. The number that the read confirmed outright is reported beside it.
 
-**The early stop** looks at Detection and False findings only. After waiting-queue the gate stops when the engine's confirmed defects plus ledger's 4 are below 6 or below the Opus count, or when two of its healthy runs are not clean. A run that did not finish is not clean and detects nothing. A stopped gate is recorded as not passed: Detection as "x of 4, ledger not run", Recheck cost with no figure. It counts as a miss, so the plan's one fix round, on set B, applies.
+**The early stop** looks at Detection and False findings only. After waiting-queue the gate stops when the engine's confirmed defects plus ledger's 4 are below 6 or below the Opus count, or when two of its healthy runs are not clean. A run that did not finish is not clean and detects nothing. A stopped gate is recorded as not passed: Detection as "x of 4, ledger not run", Recheck cost with no figure, so not met, and Gaps as measured, since its case is on waiting-queue. It counts as a miss, so the plan's one fix round, on set B, applies.
 
-**If the owner declines the engine half,** Gate 2A is recorded as "no verdict". The comparison results are published in either case.
+**If the owner declines the engine half,** Gate 2A is recorded as "no verdict". The comparison results are published in either case: totals at step 2, results by case only when the gate is over.
 
-**Judging in two batches.** The comparison is judged before any engine report exists, so whoever judges the engine half knows that its reports are the engine's. That is a limit, and the results state it. Against it: the engine half has another adjudicator, who has not seen the comparison's reports or marks and is not told the Opus count; both use the same marking rule, fixed before the first run; and a second person checks every mark that decides a bar. Within the comparison batch the adjudicator is not told which condition wrote a report.
+**Judging in two batches.** The comparison is judged before any engine report exists, so whoever judges the engine half knows that its reports are the engine's. That is a limit, and the results state it. Against it: the engine half has another adjudicator, who has not seen the comparison's reports or marks and is not told the Opus count; both use the same marking rule, fixed before the first run; and a second person, equally unaware, checks every mark that decides a bar. Within the comparison batch the adjudicator is not told which condition wrote a report.
 
 **Who sees what.** The orchestrator directs the engine work, so until the gate is over it sees totals only, never a case with its content or its result.
 
@@ -217,13 +217,13 @@ A `revise` run on ledger is not measured. The second run of each pair used the e
 | Limits of one comparison run | $2.50, 60 turns, 1,800 seconds |
 | Comparison plans, SHA-256 | waiting-queue (63 runs) `da383274f5d589b95af69462b71186e2228ea9a875e419ae14c7ead25f7dfd72`, ledger (45 runs) `ef4903cc9370ef05bbf4d8579c14553f994d549e7adcce5ca97a719cd9ede392` |
 
-The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e6477fe4f2dd9c57878317e19ffbfc97`. That repository is private, because it holds the sealed answer keys, so their digests are published here.
+The plans themselves are committed in `hypertrial-targets-eval` at `7d655e33e6477fe4f2dd9c57878317e19ffbfc97`. That repository is private, because it holds the sealed answer keys, so their digests are published here. The commit adds the two plans and nothing else, and its branch is kept.
 
-**Order of the comparison runs.** The probes, then the Opus reads on both targets, then the Haiku reads on both, then the tool-using agent on both. The Opus reads set two bars, so they come before anything else can use up the $10. If the $10 runs out, the runs that are left are of a condition with no bar. They are reported as not run until the owner allows more.
+**Order of the comparison runs.** The probes, then the Opus reads on both targets, then the Haiku reads on both, then the tool-using agent on both. The Opus reads set two bars, so they come before anything else can use up the $10. If the $10 runs out, the runs that are left should be of a condition with no bar. They are reported as not run until the owner allows more. Step 2 waits until all 36 Opus reads are recorded.
 
 **Still open, and chosen on cost only:** the number of ledger base builds (three as planned, or one), and the budgets of a `revise` run and of a base build. They are recorded here before the first engine run. They are chosen after the Opus count is known, which the results state.
 
-If the engine, the evaluator, a model, a budget or a plan above changes after the first comparison run, the change and its reason are recorded beside the result, and the owner decides whether set A still counts.
+If the engine, the evaluator, the `claude` tool, a model, an image, a set, a budget or a plan above changes after the first comparison run, the change and its reason are recorded beside the result, and the owner decides whether set A still counts.
 
 ## Phase 2B: slim lifecycle and review page
 
