@@ -583,7 +583,7 @@ fn the_guard_takes_openai_only_with_its_own_model_and_keychain() {
     let settled = run(&base()).expect("openai with its model and keychain is valid");
     assert_eq!(settled.provider, ProbeProvider::OpenAi);
     assert_eq!(settled.credentials, ProbeCredentials::Keychain);
-    // The OpenAI cap is a quarter of a dollar: 0.25 is the most, and a sixth of a micro-dollar more is refused.
+    // The OpenAI cap is a quarter of a dollar: 0.25 is the most, and one micro-dollar more is refused.
     assert_eq!(settled.cap.micro_dollars(), 250_000);
     let mut above = base();
     above[3].1 = "0.250001".to_owned();
