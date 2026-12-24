@@ -432,7 +432,6 @@ dependencies = [
  "glob",
  "hypertrial-contracts",
  "hypertrial-model",
- "hypertrial-orchestration",
  "proptest",
  "serde",
  "serde_json",

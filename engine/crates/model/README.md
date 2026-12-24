@@ -511,8 +511,6 @@ that wrote them. The reply facts for each outcome kind are tested in `tests/clau
   caller that retries OpenAI must set a longer deadline in its `RetryPolicy`. `OpenAiProvider::with_timeout` replaces the
   900 seconds.
 - **Reply limit.** 8 MiB for Claude and 32 MiB for OpenAI.
-- **Provider and model.** The gateway does not check that a model's provider is the provider it calls. A caller must
-  pair them. The CLI is to refuse a mismatch.
 - **Allow rule.** It is lexical. It reads path text and does not resolve symbolic links, so a link inside an allowed
   directory can name a file outside it. Callers must open declared sources without following symbolic links. A `*` or
   `**` does not match a component that starts with `.` unless the pattern writes the dot.

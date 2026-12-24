@@ -15,9 +15,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-# Used only by a test that sends every reply schema of the engine through the OpenAI provider's strict check. Neither
-# crate depends on the other in a normal build.
-hypertrial-orchestration.workspace = true
 # Enables the loopback test constructor for this crate's own tests. hypertrial-cli's dev-dependency enables it too. Never in a
 # normal build: `cargo tree -p hypertrial-cli --edges normal -e features` shows no loopback-test on hypertrial-model, and
 # `cargo tree --workspace --edges normal,dev -e features` shows it only through these dev-dependencies.

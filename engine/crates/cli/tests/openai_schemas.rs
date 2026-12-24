@@ -3,10 +3,7 @@
 
 use hypertrial_contracts::{RecordId, Text};
 use hypertrial_model::{Message, OpenAiKey, OpenAiProvider, Part, Provider, Request, Role};
-use hypertrial_orchestration::prompt::{
-    check_review, checks, checks_change, claims_inferred, claims_stated, edges, fidelity,
-    missing_claim, obligations, sources_disagree,
-};
+use hypertrial_orchestration::prompt::all_schemas;
 use serde_json::Value;
 
 fn request_with(schema: Value) -> Request {
@@ -30,18 +27,8 @@ fn every_engine_reply_schema_is_accepted_by_the_strict_check() {
     let provider = OpenAiProvider::new(
         OpenAiKey::new("sk-FAKE-OPENAI-TEST-KEY-0123456789").expect("the fake key has the shape"),
     );
-    let schemas = [
-        ("check_review", check_review::schema()),
-        ("checks", checks::schema()),
-        ("checks_change", checks_change::schema()),
-        ("claims_inferred", claims_inferred::schema()),
-        ("claims_stated", claims_stated::schema()),
-        ("edges", edges::schema()),
-        ("fidelity", fidelity::schema()),
-        ("missing_claim", missing_claim::schema()),
-        ("obligations", obligations::schema()),
-        ("sources_disagree", sources_disagree::schema()),
-    ];
+    let schemas = all_schemas();
+    assert_eq!(schemas.len(), 10, "one schema per stage that has one");
     for (name, schema) in schemas {
         let request = request_with(schema);
         request
