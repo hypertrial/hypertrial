@@ -9,8 +9,13 @@ use hypertrial_model::{
 use hypertrial_one_shot::{Ports, Run, run};
 use serde_json::{Value, json};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use support::{MODEL, Reply, Stub, answer, message, response, review, stream, usage};
+use std::thread;
+use std::time::Duration;
+use support::{MODEL, Reply, Stub, answer, message, output_text, response, review, stream, usage};
 use tempfile::TempDir;
 
 /// The fake key the fake store holds. No output, error or log may contain it.
@@ -260,7 +265,7 @@ fn an_empty_review_is_malformed_and_its_charge_is_logged() {
     let out = object(&run);
     assert_eq!(out["outcome"], "malformed");
     assert_eq!(out["review"], Value::Null);
-    assert_eq!(out["reason"], "the review is empty");
+    assert_eq!(out["reason"], "the review is empty or only white space");
     assert_eq!(out["usage"]["output_tokens"], 20);
     assert_eq!(out["spent_usd"], dollars(total_charge(&log)));
     assert_eq!(stub.requests(), 1);
@@ -524,4 +529,287 @@ fn a_key_that_cannot_be_read_is_a_usage_error_and_nothing_is_sent() {
     );
     assert_eq!(stub.requests(), 0);
     assert!(!log.exists());
+}
+
+#[test]
+fn a_bound_violation_is_failed_and_names_the_model_and_usage_the_reply_gave() {
+    let big = json!({
+        "input_tokens": 100,
+        "input_tokens_details": { "cached_tokens": 0 },
+        "output_tokens": 99999,
+        "output_tokens_details": { "reasoning_tokens": 12 },
+        "total_tokens": 100099
+    });
+    let stub = Stub::start(vec![answer("{\"review\":\"r\"}", Some(big))]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(run.exit, 3);
+    assert_eq!(value["outcome"], "failed");
+    assert_eq!(value["review"], Value::Null);
+    assert_eq!(value["model_replied"], MODEL);
+    assert_eq!(value["usage"]["output_tokens"], 99999);
+    assert_eq!(value["spent_usd"], dollars(total_charge(&log)));
+    assert!(total_charge(&log) > 0, "the bound violation is charged");
+    assert_eq!(outcomes(&log), vec![Outcome::BoundExceeded]);
+    assert_no_key(&run, &log);
+}
+
+#[test]
+fn a_transfer_log_that_cannot_record_the_outcome_is_failed_and_its_intent_is_an_attempt() {
+    let setup = Setup::new();
+    let log = setup.log();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let address = listener.local_addr().expect("the local address");
+    let log_path = log.clone();
+    let server = thread::spawn(move || {
+        let (mut connection, _) = listener.accept().expect("a connection");
+        connection
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("a timeout");
+        let mut buffer = [0_u8; 65536];
+        while let Ok(read) = connection.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+        }
+        // The intent is in the log. The log is replaced by a copy of itself, so the outcome write fails.
+        let saved = log_path.with_extension("saved");
+        fs::copy(&log_path, &saved).expect("a copy");
+        fs::remove_file(&log_path).expect("the log is removed");
+        fs::rename(&saved, &log_path).expect("the copy is renamed");
+        let body = stream(
+            "response.completed",
+            response(
+                "completed",
+                json!([message(json!([output_text("{\"review\":\"paid\"}")]))]),
+                Some(usage()),
+            ),
+        );
+        write!(
+            connection,
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nx-request-id: req_1\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the reply");
+    });
+    let run = run_against(&format!("http://{address}"), &setup.args("1.00", &log));
+    server.join().expect("the server thread");
+    let value = object(&run);
+    assert_eq!(run.exit, 3);
+    assert_eq!(value["outcome"], "failed");
+    assert_eq!(value["review"], Value::Null);
+    assert_eq!(value["attempts"], 1);
+    assert!(outcomes(&log).is_empty(), "no outcome was written");
+    // The budget spent what the call was charged, though the log could not record the outcome.
+    assert_ne!(
+        value["spent_usd"], "0.000000",
+        "the call was sent and charged"
+    );
+}
+
+#[test]
+fn a_retry_the_budget_cannot_cover_is_budget_and_its_first_attempt_is_charged() {
+    let stub = Stub::start(vec![
+        Reply::error(503, json!({ "error": { "message": "m", "type": "t" } })),
+        review("ok"),
+    ]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("0.25", &log));
+    let value = object(&run);
+    assert_eq!(run.exit, 3);
+    assert_eq!(value["outcome"], "budget");
+    assert!(
+        value["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("the budget could not cover a retry")),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(stub.requests(), 1);
+    assert_eq!(value["spent_usd"], dollars(total_charge(&log)));
+    assert_ne!(
+        value["spent_usd"], "0.000000",
+        "the overloaded attempt is charged"
+    );
+}
+
+#[test]
+fn a_cut_off_answer_and_a_failed_call_are_charged_what_the_provider_bills() {
+    let mut cut = response(
+        "incomplete",
+        json!([message(json!([output_text("{\"review\":\"half")]))]),
+        Some(usage()),
+    );
+    cut["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+    let stub = Stub::start(vec![Reply::stream(stream("response.incomplete", cut))]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(value["outcome"], "cut-off");
+    assert_ne!(
+        value["spent_usd"], "0.000000",
+        "a cut-off answer is charged"
+    );
+    assert_eq!(value["spent_usd"], dollars(total_charge(&log)));
+
+    let stub = Stub::start(vec![Reply::error(
+        500,
+        json!({ "error": { "message": "m", "type": "t" } }),
+    )]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(value["outcome"], "failed");
+    assert_ne!(value["spent_usd"], "0.000000", "a failed call is charged");
+    assert_eq!(value["spent_usd"], dollars(total_charge(&log)));
+}
+
+#[test]
+fn a_review_of_white_space_only_is_malformed() {
+    let stub = Stub::start(vec![review(" \n\t")]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(run.exit, 3);
+    assert_eq!(value["outcome"], "malformed");
+    assert_eq!(value["review"], Value::Null);
+    assert_eq!(value["reason"], "the review is empty or only white space");
+}
+
+#[test]
+fn a_reply_from_another_model_is_malformed_and_names_no_model() {
+    let mut other = response(
+        "completed",
+        json!([message(json!([output_text("{\"review\":\"r\"}")]))]),
+        Some(usage()),
+    );
+    other["model"] = json!("gpt-6.1-other");
+    let stub = Stub::start(vec![Reply::stream(stream("response.completed", other))]);
+    let setup = Setup::new();
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(value["outcome"], "malformed");
+    assert_eq!(
+        value["model_replied"],
+        Value::Null,
+        "the public error names no model"
+    );
+    assert_eq!(value["usage"], Value::Null);
+}
+
+#[test]
+fn an_unreadable_key_is_a_usage_error_before_the_input_or_the_budget_is_looked_at() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    // The diff is not UTF-8, and the limit is too small for the call: with the key unreadable, neither outcome is reached.
+    fs::write(setup.path("ws/change.diff"), [0xff, b'\n']).expect("the diff");
+    let log = setup.log();
+    let store = FakeStore::unreadable("the Keychain did not answer in time");
+    let base_url = stub.base_url.clone();
+    let provider = move |key: OpenAiKey| -> Box<dyn Provider> {
+        Box::new(
+            OpenAiProvider::with_loopback_base_url_for_tests(key, &base_url)
+                .expect("a loopback base URL"),
+        )
+    };
+    let run = run(
+        &setup.args("0.000001", &log),
+        &Ports {
+            store: &store,
+            provider: &provider,
+            recorded_at: RECORDED,
+        },
+    );
+    assert_eq!(run.exit, 2);
+    assert_eq!(run.stdout, "");
+    assert!(
+        run.stderr
+            .starts_with("error: the API key could not be read"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(stub.requests(), 0);
+    assert!(!log.exists());
+}
+
+#[test]
+fn a_removed_file_whose_text_was_sent_is_listed_as_removed_and_not_as_not_shown() {
+    let stub = Stub::start(vec![review("ok")]);
+    let setup = Setup::new();
+    setup.write("ws/revision1/gone.py", "gone = True\n");
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    let value = object(&run);
+    assert_eq!(run.exit, 0);
+    assert_eq!(value["input"]["removed"][0]["path"], "revision1/gone.py");
+    assert_eq!(value["input"]["removed"][0]["change"], "removed");
+    assert_eq!(value["input"]["not_shown"], json!([]));
+}
+
+#[test]
+fn a_name_with_a_line_break_stops_the_run_before_anything_is_sent() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    setup.write("ws/change/n\nm.py", "q\n");
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    assert_eq!(run.exit, 2);
+    assert_eq!(run.stdout, "");
+    assert!(run.stderr.contains("control character"), "{}", run.stderr);
+    assert_eq!(stub.requests(), 0);
+    assert!(!log.exists());
+}
+
+#[test]
+fn a_link_for_the_diff_is_never_followed_and_stops_the_run() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    setup.write("outside.txt", "SECRET OUTSIDE\n");
+    fs::remove_file(setup.path("ws/change.diff")).expect("the diff");
+    symlink(setup.path("outside.txt"), setup.path("ws/change.diff")).expect("a link");
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    assert_eq!(run.exit, 2);
+    assert_eq!(run.stdout, "");
+    assert!(!run.stderr.contains("SECRET"), "{}", run.stderr);
+    assert_eq!(stub.requests(), 0);
+}
+
+#[test]
+fn an_empty_diff_with_trees_that_differ_is_a_usage_error_and_nothing_is_sent() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    setup.write("ws/change.diff", "");
+    let log = setup.log();
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    assert_eq!(run.exit, 2);
+    assert_eq!(
+        run.stderr,
+        "error: the diff is empty but the trees differ; nothing was sent"
+    );
+    assert_eq!(stub.requests(), 0);
+}
+
+#[test]
+fn a_log_that_is_a_link_is_refused_and_its_target_is_left_alone() {
+    let stub = Stub::start(vec![review("Never.")]);
+    let setup = Setup::new();
+    setup.write("target.jsonl", "");
+    let log = setup.log();
+    symlink(setup.path("target.jsonl"), &log).expect("a link");
+    let run = run_against(&stub.base_url, &setup.args("1.00", &log));
+    assert_eq!(run.exit, 2);
+    assert!(run.stderr.contains("is a link"), "{}", run.stderr);
+    assert_eq!(stub.requests(), 0);
+    assert_eq!(
+        fs::read_to_string(setup.path("target.jsonl")).expect("the target"),
+        ""
+    );
 }

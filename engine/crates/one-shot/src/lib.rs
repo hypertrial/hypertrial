@@ -143,6 +143,12 @@ pub fn run(args: &[String], ports: &Ports<'_>) -> Run {
         Ok(built) => built,
         Err(message) => return usage(&message),
     };
+    // The key is read before the request and the budget are looked at, so a key that cannot be read is a usage error first.
+    // Nothing was sent or written. A key that cannot be read, or a Keychain that gives no answer in time, is exit 2.
+    let key = match load_openai_key(ports.store, &SecretSource::openai_keychain()) {
+        Ok(key) => key,
+        Err(error) => return usage(&format!("the API key could not be read: {error}")),
+    };
     let context = Context {
         model: &options.model,
         summary: &built.summary,
@@ -151,11 +157,6 @@ pub fn run(args: &[String], ports: &Ports<'_>) -> Run {
     let request = match built.request {
         Ok(request) => request,
         Err(reason) => return finish(View::stop(Outcome::NotSent, reason), &context, 0, 0),
-    };
-    let key = match load_openai_key(ports.store, &SecretSource::openai_keychain()) {
-        Ok(key) => key,
-        // Nothing was sent or written. A key that cannot be read, or a Keychain that gives no answer in time, is a usage error.
-        Err(error) => return usage(&format!("the API key could not be read: {error}")),
     };
     let gateway = match Gateway::open(
         (ports.provider)(key),
@@ -250,7 +251,9 @@ fn completed(completion: Completion) -> View {
         usage,
     };
     match review {
-        Some(text) if text.is_empty() => malformed("the review is empty"),
+        Some(text) if text.trim().is_empty() => {
+            malformed("the review is empty or only white space")
+        }
         Some(text) => View {
             outcome: Outcome::Completed,
             review: Some(text),
@@ -278,10 +281,21 @@ fn error_view(error: CallError) -> View {
             );
             View::of_error(Outcome::Budget, reason, &error)
         }
-        CallError::BoundExceeded { .. } => View::stop(
-            Outcome::Failed,
-            "the provider reported more tokens than the reservation allowed",
-        ),
+        // The reply is kept when the provider sent one; its model and usage are then reported. A failed reply that exceeded
+        // the bound carries none.
+        CallError::BoundExceeded { completion, .. } => {
+            let reason = "the provider reported more tokens than the reservation allowed";
+            match completion {
+                Some(completion) => View {
+                    outcome: Outcome::Failed,
+                    review: None,
+                    reason: Some(reason.to_owned()),
+                    model_replied: Some(completion.response.model.clone()),
+                    usage: Some(completion.response.usage),
+                },
+                None => View::stop(Outcome::Failed, reason),
+            }
+        }
         // The error does not say whether the intent or the outcome could not be written. The outcome write can follow a
         // billed reply, so the call is `failed` rather than `not-sent`.
         CallError::Log { .. } => View::stop(
@@ -372,15 +386,9 @@ fn finish(view: View, context: &Context<'_>, spent_micro: u64, elapsed_ms: u64) 
         "input": {
             "files_sent": context.summary.files_sent,
             "bytes_sent": context.summary.bytes_sent,
-            "not_shown": context.summary.not_shown.iter().map(|item| json!({
-                "path": item.path,
-                "bytes": item.bytes,
-                "change": item.change.name(),
-            })).collect::<Vec<_>>(),
-            "links": context.summary.links.iter().map(|item| json!({
-                "path": item.path,
-                "change": item.change.name(),
-            })).collect::<Vec<_>>(),
+            "not_shown": listed_json(&context.summary.not_shown),
+            "removed": listed_json(&context.summary.removed),
+            "links": listed_json(&context.summary.links),
             "ignored": context.summary.ignored,
         },
     });
@@ -391,8 +399,23 @@ fn finish(view: View, context: &Context<'_>, spent_micro: u64, elapsed_ms: u64) 
     }
 }
 
-/// The attempts made and the request id of the last of them, as the transfer log records them. Zero attempts and no id when
-/// the log holds none, or cannot be read.
+/// The listed entries as the output gives them. A mark that the entry does not have is `null`.
+fn listed_json(items: &[input::Listed]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            json!({
+                "path": item.path,
+                "bytes": item.bytes,
+                "change": item.change.map(input::Change::name),
+            })
+        })
+        .collect()
+}
+
+/// The attempts made and the request id of the last of them, as the transfer log records them. An attempt counts when the log
+/// holds its intent, written before it was sent, or its outcome. Zero attempts and no id when the log holds none, or cannot be
+/// read.
 fn log_facts(path: &Path) -> (u32, Option<String>) {
     let Ok(text) = fs::read_to_string(path) else {
         return (0, None);
@@ -403,11 +426,13 @@ fn log_facts(path: &Path) -> (u32, Option<String>) {
     let mut attempts = 0;
     let mut request_id = None;
     for event in events {
-        if let LogEvent::Outcome(entry) = event
-            && entry.attempt > 0
-        {
-            attempts = attempts.max(entry.attempt);
-            request_id = entry.provider_request_id;
+        match event {
+            LogEvent::Intent(entry) => attempts = attempts.max(entry.attempt),
+            LogEvent::Outcome(entry) if entry.attempt > 0 => {
+                attempts = attempts.max(entry.attempt);
+                request_id = entry.provider_request_id;
+            }
+            _ => {}
         }
     }
     (attempts, request_id)
@@ -428,4 +453,45 @@ fn usage_json(usage: Option<Usage>) -> Value {
 /// Micro-dollars as a decimal string with six digits.
 fn usd(micro: u64) -> String {
     format!("{}.{:06}", micro / 1_000_000, micro % 1_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gateway_takes_only_a_sent_file_or_the_diff_as_a_source() {
+        let rule = allow_rule();
+        let allowed = [
+            Included::Path("revision1/a.py".to_owned()),
+            Included::Path("change/docs/guide.md".to_owned()),
+            Included::Path(input::DIFF_PATH.to_owned()),
+        ];
+        assert!(rule.check(&allowed).is_ok());
+        for path in [
+            "notes.txt",
+            "change/settings.toml",
+            "change.diff.bak",
+            "change/uv.lock",
+        ] {
+            let refused = [Included::Path(path.to_owned())];
+            assert!(rule.check(&refused).is_err(), "{path} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_failure_before_the_send_is_not_sent_only_when_nothing_was_charged() {
+        let refused = ProviderError::Transport {
+            before_send: true,
+            message: "the connection was refused",
+        };
+        assert_eq!(
+            provider_view(&refused, Cost::from_micro_dollars(0)).outcome,
+            Outcome::NotSent
+        );
+        assert_eq!(
+            provider_view(&refused, Cost::from_micro_dollars(1)).outcome,
+            Outcome::Failed
+        );
+    }
 }

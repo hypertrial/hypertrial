@@ -95,7 +95,7 @@ fn check_golden(name: &str, actual: &str) {
     );
 }
 
-fn listed(items: &[Listed]) -> Vec<(String, Option<u64>, Change)> {
+fn listed(items: &[Listed]) -> Vec<(String, Option<u64>, Option<Change>)> {
     items
         .iter()
         .map(|item| (item.path.clone(), item.bytes, item.change))
@@ -113,23 +113,35 @@ fn the_golden_request_holds_the_files_the_lists_and_the_paragraph_in_order() {
     assert_eq!(summary.files_sent, 5);
     assert_eq!(summary.bytes_sent, 40);
     assert_eq!(summary.ignored, vec!["notes.txt".to_owned()]);
+    // Each side is named on its own: a revision1/ entry carries a mark only when it is removed, and an identical change/ entry is
+    // not named. The removed file whose text was sent is in `removed`, not in `not_shown`.
     assert_eq!(
         listed(&summary.not_shown),
         vec![
-            ("change/LICENSE".to_owned(), Some(4), Change::Unchanged),
-            ("change/data.bin".to_owned(), Some(3), Change::Changed),
-            ("change/settings.toml".to_owned(), Some(18), Change::Changed),
+            ("revision1/LICENSE".to_owned(), Some(4), None),
+            ("revision1/data.bin".to_owned(), Some(3), None),
+            ("change/data.bin".to_owned(), Some(3), Some(Change::Changed)),
+            ("revision1/settings.toml".to_owned(), Some(7), None),
             (
-                "revision1/src/gone.py".to_owned(),
-                Some(12),
-                Change::Removed
+                "change/settings.toml".to_owned(),
+                Some(18),
+                Some(Change::Changed)
             ),
-            ("change/uv.lock".to_owned(), Some(12), Change::Changed),
+            ("revision1/uv.lock".to_owned(), Some(12), None),
+            ("change/uv.lock".to_owned(), Some(12), Some(Change::Changed)),
         ]
     );
     assert_eq!(
+        listed(&summary.removed),
+        vec![(
+            "revision1/src/gone.py".to_owned(),
+            Some(12),
+            Some(Change::Removed)
+        )]
+    );
+    assert_eq!(
         listed(&summary.links),
-        vec![("change/link.md".to_owned(), None, Change::Unchanged)]
+        vec![("revision1/link.md".to_owned(), None, None)]
     );
 
     // The sources are the sent files only, in the order of the request: revision1 first, then the changed or new files of change.
@@ -168,9 +180,10 @@ fn an_empty_file_is_listed_and_not_sent_because_the_gateway_refuses_an_empty_sou
     write(&root.path().join("ws"), "change.diff", b"");
     let input = build_in(root.path(), MODEL).expect("a readable workspace");
     assert_eq!(input.summary.files_sent, 0);
+    // The trees are identical, so the file is named once, on its revision1/ side, with no mark.
     assert_eq!(
         listed(&input.summary.not_shown),
-        vec![("change/empty.py".to_owned(), Some(0), Change::Unchanged)]
+        vec![("revision1/empty.py".to_owned(), Some(0), None)]
     );
     assert!(input.request.is_ok());
 }
@@ -209,7 +222,7 @@ proptest! {
         let root = tempfile::tempdir().expect("a temporary directory");
         write(&root.path().join("ws"), "revision1/a.py", b"x = 1\n");
         write(&root.path().join("ws"), "change/a.py", content.as_bytes());
-        write(&root.path().join("ws"), "change.diff", b"");
+        write(&root.path().join("ws"), "change.diff", b"-x = 1\n+x = 2\n");
         let header = content.split('\n').any(|line| line.starts_with("--- source "));
         let built = build_in(root.path(), MODEL);
         prop_assert_eq!(built.is_err(), header);
@@ -229,7 +242,10 @@ fn only_the_engines_source_names_are_sent() {
 
 #[test]
 fn an_empty_diff_is_not_a_source_and_the_lists_say_so() {
-    let root = golden_workspace();
+    // With an empty diff the two trees must be identical, so the lists say so.
+    let root = tempfile::tempdir().expect("a temporary directory");
+    write(&root.path().join("ws"), "revision1/a.py", b"x = 1\n");
+    write(&root.path().join("ws"), "change/a.py", b"x = 1\n");
     write(&root.path().join("ws"), "change.diff", b"");
     let request = request_of(build_in(root.path(), MODEL).expect("a readable workspace"));
     let parts = &request.messages[0].parts;
@@ -249,7 +265,7 @@ fn an_empty_diff_is_not_a_source_and_the_lists_say_so() {
         hypertrial_model::Part::Source { .. } => panic!("the first part is the text"),
     };
     assert!(
-        first.contains("Diff (change.diff): empty, so nothing changed"),
+        first.contains("Diff (change.diff): empty, and the two trees are identical"),
         "{first}"
     );
 }
@@ -263,7 +279,9 @@ fn the_request_text_holds_the_paragraph_and_the_lists_before_the_diff_and_the_fi
         hypertrial_model::Part::Text(text) => text.clone(),
         hypertrial_model::Part::Source { .. } => panic!("the first part is the text"),
     };
-    let paragraph = text.find("There are no file tools").expect("the paragraph");
+    let paragraph = text
+        .find("Where the text above says to read files with tools")
+        .expect("the paragraph");
     let lists = text.find("Listed as removed:").expect("the lists");
     assert!(paragraph < lists, "the lists follow the paragraph");
     assert!(
@@ -287,4 +305,122 @@ fn the_effort_the_output_names_is_the_effort_of_the_request_body() {
         hypertrial_model::REASONING_EFFORT
     );
     assert_eq!(hypertrial_model::REASONING_EFFORT, "xhigh");
+}
+
+/// A workspace with the given `revision1/` and `change/` files, and a diff.
+fn workspace(files: &[(&str, &[u8])], diff: &[u8]) -> TempDir {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    for (relative, bytes) in files {
+        write(&root.path().join("ws"), relative, bytes);
+    }
+    write(&root.path().join("ws"), "change.diff", diff);
+    root
+}
+
+#[test]
+fn an_old_file_that_is_empty_or_not_text_is_named_when_its_new_version_is_sent() {
+    let root = workspace(
+        &[
+            ("revision1/pkg/__init__.py", b""),
+            ("change/pkg/__init__.py", b"y = 1\n"),
+            ("revision1/latin.py", &[0xe9, b'\n']),
+            ("change/latin.py", b"e\n"),
+        ],
+        b"-x\n+y\n",
+    );
+    let input = build_in(root.path(), MODEL).expect("a readable workspace");
+    assert_eq!(
+        listed(&input.summary.not_shown),
+        vec![
+            ("revision1/latin.py".to_owned(), Some(2), None),
+            ("revision1/pkg/__init__.py".to_owned(), Some(0), None),
+        ]
+    );
+    assert_eq!(input.summary.files_sent, 2);
+}
+
+#[test]
+fn a_link_that_becomes_a_file_or_the_reverse_is_named_on_the_side_where_it_was() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let ws = root.path().join("ws");
+    write(&ws, "revision1/a.py", b"x = 1\n");
+    write(&ws, "change/a.py", b"x = 1\n");
+    write(&ws, "change.diff", b"-\n+\n");
+    std::os::unix::fs::symlink("a.py", ws.join("revision1/l.py")).expect("a link");
+    write(&ws, "change/l.py", b"real = 1\n");
+    write(&ws, "revision1/s.py", b"s = 1\n");
+    std::os::unix::fs::symlink("a.py", ws.join("change/s.py")).expect("a link");
+    let input = build_in(root.path(), MODEL).expect("a readable workspace");
+    assert_eq!(
+        listed(&input.summary.links),
+        vec![
+            ("revision1/l.py".to_owned(), None, None),
+            ("change/s.py".to_owned(), None, Some(Change::Changed)),
+        ]
+    );
+    assert!(input.summary.not_shown.is_empty());
+}
+
+#[test]
+fn a_name_with_a_control_character_in_either_tree_is_a_usage_error() {
+    for tree in ["revision1", "change"] {
+        for name in ["n\nm.py", "n\r.md", "t\tx.py"] {
+            let path = format!("{tree}/{name}");
+            let root = workspace(
+                &[
+                    ("revision1/a.py", b"x = 1\n"),
+                    ("change/a.py", b"x = 1\n"),
+                    (path.as_str(), b"x = 1\n"),
+                ],
+                b"",
+            );
+            let Err(error) = build_in(root.path(), MODEL) else {
+                panic!("a name with a control character in {tree}/ is a usage error");
+            };
+            assert!(error.contains("control character"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_link_for_the_diff_or_a_workspace_root_is_a_usage_error_and_never_followed() {
+    let root = tempfile::tempdir().expect("a temporary directory");
+    let ws = root.path().join("ws");
+    write(&root.path().join("outside"), "x.txt", b"outside\n");
+    write(&ws, "revision1/a.py", b"x = 1\n");
+    write(&ws, "change/a.py", b"x = 1\n");
+    write(&ws, "change.diff", b"");
+    fs::remove_file(ws.join("change.diff")).expect("the diff");
+    std::os::unix::fs::symlink(root.path().join("outside/x.txt"), ws.join("change.diff"))
+        .expect("a link");
+    let Err(error) = build_in(root.path(), MODEL) else {
+        panic!("a link for change.diff is a usage error");
+    };
+    assert!(error.contains("change.diff"), "{error}");
+
+    let root = workspace(&[("change/a.py", b"x = 1\n")], b"-\n+\n");
+    let ws = root.path().join("ws");
+    fs::create_dir_all(root.path().join("outside/revision1")).expect("a directory");
+    fs::remove_dir_all(ws.join("revision1")).ok();
+    std::os::unix::fs::symlink(root.path().join("outside/revision1"), ws.join("revision1"))
+        .expect("a link");
+    let Err(error) = build_in(root.path(), MODEL) else {
+        panic!("a link for revision1/ is a usage error");
+    };
+    assert!(error.contains("revision1/"), "{error}");
+}
+
+#[test]
+fn an_empty_diff_with_trees_that_differ_is_a_usage_error() {
+    let root = workspace(
+        &[("revision1/a.py", b"x = 1\n"), ("change/a.py", b"x = 2\n")],
+        b"",
+    );
+    let Err(error) = build_in(root.path(), MODEL) else {
+        panic!("an empty diff with differing trees is a usage error");
+    };
+    assert!(
+        error.contains("the diff is empty but the trees differ"),
+        "{error}"
+    );
 }
