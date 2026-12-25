@@ -353,31 +353,31 @@ Written on 2026-12-25, after the last engine run and before any engine report wa
 | Seven errored `revise` runs | $4.442557 |
 | All, of the $25.00 | $9.436023 |
 
-**What such a stop loses.** `sources-disagree` is the last model stage of `revise`. It starts only when every group of new checks has finished. It asks whether two sources disagree, one pair at a time, and yields questions, never findings. When it stops, the engine keeps its findings, commits and exits 0, with the stop in `new_checks.stopped`. So the seven errored runs hold a readable report, and their lists of findings are not cut short. They judged 46 pairs and left 60 unjudged. The gate counts them as unfinished all the same, because the rule was fixed before the runs: an end that is the model's own is an error, and a run that did not finish detects nothing and is not clean.
+**What such a stop loses.** `sources-disagree` is the last model stage of `revise`. It starts only when every group of new checks has finished. It asks whether two sources disagree, one pair at a time, and yields questions, never findings. When it stops, the engine keeps its findings, commits and exits 0, with the stop in `new_checks.stopped`. So the seven errored runs hold a readable report, and their lists of findings are not cut short. They judged 46 pairs and left 60 unjudged. The gate counts them as unfinished all the same. That was fixed before the runs, in two places: the rules above accept an end that is the model's own as an error, and the evaluator's instructions at the frozen commit `7e09abc7` (`scoring/README.md`) say that a run accepted as an error is unfinished, detects nothing and is not a clean healthy run.
 
 **The early stop was then certain without judging.** Three cases had each lost two of their three runs to such errors. Waiting-queue has 4 defects, 2 healthy or sound changes and 1 weak requirement. A sound change counts as healthy here, as it does for False findings.
 
 - If one of the three cases is healthy or sound, two healthy runs are not clean, and the gate stops.
-- If none is, at least two of the three are defects, since only one can be the weak requirement. Those two cannot be confirmed. So at most 2 of the 4 defects can be, whatever the nine other runs give. 3 are needed.
+- If none is, at least two of the three are defects, since only one can be the weak requirement. Those two cannot be confirmed. So at most 2 of the 4 defects can be, whatever the nine other runs give. 3 are needed, because the Opus count is 7 and ledger can add 4.
 
 The orchestrator paused the runs on this count alone. It had read no engine report and did not know the kind of any waiting-queue case. **Decided 2026-12-25** (owner's answer: "Stop here", to "Run the last 9 engine reviews anyway?"): the other nine runs are not made. This departs from the rule above that all 21 are recorded before judging. The nine could not have changed the outcome of the gate, for the reason just given.
 
-When the owner answered, the orchestrator had described the stop wrongly, as the engine throwing away the whole review. The owner was told the correction the same day, and that the nine runs can still be made.
+When the owner answered, the orchestrator had described the stop wrongly, as the engine throwing away the whole review. The owner was told the correction the same day, and that the nine runs can still be made. When this was written, the owner had given no further answer, so the decision stands as made. If the nine are made later, Gate 2A stays recorded as not passed. Their results are then reported apart, and neither the bars nor the second figure below is worked out again.
 
 **Gate 2A is recorded as not passed**, by the early stop. It counts as a miss, so the plan's one fix round, on set B, applies. Any spend on the fix round needs the owner's approval first.
 
 **The bars**, with the seven errored runs as unfinished:
 
-- **Detection:** "x of 4, ledger not run". Beside it, how many of the 4 defects had runs. Only one case has two completed runs, so x is at most 1.
+- **Detection:** "x of 4, ledger not run". Beside it, how many of the 4 defects had runs. Only one case has two completed runs, so x is at most 1. This says how often the engine finishes a run, and little about how well it finds defects.
 - **False findings:** clean runs, of the 6 healthy runs planned on waiting-queue. Lost runs are not clean. Runs that were not made are listed as not made, and are not clean either.
-- **Gaps:** the completed runs of its case that propose the missing claim, of 3. Not met unless 2 do. If the case has no runs, it is recorded as not measured.
+- **Gaps:** the completed runs of its case that propose the missing claim, of 3. Not met unless 2 do. If the case has no runs, it is recorded as not met, with the reason.
 - **Recheck cost:** no figure, so not met.
 
 **A second figure, beside the bars.** It sets no bar and changes none. It was decided after the seven errors were known, and before any report was opened, so it is no evidence that the gate would have been passed. It answers another question: what the engine finds when a stop in its last stage is not held against it.
 
-- It covers all 12 runs, completed and errored: three on each of four cases, of the seven on waiting-queue.
+- It covers all 12 runs, completed and errored: three on each of four cases, of the seven on waiting-queue. They are the first four in the order drawn before the runs.
 - It gives, by the same marking rule, the defects among the four cases that at least 2 of 3 runs detect, the runs that detect, the healthy or sound runs with a false finding, and the untrue claims in reports on defects.
-- Beside it stand the figures of the three comparison conditions on the same four cases. They come from marks already made.
+- Beside it stand the figures of the three comparison conditions on the same four cases. They come from marks already made. For the engine and for each condition, the totals are given both without and with the flagged reports, side by side.
 - Its questions are incomplete, because 60 pairs were not judged. The results say so.
 
 **How the 12 reports are judged.** The judging rule above holds, except for its timing: two judges mark every row separately, a third settles what they differ on, none of them has seen a report or mark of the comparison half, and none is told the Opus count. One set of marks serves the bars and the second figure. In addition:
