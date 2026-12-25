@@ -510,6 +510,38 @@ What the runs do not show:
 - *Who marks.* Two agents mark every finding, each alone. One is the writer of the defects. Neither has worked on the engine. A third settles what they differ on.
 - *What follows.* This sets no bar of the gate, and the owner decides. With 4 or 5 of 5 detected, the advice is to prepare set B; with 3 or fewer, to look into the misses first, which is free. The line is a judgement: the Detection bar asks 6 of 8, and 3 of 5 is a smaller share than that while 4 of 5 is not. But that bar counts a defect in 2 of 3 runs and compares with a one-shot read, and neither is done here. There is no healthy change among the five, so they say nothing about false findings on healthy code. Untrue findings are counted and reported.
 
+**Results of the five defects**, 2026-12-25. **4 of 5 are detected**, by the rule above, which leaves `step_changed` out. With it, all 5 would be. All five runs ended with exit 0 and no stop, and no answer was cut off. They are in the order in which they ran:
+
+| Defect | Findings: true with both marks, untrue | `step_changed` | Detected | New checks kept | Cost | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2. `len` never goes down after a `dequeue` | 3, 0 | 0 | Yes | 31 | $0.576349 | 29 min 28 s |
+| 4. `capacity` can be assigned | 3, 0 | 0 | Yes | 34 | $0.575348 | 30 min 18 s |
+| 3. A new item overtakes older ones after a partial drain | 4, 0 | 0 | Yes | 33 | $0.524360 | 27 min 33 s |
+| 5. A waiting `None` is lost and `dequeue` raises `QueueEmpty` | 4, 4 | 1, true | Yes | 24 | $0.665616 | 33 min 22 s |
+| 1. `enqueue` raises `QueueFull` one item too early | 0, 7 | 1, true | **No** | 22 | $0.637404 | 33 min 5 s |
+| Together | 14, 11 | 2, both true | 4 of 5 | 144 | $2.979077 of the $3.79 | 2 h 34 min |
+
+By the rule set beforehand, the advice to the owner is to prepare set B. The results also show what has to be looked at first:
+
+- **11 of the 25 findings are untrue.** They blame a claim that still holds for a break in another operation, which is what O108 was built to stop. O108 did see both breaks: each has its true `step_changed`, and 15 entries stand under `unchecked`. But it lets a check through as direct in two cases that it documents:
+  - *Defect 1, all 7.* They come from checks stored with the base. Those write a plain `enqueue` as `returns: null`, and O108 takes a null from an ordinary call for a value that the check tests. The checks that the runs added write `completes`, and the broken `enqueue` blocked those as intended. Six of the seven claims stand in the report twice, as a finding and as unchecked. The later base that Terra built also writes every plain `enqueue` as `returns: null`, so a new base is no way out.
+  - *Defect 5, all 4.* The claims are on `enqueue` and `capacity`, and the check had reached them before a later `dequeue` broke. From then on O108 counts every failure of the check as the claim's.
+- **Defect 1 is missed because of this, and not because nothing showed it.** `step_changed` names `enqueue`, the exception, and the shortest sequence. Whether such a finding can detect a defect is one of the points still to settle for set B. This result is a reason to settle it with care, and none to change the rule for these five.
+
+**The stored checks alone**, without a model and in no total: for defect 1 the same 7 claims, 1 `step_changed` and 2 entries under `unchecked`; for defect 3 one finding, on a claim that the paid run also reports and that is true; for defects 2, 4 and 5 nothing. So for those three only the new checks showed the defect.
+
+**How they were marked.** Two agents marked all 27 findings, each alone, by tracing the code without running it. They agreed on all three answers for 25. A third settled two, deciding them before it read the two views:
+
+- One of the seven of defect 1: "enqueue on a full queue of capacity 3 ... length stays 3". It is untrue, because the claim is about a queue that holds 3 items, and the changed code never gets there. If "full" meant the point at which the changed queue refuses, it would be true, and defect 1 would be detected. So **the total rests on this reading**: it is 4 on one and 5 on the other.
+- One of defect 4: only the claim's last clause, "size never exceeds capacity", fails. It has both marks. The other two findings of defect 4 have them too, so the result does not depend on it.
+
+Limits:
+
+- One marker wrote the defects, so that marking is not blind. Neither the second marker nor the third knew what the writer expected.
+- The writer worked from the practice code alone, but the app also showed it this repository's agent instructions, a memory index and recent commit titles. It says that it did not use them. The markers were shown the same.
+- Each defect ran once, on small code of one class, and there was no healthy change and no one-shot read beside it. So 4 of 5 is not to be read against the Detection bar.
+- The digests that set the order are those of the changed `queue.py`.
+
 **Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
