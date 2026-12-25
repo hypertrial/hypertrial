@@ -410,7 +410,7 @@ Written on 2026-12-25, after the last mark. The rules are those of the section a
 
 | Bar | Result |
 | --- | --- |
-| Detection | 1 of 4, ledger not run. 2 of the 4 defects had runs. The Opus count to reach was 7 of 8 on both targets, with flagged reports counted (6 without) |
+| Detection | 1 of 4, ledger not run. 2 of the 4 defects had runs. The Opus count to reach was 7 of 8 across both targets, with flagged reports counted (6 without) |
 | False findings | 1 clean run of the 6 healthy runs planned. 2 ended as errors and 3 were not made. None of the 3 recorded runs has a false finding |
 | Gaps | Not met: a `revise` run cannot propose a missing claim |
 | Recheck cost | No figure, so not met |
@@ -426,7 +426,7 @@ Written on 2026-12-25, after the last mark. The rules are those of the section a
 | Weak requirement questioned or flagged as expected, runs of 3 | 0 | 0 | 0 | 0 |
 | Cost of the 12 runs | $9.436023, with the three base builds ($2.049467) that all 21 runs would have shared | $1.036524 | $0.055376 | $0.080172 |
 
-One of the engine's three detecting runs is an errored run. Counting completed runs only, 2 of the 6 runs detect, and the same defect is confirmed. The untrue claims of the comparison conditions are counted from their judges' notes, which state zero for each report.
+One of the engine's three detecting runs is an errored run. If that errored run is not counted as detecting, 2 of the 6 runs detect, and the same defect is confirmed. The untrue claims of the comparison conditions are counted from their judges' notes, which state zero for each report.
 
 **What the engine reported.** The 12 reports hold 50 findings, all in the three runs on one defect. 13 match the defect. 37 are untrue. The three runs on the other defect have no finding.
 
@@ -435,13 +435,13 @@ One of the engine's three detecting runs is an errored run. Counting completed r
 **How firm this is.**
 
 - It is one confirmed defect out of two, on one target. It does not show that the engine finds more than a one-shot read. Without the flagged reports the engine is ahead by one defect. With them it is level.
-- The four cases are the first four in the order drawn before the runs. The runs then stopped, so they are fewer than planned and say nothing about the other three.
+- The four cases are the first four in the order drawn before the runs. The runs then stopped, so there are fewer runs than planned, and they say nothing about the other three.
 - The comparison is not like for like. The engine ran on GPT-6.1 Terra at effort `xhigh`, and the three comparison conditions on Claude models. A difference can come from the model as well as from the method. The reads that would separate the two are the second set of 36, which waits for the owner's yes.
 - An engine finding was flagged also when it left open whether the change is a break. A comparison report was flagged only when it said that it is not one. The comparison was not marked again.
 - The two judges differed on 3 marks of the first sheet, all on whether a finding presents a break, and on none of the second. The third judge settled the 3 as "no". None touches the 37.
 - **All questions of the `revise` runs are missing, not only those of the 60 pairs left unjudged.** `EngineReport::from_revise`, in the engine, writes an empty `suspected` list where `docs/v2-orchestration.md` asks for the pairs that disagree. Base builds are not affected. The evaluator saw 0 questions in all 12 reports. How many of the 127 judged pairs (46 in errored runs, 81 in completed runs) disagreed is not known: the engine wrote it to a stage log in each run's own copy of the store, and the evaluator deletes that copy after the run. The fault was found after the last mark and before the totals were made. Of the figures here it touches only the engine's 0 of 3 on the weak requirement, which is therefore a lower bound. No bar reads questions.
 - The tool that runs the agents refused the second judge's first command, which prints the patches. That judge had not opened a patch, the key or a sheet. The owner allowed the judges to read the patches and key in their own folders ("Yes, let them", 2026-12-25), and the judge then started from the beginning.
-- The orchestrator sees totals only. Twice it learned slightly more: how the first judge had run its checks, before the second judge had marked, and the counts by kind above, after the totals. It opened no sheet, mark, note, map or key. No rule, sheet or script was changed after the first mark. The second figure was fixed before that. The choice of what the fix round has to answer does rest on the counts by kind.
+- **The orchestrator learned more than totals**, which goes past the rule above that it never sees a case with its result until the gate is over. First, before the second judge had marked, the first judge's report described how it had run its checks, which hints at how the findings are spread over the cases. Second, after the totals, the orchestrator asked for the counts by kind above and was told how the 50 findings are spread over the runs. That is a result by case, though no case was named. It opened no sheet, mark, note, map or key. No rule, sheet or script was changed after the first mark. The second figure was fixed before that. The choice of what the fix round has to answer does rest on the counts by kind.
 
 **How it was checked.** The script that makes the totals was reviewed before any mark. An evaluator verifier then rebuilt the bars, both versions of the second figure, the count of untrue claims and the costs with a script of its own, without reading the first one. It checked the other numbers and the digests here against the files. It first gave 2 of 6 detecting runs, by the bars' rule for errored runs. It withdrew that on the words of the section above, which has the second figure cover errored runs. The marks of the first sheet were frozen before the second sheet was given out.
 
