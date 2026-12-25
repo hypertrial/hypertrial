@@ -270,7 +270,7 @@ If the engine, the evaluator, the `claude` tool, a model, an image, a set, a bud
 
 ### The engine half on GPT-6.1 Terra
 
-Written on 2026-12-24, before any engine run on set A.
+Written on 2026-12-24, before any engine run on set A. What happened, with the changes it led to for the judging and the reads, is under [how it ended](#how-the-engine-half-on-waiting-queue-ended).
 
 **Why the model changed.** What is left of the $60 cannot pay for the engine half on Opus (see the expected costs above). On 2026-12-24 the owner brought the deferred OpenAI provider forward, chose `gpt-6.1-terra` at effort `xhigh`, and approved four trial runs for at most $9.25, within a limit of $10. The provider is described in [the OpenAI provider spec](v2-openai-provider.md).
 
@@ -344,24 +344,50 @@ A run starts only when its whole budget still fits in the pool. For an engine ru
 
 Written on 2026-12-25, after the last engine run and before any engine report was opened for judging.
 
-**The runs ended at 12 of 21.** Seven of the 12 recorded `revise` runs ended in an error, all for one cause: in `sources-disagree`, an answer ran to the output limit of 32,768 tokens, and the engine then ends the whole run. Under the rules above each was accepted as an error, with no retry. Five runs completed. Four of the seven waiting-queue cases have all their runs recorded, and three cases have none. The three base builds were completed, with 0, 1 and 2 resumes after the same kind of stop. The engine half has cost $9.436023 of its $25.00, base builds and lost runs included.
+**The runs ended at 12 of 21.** Four of the seven waiting-queue cases have their three `revise` runs recorded. The other three have none. Five runs completed. Seven are recorded as errors, all for one cause: in `sources-disagree`, an answer ran to the output limit of 32,768 tokens. Each was accepted as an error under the rules above, with no retry.
 
-**The early stop was then certain without judging.** Three cases had each lost two of their three runs. A lost run detects nothing and is not clean. Waiting-queue has 4 defects, 2 healthy or sound changes and 1 weak requirement, so at most one of the three cases is the weak requirement. If either of the others is healthy, two healthy runs are not clean. If both are defects, at most 2 of 4 defects can be confirmed, fewer than the 3 needed. Every mix meets the early stop.
+| Cost | Dollars |
+| --- | --- |
+| Three base builds, completed after 0, 1 and 2 resumes for the same kind of stop | $2.049467 |
+| Five completed `revise` runs | $2.943999 |
+| Seven errored `revise` runs | $4.442557 |
+| All, of the $25.00 | $9.436023 |
 
-The orchestrator paused the runs on this count alone. It had read no engine report and did not know the kind of any waiting-queue case. **Decided 2026-12-25** (owner's answer: "Stop here", to "Run the last 9 engine reviews anyway?"): the other nine runs are not made. This departs from the rule above that all 21 are recorded before judging. No result of a report was used, and the nine could not have changed the outcome of the gate.
+**What such a stop loses.** `sources-disagree` is the last model stage of `revise`. It starts only when every group of new checks has finished. It asks whether two sources disagree, one pair at a time, and yields questions, never findings. When it stops, the engine keeps its findings, commits and exits 0, with the stop in `new_checks.stopped`. So the seven errored runs hold a readable report, and their lists of findings are not cut short. They judged 46 pairs and left 60 unjudged. The gate counts them as unfinished all the same, because the rule was fixed before the runs: an end that is the model's own is an error, and a run that did not finish detects nothing and is not clean.
 
-**What is recorded, and how the rest is judged:**
+**The early stop was then certain without judging.** Three cases had each lost two of their three runs to such errors. Waiting-queue has 4 defects, 2 healthy or sound changes and 1 weak requirement. A sound change counts as healthy here, as it does for False findings.
 
-- **Gate 2A is recorded as not passed.** It counts as a miss, so the plan's one fix round, on set B, applies. Any spend on it needs the owner's approval first.
-- **The five completed reports are judged** by the judging rule above: two judges who mark every row separately, a third for what they differ on, none of whom has seen a report or mark of the comparison half or is told the Opus count. They are told that some runs have no report.
-- **Detection** is given as "x of 4, ledger not run", with the number of the 4 defects that had runs. Only one case has two completed runs, so x is at most 1. This says how often the engine finishes a run, and little about how well it finds defects.
-- **False findings** are given as clean runs out of the healthy runs recorded, with lost runs not clean.
-- **Gaps** is given as measured if its case had runs, and as not measured if it had none. **Recheck cost** has no figure, so it is not met.
-- **Beside the bars, and setting none:** how many completed runs detect, out of the completed runs on defects, and the untrue claims in them. Runs that were not made are listed as not made. They are not counted as lost.
+- If one of the three cases is healthy or sound, two healthy runs are not clean, and the gate stops.
+- If none is, at least two of the three are defects, since only one can be the weak requirement. Those two cannot be confirmed. So at most 2 of the 4 defects can be, whatever the nine other runs give. 3 are needed.
 
-**The first 36 reads by Terra are void.** They cost $0.768520. The operator's script put the evaluator's scratch folder inside a Git checkout. There `git apply` reported success and changed nothing, so in all 36 reads the model saw unchanged code and an empty diff. They are not judged and are in no total. The comparison half is not affected: none of its 108 runs has an empty diff. Nor are the engine runs: their scratch folder is not inside a checkout. The evaluator now refuses a case whose patch is not applied (`hypertrial-targets-eval` main `2ecee6221851462a90cbd938993eb0e8b5244012`).
+The orchestrator paused the runs on this count alone. It had read no engine report and did not know the kind of any waiting-queue case. **Decided 2026-12-25** (owner's answer: "Stop here", to "Run the last 9 engine reviews anyway?"): the other nine runs are not made. This departs from the rule above that all 21 are recorded before judging. The nine could not have changed the outcome of the gate, for the reason just given.
 
-**A second set of 36 reads is prepared and not started. It waits for the owner's yes.** If it runs, only these things differ from the reads described above:
+When the owner answered, the orchestrator had described the stop wrongly, as the engine throwing away the whole review. The owner was told the correction the same day, and that the nine runs can still be made.
+
+**Gate 2A is recorded as not passed**, by the early stop. It counts as a miss, so the plan's one fix round, on set B, applies. Any spend on the fix round needs the owner's approval first.
+
+**The bars**, with the seven errored runs as unfinished:
+
+- **Detection:** "x of 4, ledger not run". Beside it, how many of the 4 defects had runs. Only one case has two completed runs, so x is at most 1.
+- **False findings:** clean runs, of the 6 healthy runs planned on waiting-queue. Lost runs are not clean. Runs that were not made are listed as not made, and are not clean either.
+- **Gaps:** the completed runs of its case that propose the missing claim, of 3. Not met unless 2 do. If the case has no runs, it is recorded as not measured.
+- **Recheck cost:** no figure, so not met.
+
+**A second figure, beside the bars.** It sets no bar and changes none. It was decided after the seven errors were known, and before any report was opened, so it is no evidence that the gate would have been passed. It answers another question: what the engine finds when a stop in its last stage is not held against it.
+
+- It covers all 12 runs, completed and errored: three on each of four cases, of the seven on waiting-queue.
+- It gives, by the same marking rule, the defects among the four cases that at least 2 of 3 runs detect, the runs that detect, the healthy or sound runs with a false finding, and the untrue claims in reports on defects.
+- Beside it stand the figures of the three comparison conditions on the same four cases. They come from marks already made.
+- Its questions are incomplete, because 60 pairs were not judged. The results say so.
+
+**How the 12 reports are judged.** The judging rule above holds, except for its timing: two judges mark every row separately, a third settles what they differ on, none of them has seen a report or mark of the comparison half, and none is told the Opus count. One set of marks serves the bars and the second figure. In addition:
+
+- A script outside the evaluator makes the rows, because the evaluator's own sheet shows which runs were errors. It takes the text from the evaluator's functions, gives every run the same kinds of row in one shuffled order, and shows nothing about a stop, a cost or a time. The map from rows to runs is kept from the judges.
+- The findings are judged first, on a sheet of their own. The questions and the rows about a whole run come after, on a second sheet, because a run with few questions could be guessed to be a stopped one. The marks of the first sheet are not changed after the second is opened.
+
+**The first 36 reads by Terra are void.** They cost $0.768520. The operator's script put the evaluator's scratch folder inside a Git checkout. There `git apply` reported success and changed nothing, so in all 36 reads the model saw unchanged code and an empty diff. They are not judged and are in no total of the gate. Their cost counts toward the $9 approved. The comparison half is not affected: none of its 108 runs has an empty diff. Nor are the engine runs: their scratch folder is not inside a checkout. The evaluator now refuses a case whose patch is not applied (`hypertrial-targets-eval` main `2ecee6221851462a90cbd938993eb0e8b5244012`).
+
+**A second set of 36 reads is prepared and not started. It waits for the owner's yes.** The evaluator and the plans changed, so under the change rule above that yes also covers these changes on set A. The reads set no bar. If they run, only these things differ from the reads described above:
 
 | Item | Second set of reads |
 | --- | --- |
