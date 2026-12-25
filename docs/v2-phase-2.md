@@ -10,7 +10,7 @@ Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end o
 
 **Decided 2026-12-22.** The owner accepted all nine open decisions of the 2026-12-19 draft, as recommended, with one dated revision allowed after the first live run.
 
-**Category** means the finding kind (`sources_disagree`, `behavior_changed` or `breaks_approved_claim`) throughout this brief.
+**Category** means the finding kind (`sources_disagree`, `behavior_changed`, `step_changed` (O108) or `breaks_approved_claim`) throughout this brief.
 
 1. **Thresholds.** 20 answered findings before a category can earn blocking. The 80% and 30-point bars apply to the deferred parts. The 10% switch-off, the 16-of-20 triage bar and the 20-finding blocking threshold apply in 2B. The dated revision above applies to these.
 2. **Switch-off window.** The last 20 answered findings, per category. A category is re-enabled when the owner lists it again in `settings`.
@@ -478,7 +478,7 @@ Not in this round: the harness, the record formats, the first requests of every 
 | `revise` on the harmless change | $1.50 |
 | All, at most | $5.00 |
 
-They pass when the defect is reported, no reported claim is untrue for the reason of O108, the harmless change gives no finding, any question reaches the report, and each run ends with exit 0 and no stop. A cut-off may not happen in them, so O106 rests on its tests. A run that stops on its cap is reported, and the cap is not raised.
+They pass when the defect is reported, no reported claim is untrue for the reason of O108, the harmless change gives no finding, and each run ends with exit 0 and no stop. Neither change touches a document or a test, so no question is asked in them, and a cut-off in a base build may not happen. So O106 and O107 rest on their tests, and so does the first of O108's two rules. A run that stops on its cap is reported, and the cap is not raised.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
 
@@ -518,7 +518,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 | Node | Fields | Validation |
 | --- | --- | --- |
 | `decision` | `kind` (`approve`, `reject`, `weaken`, `ruling`), `claim_digest`, `assumption_digests`, `reason`, `seconds` | Person provenance: role `b`, or `c` for `ruling`. Delegated provenance for `approve` only. The owner approves assumptions with the claim. A `ruling` answers one finding |
-| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. A survivor stays a `proposed` claim for the owner. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
+| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `step_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. A survivor stays a `proposed` claim for the owner. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
 | `triage` | `class` (`harness`, `mapping`, `model`, `code`) | One per failed result |
 | `confirmation` | `minimized` (trace), `fresh_outcome`, `rank`, `suggested_fix` | One per finding |
 | `review` | `ordinal`, `blind`, `verdict` (`confirmed`, `rejected`) | Two per finding, the first blind, differing in `call` or `actor` |
