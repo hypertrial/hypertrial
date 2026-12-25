@@ -171,24 +171,48 @@ pub fn new_checks_lines(report: &ReviseReport) -> Vec<String> {
                     safe_text(sentence)
                 ));
             }
-            FindingEntry::StepChanged {
-                operation,
-                change,
-                check,
-                added_claim,
-                ..
-            } => {
-                let added = if *added_claim {
-                    " (on a claim added by the new checks)"
-                } else {
-                    ""
-                };
-                lines.push(format!(
-                    "finding step changed {}: {change} at check {check}{added}",
-                    safe_text(operation)
-                ));
-            }
+            // A step_changed is printed by `unchecked_lines`, for every revision.
+            FindingEntry::StepChanged { .. } => {}
         }
+    }
+    lines
+}
+
+/// The stderr lines of a revision for its `step_changed` findings and for the claims it could not check (O108): one line for
+/// each step_changed, and one line with the number of claims, not of entries. A repeat that returns its report prints neither,
+/// as a stored revision does.
+fn unchecked_lines(report: &ReviseReport) -> Vec<String> {
+    if report.already_applied {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for finding in &report.findings {
+        if let FindingEntry::StepChanged {
+            operation,
+            change,
+            check,
+            added_claim,
+            ..
+        } = finding
+        {
+            let added = if *added_claim {
+                " (on a claim added by the new checks)"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "finding step changed {}: {change} at check {check}{added}",
+                safe_text(operation)
+            ));
+        }
+    }
+    let claims: std::collections::BTreeSet<&RecordId> =
+        report.unchecked.iter().map(|entry| &entry.claim).collect();
+    if !claims.is_empty() {
+        lines.push(format!(
+            "claims that could not be checked: {}",
+            claims.len()
+        ));
     }
     lines
 }
@@ -220,6 +244,7 @@ pub fn revise(report: &ReviseReport) -> Result<(Value, Vec<String>), serde_json:
     let faults = revise_faults(report);
     let mut lines = fault_lines(&faults, "revise");
     lines.extend(question_lines(&report.suspected));
+    lines.extend(unchecked_lines(report));
     let object = json!({
         "format": FORMAT,
         "command": "revise",
@@ -487,7 +512,7 @@ mod tests {
     use hypertrial_orchestration::ports::ModelProvider;
     use hypertrial_orchestration::revise::{
         DroppedEntry, FindingEntry, Identity, InexpressibleEntry, KeptEntry, NewChecksReport,
-        ReviseReport, STEP_RESUME_FLAGS, STEP_RESUME_FLAGS_OPENAI,
+        ReviseReport, STEP_RESUME_FLAGS, STEP_RESUME_FLAGS_OPENAI, UncheckedEntry,
     };
     use serde_json::json;
 
@@ -616,6 +641,87 @@ mod tests {
                 &"question for claims clm-0001 and clm-0002, in docs/spec.md and tests/test_queue.py: should a full queue keep the new item"
                     .to_owned()
             ),
+            "{lines:?}"
+        );
+    }
+
+    /// A revise without the new-checks step, whose one step_changed blocks three entries of two claims (O108).
+    fn plain_unchecked_report(already_applied: bool) -> ReviseReport {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        report.new_checks = None;
+        report.already_applied = already_applied;
+        report.findings = vec![FindingEntry::StepChanged {
+            operation: "pkg.WaitingQueue.dequeue".to_owned(),
+            change: "raised".to_owned(),
+            exception: Some("pkg.QueueEmpty".to_owned()),
+            check: id("chk-0060"),
+            steps: Vec::new(),
+            expected: serde_json::Value::Null,
+            got: serde_json::Value::Null,
+            added_claim: false,
+        }];
+        let entry = |claim: &str, check: &str| UncheckedEntry {
+            claim: id(claim),
+            sentence: "the sentence".to_owned(),
+            checks: vec![id(check)],
+            obligations: vec!["the obligation".to_owned()],
+            operation: "pkg.WaitingQueue.dequeue".to_owned(),
+            change: "raised".to_owned(),
+            exception: Some("pkg.QueueEmpty".to_owned()),
+            added_claim: false,
+        };
+        report.unchecked = vec![
+            entry("clm-0011", "chk-0060"),
+            entry("clm-0011", "chk-0061"),
+            entry("clm-0021", "chk-0060"),
+        ];
+        report
+    }
+
+    #[test]
+    fn a_fresh_plain_revise_prints_each_step_changed_and_the_number_of_claims_not_checked() {
+        let report = plain_unchecked_report(false);
+        let (_, lines) = revise(&report).expect("the revise object");
+        assert!(
+            lines.contains(
+                &"finding step changed pkg.WaitingQueue.dequeue: raised at check chk-0060"
+                    .to_owned()
+            ),
+            "{lines:?}"
+        );
+        // Three entries of two claims: the count is of claims.
+        assert!(
+            lines.contains(&"claims that could not be checked: 2".to_owned()),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("finding behavior changed")),
+            "a plain revise prints no behavior_changed line: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_repeat_that_returns_its_report_prints_neither_line() {
+        let report = plain_unchecked_report(true);
+        let (_, lines) = revise(&report).expect("the revise object");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("finding step changed")
+                    || line.starts_with("claims that could not be checked")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_revise_with_the_new_checks_step_prints_the_count_too() {
+        let mut report = stepped_report(false, Cost::from_micro_dollars(0));
+        report.unchecked = plain_unchecked_report(false).unchecked;
+        let (_, lines) = revise(&report).expect("the revise object");
+        assert!(
+            lines.contains(&"claims that could not be checked: 2".to_owned()),
             "{lines:?}"
         );
     }

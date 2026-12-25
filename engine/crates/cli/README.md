@@ -171,7 +171,8 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
   `environment` is the runner's when the run checked, and the environment its head recorded for a no-op or an already
   applied change (`null` when that head records none, as a report from before the field does). It is `{harness_sha256,
-  image_id}` otherwise (O88).
+  image_id}` otherwise (O88). `report` has `unchecked` when a claim could not be checked (O108): each entry has its `claim`,
+  `sentence`, `checks`, `obligations` and the `operation`, `change` and `exception` of its cause. It is left out when there are none.
 - `check`: `report`, the engine report of the revision (`hypertrial-engine-report/1`), and beside it `check_runs`,
   `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. The report holds the revision, `network`,
   `environment` (the runner's, `{harness_sha256, image_id}`, which the network is checked under), `spent_usd` (always
@@ -219,6 +220,10 @@ prints one line per fact, and a revise without the step prints none of them:
 - `cost of the new checks: <usd> dollars`
 - `finding behavior changed <claim>: <sentence>` for each finding of the revision, with ` (on a claim added by the new
   checks)` for a finding on an added claim. A finding is a result, and it exits 0, as it does without the step.
+- `finding step changed <operation>: <change> at check <check>` for each `step_changed` finding (O108), and
+  `claims that could not be checked: <n>`, the number of claims and not of entries, when a claim could not be checked. Both are
+  printed by a fresh revise, with or without the step, and neither by a repeat that returns its report. A `step_changed` and an
+  unchecked claim are results and exit 0, as a finding does.
 - `cause: <message>`, after a stop whose `ant` sign-in the provider refused (401 or 403) or could not read, or a keychain key
   the provider refused: the credential error's message, such as `the API rejected the sign-in (status 401)`. A step prints
   no `hint:` line, since a stop of the step is final, and no hint names a resume that would finish it.
@@ -410,6 +415,8 @@ The end-to-end tests cover:
 - A fresh build over an existing head, which exits 1 and leaves the store unchanged.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
 - A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
+- The stderr lines of `step_changed` and of the unchecked count are unit tests in `output.rs`. The end-to-end tests above run no
+  blocked break.
 - A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
   reports `behavior_changed` findings and downgraded claims.
 - A `check` with the runner down, which exits 4 and commits nothing.

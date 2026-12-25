@@ -1,8 +1,8 @@
 # hypertrial-decision
 
 Pure decision functions for the v2 prototype: the status rule (V2-003), claim identity and carry-over, the judgement of
-proposed matches for orphans, the survivors of the search for useless implementations (V2-007), and the counted findings,
-unjudged candidates and listings.
+proposed matches for orphans, the survivors of the search for useless implementations (V2-007), the counted findings (with
+the blocked checks of one break, O108), unjudged candidates and listings.
 
 The crate does no I/O and reads no clock, randomness, thread or model. Every function is deterministic, total and returns
 a typed `DecisionError` instead of panicking. Every list it returns is sorted, so its output does not depend on the order
@@ -178,7 +178,9 @@ new network gives a network that validates.
 
 | Output | Type | Counted in a bar? |
 | --- | --- | --- |
-| Behavior Changed | `Finding::BehaviorChanged` from `carry_findings(previous, report)`, each changed check with its obligation (`ChangedCheck`) | Yes, as a finding |
+| Behavior Changed | `Finding::BehaviorChanged` from `carry_findings(previous, report)` or `blocked_findings`, each direct changed check with its obligation (`ChangedCheck`) | Yes, as a finding |
+| Step Changed | `Finding::StepChanged` from `blocked_findings`, one for each cause of the blocked checks of claims that pass the gate (O108) | Yes, as a finding |
+| Unchecked claim | `Blocked::unchecked`, each claim with the cause of its blocked checks (O108) | No: a listing |
 | Proposed missing claim (survivor) | `Finding::ProposedMissingClaim` from `survivor_findings` | Yes, as a finding |
 | Sources Disagree | `Candidate::SourcesDisagree` from `source_candidates` | No: a candidate is unjudged |
 | Orphans | `CarryoverReport::orphans()` | No: a listing |
@@ -194,6 +196,15 @@ discharges one of the claim's obligations, so that error means `previous` is not
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
 differs from the revision judged.
 
+**One break, reported as one (O108).** A changed check whose first mismatch comes before its claim's subject is reached did not
+test the claim. `blocked_findings(previous, report, trails)` takes the trail of each changed check, which orchestration reads from
+the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A (a set-up step breaks before the
+subject is entered, and the base enters the subject after the break, or the changed run never does) or by rule B (a step that
+only had to end raises, with no observation, before the last step). A blocked check gives the claim no `behavior_changed`.
+Each cause (operation, change and exception) of a blocked pair of a claim that passes the gate gives one `step_changed`, naming
+the claims of its group, and each such claim is listed in `unchecked` with the cause. A claim the gate holds back is listed
+nowhere. `carry_findings` is `blocked_findings` with no trails, so every check is direct.
+
 **Sources Disagree candidates.** Two stated claims on the same subject that cite a document or test source each, where one
 source differs from the other. The condition text is not compared. A candidate is a pair to read, not a contradiction, and
 it is not counted.
@@ -208,7 +219,7 @@ it is not counted.
 | Identity: pooled 90%, every orphan listed | `SuccessCheck::verified`; `orphans()` |
 | Detection | Not computed here. A seeded defect is reported as a `BehaviorChanged` or `ProposedMissingClaim` finding, and the harness counts it |
 | Recheck cost | Not computed here |
-| False findings | Count of `Finding` values from `carry_findings` and `survivor_findings` on the healthy and sound changes. Candidates and listings are excluded |
+| False findings | Count of `Finding` values from `blocked_findings` (or `carry_findings`) and `survivor_findings` on the healthy and sound changes; a `StepChanged` counts as one finding. Candidates and listings, including `Unchecked`, are excluded |
 | Gaps: survivor reported as proposed missing claim | `Finding::ProposedMissingClaim` from `survivor_findings` |
 | Gaps: each degenerate implementation per claim | `SearchOutcome` per implementation and claim |
 | Sources Disagree: a finding naming both documents | Not met as written: the bar asks for a finding, but a candidate is not a finding. See the open questions |

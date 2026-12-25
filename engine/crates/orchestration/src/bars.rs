@@ -318,6 +318,7 @@ mod tests {
             environment: None,
             spent_usd: Cost::from_micro_dollars(0),
             findings: Vec::new(),
+            unchecked: Vec::new(),
             suspected: Vec::new(),
             sources_cut_off: Vec::new(),
             identity: None,

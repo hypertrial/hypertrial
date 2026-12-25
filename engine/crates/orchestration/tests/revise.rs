@@ -1101,6 +1101,62 @@ fn an_unreadable_base_log_leaves_the_check_direct() {
 }
 
 #[test]
+fn the_engine_report_keeps_the_unchecked_entries_when_stored_printed_and_returned_on_a_repeat() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let change = change_tree(&ws.scratch("change"), "init_raises");
+    let first = run_revise(&ws, &base_revision, &base, &change, &harness_logs()).expect("revise");
+    assert!(!first.unchecked.is_empty());
+
+    // Stored: the report the fresh revise wrote as the head's.
+    let stored_bytes = Ledger::head_report(&ws.store, &first.revision)
+        .expect("the head report")
+        .expect("a stored report");
+    let stored: Value = serde_json::from_slice(&stored_bytes).expect("JSON");
+    assert_eq!(
+        stored["unchecked"],
+        serde_json::to_value(&first.unchecked).expect("the entries")
+    );
+
+    // Returned and printed: a repeat recomputes the report, and the CLI prints the engine report of it.
+    let again = run_revise_into(
+        &ws,
+        &base_revision,
+        &base,
+        &change,
+        &harness_logs(),
+        &ws.scratch("out-again"),
+    )
+    .expect("the repeat");
+    assert_eq!(
+        again.unchecked, first.unchecked,
+        "the repeat returns the entries"
+    );
+    let printed = EngineReport::from_revise(&again)
+        .expect("the engine report")
+        .canonical_json()
+        .expect("its bytes");
+    assert_eq!(
+        printed, stored_bytes,
+        "the repeat prints the report that was stored"
+    );
+}
+
+#[test]
+fn a_report_with_no_unchecked_entry_has_no_unchecked_key() {
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap(&ws);
+    let change = change_tree(&ws.scratch("change"), "comment");
+    let report = run_revise(&ws, &base_revision, &base, &change, &all_pass()).expect("revise");
+    assert!(report.unchecked.is_empty());
+    let stored_bytes = Ledger::head_report(&ws.store, &report.revision)
+        .expect("the head report")
+        .expect("a stored report");
+    let stored: Value = serde_json::from_slice(&stored_bytes).expect("JSON");
+    assert!(stored.get("unchecked").is_none(), "{stored}");
+}
+
+#[test]
 fn behavior_changed_finding_carries_the_stored_sentences_of_its_claim_and_obligations() {
     let ws = Workspace::new();
     let (base_revision, base) = bootstrap(&ws);

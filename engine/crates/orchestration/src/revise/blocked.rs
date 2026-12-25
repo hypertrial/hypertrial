@@ -570,6 +570,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn two_spellings_of_a_constructor_resolve_to_one_symbol() {
+        // A normal class with an `__init__`, re-exported by its package as the real store's packages do: the bare name,
+        // the name through its module and the full name are one symbol.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
+        std::fs::write(
+            source.join("pkg/__init__.py"),
+            "from pkg.queue import WaitingQueue\n",
+        )
+        .expect("__init__.py");
+        std::fs::write(
+            source.join("pkg/queue.py"),
+            "class WaitingQueue:\n    def __init__(self, capacity):\n        self.capacity = capacity\n",
+        )
+        .expect("queue.py");
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.path().join("snapshot")).expect("the snapshot");
+        let index = SymbolIndex::build(&snapshot, &[&Python]).expect("the index");
+        let bare = resolved(&index, "pkg", "WaitingQueue.__init__");
+        let module = resolved(&index, "pkg", "queue.WaitingQueue.__init__");
+        let full = resolved(&index, "pkg", "pkg.queue.WaitingQueue.__init__");
+        assert_eq!(bare, "pkg.queue.WaitingQueue.__init__");
+        assert_eq!(bare, module);
+        assert_eq!(bare, full);
+    }
+
     /// Prints what the blocked-check rule decides for one practice store (O108), on the judged base that the revise judged:
     /// the base records, and the records the run's index names at the base revision (the new checks, their discharges, their
     /// base results and their evidence edges). Reads only: the store is opened read-only, the index and the objects are read as

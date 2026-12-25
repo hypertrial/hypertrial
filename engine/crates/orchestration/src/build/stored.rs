@@ -67,6 +67,7 @@ pub(crate) fn engine_report(store: &Store, manifest: &RunManifest) -> Result<Eng
         }),
         spent_usd: manifest.spent,
         findings: Vec::new(),
+        unchecked: Vec::new(),
         suspected,
         sources_cut_off,
         identity: None,
