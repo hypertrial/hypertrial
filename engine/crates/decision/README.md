@@ -196,17 +196,19 @@ discharges one of the claim's obligations, so that error means `previous` is not
 edge if it has one, otherwise the claim's own revision. A finding is raised when the claim is stated or `inferred_from`
 differs from the revision judged.
 
-**One break, reported as one (O108).** A changed check whose first mismatch comes before its claim's subject is reached did not
-test the claim. `blocked_findings(previous, report, trails)` takes the trail of each changed check, which orchestration reads from
-the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A (the base first enters the subject
-after the position of the break, and the changed run has not entered it by then) or by rule B (a step that only had to end
-raises, with no observation, before the last step). Rule A has one case within a step: the base enters the subject at the
-break itself. That holds only when the subject is a property, the step's observation reads it, the step is a call and not
-an assignment, the call does not name the subject, and the change is a raise that is not as expected or another exception.
-A missing call, an assignment, a class, a constructor, a reading, a value and a cached property stay direct (O108). A blocked check gives the claim no `behavior_changed`.
-Each cause (operation, change and exception) of a blocked pair of a claim that passes the gate gives one `step_changed`, naming
-the claims of its group, and each such claim is listed in `unchecked` with the cause. A claim the gate holds back is listed
-nowhere. `carry_findings` is `blocked_findings` with no trails, so every check is direct.
+**One break, reported as one (O108).** A changed check whose first mismatch comes before its claim's subject is reached
+did not test the claim. `blocked_findings(previous, report, trails)` takes the trail of each changed check, which
+orchestration reads from the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A
+(the base first enters the subject after the position of the break, and the changed run has not entered it by then) or
+by rule B (a step that only had to end raises, with no observation, before the last step). Rule A has one case within a
+step: the base enters the subject at the break itself. That holds only when the subject is a property, the step's
+observation reads it, the step is a call and not an assignment, the call does not name the subject, no observation of
+the step mismatched, and the change is a raise where a return was expected or another exception than the expected one. A
+missing call, an assignment, a class, a constructor, a reading, a value and a cached property stay direct (O108). A
+blocked check gives the claim no `behavior_changed`. Each cause (operation, change and exception) of a blocked pair of a
+claim that passes the gate gives one `step_changed`, naming the claims of its group, and each such claim is listed in
+`unchecked` with the cause. A claim the gate holds back is listed nowhere. `carry_findings` is `blocked_findings` with
+no trails, so every check is direct.
 
 **Sources Disagree candidates.** Two stated claims on the same subject that cite a document or test source each, where one
 source differs from the other. The condition text is not compared. A candidate is a pair to read, not a contradiction, and

@@ -449,6 +449,15 @@ fn statement(subject: &str, condition: &str, guarantee: &str) -> Statement {
 
 /// A check record from the contracts fixture, with its identifier and revision replaced. The trace is the fixture's.
 fn check_record(check_id: &str, revision: &Revision) -> Record {
+    check_record_observing(check_id, revision, json!([]))
+}
+
+/// The check record, with its constructor observing `constructor_observations` in place of none.
+fn check_record_observing(
+    check_id: &str,
+    revision: &Revision,
+    constructor_observations: Value,
+) -> Record {
     let text = include_str!("../../contracts/tests/fixtures/waiting_queue.json");
     let values: Vec<serde_json::Value> = serde_json::from_str(text).expect("fixture");
     let mut value = values
@@ -462,7 +471,7 @@ fn check_record(check_id: &str, revision: &Revision) -> Record {
     // the constructor would switch rule B off, and the base-log tests of O108 need rule B on to show the fallback (O108).
     let constructor = &mut value["body"]["steps"][0];
     constructor["call"]["operation"] = "queue.WaitingQueue.__init__".into();
-    constructor["observations"] = json!([]);
+    constructor["observations"] = constructor_observations;
     Record::from_value(&value).expect("check record")
 }
 
@@ -640,17 +649,18 @@ fn bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
 
 /// The base network with its checks run by `runner`.
 fn bootstrap_with(ws: &Workspace, runner: &dyn CheckRunner) -> (Revision, Snapshot) {
-    bootstrap_base(ws, base_snapshot(ws), runner)
+    bootstrap_base(ws, base_snapshot(ws), runner, base_records)
 }
 
-/// The base network of `base` with its checks run by `runner`.
+/// The base network of `base`, with the records that `records` gives, and its checks run by `runner`.
 fn bootstrap_base(
     ws: &Workspace,
     base: Snapshot,
     runner: &dyn CheckRunner,
+    records: fn(&Revision, &Snapshot) -> Vec<Record>,
 ) -> (Revision, Snapshot) {
     let revision = directory_revision(&base);
-    commit(&ws.store, &revision, &base, &base_records(&revision, &base));
+    commit(&ws.store, &revision, &base, &records(&revision, &base));
     let nonces = CounterNonce::default();
     let languages = languages();
     let ports = Ports {
@@ -1018,22 +1028,38 @@ fn property_base(ws: &Workspace) -> PathBuf {
     root
 }
 
-/// The changed revision of the property test: the property's base, where `enqueue` raises for the item `a`.
+/// The changed revision of the property test: the property's base, where the constructor raises, so no instance is left.
 fn property_change(ws: &Workspace) -> PathBuf {
     let root = ws.scratch("property-change");
     copy_tree(&ws.scratch("property-base"), &root);
     let queue = fs::read_to_string(root.join("waiting_queue/queue.py")).expect("queue.py");
     let raising = queue.replace(
-        "    def enqueue(self, item):\n",
-        "    def enqueue(self, item):\n        if item == \"a\":\n            raise ValueError(\"item a is refused\")\n",
+        "    def __init__(self, capacity):\n",
+        "    def __init__(self, capacity):\n        raise ValueError(\"capacity is refused\")\n",
     );
-    assert_ne!(raising, queue, "the enqueue method");
+    assert_ne!(raising, queue, "the constructor");
     fs::write(root.join("waiting_queue/queue.py"), raising).expect("write queue.py");
     root
 }
 
-/// The harness logs of the size check: a run whose `enqueue` raises ValueError breaks at its first `enqueue`, before the
-/// property is read; every other run matches, and enters the property at the step that reads it.
+/// The records of the property test: the base records, with the size check's constructor reading `WaitingQueue.size`, so
+/// that the break at the constructor is a step that reads the property (O108).
+fn property_records(revision: &Revision, base: &Snapshot) -> Vec<Record> {
+    let mut records = base_records(revision, base);
+    let at = records
+        .iter()
+        .position(|record| record.id().as_str() == CHECK_SIZE)
+        .expect("the size check");
+    records[at] = check_record_observing(
+        CHECK_SIZE,
+        revision,
+        json!([{"name": "WaitingQueue.size", "value": 0}]),
+    );
+    records
+}
+
+/// The harness logs of the size check: a run whose constructor raises ValueError breaks at the constructor; every other run
+/// matches, and enters the property at the constructor, which reads it.
 fn size_harness() -> Scripted {
     Scripted::new(|snapshot, check, inputs| {
         if check.common.id.as_str() != CHECK_SIZE {
@@ -1057,48 +1083,15 @@ fn size_harness() -> Scripted {
     })
 }
 
-/// The size check's log when every step matches: the property `size` is entered by the first `enqueue`, which reads it.
+/// The size check's log when every step matches: the constructor and the two `enqueue` steps read `size`, so the property is
+/// entered by the constructor.
 fn size_matches_log() -> Vec<u8> {
-    let observed = json!([{"status": "matched", "outcome": {"status": "value", "value": 1}}]);
+    let reading =
+        |value: i64| json!([{"status": "matched", "outcome": {"status": "value", "value": value}}]);
     harness_log(
         json!({
             "waiting_queue.queue.WaitingQueue.__init__": 0,
-            "waiting_queue.queue.WaitingQueue.enqueue": 1,
-            "waiting_queue.queue.WaitingQueue.size": 1
-        }),
-        vec![
-            harness_step(
-                0,
-                "matched",
-                Value::Null,
-                json!({"status": "returned"}),
-                json!([]),
-            ),
-            harness_step(
-                1,
-                "matched",
-                Value::Null,
-                json!({"status": "returned"}),
-                observed.clone(),
-            ),
-            harness_step(
-                2,
-                "matched",
-                Value::Null,
-                json!({"status": "raised", "name": "waiting_queue.queue.QueueFull", "matches": ["waiting_queue.queue.QueueFull"], "message": ""}),
-                observed,
-            ),
-        ],
-    )
-}
-
-/// The size check's log when `enqueue` raises ValueError: the first `enqueue` is the mismatch, its reading is skipped, and
-/// the property is never entered at the changed revision.
-fn size_raises_log() -> Vec<u8> {
-    let skipped = |reason: &str| json!([{"outcome": {"expected": {"form": true, "value": 1}, "reason": reason, "status": "skipped"}, "status": "skipped"}]);
-    harness_log(
-        json!({
-            "waiting_queue.queue.WaitingQueue.__init__": 0,
+            "waiting_queue.queue.WaitingQueue.size": 0,
             "waiting_queue.queue.WaitingQueue.enqueue": 1
         }),
         vec![
@@ -1107,20 +1100,53 @@ fn size_raises_log() -> Vec<u8> {
                 "matched",
                 Value::Null,
                 json!({"status": "returned"}),
-                json!([]),
+                reading(0),
             ),
             harness_step(
                 1,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                reading(1),
+            ),
+            harness_step(
+                2,
+                "matched",
+                Value::Null,
+                json!({"status": "raised", "name": "waiting_queue.queue.QueueFull", "matches": ["waiting_queue.queue.QueueFull"], "message": ""}),
+                reading(1),
+            ),
+        ],
+    )
+}
+
+/// The size check's log when the constructor raises ValueError: the instance is absent, so the reading of `size` is skipped,
+/// and the steps after the constructor did not run. The property is never entered at the changed revision.
+fn size_raises_log() -> Vec<u8> {
+    let skipped = |reason: &str| json!([{"outcome": {"expected": {"form": true, "value": 0}, "reason": reason, "status": "skipped"}, "status": "skipped"}]);
+    let absent = "the WaitingQueue instance was left absent by a mismatch";
+    harness_log(
+        json!({}),
+        vec![
+            harness_step(
+                0,
                 "mismatched",
-                json!(1),
-                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "item a is refused"}),
-                skipped("the WaitingQueue instance was left absent by a mismatch"),
+                json!(0),
+                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "capacity is refused"}),
+                skipped(absent),
+            ),
+            harness_step(
+                1,
+                "skipped",
+                Value::Null,
+                json!({"status": "skipped", "reason": absent}),
+                skipped("the step did not run"),
             ),
             harness_step(
                 2,
                 "skipped",
                 Value::Null,
-                json!({"status": "skipped", "reason": "the WaitingQueue instance was left absent by a mismatch"}),
+                json!({"status": "skipped", "reason": absent}),
                 skipped("the step did not run"),
             ),
         ],
@@ -1128,14 +1154,16 @@ fn size_raises_log() -> Vec<u8> {
 }
 
 #[test]
-fn a_property_read_by_the_step_that_now_raises_is_unchecked_and_not_a_behavior_change() {
-    // The enqueue step reads `size` and now raises before it is read, so the claim on `size` is blocked (O108). This goes
-    // through the reader's properties: a reader that finds no property would make the claim a behavior change.
+fn a_property_read_by_the_constructor_that_now_raises_is_unchecked_and_not_a_behavior_change() {
+    // The constructor reads `size` and now raises, so the instance is absent and the reading is skipped. The claim on `size`
+    // is blocked by the one-step exception (O108): the base entered the property at the same break and the changed run never
+    // did. The reader's properties make that hold, so without them the claim would be a behavior change.
     let ws = Workspace::new();
     let base_dir = property_base(&ws);
     let base_snapshot =
         Snapshot::copy_directory(&base_dir, &ws.scratch("base")).expect("base snapshot");
-    let (base_revision, base) = bootstrap_base(&ws, base_snapshot, &size_harness());
+    let (base_revision, base) =
+        bootstrap_base(&ws, base_snapshot, &size_harness(), property_records);
     let change = property_change(&ws);
     let report = run_revise(&ws, &base_revision, &base, &change, &size_harness()).expect("revise");
 
@@ -1159,7 +1187,7 @@ fn a_property_read_by_the_step_that_now_raises_is_unchecked_and_not_a_behavior_c
         );
     };
     assert_eq!(entry.checks, vec![id(CHECK_SIZE)]);
-    assert_eq!(entry.operation, "waiting_queue.queue.WaitingQueue.enqueue");
+    assert_eq!(entry.operation, "waiting_queue.queue.WaitingQueue.__init__");
     assert_eq!(entry.change, "raised");
     assert_eq!(entry.exception.as_deref(), Some("ValueError"));
 }

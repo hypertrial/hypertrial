@@ -1155,6 +1155,66 @@ class D(Q):
         );
     }
 
+    /// `PROPERTY_QUEUE` with a `size` property before `capacity`, so a step can read two properties.
+    fn sized_queue() -> String {
+        PROPERTY_QUEUE.replace(
+            "    @property\n    def capacity",
+            "    @property\n    def size(self):\n        return 0\n\n    @property\n    def capacity",
+        )
+    }
+
+    #[test]
+    fn a_call_whose_reading_of_its_property_mismatches_after_the_raise_is_direct_in_a_real_form_log()
+     {
+        // `put` raises because it reads `size`, which the change removed. The harness still takes the reading, which
+        // mismatches with a missing outcome, and the property is never entered: the property is what broke, so the step
+        // does not block the claim on it.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), &sized_queue());
+        let trace = body(Some(json!([{
+            "call": {"operation": "WaitingQueue.put", "args": ["x"]},
+            "expect": {"returns": null},
+            "observations": [{"name": "WaitingQueue.size", "value": 0}],
+        }])));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.size": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({}),
+            vec![json!({
+                "call": {"matches": [], "message": "WaitingQueue has no attribute size", "name": "AttributeError", "status": "raised"},
+                "index": 0, "last_mismatch": 0, "mismatch_reached": [],
+                "observations": [{
+                    "outcome": {
+                        "expected": {"form": true, "value": 0},
+                        "reason": "WaitingQueue.size names no attribute of the instance",
+                        "status": "missing",
+                    },
+                    "status": "mismatched",
+                }],
+                "reached": [], "round": null, "rounds": 1, "status": "mismatched",
+            })],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(
+            read.mismatch
+                .reads
+                .contains(&"pkg.queue.WaitingQueue.size".to_owned()),
+            "{:?}",
+            read.mismatch.reads
+        );
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.size"), None);
+    }
+
     /// The trace of one assignment of `WaitingQueue.capacity` to 3, reading the property as its observation.
     fn assignment_of_capacity() -> Trace {
         body(Some(json!([{
@@ -1236,8 +1296,9 @@ class D(Q):
                 "observations": [{
                     "outcome": {
                         "expected": {"form": true, "value": 3},
-                        "reason": "WaitingQueue.capacity is declared but not set",
-                        "status": "missing",
+                        "form": true,
+                        "status": "returned",
+                        "value": 0,
                     },
                     "status": "mismatched",
                 }],
@@ -1257,11 +1318,7 @@ class D(Q):
         // The constructor reads `size` first and `capacity` second; it raises before either is read at the changed revision.
         // The claim on `capacity`, the second reading, is blocked: the reads are every observation of the step.
         let dir = tempfile::tempdir().expect("a temporary directory");
-        let two = PROPERTY_QUEUE.replace(
-            "    @property\n    def capacity",
-            "    @property\n    def size(self):\n        return 0\n\n    @property\n    def capacity",
-        );
-        let index = package_index(dir.path(), &two);
+        let index = package_index(dir.path(), &sized_queue());
         let trace = body(Some(json!([{
             "call": {"operation": "WaitingQueue.__init__", "args": [2]},
             "expect": {"returns": null},

@@ -210,14 +210,16 @@ fn breaks_before_subject(trail: &Trail, subject: &str) -> bool {
 
 /// Whether the first mismatched step broke before its call reached the subject, within the step (O108). The step is a call,
 /// not an assignment, and it does not name the subject; the subject is a property that one of the step's observations reads;
-/// and the call raised, as it should not, or raised another exception. A missing call is not this: what it needs may be the
-/// property itself. A class, a constructor, or a reading, value or return that is not expected is not this either.
+/// no observation of the step mismatched, so the property is not what broke; and the call raised, as it should not, or raised
+/// another exception. A missing call is not this: what it needs may be the property itself. A class, a constructor, or a
+/// reading, value or return that is not expected is not this either.
 fn breaks_within_step(trail: &Trail, subject: &str) -> bool {
     let mismatch = &trail.mismatch;
     let (change, _) = change_of(mismatch);
     mismatch.reads.iter().any(|read| read == subject)
         && !mismatch.assignment
         && !names(&mismatch.operation, subject)
+        && matches!(mismatch.observed, Observed::Clean)
         && matches!(change, Change::Raised | Change::OtherException)
 }
 

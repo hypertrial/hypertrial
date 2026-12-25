@@ -1162,6 +1162,52 @@ fn an_assignment_that_raises_for_the_property_is_direct() {
 }
 
 #[test]
+fn a_raise_whose_reading_of_the_property_mismatches_is_direct() {
+    // `put` raises because it reads `size`, which the change removed: the reading is taken and mismatches with a missing
+    // outcome, and the property is never entered. The property is what broke, so the step does not block its claim.
+    let t = trail(
+        &[("pkg.Q.size", 0)],
+        &[],
+        2,
+        Mismatch {
+            reads: vec!["pkg.Q.size".to_owned()],
+            ..mismatch(
+                0,
+                "Q.put",
+                returns(false),
+                1,
+                raised("AttributeError", &[]),
+                Observed::Mismatched,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q.size"), None);
+}
+
+#[test]
+fn a_constructor_that_raises_with_its_readings_skipped_still_blocks_its_claim() {
+    // The instance is absent after the raise, so the reading of the property is skipped: no observation mismatched, and the
+    // raise before the entry blocks the claim on the property.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[],
+        3,
+        Mismatch {
+            reads: vec![CAP.to_owned()],
+            ..mismatch(
+                0,
+                CTOR,
+                returns(false),
+                1,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, CAP), Some(Blocker::A));
+}
+
+#[test]
 fn a_missing_call_that_reads_the_property_is_direct() {
     // A call whose saved value is gone may be the property itself, named through a second spelling or a saved field.
     let t = trail(
