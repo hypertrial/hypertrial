@@ -402,6 +402,57 @@ When the owner answered, the orchestrator had described the stop wrongly, as the
 | Budget of one read | $0.51 on waiting-queue, $0.61 on ledger, one cent more than before, so that the plans have digests of their own |
 | Pools | $4.15 and $4.05, so that both sets together stay within the $9 approved |
 
+### Results of the engine half on waiting-queue
+
+Written on 2026-12-25, after the last mark. The rules are those of the section above. **Gate 2A stays not passed.** Nothing here changes that.
+
+**The bars**, with the seven errored runs as unfinished and without flagged findings:
+
+| Bar | Result |
+| --- | --- |
+| Detection | 1 of 4, ledger not run. 2 of the 4 defects had runs. The Opus count is 7 of 8 on both targets |
+| False findings | 1 clean run of the 6 healthy runs planned. 2 ended as errors and 3 were not made. None has a false finding |
+| Gaps | Not met: a `revise` run cannot propose a missing claim |
+| Recheck cost | No figure, so not met |
+
+**The second figure**, beside the bars. It counts toward no gate outcome. It covers the 12 recorded runs, errored ones included, on four of the seven cases: two defects, one healthy or sound change and the weak requirement. The comparison conditions are given on the same four cases. Where two numbers stand, the first is without the flagged reports and the second with them.
+
+| | Engine | One-shot Opus | One-shot Haiku | Tool agent |
+| --- | --- | --- | --- | --- |
+| Defects confirmed, of 2 | 1 / 1 | 0 / 1 | 0 / 1 | 0 / 1 |
+| Runs that detect, of 6 | 3 / 3 | 0 / 3 | 1 / 4 | 0 / 3 |
+| Healthy or sound runs with a false finding, of 3 | 0 | 0 | 0 | 0 |
+| Untrue claims in reports on defects | 37 | 0 | 0 | 0 |
+| Weak requirement questioned or flagged as expected, runs of 3 | 0 | 0 | 0 | 0 |
+| Cost of the 12 runs | $9.436023, bases included | $1.036524 | $0.055376 | $0.080172 |
+
+One of the engine's three detecting runs is an errored run. Counting completed runs only, 2 of 6 detect, and the same defect is confirmed.
+
+**What the engine reported.** The 12 reports hold 50 findings, all in the three runs on one defect. 13 match the defect. 37 are untrue. The three runs on the other defect have no finding.
+
+**The 37 untrue claims have one cause.** The judges' notes say the same of each: the claim still holds, and its checks fail only because a step that they need first is broken by the defect. So the engine found one real break and reported it many times, as claims that are not broken. No finding was untrue because its claim did not hold before, or because its check was wrong. This split by cause was asked for after the totals were seen. It describes them and sets nothing.
+
+**How firm this is.**
+
+- It is one confirmed defect out of two, on one target. It does not show that the engine finds more than a one-shot read. The lead without flagged reports disappears with them.
+- An engine finding was flagged also when it left open whether the change is a break. A comparison report was flagged only when it said that it is not one. The comparison was not marked again.
+- The two judges differed on 3 marks of the first sheet, all on whether a finding presents a break, and on none of the second. The third judge settled the 3 as "no". None touches the 37.
+- **All questions of the engine are missing, not only those of the 60 pairs left unjudged.** `EngineReport::from_revise` writes an empty `suspected` list where the spec asks for the pairs that disagree. The evaluator saw 0 questions in all 12 reports, and nothing that is kept shows how many of the 127 judged pairs disagreed. This was found before the totals were made. Of the figures here it touches only the engine's 0 of 3 on the weak requirement, which is therefore a lower bound. No bar reads questions.
+- A safety check of the agents' own tool stopped the second judge before it had opened a patch, the key or a sheet. The owner allowed the judges to read the patches and key in their own folders ("Yes, let them", 2026-12-25), and the judge then started from the beginning.
+- The first judge's report to the orchestrator hinted at how the findings are spread over the cases. No rule was changed after it.
+
+**How it was checked.** The script that makes the totals was reviewed before any mark. An evaluator verifier then rebuilt every total with a script of its own, without reading the first one. It first gave 2 of 6 detecting runs, by the bars' rule for errored runs. It withdrew that on the words of the section above, which has the second figure cover errored runs. The marks of the first sheet were frozen before the second sheet was given out.
+
+| File, kept with the evaluator | SHA-256 |
+| --- | --- |
+| Marking rule given to the judges | `d50995597d3588dd58ee7ab97501949f8f5711dbcc92c5bf2b83ada1bc32a01d` |
+| First sheet | `521206c9264082085361e723d8ec987aed13e24eab99d326208f2955b7153729` |
+| Second sheet | `eefb60bd1ff853586b4fce7ef76a6da7459402200b5526ef60d71a6592f74488` |
+| Script that makes the totals | `0862389cfd4f046262961a5eba580ddc5846ed2ad7040bde9d794ae84b99d213` |
+| Totals | `0a0d1981f2a8a04ae66d9394033c3c990ee97703cf697dbcd6938b5c67ff8393` |
+
+**What the fix round has to answer**, before any engine run on set B: a cut-off answer in the last stage loses a scored run, one break is reported as many, and a `revise` report loses its questions. The first cost seven runs of 12. The second would cost the reader's trust. The plan and its price go to the owner, who also decides whether set A still counts after the change of the marking rule.
+
 ## Phase 2B: slim lifecycle and review page
 
 ### Scope
