@@ -415,8 +415,10 @@ The end-to-end tests cover:
 - A fresh build over an existing head, which exits 1 and leaves the store unchanged.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
 - A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
-- The stderr lines of `step_changed` and of the unchecked count are unit tests in `output.rs`. The end-to-end tests above run no
-  blocked break.
+- A build that loses a pair of Sources Disagree to cut-off answers, alone and beside a pair refused twice, and one that stops at
+  the limit of lost pairs and completes on a resume.
+- A `revise` with new checks and a question, and a plain `revise` with a blocked check, whose harness logs the test writes. Each is
+  repeated.
 - A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
   reports `behavior_changed` findings and downgraded claims.
 - A `check` with the runner down, which exits 4 and commits nothing.
