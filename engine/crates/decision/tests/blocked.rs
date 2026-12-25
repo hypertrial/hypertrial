@@ -6,8 +6,9 @@ mod support;
 
 use hypertrial_contracts::{CheckResult, Record, RecordId};
 use hypertrial_decision::{
-    CallOutcome, CarryoverReport, Cause, Change, ChangedCheck, Expect, Finding, Mismatch, Observed,
-    RevisionFacts, Trail, blocked_findings, carry_findings, carry_over, change_of, is_blocked,
+    Blocker, CallOutcome, CarryoverReport, Cause, Change, ChangedCheck, Expect, Finding, Mismatch,
+    Observed, RevisionFacts, Trail, blocked_findings, blocker, carry_findings, carry_over,
+    change_of, is_blocked,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -182,6 +183,8 @@ fn a_set_up_step_that_raises_with_a_reading_is_blocked_by_a_when_the_subject_com
 
 #[test]
 fn a_set_up_step_that_raises_with_a_reading_is_direct_once_the_subject_is_reached() {
+    // The step only had to end, so rule B would hold were it not for its observation: the reading is what keeps the
+    // check direct. Its expectation is `Completes`, so the test does not depend on the null rule of O96.
     let (base, changed) = reached(1);
     let t = trail(
         &base,
@@ -190,7 +193,7 @@ fn a_set_up_step_that_raises_with_a_reading_is_direct_once_the_subject_is_reache
         mismatch(
             1,
             SET_UP,
-            returns(false),
+            Expect::Completes,
             1,
             raised("KeyError", &[]),
             Observed::Mismatched,
@@ -341,6 +344,32 @@ fn a_subject_the_base_never_entered_is_direct() {
     assert!(!held(&t));
 }
 
+#[test]
+fn a_subject_is_not_matched_by_a_longer_name_that_starts_with_it() {
+    // The base entered `QueueFull` at 5, after the mismatch, and never entered `Queue`. `Queue` was not entered, so its
+    // turn never came: its check would be A, were `QueueFull` taken for it. Only the exact subject, or a member of it,
+    // counts.
+    let t = trail(
+        &[("waiting_queue.QueueFull", 5)],
+        &[],
+        6,
+        mismatch(
+            2,
+            SET_UP,
+            returns(false),
+            1,
+            CallOutcome::Returned,
+            Observed::Mismatched,
+        ),
+    );
+    assert_eq!(blocker(&t, "waiting_queue.Queue"), None);
+    assert_eq!(
+        blocker(&t, "waiting_queue.QueueFull"),
+        Some(Blocker::A),
+        "the same name is the subject"
+    );
+}
+
 // Rule B.
 
 #[test]
@@ -379,6 +408,29 @@ fn the_same_completing_step_at_the_last_step_stays_direct() {
         ),
     );
     assert!(!held(&t));
+}
+
+#[test]
+fn a_completing_step_that_returns_or_is_missing_is_not_rule_b() {
+    // Rule B needs a call that raised: a step that completes and returns, or whose saved value is missing, is not one that
+    // only had to end and did not.
+    let (base, changed) = reached(1);
+    for call in [CallOutcome::Returned, CallOutcome::Missing] {
+        let t = trail(
+            &base,
+            &changed,
+            6,
+            mismatch(
+                2,
+                SET_UP,
+                Expect::Completes,
+                0,
+                call.clone(),
+                Observed::Clean,
+            ),
+        );
+        assert!(!held(&t), "{t:?}");
+    }
 }
 
 #[test]
@@ -581,6 +633,35 @@ fn a_claim_with_a_direct_and_a_blocked_check_has_both_kinds() {
     );
     assert!(matches!(blocked.findings[1], Finding::StepChanged { .. }));
     assert_eq!(blocked.unchecked[0].checks[0].check, id(CHECK));
+}
+
+#[test]
+fn a_group_shows_the_check_whose_first_mismatch_is_at_the_lowest_position() {
+    // Two blocked checks with one cause. The second one breaks later in its run, so the group's check is the first.
+    let previous = with_second_check();
+    let report = carried(&previous, &[(CHECK, failing()), (CHECK_B, failing())]);
+    let constructor = |position: usize| {
+        trail(
+            &[(ENQUEUE, 5)],
+            &[],
+            6,
+            mismatch(
+                position,
+                "WaitingQueue.__init__",
+                returns(true),
+                0,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            ),
+        )
+    };
+    let trails = BTreeMap::from([(id(CHECK), constructor(2)), (id(CHECK_B), constructor(4))]);
+    let blocked = blocked_findings(&network_of(&previous), &report, &trails).expect("findings");
+    let [Finding::StepChanged { check, claims, .. }] = blocked.findings.as_slice() else {
+        panic!("one step_changed finding, got {:?}", blocked.findings);
+    };
+    assert_eq!(check, &id(CHECK), "the lowest position is shown");
+    assert_eq!(claims, &vec![id(FULL)]);
 }
 
 #[test]

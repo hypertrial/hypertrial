@@ -310,7 +310,7 @@ fn matched_log() -> Vec<u8> {
                 "matched",
                 Value::Null,
                 json!({"status": "returned"}),
-                observed.clone(),
+                json!([]),
             ),
             harness_step(
                 1,
@@ -350,7 +350,7 @@ fn constructor_raises_log() -> Vec<u8> {
                 "mismatched",
                 json!(0),
                 json!({"status": "raised", "name": "ValueError", "matches": [], "message": "capacity must not be one"}),
-                json!([{"status": "skipped", "reason": "the call raised"}]),
+                json!([]),
             ),
             skipped(1),
             skipped(2),
@@ -458,6 +458,11 @@ fn check_record(check_id: &str, revision: &Revision) -> Record {
     value["id"] = check_id.into();
     value["revision"] = revision.as_str().into();
     value["provenance"] = "engine".into();
+    // The constructor is spelled through its module, which resolves at the base, and it observes nothing: an observation of
+    // the constructor would switch rule B off, and the base-log tests of O108 need rule B on to show the fallback (O108).
+    let constructor = &mut value["body"]["steps"][0];
+    constructor["call"]["operation"] = "queue.WaitingQueue.__init__".into();
+    constructor["observations"] = json!([]);
     Record::from_value(&value).expect("check record")
 }
 
@@ -959,7 +964,7 @@ fn a_break_before_the_subject_is_a_step_changed_and_its_claim_is_unchecked() {
     else {
         panic!("one step_changed finding, got {:?}", report.findings);
     };
-    assert_eq!(operation, "WaitingQueue.__init__");
+    assert_eq!(operation, "waiting_queue.queue.WaitingQueue.__init__");
     assert_eq!(change, "raised");
     assert_eq!(exception.as_deref(), Some("ValueError"));
     assert_eq!(check, &id(CHECK_ENQUEUE));
@@ -975,7 +980,7 @@ fn a_break_before_the_subject_is_a_step_changed_and_its_claim_is_unchecked() {
         entry.obligations,
         vec![ENQUEUE_OBLIGATION_SENTENCE.to_owned()]
     );
-    assert_eq!(entry.operation, "WaitingQueue.__init__");
+    assert_eq!(entry.operation, "waiting_queue.queue.WaitingQueue.__init__");
     assert_eq!(entry.change, "raised");
     assert_eq!(entry.exception.as_deref(), Some("ValueError"));
     assert_eq!(
@@ -983,6 +988,21 @@ fn a_break_before_the_subject_is_a_step_changed_and_its_claim_is_unchecked() {
         claim_ids(),
         "the claim still carries over"
     );
+}
+
+#[test]
+fn a_constructor_the_changed_revision_cannot_settle_is_named_as_the_base_names_it() {
+    // At the changed revision the class is decorated by a function the engine cannot see through, so the constructor's
+    // spelling settles to nothing there. The operation is the symbol it resolves to at the base revision (O108).
+    let ws = Workspace::new();
+    let (base_revision, base) = bootstrap_with(&ws, &harness_logs());
+    let change = change_tree(&ws.scratch("change"), "init_raises_decorated");
+    let report = run_revise(&ws, &base_revision, &base, &change, &harness_logs()).expect("revise");
+
+    let [FindingEntry::StepChanged { operation, .. }] = report.findings.as_slice() else {
+        panic!("one step_changed finding, got {:?}", report.findings);
+    };
+    assert_eq!(operation, "waiting_queue.queue.WaitingQueue.__init__");
 }
 
 #[test]

@@ -1705,6 +1705,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unchecked_entry_of_a_claim_the_step_added_is_marked_added() {
+        let entry = hypertrial_decision::Unchecked {
+            claim: id("clm-a"),
+            checks: vec![changed("chk-c", "obl-0002")],
+            cause: hypertrial_decision::Cause {
+                operation: "WaitingQueue.dequeue".to_owned(),
+                change: hypertrial_decision::Change::Value,
+                exception: None,
+            },
+        };
+        let unchecked =
+            unchecked_of(vec![entry], &two_claims(), &BTreeSet::new()).expect("entries");
+        assert!(unchecked[0].added_claim, "{unchecked:?}");
+    }
+
+    #[test]
     fn an_unchecked_entry_copies_its_claim_and_obligation_sentences_and_names_its_cause() {
         let entry = hypertrial_decision::Unchecked {
             claim: id("clm-a"),

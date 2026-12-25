@@ -353,7 +353,7 @@ mod tests {
     use hypertrial_contracts::Record;
     use hypertrial_contracts::Symbol;
     use hypertrial_decision::{
-        Blocker, Change, Finding, RevisionFacts, blocked_findings, blocker, carry_findings,
+        Blocker, Change, Expect, Finding, RevisionFacts, blocked_findings, blocker, carry_findings,
         carry_over,
     };
     use hypertrial_evidence::{SymbolChange, SymbolChanges};
@@ -596,6 +596,196 @@ mod tests {
         assert_eq!(bare, "pkg.queue.WaitingQueue.__init__");
         assert_eq!(bare, module);
         assert_eq!(bare, full);
+    }
+
+    /// A harness log of one run whose role is `role`, with the given entered positions and steps.
+    fn log_with_role(role: &str, entered: Value, steps: Vec<Value>) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "runs": [{"role": role, "report": {"entered": entered, "steps": steps}}]
+        }))
+        .expect("a log")
+    }
+
+    /// A trace of plain enqueue calls with no observation, in the order given.
+    fn enqueues(count: usize) -> Value {
+        Value::Array(
+            (0..count)
+                .map(|_| {
+                    json!({"call": {"operation": "WaitingQueue.enqueue", "args": ["a"]},
+                           "expect": {"returns": null}, "observations": []})
+                })
+                .collect(),
+        )
+    }
+
+    /// A subject that no trail of these tests enters, so rule A never holds and only rule B can block.
+    const NO_SUBJECT: &str = "waiting_queue.Nothing";
+
+    #[test]
+    fn a_null_from_an_ordinary_call_is_a_value_and_not_a_step_that_only_has_to_end() {
+        // The step expects a null from an ordinary call, which is a value (O96, step 5). Its raise is not rule B.
+        let trace = body(Some(enqueues(3)));
+        let changed = log(
+            json!({"WaitingQueue.enqueue": 1}),
+            vec![
+                matched(0),
+                mismatched(
+                    1,
+                    Value::Null,
+                    1,
+                    json!({"status": "raised", "name": "KeyError", "matches": [], "message": ""}),
+                    json!([]),
+                ),
+                matched(2),
+            ],
+        );
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        assert_eq!(read.mismatch.expect, Expect::Returns { no_more: false });
+        assert_eq!(blocker(&read, NO_SUBJECT), None);
+    }
+
+    #[test]
+    fn a_constructor_null_that_raises_is_a_step_that_only_has_to_end() {
+        let trace = body(Some(json!([
+            {"call": {"operation": "WaitingQueue.__init__", "args": [1]}, "expect": {"returns": null}, "observations": []},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": ["a"]}, "expect": {"returns": null}, "observations": []},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": ["b"]}, "expect": {"returns": null}, "observations": []}
+        ])));
+        let changed = log(
+            json!({"WaitingQueue.__init__": 0}),
+            vec![
+                mismatched(
+                    0,
+                    Value::Null,
+                    0,
+                    json!({"status": "raised", "name": "ValueError", "matches": [], "message": ""}),
+                    json!([]),
+                ),
+                matched(1),
+                matched(2),
+            ],
+        );
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        assert_eq!(read.mismatch.expect, Expect::Returns { no_more: true });
+        assert_eq!(blocker(&read, NO_SUBJECT), Some(Blocker::B));
+    }
+
+    #[test]
+    fn an_assignment_null_that_raises_is_a_step_that_only_has_to_end() {
+        let trace = body(Some(json!([
+            {"assign": {"name": "WaitingQueue.capacity", "value": 1}, "expect": {"returns": null}, "observations": []},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": ["a"]}, "expect": {"returns": null}, "observations": []},
+            {"call": {"operation": "WaitingQueue.enqueue", "args": ["b"]}, "expect": {"returns": null}, "observations": []}
+        ])));
+        let changed = log(
+            json!({"WaitingQueue.capacity": 0}),
+            vec![
+                mismatched(
+                    0,
+                    Value::Null,
+                    0,
+                    json!({"status": "raised", "name": "KeyError", "matches": [], "message": ""}),
+                    json!([]),
+                ),
+                matched(1),
+                matched(2),
+            ],
+        );
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        assert_eq!(read.mismatch.expect, Expect::Returns { no_more: true });
+        assert_eq!(blocker(&read, NO_SUBJECT), Some(Blocker::B));
+    }
+
+    #[test]
+    fn the_first_mismatch_is_the_one_at_the_lowest_position_not_the_last() {
+        let trace = body(Some(enqueues(3)));
+        let raised = json!({"status": "raised", "name": "KeyError", "matches": [], "message": ""});
+        let changed = log(
+            json!({"WaitingQueue.enqueue": 1}),
+            vec![
+                matched(0),
+                mismatched(1, Value::Null, 2, raised.clone(), json!([])),
+                mismatched(2, Value::Null, 2, raised, json!([])),
+            ],
+        );
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        assert_eq!(read.mismatch.position, 1);
+        assert_eq!(read.last, 2);
+    }
+
+    #[test]
+    fn a_log_with_another_number_of_steps_gives_no_trail_whichever_of_the_two_it_is() {
+        // Each log has a mismatch that would give a trail if the counts agreed, and is refused only for its count.
+        let trace = body(None);
+        let mismatch_at_one = |count: usize| {
+            let mut steps = vec![
+                matched(0),
+                mismatched(
+                    1,
+                    Value::Null,
+                    1,
+                    json!({"status": "returned"}),
+                    json!([{"status": "mismatched", "outcome": {}}]),
+                ),
+            ];
+            steps.extend((2..count).map(matched));
+            steps
+        };
+        let short = log(json!({"WaitingQueue.__init__": 0}), mismatch_at_one(2));
+        let long = log(json!({"WaitingQueue.__init__": 0}), mismatch_at_one(3));
+        assert!(
+            read_check(&trace, &all_matched(3), &short, &identity).is_none(),
+            "the changed log is short"
+        );
+        assert!(
+            read_check(&trace, &all_matched(2), &long, &identity).is_none(),
+            "the base log is short"
+        );
+        assert!(
+            read_check(&trace, &all_matched(3), &long, &identity).is_some(),
+            "the counts agree"
+        );
+    }
+
+    #[test]
+    fn only_the_body_run_of_a_log_is_read() {
+        let trace = body(None);
+        let mismatched_log = |role: &str| {
+            log_with_role(
+                role,
+                json!({"WaitingQueue.__init__": 0}),
+                vec![
+                    matched(0),
+                    mismatched(
+                        1,
+                        Value::Null,
+                        1,
+                        json!({"status": "returned"}),
+                        json!([{"status": "mismatched", "outcome": {}}]),
+                    ),
+                    matched(2),
+                ],
+            )
+        };
+        assert!(
+            read_check(
+                &trace,
+                &all_matched(3),
+                &mismatched_log("control"),
+                &identity
+            )
+            .is_none()
+        );
+        assert!(
+            read_check(
+                &trace,
+                &mismatched_log("witness"),
+                &mismatched_log("body"),
+                &identity
+            )
+            .is_none()
+        );
+        assert!(read_check(&trace, &all_matched(3), &mismatched_log("body"), &identity).is_some());
     }
 
     /// Prints what the blocked-check rule decides for one practice store (O108), on the judged base that the revise judged:

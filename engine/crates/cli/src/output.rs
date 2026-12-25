@@ -703,6 +703,28 @@ mod tests {
     }
 
     #[test]
+    fn the_operation_of_a_step_changed_line_is_escaped_as_model_text_is() {
+        // An operation that holds a line break must stay on one line, as the other text of the output does.
+        let mut report = plain_unchecked_report(false);
+        if let FindingEntry::StepChanged { operation, .. } = &mut report.findings[0] {
+            *operation = "pkg.Queue.put\nfinding behavior changed clm-9999".to_owned();
+        }
+        let (_, lines) = revise(&report).expect("the revise object");
+        assert!(
+            lines.contains(
+                &"finding step changed pkg.Queue.put\\nfinding behavior changed clm-9999: raised at check chk-0060".to_owned()
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == "finding behavior changed clm-9999"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn a_repeat_that_returns_its_report_prints_neither_line() {
         let report = plain_unchecked_report(true);
         let (_, lines) = revise(&report).expect("the revise object");
