@@ -715,11 +715,16 @@ pub fn build_command(env: &dyn Environment, args: &Build) -> Outcome {
                 stderr,
             })
         }
-        None => Ok(Finish {
-            code: 0,
-            stdout: Some(stdout),
-            stderr: notices,
-        }),
+        None => {
+            // A pair not judged, lost to cut-off answers or refused, is listed and counted by the output module (O106).
+            let mut stderr = output::build_sources_lines(&report);
+            stderr.extend(notices);
+            Ok(Finish {
+                code: 0,
+                stdout: Some(stdout),
+                stderr,
+            })
+        }
     }
 }
 

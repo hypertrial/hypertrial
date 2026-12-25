@@ -120,6 +120,18 @@ pub struct Suspected {
     pub reasons: Vec<String>,
 }
 
+/// A pair of Sources Disagree that was not judged, because its answer was cut off at the output limit and so was the answer to
+/// its second request, or a repair of either (O106). It is listed with its claims and its files. It is never a disagreement,
+/// and never an agreement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutOffPair {
+    /// The two claims of the pair, in the order the stage sent them.
+    #[serde(deserialize_with = "de_ids")]
+    pub claims: Vec<RecordId>,
+    /// The two files the claims cite, by path, in the same order.
+    pub sources: Vec<String>,
+}
+
 /// What a stage that depends on the search did in this build. The search (S7) and the missing claims (S8) are `ran`, `off`
 /// (`--no-search`) or `skipped` (the cap). Sources Disagree (S9) does not depend on the search, so it is `ran` or absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +191,8 @@ pub struct StageOut {
     pub gaps: Vec<Gap>,
     /// Questions listed for a reader.
     pub suspected: Vec<Suspected>,
+    /// The pairs of Sources Disagree lost to answers cut off at the output limit (O106).
+    pub sources_cut_off: Vec<CutOffPair>,
 }
 
 /// A failing check whose claim is stated: the report lists it as an input to Sources Disagree, and the check is kept.
@@ -231,6 +245,8 @@ pub struct State {
     pub gaps: Vec<Gap>,
     /// Questions listed for a reader.
     pub suspected: Vec<Suspected>,
+    /// The pairs of Sources Disagree lost to answers cut off at the output limit (O106).
+    pub sources_cut_off: Vec<CutOffPair>,
 }
 
 /// A claim the status rule does not corroborate, with each reason it is held, in words.
@@ -279,6 +295,7 @@ impl State {
         }
         self.gaps.extend(out.gaps);
         self.suspected.extend(out.suspected);
+        self.sources_cut_off.extend(out.sources_cut_off);
         Ok(())
     }
 

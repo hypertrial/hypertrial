@@ -132,7 +132,7 @@ the design document (`docs/v2-orchestration.md`).
 
 A stop with exit 3 names its kind in the reason: "the budget stopped a call before it was sent", "a call was refused
 before it was sent: <reason>" (the gateway's fixed phrase for a request it refused before the send, such as
-"the schema uses a keyword outside the supported subset"; a replay build refuses every call without a reason, so its stop has no `: <reason>`), "call <id> was not sent: its sign-in could not be read", "call <id> was not sent: <phrase>" for a connection that could not be opened on a call's only attempt (the phrase is the transport phrase in the model README's "Transport failures", such as "the connection was refused"), "call <id> was refused by the model", "call <id> failed: <phrase>", "call <id> failed: the budget could not cover a retry" when the retry after a sent attempt was refused by the budget, where the phrase is the gateway's fixed reason for the failure: the transport phrase, "the provider refused the credential", "the provider's rate limit was reached", "the transfer log could not be written" and the others the model crate's `ProviderError::phrase` gives. An answer that reaches the output limit is charged in full. In the checks, obligations and claims stages the build goes on: a group of several items or files is split in halves and asked again, a single item is refused with "the answer reached the output limit", and a claims file whose answer is cut off is asked once more with at most 15 claims, and refused by its path if that is cut off too (O87, O99). In the other stages the stop reads "call <id> failed: the answer reached the output limit". A phrase never holds provider text, a host or a key. The same phrase is the `cause` of the failed attempt in the transfer log. The phrase "the budget could not cover a retry of a connection that failed before the send" is the reason of a `not sent` stop whose only attempt was refused a retry by the budget: that attempt failed before its send and was charged nothing, and the cap held one worst case. A call that fails after a send is asked again on resume under a new call id, and the log keeps the failed attempt, so its charge counts against the cap again. A transfer log written by this build holds `response_bytes` on the attempts that read a reply, which a build from before this change refuses, so a run written by this build cannot be resumed or capped by an older one.
+"the schema uses a keyword outside the supported subset"; a replay build refuses every call without a reason, so its stop has no `: <reason>`), "call <id> was not sent: its sign-in could not be read", "call <id> was not sent: <phrase>" for a connection that could not be opened on a call's only attempt (the phrase is the transport phrase in the model README's "Transport failures", such as "the connection was refused"), "call <id> was refused by the model", "call <id> failed: <phrase>", "call <id> failed: the budget could not cover a retry" when the retry after a sent attempt was refused by the budget, where the phrase is the gateway's fixed reason for the failure: the transport phrase, "the provider refused the credential", "the provider's rate limit was reached", "the transfer log could not be written" and the others the model crate's `ProviderError::phrase` gives. An answer that reaches the output limit is charged in full. In the checks, obligations, claims and Sources Disagree stages the build goes on: a group of several items or files is split in halves and asked again, a single item is refused with "the answer reached the output limit", and a claims file whose answer is cut off is asked once more with at most 15 claims, and refused by its path if that is cut off too (O87, O99). In Sources Disagree a pair cut off twice, or whose repair is cut off, is not judged and the next pair is asked; when the lost pairs reach the limit (three, or a twentieth of the pairs rounded up if that is more, and no more than the pairs there are), the stop reads "pairs lost to answers cut off at the output limit: <n>" (O106). In the other stages the stop reads "call <id> failed: the answer reached the output limit". A phrase never holds provider text, a host or a key. The same phrase is the `cause` of the failed attempt in the transfer log. The phrase "the budget could not cover a retry of a connection that failed before the send" is the reason of a `not sent` stop whose only attempt was refused a retry by the budget: that attempt failed before its send and was charged nothing, and the cap held one worst case. A call that fails after a send is asked again on resume under a new call id, and the log keeps the failed attempt, so its charge counts against the cap again. A transfer log written by this build holds `response_bytes` on the attempts that read a reply, which a build from before this change refuses, so a run written by this build cannot be resumed or capped by an older one.
 or "the repaired reply is still malformed". When a model stage did not complete (checks, obligations, edges and fidelity among them; each model stage keys its requests by prompt version), a stored reply from an earlier prompt version does not replay: a replay of such a run stops at that stage with exit 3. A completed checks stage is restored by its stage name alone, and its prompt version is not compared.
 
 Exit 5 is not limited to `verify`. A command that reads a fault in the store exits 5 with one error line, so a caller can tell a damaged store from a missing one (exit 1).
@@ -144,7 +144,11 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
 
 - `build`: `report`, the engine report of `hypertrial-engine-report/1`, in canonical JSON. Its fields are `format`,
   `run`, `revision`, `network` (`null` when stopped), `environment`, `spent_usd`, `findings`, `suspected`, `identity`,
-  `search`, `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`.
+  `search`, `missing_claims`, `sources_disagree`, `gaps`, `error` and `limits`. `sources_cut_off` is there only when a pair of
+  Sources Disagree was lost to answers cut off at the output limit: each entry has its `claims` and its `sources`, and the pair
+  is neither a disagreement nor an agreement (O106). Its stderr lines are one for each such pair, and, when any pair of the stage
+  was not judged, one with the count of those pairs: the pairs lost to cut-off answers and the pairs refused, each refused pair
+  counted once (`pairs of sources-disagree not judged: <n>`). A build stopped at the limit prints its stop line only.
   - `environment` is the environment the build's run recorded (`{harness_sha256, image_id}`), not the runner's, so a
     resume under another runner reports the one that made the results (O35). It is `null` only for a run that recorded
     none, which a build that ran does not have.
@@ -167,7 +171,8 @@ Each object carries `"format": "hypertrial-cli/1"` and `"command"`, except `vers
   lapsed. The report's `gaps` are the network's evidence gaps, not the search's survivors. See `check` for their shape.
   `environment` is the runner's when the run checked, and the environment its head recorded for a no-op or an already
   applied change (`null` when that head records none, as a report from before the field does). It is `{harness_sha256,
-  image_id}` otherwise (O88).
+  image_id}` otherwise (O88). `report` has `unchecked` when a claim could not be checked (O108): each entry has its `claim`,
+  `sentence`, `checks`, `obligations` and the `operation`, `change` and `exception` of its cause. It is left out when there are none.
 - `check`: `report`, the engine report of the revision (`hypertrial-engine-report/1`), and beside it `check_runs`,
   `check_errors`, `corroborated`, `downgraded`, `missing_sources` and `faults`. The report holds the revision, `network`,
   `environment` (the runner's, `{harness_sha256, image_id}`, which the network is checked under), `spent_usd` (always
@@ -194,12 +199,15 @@ With the model flags, `revise` runs the step after the stored checks. Its engine
 claims selected, the checks kept with their results at the base and at the changed revision, the obligations dropped and
 not expressed, the count not asked and not filled, the claims added, the stages whose reply was malformed after repair
 (each stage once), `sources_judged` and `sources_not_judged` (the pairs of Sources Disagree that were judged, and those
-whose reply was refused as a whole or in its content), `no_diff`, `downgraded`, `cost_usd`, and `stopped` when the step stopped. A stop's
+whose reply was refused as a whole or in its content, or was lost to answers cut off at the output limit), `sources_cut_off`
+(the lost pairs, with their claims and sources, present only when there are some; O106), `no_diff`, `downgraded`, `cost_usd`, and `stopped` when the step stopped. A stop's
 `unfinished` counts what it left: the asked obligations of the groups not finished, or the pairs of Sources Disagree not
 yet judged. Each pair of Sources Disagree ends in exactly one of judged, not judged, or left by a stop. The rest of the
 stdout object is as it is for any revise.
 
-On stderr, a step prints one line per fact, and a revise without the step prints none of them:
+On stderr, a revise prints one line for each question it lists in `suspected` (`question for claims <a> and <b>, in <path> and
+<path>: <question>`, O107), whether or not it ran the step. A repeat that returns a stored report prints none of them. A step
+prints one line per fact, and a revise without the step prints none of them:
 
 - `new checks <run>: <n> claims selected, <k> checks kept, <d> obligations dropped, <i> not expressible`
 - `kept check <check> for obligation <obligation> of claim <claim>`, with ` (a claim added by the new checks)` for a claim the
@@ -207,9 +215,15 @@ On stderr, a step prints one line per fact, and a revise without the step prints
 - `dropped obligation <obligation>: <why>: <reason>` and `not expressed obligation <obligation>: <reason>`
 - `not asked <n> obligations: ...` and `not filled <n> symbols with no claim`, when either is not zero
 - `malformed reply after repair: <stage>`, once for each stage
+- `not judged, claims <a> and <b>, in <path> and <path>: the answer reached the output limit`, for each pair lost to answers cut
+  off, and `pairs of sources-disagree not judged: <n>`, when any pair of the stage was not judged, cut off or refused (O106)
 - `cost of the new checks: <usd> dollars`
 - `finding behavior changed <claim>: <sentence>` for each finding of the revision, with ` (on a claim added by the new
   checks)` for a finding on an added claim. A finding is a result, and it exits 0, as it does without the step.
+- `finding step changed <operation>: <change> at check <check>` for each `step_changed` finding (O108), and
+  `claims that could not be checked: <n>`, the number of claims and not of entries, when a claim could not be checked. Both are
+  printed by a fresh revise, with or without the step, and neither by a repeat that returns its report. A `step_changed` and an
+  unchecked claim are results and exit 0, as a finding does.
 - `cause: <message>`, after a stop whose `ant` sign-in the provider refused (401 or 403) or could not read, or a keychain key
   the provider refused: the credential error's message, such as `the API rejected the sign-in (status 401)`. A step prints
   no `hint:` line, since a stop of the step is final, and no hint names a resume that would finish it.
@@ -401,6 +415,10 @@ The end-to-end tests cover:
 - A fresh build over an existing head, which exits 1 and leaves the store unchanged.
 - A build with `--no-search`: the search and the missing claims are off, and Sources Disagree runs.
 - A store whose counter is behind its records: exit 5 for `build --resume`, `check` and `revise`, and nothing written.
+- A build that loses a pair of Sources Disagree to cut-off answers, alone and beside a pair refused twice, and one that stops at
+  the limit of lost pairs and completes on a resume.
+- A `revise` with new checks and a question, and a plain `revise` with a blocked check, whose harness logs the test writes. Each is
+  repeated.
 - A no-op `revise`, which writes nothing, and a `revise` with a seeded defect, from a directory and from a commit, which
   reports `behavior_changed` findings and downgraded claims.
 - A `check` with the runner down, which exits 4 and commits nothing.

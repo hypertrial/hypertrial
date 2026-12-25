@@ -4,11 +4,12 @@
 //! the model judges to disagree is listed as a suspected item that names both sources. It is never a finding: the decision
 //! crate has no finding kind for it (open decision O3), and orchestration must not mint verdicts.
 
-use super::call::{Gathered, Keyed};
+use super::call::{Checked, Gathered, Keyed, Validate};
 use super::inventory::Inventory;
-use super::state::{StageOut, State, Suspected};
+use super::journal::CallInfo;
+use super::state::{CutOffPair, StageOut, State, Suspected};
 use super::{BuildError, Halt, Refusal, Run, Step};
-use crate::prompt::sources_disagree;
+use crate::prompt::{Prompt, sources_disagree};
 use crate::validate::citations::{self, Cite};
 use crate::validate::{exact_keys, string, text};
 use hypertrial_contracts::{Network, Record, RecordId, RelPath, Source};
@@ -32,13 +33,15 @@ impl Keyed for Judgement {
 /// What the pairs of Sources Disagree gave: the output of the stage, the pairs judged and not judged, and, after a stop, the
 /// stop with the pairs it left unjudged.
 pub(crate) struct Pairs {
-    /// The disagreements and the counts of the stage.
+    /// The disagreements and the counts of the stage. Its `sources_cut_off` lists the pairs lost to answers cut off (O106).
     pub(crate) out: StageOut,
     /// The pairs whose judgement was kept.
     pub(crate) judged: usize,
-    /// The pairs whose reply was refused as a whole or in its content, so they were not judged.
+    /// The pairs whose reply was refused as a whole or in its content, so they were not judged. A pair lost to a cut-off answer
+    /// is in `out.sources_cut_off` instead.
     pub(crate) not_judged: usize,
-    /// The pairs a stop left unjudged, the stopped one included.
+    /// The pairs a stop left unjudged, the stopped one included. A stop at the cut-off limit names its last pair as lost, so that
+    /// pair is not counted here.
     pub(crate) left: usize,
     /// The stage that was running and the reason, when a stop ended the loop.
     pub(crate) stopped: Option<(String, String)>,
@@ -55,7 +58,16 @@ pub(crate) fn run(
     Ok(pairs(run, inventory, state, keep, Refusal::Build)?.out)
 }
 
-/// The pairs of the stage, in the order the candidates give them. See [`Refusal`].
+/// How many pairs a stage may lose to answers cut off at the output limit before it stops (O106): three, or a twentieth of its
+/// pairs rounded up if that is more, and never more than the pairs it has, so that a stage of fewer pairs stops once all are lost.
+pub(crate) fn cut_off_limit(pairs: usize) -> usize {
+    pairs.div_ceil(20).max(3).min(pairs)
+}
+
+/// The pairs of the stage, in the order the candidates give them. See [`Refusal`]. A pair whose answer is cut off is asked once
+/// more with a sentence added (O106). A pair whose answer is cut off again, or whose repair is, is lost: it is listed in
+/// `out.sources_cut_off`, and the next pair is asked. When the lost pairs reach [`cut_off_limit`], the stage stops. A build
+/// then voids the requests of the lost pairs, so a resume asks them again.
 pub(crate) fn pairs(
     run: &mut Run<'_>,
     inventory: &Inventory,
@@ -73,6 +85,9 @@ pub(crate) fn pairs(
     let network = Network::new(state.records.values().cloned().collect())?;
     let candidates: Vec<Candidate> = source_candidates_where(&network, keep);
     let total = candidates.len();
+    let limit = cut_off_limit(total);
+    // The keys of the requests of every pair lost so far: a build voids them when it stops at the limit (O106).
+    let mut lost_keys: Vec<String> = Vec::new();
     for (index, candidate) in candidates.into_iter().enumerate() {
         let Candidate::SourcesDisagree {
             claims, sources, ..
@@ -108,16 +123,13 @@ pub(crate) fn pairs(
         let prompt =
             sources_disagree::prompt(inventory.snapshot, (first, second), (&paths.0, &paths.1))?;
         let label = format!("pair {} {}", claims.0, claims.1);
-        let gathered = match run.gather(
-            sources_disagree::STAGE,
-            &prompt,
-            &mut found.out,
-            &|value, _info| {
-                let fields = shape(value)?;
-                let judgement = judge(inventory, &fields, &claims, &paths);
-                Ok(vec![(label.clone(), judgement)])
-            },
-        ) {
+        let validate = |value: &Value, _info: &CallInfo| -> Checked<Judgement> {
+            let fields = shape(value)?;
+            let judgement = judge(inventory, &fields, &claims, &paths);
+            Ok(vec![(label.clone(), judgement)])
+        };
+        let mut keys: Vec<String> = Vec::new();
+        let gathered = match ask_pair(run, &prompt, &mut found.out, &validate, &mut keys) {
             Ok(gathered) => gathered,
             Err(Halt::Stop { stage, reason }) if refusal == Refusal::Step => {
                 found.left = total - index;
@@ -133,7 +145,30 @@ pub(crate) fn pairs(
                 continue;
             }
             Gathered::Items(items) => items,
-            Gathered::Cut | Gathered::Malformed(_) if refusal == Refusal::Step => {
+            // Lost to answers cut off at the output limit (O106): listed with its claims and files. It is never an agreement.
+            Gathered::Cut | Gathered::RepairCut => {
+                found.out.sources_cut_off.push(CutOffPair {
+                    claims: vec![claims.0.clone(), claims.1.clone()],
+                    sources: vec![paths.0.as_str().to_owned(), paths.1.as_str().to_owned()],
+                });
+                lost_keys.extend(keys);
+                let lost = found.out.sources_cut_off.len();
+                if lost < limit {
+                    continue;
+                }
+                let reason = format!("pairs lost to answers cut off at the output limit: {lost}");
+                if refusal == Refusal::Build {
+                    run.void_keys(&lost_keys)?;
+                    return Err(Halt::Stop {
+                        stage: sources_disagree::STAGE,
+                        reason,
+                    });
+                }
+                found.left = total - index - 1;
+                found.stopped = Some((sources_disagree::STAGE.to_owned(), reason));
+                break;
+            }
+            Gathered::Malformed(_) if refusal == Refusal::Step => {
                 found.not_judged += 1;
                 continue;
             }
@@ -150,6 +185,28 @@ pub(crate) fn pairs(
         }
     }
     Ok(found)
+}
+
+/// The judgement of one pair from its first request. A request cut off at the output limit is asked once more, with the
+/// sentence of O106 added, and that answer is the pair's. The keys of the requests sent are pushed onto `keys`.
+fn ask_pair(
+    run: &mut Run<'_>,
+    prompt: &Prompt,
+    out: &mut StageOut,
+    validate: &Validate<'_, Judgement>,
+    keys: &mut Vec<String>,
+) -> Step<Gathered<Judgement>> {
+    let mut first = Vec::new();
+    let answer = run.gather_sent(sources_disagree::STAGE, prompt, out, validate, &mut first)?;
+    keys.extend(first);
+    let Gathered::Cut = answer else {
+        return Ok(answer);
+    };
+    let mut second = Vec::new();
+    let again = sources_disagree::after_cut(prompt);
+    let answer = run.gather_sent(sources_disagree::STAGE, &again, out, validate, &mut second)?;
+    keys.extend(second);
+    Ok(answer)
 }
 
 /// The shape of a reply: whether the passages disagree, the question they raise, and the two passages. A fault here is a
@@ -243,7 +300,7 @@ fn suspected(judgement: &Judgement) -> Suspected {
 
 #[cfg(test)]
 mod tests {
-    use super::run;
+    use super::{cut_off_limit, run};
     use crate::build::call::tests::{open, store};
     use crate::build::inventory::Inventory;
     use crate::build::state::State;
@@ -292,6 +349,15 @@ mod tests {
             }));
         }
         values
+    }
+
+    /// The limit of lost pairs: three, or a twentieth of the pairs rounded up if that is more, and never more than the pairs there
+    /// are, so that a stage of fewer pairs stops once all are lost (O106).
+    #[test]
+    fn the_cut_off_limit_is_three_or_a_twentieth_of_the_pairs_and_never_more_than_them() {
+        for (pairs, limit) in [(1, 1), (2, 2), (16, 3), (60, 3), (100, 5)] {
+            assert_eq!(cut_off_limit(pairs), limit, "{pairs} pairs");
+        }
     }
 
     /// A `keep` that refuses every pair gives no candidate, so the stage asks no question and writes nothing (O94). A `keep` that

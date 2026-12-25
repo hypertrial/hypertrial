@@ -58,6 +58,10 @@ const COMMIT_DATE: &str = "2026-12-19T00:00:00Z";
 const GUARD: &str = "if len(self._items) >= self.capacity:";
 const DEFECT: &str = "if len(self._items) > self.capacity:";
 const GUARDED_FILE: &str = "waiting_queue/__init__.py";
+/// The guard that a constructor which refuses a capacity of two adds to the fixture's source, and the arguments of the
+/// check whose constructor call it breaks.
+const CONSTRUCTOR_RAISE: &str = "if capacity == 2:";
+const CONSTRUCTOR_ARGS: &str = "\"args\":[2]";
 /// The oldest item leaves first. `DEQUEUE_DEFECT` removes the newest instead: a defect no built check of the fixture reads.
 const DEQUEUE_ORDER: &str = "return self._items.pop(0)";
 const DEQUEUE_DEFECT: &str = "return self._items.pop()";
@@ -90,6 +94,8 @@ enum Scripted {
     },
     /// A call the budget stops before it is sent.
     BudgetStop { stage: &'static str },
+    /// A call whose answer reaches the output limit.
+    Truncated { stage: &'static str },
 }
 
 /// The mode and the `ant` profile of one model port a command asked for.
@@ -128,6 +134,9 @@ struct Fakes {
     replay_refuses: bool,
     /// The mode and the `ant` profile of each model port the commands asked for, in order, so a test sees what reached it.
     setups: Arc<Mutex<Vec<PortSetup>>>,
+    /// Whether the check runner writes the harness's log of each body (O92), not a placeholder. A constructor that raises
+    /// `ValueError` in the source fails the check, and its log shows the break (O108).
+    harness_logs: bool,
 }
 
 /// A fake API key of the shape the model crate accepts. No test reads a real key.
@@ -276,6 +285,13 @@ impl Fakes {
                         spent: Cost::from_micro_dollars(0),
                     }),
                 ),
+                Scripted::Truncated { stage } => model.script(
+                    stage,
+                    Err(ModelCallError::Truncated {
+                        call: RecordId::new("call-scripted").expect("id"),
+                        charged: Cost::from_micro_dollars(0),
+                    }),
+                ),
             }
         }
         model
@@ -407,6 +423,7 @@ impl Environment for Fakes {
             stub_outage_at: self.stub_outage_at,
             calls: Cell::new(0),
             stub_calls: Cell::new(0),
+            harness: self.harness_logs,
         }))
     }
 }
@@ -421,6 +438,7 @@ struct FixtureChecks {
     stub_outage_at: Option<usize>,
     calls: Cell<usize>,
     stub_calls: Cell<usize>,
+    harness: bool,
 }
 
 impl CheckRunner for FixtureChecks {
@@ -457,7 +475,14 @@ impl CheckRunner for FixtureChecks {
         let guard_holds = source
             .windows(marker.len())
             .any(|window| window == marker.as_bytes());
-        let outcome = if guard_holds {
+        // A constructor that raises for the body's first call fails the check, and its log shows the break (O108).
+        let raised_at = (self.harness
+            && contains(&source, CONSTRUCTOR_RAISE)
+            && serde_json::to_string(&check.body)
+                .unwrap_or_default()
+                .contains(CONSTRUCTOR_ARGS))
+        .then_some(0);
+        let outcome = if guard_holds && raised_at.is_none() {
             RunOutcome::Passed
         } else {
             RunOutcome::Failed
@@ -467,7 +492,16 @@ impl CheckRunner for FixtureChecks {
         } else {
             RunOutcome::Failed
         };
-        let log = format!("log of {}\n", check.common.id).into_bytes();
+        let log = if self.harness {
+            harness_log(
+                &serde_json::to_value(&check.body).unwrap_or_default(),
+                inputs,
+                snapshot,
+                raised_at,
+            )
+        } else {
+            format!("log of {}\n", check.common.id).into_bytes()
+        };
         let result = CheckResult {
             common: Common {
                 id: inputs.result_id.clone(),
@@ -634,12 +668,18 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
+        Self::with_extra(Vec::new())
+    }
+
+    /// A sandbox whose repository holds the fixture and the `extra` files, which are committed with it.
+    fn with_extra(extra: Vec<(&'static str, Vec<u8>)>) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path().to_path_buf();
         let repo = root.join("repo");
         fs::create_dir_all(&repo).expect("repo");
         write_tree(&repo, &fixture_files());
+        write_tree(&repo, &extra);
         git(&repo, &["init", "-q"]);
         git(&repo, &["add", "-A"]);
         git(
@@ -5514,4 +5554,562 @@ fn an_old_run_whose_later_transfers_did_not_reply_is_still_named_by_its_last_rep
         &Fakes::complete_run(),
     );
     assert_ne!(same.code, 2, "{:?}", same.stderr);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sources Disagree end to end (O106, O107), and the blocked checks of a revise (O108).
+// ---------------------------------------------------------------------------------------------------------------------
+
+const SOURCES: &str = "sources-disagree";
+
+/// The sentence of the README that a stated claim cites: the line of the claim the sources tests give the README.
+const README_LINE: (&str, u32, &str) = (
+    "README.md",
+    3,
+    "When the queue is full, `enqueue` rejects the new item and leaves the size unchanged.",
+);
+/// The assertion of the fixture's test that a stated claim cites.
+const TEST_LINE: (&str, u32, &str) = ("tests/test_queue.py", 11, "assert queue.size == 1");
+/// The sentence of the spec file that the sources tests add to the fixture, which a stated claim cites.
+const SPEC_LINE: (&str, u32, &str) = (
+    "docs/spec.md",
+    1,
+    "A full queue rejects the new item and leaves the size unchanged.",
+);
+
+/// The spec file the sources tests add to the fixture, one sentence long.
+fn spec_file() -> (&'static str, Vec<u8>) {
+    ("docs/spec.md", format!("{}\n", SPEC_LINE.2).into_bytes())
+}
+
+/// A passage of a reply, as the citation check reads it: a line of one file.
+fn passage(line: (&str, u32, &str)) -> Value {
+    json!({"path": line.0, "start": line.1, "end": line.1, "quote": line.2})
+}
+
+/// A stated claim on enqueue that cites one line.
+fn cites_claim(line: (&str, u32, &str), guarantee: &str) -> Value {
+    json!({
+        "subject": "waiting_queue.WaitingQueue.enqueue",
+        "condition": "the queue is full",
+        "guarantee": guarantee,
+        "citations": [passage(line)],
+        "assumptions": [],
+    })
+}
+
+/// The reply that states three claims on enqueue, each citing a different file, so three pairs of Sources Disagree. The build
+/// numbers them by their text: the spec's claim is `clm-0001`, the README's `clm-0002` and the test's `clm-0003`. The pairs are
+/// in that order: the spec and the README, the spec and the test, the README and the test.
+fn three_files_reply() -> Value {
+    json!({"claims": [
+        cites_claim(README_LINE, "enqueue rejects the new item and leaves the size unchanged"),
+        cites_claim(TEST_LINE, "the size is one after an item is rejected"),
+        cites_claim(SPEC_LINE, "a full queue rejects the new item"),
+    ]})
+}
+
+/// The obligations of the three claims of `three_files_reply`, one each.
+fn one_obligation_each() -> Value {
+    json!({"obligations": [
+        {"claim": 1, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "enqueue rejects the item"},
+        {"claim": 2, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "the size is one"},
+        {"claim": 3, "subject": "waiting_queue.WaitingQueue.enqueue", "condition": "the queue is full", "guarantee": "a full queue rejects"},
+    ]})
+}
+
+/// The answer that judges a pair: its first passage and its second, in the order of the pair's claims' files.
+fn judged_pair(
+    disagree: bool,
+    first: (&str, u32, &str),
+    second: (&str, u32, &str),
+    statement: &str,
+) -> Value {
+    json!({"disagree": disagree, "statement": statement, "first": passage(first), "second": passage(second)})
+}
+
+fn reply(stage: &'static str, value: Value) -> Scripted {
+    Scripted::Reply {
+        stage,
+        reply: value,
+        cost_micro: 1_000,
+    }
+}
+
+/// The script of a build of `three_files_reply`, before its Sources Disagree stage, followed by `sources`: the answers of
+/// that stage in the order its pairs are asked.
+fn three_files_script(sources: Vec<Scripted>) -> Vec<Scripted> {
+    let mut script = vec![
+        Scripted::Reply {
+            stage: "claims-stated",
+            reply: three_files_reply(),
+            cost_micro: 10_000,
+        },
+        reply("claims-inferred", json!({"claims": []})),
+        reply("edges", json!({"edges": []})),
+        reply("obligations", one_obligation_each()),
+    ];
+    script.extend((0..3).map(|_| reply("fidelity", fidelity_reply(&["part_of_claim"]))));
+    script.extend((0..2).map(|_| reply("checks", checks_replies()[1].clone())));
+    script.extend(sources);
+    script
+}
+
+fn cut_off(times: usize) -> Vec<Scripted> {
+    (0..times)
+        .map(|_| Scripted::Truncated { stage: SOURCES })
+        .collect()
+}
+
+/// The line of the pair of the spec and the README, which the first pair of `three_files_reply` is, once it is lost.
+const LOST_SPEC_README: &str = "not judged, claims clm-0001 and clm-0002, in docs/spec.md and README.md: the answer reached the output limit";
+
+#[test]
+fn a_build_with_a_pair_lost_to_two_cut_off_answers_lists_it_and_counts_it() {
+    let sandbox = Sandbox::with_extra(vec![spec_file()]);
+    let mut sources = cut_off(2);
+    sources.push(reply(SOURCES, judged_pair(false, SPEC_LINE, TEST_LINE, "")));
+    sources.push(reply(
+        SOURCES,
+        judged_pair(false, README_LINE, TEST_LINE, ""),
+    ));
+
+    let built = call(
+        &sandbox.build_args(&["--no-search"]),
+        &Fakes {
+            script: three_files_script(sources),
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(built.code, 0, "stderr: {:?}", built.stderr);
+    assert_eq!(
+        built.stderr,
+        [LOST_SPEC_README, "pairs of sources-disagree not judged: 1",]
+    );
+    let report = &stdout_of(&built)["report"];
+    assert!(is_digest(&report["network"]), "{report}");
+    assert_eq!(
+        report["sources_cut_off"],
+        json!([{"claims": ["clm-0001", "clm-0002"], "sources": ["docs/spec.md", "README.md"]}]),
+    );
+
+    let stored = reported(&sandbox, &sandbox.revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert!(stored.stderr.is_empty(), "{:?}", stored.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(report),
+        "the build's report, read back"
+    );
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+#[test]
+fn a_build_with_a_pair_lost_and_a_pair_refused_twice_counts_both() {
+    let sandbox = Sandbox::with_extra(vec![spec_file()]);
+    // The spec and the test: the first passage must be the spec's, so each reply is refused, and so is its repair.
+    let refused = judged_pair(false, TEST_LINE, SPEC_LINE, "");
+    let mut sources = cut_off(2);
+    sources.push(reply(SOURCES, refused.clone()));
+    sources.push(reply(SOURCES, refused));
+    sources.push(reply(
+        SOURCES,
+        judged_pair(false, README_LINE, TEST_LINE, ""),
+    ));
+
+    let built = call(
+        &sandbox.build_args(&["--no-search"]),
+        &Fakes {
+            script: three_files_script(sources),
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(built.code, 0, "stderr: {:?}", built.stderr);
+    assert_eq!(
+        built.stderr,
+        [LOST_SPEC_README, "pairs of sources-disagree not judged: 2",]
+    );
+    let report = &stdout_of(&built)["report"];
+    assert_eq!(
+        report["sources_cut_off"],
+        json!([{"claims": ["clm-0001", "clm-0002"], "sources": ["docs/spec.md", "README.md"]}]),
+    );
+    let stored = reported(&sandbox, &sandbox.revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert_eq!(canonical(&stdout_of(&stored)["report"]), canonical(report));
+}
+
+#[test]
+fn a_build_that_reaches_the_cut_off_limit_stops_with_one_line_and_its_resume_completes() {
+    let sandbox = Sandbox::with_extra(vec![spec_file()]);
+
+    // Three pairs, and the limit is three: the third lost pair stops the build.
+    let stopped = call(
+        &sandbox.build_args(&["--no-search"]),
+        &Fakes {
+            script: three_files_script(cut_off(6)),
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(stopped.code, 3, "stderr: {:?}", stopped.stderr);
+    assert_eq!(
+        stopped.stderr,
+        [
+            "stopped sources-disagree: pairs lost to answers cut off at the output limit: 3; resume with --resume run-0001",
+        ],
+        "a stopped build prints its stop line only"
+    );
+    let report = &stdout_of(&stopped)["report"];
+    assert!(report["network"].is_null(), "{report}");
+    assert_eq!(report["error"]["stage"], SOURCES);
+    assert_eq!(sandbox.verify().code, 0);
+
+    // The resume asks the three pairs again, and every answer is a judgement.
+    let resumed = call(
+        &sandbox.build_args(&["--no-search", "--resume", "run-0001"]),
+        &Fakes {
+            script: vec![
+                reply(SOURCES, judged_pair(false, SPEC_LINE, README_LINE, "")),
+                reply(SOURCES, judged_pair(false, SPEC_LINE, TEST_LINE, "")),
+                reply(SOURCES, judged_pair(false, README_LINE, TEST_LINE, "")),
+            ],
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(resumed.code, 0, "stderr: {:?}", resumed.stderr);
+    assert!(resumed.stderr.is_empty(), "{:?}", resumed.stderr);
+    let report = &stdout_of(&resumed)["report"];
+    assert!(is_digest(&report["network"]), "{report}");
+    assert!(report["error"].is_null(), "{report}");
+    assert!(report.get("sources_cut_off").is_none(), "{report}");
+    assert_eq!(sandbox.verify().code, 0);
+}
+
+/// Whether `needle` is in `haystack`.
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// The digest of the harness the fake check runner names in its logs.
+fn harness_digest() -> String {
+    Digest::of_bytes(b"fixture harness").to_string()
+}
+
+/// The digest of empty output, as the harness records an empty stream.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// The log a harness run of `body` writes, in the form of `hypertrial-adapter-log/2` (O92): the body's run, with each step
+/// matched. When `raised_at` is a step, that step's call raises `ValueError` and the steps after it are skipped, as the
+/// harness writes a break. The control and the witness runs are left out, since the reader takes the body's run only.
+fn harness_log(
+    body: &Value,
+    inputs: &CheckInputs,
+    snapshot: &Snapshot,
+    raised_at: Option<usize>,
+) -> Vec<u8> {
+    let steps_of: Vec<Value> = body["steps"].as_array().cloned().unwrap_or_default();
+    let mut steps = Vec::new();
+    let mut entered: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, step) in steps_of.iter().enumerate() {
+        let operation = step["call"]["operation"].as_str().unwrap_or_default();
+        let observations = step["observations"].as_array().cloned().unwrap_or_default();
+        // The shapes of the adapter's log (normal_run_log.json): a raised call has no `form`, a skipped call has a reason,
+        // and a reading has an `outcome` with its `expected` value, whatever its status.
+        let skipped_reading = |reason: &str, observation: &Value| {
+            json!({
+                "outcome": {"expected": {"form": true, "value": observation["value"]}, "reason": reason, "status": "skipped"},
+                "status": "skipped",
+            })
+        };
+        let (status, call, observed, last_mismatch) = match raised_at {
+            Some(at) if index == at => (
+                "mismatched",
+                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "capacity must not be one"}),
+                observations
+                    .iter()
+                    .map(|observation| {
+                        skipped_reading(
+                            "the WaitingQueue instance was left absent by a mismatch",
+                            observation,
+                        )
+                    })
+                    .collect(),
+                json!(index),
+            ),
+            Some(at) if index > at => (
+                "skipped",
+                json!({"status": "skipped", "reason": "the WaitingQueue instance was left absent by a mismatch"}),
+                observations
+                    .iter()
+                    .map(|observation| skipped_reading("the step did not run", observation))
+                    .collect(),
+                Value::Null,
+            ),
+            _ => {
+                let call = match step["expect"]["raises"].as_str() {
+                    Some(name) => {
+                        json!({"status": "raised", "name": name, "matches": [name], "message": ""})
+                    }
+                    None => json!({"form": true, "status": "returned", "value": null}),
+                };
+                let observed: Vec<Value> = observations
+                    .iter()
+                    .map(|observation| json!({
+                        "outcome": {"expected": {"form": true, "value": observation["value"]}, "form": true, "status": "returned", "value": observation["value"]},
+                        "status": "matched",
+                    }))
+                    .collect();
+                ("matched", call, observed, Value::Null)
+            }
+        };
+        let symbol = format!("{PACKAGE}.{operation}");
+        let mut reached_here = Vec::new();
+        if status != "skipped" {
+            entered.entry(symbol.clone()).or_insert(index);
+            reached_here.push(symbol.clone());
+        }
+        let mismatch_reached: Vec<String> = if status == "mismatched" {
+            reached_here.clone()
+        } else {
+            Vec::new()
+        };
+        steps.push(json!({
+            "index": index, "rounds": 1, "round": null, "status": status, "call": call,
+            "observations": observed, "reached": reached_here, "mismatch_reached": mismatch_reached, "last_mismatch": last_mismatch,
+        }));
+    }
+    let reached_all: Vec<&String> = entered.keys().collect();
+    let outcome = if raised_at.is_some() {
+        "failed"
+    } else {
+        "passed"
+    };
+    let log = json!({
+        "format": "hypertrial-adapter-log/2",
+        "harness": {"name": "python", "sha256": harness_digest()},
+        "package": PACKAGE,
+        "purpose": if raised_at.is_some() { "changed" } else { "base" },
+        "result": inputs.result_id.as_str(),
+        "revision": inputs.revision.as_str(),
+        "runs": [{
+            "image_id": "fixture-image",
+            "outcome": outcome,
+            "reason": null,
+            "report": {
+                "entered": entered,
+                "harness_sha256": harness_digest(),
+                "interpreter": "3.14.5",
+                "isolation": "non-dumpable",
+                "outcome": outcome,
+                "reached": reached_all,
+                "reason": null,
+                "report": "hypertrial-trace-report",
+                "steps": steps,
+                "target": {"exit_code": 0, "stderr_bytes": 0, "stderr_sha256": EMPTY_SHA256, "stdout_bytes": 0, "stdout_sha256": EMPTY_SHA256},
+                "version": 2,
+            },
+            "role": "body",
+            "runner": {"log_digest": Digest::of_bytes(b"fixture runner").to_string(), "outcome": "exited:0", "stderr_sha256": EMPTY_SHA256, "stderr_truncated": false, "stdout_sha256": EMPTY_SHA256, "stdout_truncated": false},
+            "trace_sha256": Digest::of_bytes(body.to_string().as_bytes()).to_string(),
+        }],
+        "snapshot": {"tree_sha256": snapshot.digest().to_string()},
+    });
+    serde_json::to_vec(&log).expect("a log")
+}
+
+/// The fixture with one sentence added to its README after the cited line, so the changed document has the same citations.
+fn readme_changed_files() -> Vec<(&'static str, Vec<u8>)> {
+    fixture_files()
+        .into_iter()
+        .map(|(name, bytes)| {
+            if name == "README.md" {
+                let mut text = bytes;
+                text.extend_from_slice(b"\nA full queue is a queue at its capacity.\n");
+                (name, text)
+            } else {
+                (name, bytes)
+            }
+        })
+        .chain(std::iter::once(spec_file()))
+        .collect()
+}
+
+/// The fixture with a constructor that raises `ValueError` for a capacity of two, and nothing else changed. The enqueue
+/// check's first call is that constructor with a capacity of two, so the check breaks before its subject is entered (O108).
+fn constructor_raises_files() -> Vec<(&'static str, Vec<u8>)> {
+    fixture_files()
+        .into_iter()
+        .map(|(name, bytes)| {
+            if name == GUARDED_FILE {
+                let text = String::from_utf8(bytes).expect("utf-8");
+                assert_eq!(text.matches("    def __init__(self, capacity):\n").count(), 1);
+                let changed = text.replace(
+                    "    def __init__(self, capacity):\n",
+                    "    def __init__(self, capacity):\n        if capacity == 2:\n            raise ValueError(\"capacity must not be two\")\n",
+                );
+                (name, changed.into_bytes())
+            } else {
+                (name, bytes)
+            }
+        })
+        .collect()
+}
+
+/// The answers that judge the three pairs of `three_files_reply` in agreement, in the order they are asked.
+fn all_agree() -> Vec<Scripted> {
+    vec![
+        reply(SOURCES, judged_pair(false, SPEC_LINE, README_LINE, "")),
+        reply(SOURCES, judged_pair(false, SPEC_LINE, TEST_LINE, "")),
+        reply(SOURCES, judged_pair(false, README_LINE, TEST_LINE, "")),
+    ]
+}
+
+const QUESTION: &str = "should a full queue reject the new item, as the spec says";
+
+#[test]
+fn a_revise_with_new_checks_asks_the_pairs_of_a_changed_document_and_lists_the_one_judged_to_disagree()
+ {
+    let sandbox = Sandbox::with_extra(vec![spec_file()]);
+    let built = call(
+        &sandbox.build_args(&["--no-search"]),
+        &Fakes {
+            script: three_files_script(all_agree()),
+            ..Fakes::default()
+        },
+    );
+    assert_eq!(built.code, 0, "stderr: {:?}", built.stderr);
+
+    // The README changed, so the pairs with the README are asked again: the spec and the README, then the README and the test.
+    let change = sandbox.root.join("readme");
+    write_tree(&change, &readme_changed_files());
+    let revision_script = vec![
+        reply(SOURCES, judged_pair(true, SPEC_LINE, README_LINE, QUESTION)),
+        reply(SOURCES, judged_pair(false, README_LINE, TEST_LINE, "")),
+    ];
+    let revised = call(
+        &revise_with(&sandbox, &change, &STEP_FLAGS),
+        &Fakes {
+            script: revision_script,
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(revised.code, 0, "stderr: {:?}", revised.stderr);
+    let report = &stdout_of(&revised)["report"];
+    let expected_suspected = json!([{
+        "question": QUESTION,
+        "claims": ["clm-0001", "clm-0002"],
+        "sources": ["docs/spec.md", "README.md"],
+        "reasons": ["the model judged the quoted passages of docs/spec.md and README.md to disagree"],
+    }]);
+    assert_eq!(report["suspected"], expected_suspected, "{report}");
+    assert_eq!(
+        revised.stderr,
+        [
+            format!("question for claims clm-0001 and clm-0002, in docs/spec.md and README.md: {QUESTION}"),
+            "new checks run-0002: 0 claims selected, 0 checks kept, 0 obligations dropped, 0 not expressible".to_owned(),
+            "cost of the new checks: 0.002000 dollars".to_owned(),
+        ],
+    );
+
+    let revised_revision = report["revision"].as_str().expect("revision").to_owned();
+    let stored = reported(&sandbox, &revised_revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(report),
+        "the revise's report, read back"
+    );
+
+    // A repeat returns the stored report, and asks nothing: it prints no question.
+    let repeat = call(
+        &revise_with(&sandbox, &change, &STEP_FLAGS),
+        &Fakes::default(),
+    );
+    assert_eq!(repeat.code, 0, "stderr: {:?}", repeat.stderr);
+    assert!(repeat.stderr.is_empty(), "{:?}", repeat.stderr);
+    assert_eq!(stdout_of(&repeat)["already_applied"], true);
+    assert_eq!(canonical(&stdout_of(&repeat)["report"]), canonical(report));
+}
+
+#[test]
+fn a_plain_revise_with_a_blocked_check_names_its_step_and_its_unchecked_claim_and_repeats_quietly()
+{
+    let sandbox = Sandbox::new();
+    let built = call(
+        &sandbox.build_args(&[]),
+        &Fakes {
+            harness_logs: true,
+            ..Fakes::complete_run()
+        },
+    );
+    assert_eq!(built.code, 0, "stderr: {:?}", built.stderr);
+
+    let change = sandbox.root.join("constructor");
+    write_tree(&change, &constructor_raises_files());
+    let revise_args = sandbox.args(
+        "revise",
+        &["--base", &sandbox.revision, "--change-dir", path(&change)],
+    );
+    let revised = call(
+        &revise_args,
+        &Fakes {
+            harness_logs: true,
+            ..Fakes::default()
+        },
+    );
+
+    assert_eq!(revised.code, 0, "stderr: {:?}", revised.stderr);
+    let report = &stdout_of(&revised)["report"];
+    let [finding] = report["findings"].as_array().expect("findings").as_slice() else {
+        panic!("one finding, got {report}");
+    };
+    assert_eq!(finding["kind"], "step_changed", "{finding}");
+    assert_eq!(finding["operation"], "waiting_queue.WaitingQueue.__init__");
+    assert_eq!(finding["change"], "raised");
+    assert_eq!(finding["exception"], "ValueError");
+    let check = finding["check"].as_str().expect("the check").to_owned();
+    assert_eq!(
+        revised.stderr,
+        [
+            format!(
+                "finding step changed waiting_queue.WaitingQueue.__init__: raised at check {check}"
+            ),
+            "claims that could not be checked: 1".to_owned(),
+        ],
+    );
+    let [entry] = report["unchecked"]
+        .as_array()
+        .expect("unchecked")
+        .as_slice()
+    else {
+        panic!("one unchecked entry, got {report}");
+    };
+    assert_eq!(entry["checks"], json!([check]));
+    assert_eq!(entry["operation"], "waiting_queue.WaitingQueue.__init__");
+    assert_eq!(entry["change"], "raised");
+    assert_eq!(entry["exception"], "ValueError");
+
+    let revised_revision = report["revision"].as_str().expect("revision").to_owned();
+    let stored = reported(&sandbox, &revised_revision);
+    assert_eq!(stored.code, 0, "stderr: {:?}", stored.stderr);
+    assert!(stored.stderr.is_empty(), "{:?}", stored.stderr);
+    assert_eq!(
+        canonical(&stdout_of(&stored)["report"]),
+        canonical(report),
+        "the revise's report, read back"
+    );
+
+    // A repeat of the plain revise returns the stored report and prints neither line.
+    let repeat = call(&revise_args, &Fakes::default());
+    assert_eq!(repeat.code, 0, "stderr: {:?}", repeat.stderr);
+    assert!(repeat.stderr.is_empty(), "{:?}", repeat.stderr);
+    assert_eq!(stdout_of(&repeat)["already_applied"], true);
+    assert_eq!(canonical(&stdout_of(&repeat)["report"]), canonical(report));
 }

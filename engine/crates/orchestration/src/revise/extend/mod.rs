@@ -20,7 +20,7 @@ use super::select::{Analysis, Fill, Selection};
 use crate::Error as StoreError;
 use crate::build::disagree;
 use crate::build::inventory::{Inventory, role_of};
-use crate::build::state::{SearchStatus, StageStatus, State, Suspected};
+use crate::build::state::{CutOffPair, SearchStatus, StageStatus, State, Suspected};
 use crate::build::{self, BuildError, Halt, Refusal, Run};
 use crate::ports::{CheckRunner, ModelCalls, ModelProvider, NonceSource};
 use crate::prompt::{PromptError, sources_disagree};
@@ -91,6 +91,9 @@ pub(super) struct Extension {
     pub(super) sources_judged: usize,
     /// The pairs of Sources Disagree whose reply was refused as a whole or in its content, so they were not judged (O97).
     pub(super) sources_not_judged: usize,
+    /// The pairs of Sources Disagree lost to answers cut off at the output limit (O106). They are counted in `sources_not_judged`
+    /// too, and are not malformed replies.
+    pub(super) sources_cut_off: Vec<CutOffPair>,
 }
 
 /// The report's `new_checks` (O95 to O97), as the loop decides it.
@@ -655,6 +658,8 @@ pub(super) struct Sources {
     pub(super) judged: usize,
     /// The pairs whose reply was refused as a whole or in its content, so they were not judged.
     pub(super) not_judged: usize,
+    /// The pairs lost to answers cut off at the output limit (O106).
+    pub(super) cut_off: Vec<CutOffPair>,
     /// The budget stop or failed call that ended the stage, with the pairs it left unjudged as `unfinished`.
     pub(super) stopped: Option<Stopped>,
 }
@@ -667,6 +672,9 @@ struct SourcesLog {
     not_judged: usize,
     left: usize,
     stopped: Option<(String, String)>,
+    /// Written only when a pair was lost, so a log from before O106 reads with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cut_off: Vec<CutOffPair>,
 }
 
 /// Whether the change asks for Sources Disagree: a document or a test of it changed (O97).
@@ -729,6 +737,7 @@ pub(super) fn sources(
                 not_judged: found.not_judged,
                 left: found.left,
                 stopped: found.stopped,
+                cut_off: found.out.sources_cut_off,
             };
             let bytes = serde_json_canonicalizer::to_vec(&log)
                 .map_err(|error| ReviseError::Internal(format!("the sources log: {error}")))?;
@@ -751,6 +760,7 @@ pub(super) fn sources(
         suspected: log.suspected,
         judged: log.judged,
         not_judged: log.not_judged,
+        cut_off: log.cut_off,
         stopped,
     }))
 }

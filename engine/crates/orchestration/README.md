@@ -68,6 +68,11 @@ The build, check and revision loops of the v2 engine, and the on-disk store they
   stopped, and `new_checks.stopped` says why. It is not resumed, as the spec's "Stop, resume and repeat" says. `--resume`
   finishes a run that ended before its commit, from the logs its stages wrote, and for a head whose run has no `complete`
   entry it writes that entry. A revise of a committed head returns it stored, with no call.
+  A changed check that breaks before its claim's subject is reached does not test the claim (O108). `revise` reads the two harness
+  logs of each changed check (`src/revise/blocked.rs`, through `Ledger::log`) and places the first mismatch; decision decides
+  from that trail whether the check is direct or blocked. A blocked break is a `step_changed` finding, and each claim it blocks
+  is listed in the report's `unchecked`. A log that is missing or does not parse leaves its check direct. The engine report
+  carries `unchecked` when it is not empty, and keeps its bytes when it is empty (`report.rs`).
   Each check and revise report carries the environment of its runner (`report::Environment`: the harness digest and the
   image, O88). A no-op or an already applied revise carries the environment its head records, not its runner's. A build's
   report carries the environment its run recorded, not its runner's, so a replay-only resume under another runner still
@@ -153,7 +158,10 @@ and its next append removes the line. `index_lines` still refuses a torn last li
 `TransferOutcome::NotSent` (a call the port reports as not sent, or one stopped before any send) must have zero charge, and
 the journal refuses one that does.
 A `truncated` index line holds a cut-off answer's `key`, `call` and `charged`; it is written before the call's transfer, and
-only the checks, obligations and claims stages write one. `void` removes a key from both the replies and the cut-off answers (O87).
+the checks, obligations, claims and Sources Disagree stages write one. `void` removes a key from both the replies and the cut-off answers (O87).
+A pair of Sources Disagree whose answer is cut off is asked once more, with one sentence added to its request, and a pair cut off
+again, or whose repair is cut off, is lost: it is listed in the stage log's `sources_cut_off`, and the stage stops once the lost
+pairs reach `cut_off_limit` (O106). A stopped build voids the requests of its lost pairs, so a resume asks them again.
 
 ## Guarantees
 

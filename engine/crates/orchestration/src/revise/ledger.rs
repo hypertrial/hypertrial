@@ -23,6 +23,9 @@ pub trait Ledger: IdSource {
     /// Stores log bytes and returns their digest.
     fn put_log(&self, bytes: &[u8]) -> Result<Digest, Error>;
 
+    /// The log bytes that `digest` names, checked against it (O108 reads the logs of the changed checks).
+    fn log(&self, digest: &Digest) -> Result<Vec<u8>, Error>;
+
     /// Stores the engine report of a network the loop committed, and returns its digest, which the head records.
     fn put_report(&self, bytes: &[u8]) -> Result<Digest, Error>;
 
@@ -80,6 +83,10 @@ impl Ledger for Store {
 
     fn put_report(&self, bytes: &[u8]) -> Result<Digest, Error> {
         Store::put_report(self, bytes)
+    }
+
+    fn log(&self, digest: &Digest) -> Result<Vec<u8>, Error> {
+        Store::get_log(self, digest)
     }
 
     fn network_manifest(&self, network: &Digest) -> Result<NetworkManifest, Error> {

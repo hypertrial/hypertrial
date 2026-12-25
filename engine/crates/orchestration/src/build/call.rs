@@ -44,6 +44,9 @@ pub(crate) enum Gathered<T> {
     /// Nothing of the group is usable: its answer reached the output limit, or so did the repair of a reply refused as a
     /// whole (O87). The requests stay indexed as cut off; the caller splits the group or refuses its one item.
     Cut,
+    /// The repair of a reply refused in its content was cut off, in a prompt whose repair is `Repair::Strict` (O106). Nothing
+    /// of the group is kept, and the requests stay indexed as cut off. The caller decides what the lost item is.
+    RepairCut,
     /// The repaired reply is malformed as a whole, in a run that makes such a reply final (`Run::malformed_is_final`). Names
     /// the refusal. No item of the group is kept, and no request is voided, so a resume refuses the same reply without a call.
     Malformed(String),
@@ -54,7 +57,7 @@ impl<T> Gathered<T> {
     pub(crate) fn items(self, stage: &'static str) -> Step<Vec<T>> {
         match self {
             Self::Items(items) => Ok(items),
-            Self::Cut => Err(Halt::Failed(BuildError::Invariant(format!(
+            Self::Cut | Self::RepairCut => Err(Halt::Failed(BuildError::Invariant(format!(
                 "stage {stage} was cut off, and it does not recover from that"
             )))),
             Self::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
@@ -68,7 +71,7 @@ const CUT_REASON: &str = "the answer reached the output limit";
 /// Whether a stage recovers from an answer cut off at the output limit (O87). Its answers are long, so it can be asked in
 /// smaller groups or again. The other stages stop, as they do for any call that fails. `checks-change` recovers as `checks`
 /// does. A cut-off `check-review` also writes a `truncated` line and does not stop the step, but it is never split: its group's
-/// checks are dropped (O96).
+/// checks are dropped (O96). Sources Disagree is asked once more for a pair (O106), so it recovers too.
 fn recovers(stage: &str) -> bool {
     matches!(
         stage,
@@ -78,6 +81,7 @@ fn recovers(stage: &str) -> bool {
             | prompt::claims_inferred::STAGE
             | prompt::checks_change::STAGE
             | prompt::check_review::STAGE
+            | prompt::sources_disagree::STAGE
     )
 }
 
@@ -326,6 +330,19 @@ impl Run<'_> {
         out: &mut StageOut,
         validate: &Validate<'_, T>,
     ) -> Step<Gathered<T>> {
+        self.gather_sent(stage, prompt, out, validate, &mut Vec::new())
+    }
+
+    /// [`Run::gather`], which also pushes the key of each request it sends onto `sent`, its repair included. Sources Disagree
+    /// voids the keys of the pairs it loses when it stops at its limit (O106).
+    pub(crate) fn gather_sent<T: Keyed>(
+        &mut self,
+        stage: &'static str,
+        prompt: &Prompt,
+        out: &mut StageOut,
+        validate: &Validate<'_, T>,
+        sent: &mut Vec<String>,
+    ) -> Step<Gathered<T>> {
         let mut items: Vec<T> = Vec::new();
         let mut keys: BTreeSet<String> = BTreeSet::new();
         // The labels of the accepted items. A label that names a group (`check N`) is the same group in a repair, so a repair
@@ -335,7 +352,6 @@ impl Run<'_> {
         // repair neither accepts nor refuses is recorded from this list, so no first-reply refusal is lost.
         let mut deferred: Vec<(String, String, Value)> = Vec::new();
         let mut request = prompt.request(self.next_call()?)?;
-        let mut sent: Vec<String> = Vec::new();
         for attempt in 0..2 {
             // The labels accepted by an earlier reply. A repair's refusal is dropped only for one of these, not for a label
             // the same repair accepts: the snapshot is taken before this attempt's items are read.
@@ -350,7 +366,7 @@ impl Run<'_> {
                         // where it is final, the group gives `Gathered::Malformed` and nothing is voided.
                         Err(shape) if attempt == 1 => {
                             if !self.malformed_is_final {
-                                for key in &sent {
+                                for key in sent.iter() {
                                     self.index.void(&self.dir, key)?;
                                 }
                                 return Err(Halt::Stop {
@@ -377,8 +393,15 @@ impl Run<'_> {
                 Asked::Cut => {
                     // The first request has no reply to repair, so the group is cut. So is the repair of a reply refused as a
                     // whole: nothing was accepted, and that reply's refusal is not recorded (O87). Otherwise a repair that is
-                    // cut off yields nothing, and the first reply's refusals are recorded below with their first reasons.
-                    if attempt == 0 || deferred.iter().any(|(item, _, _)| item == "reply") {
+                    // cut off yields nothing, and the first reply's refusals are recorded below with their first reasons. A
+                    // `Strict` repair that is cut off loses the group at once, so its caller can say which item is lost (O106).
+                    if attempt == 0 {
+                        return Ok(Gathered::Cut);
+                    }
+                    if prompt.repair == Repair::Strict {
+                        return Ok(Gathered::RepairCut);
+                    }
+                    if deferred.iter().any(|(item, _, _)| item == "reply") {
                         return Ok(Gathered::Cut);
                     }
                     (Value::Null, Vec::new())
@@ -496,6 +519,14 @@ impl Run<'_> {
         Ok(Gathered::Items(items))
     }
 
+    /// Voids the reply or the cut-off answer of each request, so that a resume asks it again under new call identifiers (O106).
+    pub(crate) fn void_keys(&mut self, keys: &[String]) -> Step<()> {
+        for key in keys {
+            self.index.void(&self.dir, key)?;
+        }
+        Ok(())
+    }
+
     /// Stores the record of one refused item under `rejected/`, and returns its digest. The record holds the stage, the item,
     /// the reason cut to `MAX_REASON_BYTES`, and the digest of the whole reply. It holds no request, no call key and no
     /// credential, and its bytes depend only on the reply, so a resumed refusal writes the same record.
@@ -548,6 +579,10 @@ pub(crate) fn ask_group<I, T>(
     match ask(run, group, out)? {
         Gathered::Items(items) => Ok(items),
         Gathered::Malformed(reason) => Err(Halt::Malformed { stage, reason }),
+        // Only Sources Disagree's prompts are `Repair::Strict`, and it never comes through here.
+        Gathered::RepairCut => Err(Halt::Failed(BuildError::Invariant(format!(
+            "stage {stage} lost a repair to a cut-off answer, and a group that is split takes none"
+        )))),
         Gathered::Cut => {
             if let [only] = group {
                 refuse_cut(run, stage, out, label(only))?;
@@ -891,6 +926,128 @@ pub(crate) mod tests {
     fn the_change_and_review_stages_recover_from_a_cut_off_answer() {
         assert!(recovers(checks_change::STAGE));
         assert!(recovers(check_review::STAGE));
+    }
+
+    /// Sources Disagree recovers from a cut-off answer, since it is asked once more for a pair (O106).
+    #[test]
+    fn sources_disagree_recovers_from_a_cut_off_answer() {
+        assert!(recovers(crate::prompt::sources_disagree::STAGE));
+    }
+
+    /// A prompt of Sources Disagree, whose repair is `Repair::Strict`. The stage recovers from a cut-off answer, as it must for
+    /// the cut-off cases to be cut and not a stop.
+    fn strict_prompt() -> Prompt {
+        Prompt {
+            stage: crate::prompt::sources_disagree::STAGE,
+            prompt_version: crate::prompt::sources_disagree::PROMPT_VERSION,
+            repair: Repair::Strict,
+            ..prompt()
+        }
+    }
+
+    /// A validator that refuses its one item, so that the reply is repaired.
+    fn refuse_item(_value: &Value, _info: &CallInfo) -> Checked<Item> {
+        Ok(vec![("pair".to_owned(), Err("refused".to_owned()))])
+    }
+
+    /// A repair cut off under `Repair::Strict` gives `Gathered::RepairCut`: nothing of the group is kept, and the first reply's
+    /// refusal is not recorded, since the caller loses the pair and says so (O106).
+    #[test]
+    fn a_repair_cut_off_under_a_strict_prompt_gives_repair_cut_and_records_no_refusal() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            crate::prompt::sources_disagree::STAGE,
+            reply(json!({"ok": "first"})),
+        );
+        model.script(
+            crate::prompt::sources_disagree::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let mut out = StageOut::default();
+        let answer = build.gather(
+            crate::prompt::sources_disagree::STAGE,
+            &strict_prompt(),
+            &mut out,
+            &refuse_item,
+        );
+        let Ok(Gathered::<Item>::RepairCut) = answer else {
+            panic!("a cut-off repair under a strict prompt is a repair cut");
+        };
+        assert_eq!(model.requests().len(), 2, "the reply and its repair");
+        assert!(out.rejected.is_empty(), "{:?}", out.rejected);
+    }
+
+    /// The same repair under the complete prompt of a stage that recovers keeps the first reply's refusal, as O87 says.
+    #[test]
+    fn a_repair_cut_off_under_a_complete_prompt_is_not_a_repair_cut() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(crate::prompt::checks::STAGE, reply(json!({"ok": "first"})));
+        model.script(
+            crate::prompt::checks::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let mut out = StageOut::default();
+        let complete = Prompt {
+            stage: crate::prompt::checks::STAGE,
+            prompt_version: crate::prompt::checks::PROMPT_VERSION,
+            ..prompt()
+        };
+        let answer = build.gather(
+            crate::prompt::checks::STAGE,
+            &complete,
+            &mut out,
+            &refuse_item,
+        );
+        assert!(
+            matches!(answer, Ok(Gathered::Items(ref items)) if items.is_empty()),
+            "the first reply's accepted items are kept, which are none"
+        );
+        assert_eq!(
+            out.rejected.len(),
+            1,
+            "the first reply's refusal is recorded"
+        );
+    }
+
+    /// A first request cut off under `Repair::Strict` is still `Gathered::Cut`, so the caller asks once more (O106).
+    #[test]
+    fn a_first_request_cut_off_under_a_strict_prompt_is_a_cut_not_a_repair_cut() {
+        let (_dir, store) = store();
+        let model = FakeModel::new();
+        model.script(
+            crate::prompt::sources_disagree::STAGE,
+            Err(ModelCallError::Truncated {
+                call: RecordId::new("call-cut").expect("a call"),
+                charged: Cost::from_micro_dollars(1_000),
+            }),
+        );
+        let (checks, nonces) = (FakeStubs::new(), CounterNonce::default());
+        let run = store.allocate_id(IdKind::Run).expect("a run");
+        let mut build = open(&store, &run, &model, &checks, &nonces, false);
+        let answer = build.gather(
+            crate::prompt::sources_disagree::STAGE,
+            &strict_prompt(),
+            &mut StageOut::default(),
+            &validate,
+        );
+        let Ok(Gathered::<Item>::Cut) = answer else {
+            panic!("a cut-off first request is a cut");
+        };
+        assert_eq!(model.requests().len(), 1, "no repair is asked");
     }
 
     /// A cut-off answer of `check-review` is not split: the gather makes one request, writes one `truncated` line, and gives

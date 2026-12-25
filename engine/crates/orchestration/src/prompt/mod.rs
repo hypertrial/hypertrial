@@ -45,6 +45,10 @@ pub enum Repair {
     /// The whole reply is asked again, as for `Complete`. A refusal in the repair of an item the first reply accepted drops
     /// that item, so a refusal in either reply counts. The reviews of checks use it: an approval the repair refuses is not kept.
     RefusalWins,
+    /// The whole reply is asked again, as for `Complete`. A repair that is cut off at the output limit gives
+    /// `Gathered::RepairCut`, and nothing of the group is kept, so the caller decides what the lost item is (O106). Sources
+    /// Disagree uses it.
+    Strict,
 }
 
 /// The longest reason a repair request carries, in characters. A reason may hold the model's own text, so a longer one is
@@ -92,7 +96,7 @@ impl Prompt {
             self.repair
         };
         let mut text = String::from(match mode {
-            Repair::Complete | Repair::RefusalWins => {
+            Repair::Complete | Repair::RefusalWins | Repair::Strict => {
                 "Your previous reply was refused for these reasons. Reply again with the complete corrected JSON, matching the schema:\n"
             }
             Repair::RefusedClaims => {

@@ -10,7 +10,7 @@ Scope for Phase 2 of [the plan](v2-plan.md), tagged `2.0.0-alpha.2` at the end o
 
 **Decided 2026-12-22.** The owner accepted all nine open decisions of the 2026-12-19 draft, as recommended, with one dated revision allowed after the first live run.
 
-**Category** means the finding kind (`sources_disagree`, `behavior_changed` or `breaks_approved_claim`) throughout this brief.
+**Category** means the finding kind (`sources_disagree`, `behavior_changed`, `step_changed` (O108) or `breaks_approved_claim`) throughout this brief.
 
 1. **Thresholds.** 20 answered findings before a category can earn blocking. The 80% and 30-point bars apply to the deferred parts. The 10% switch-off, the 16-of-20 triage bar and the 20-finding blocking threshold apply in 2B. The dated revision above applies to these.
 2. **Switch-off window.** The last 20 answered findings, per category. A category is re-enabled when the owner lists it again in `settings`.
@@ -455,6 +455,33 @@ One of the engine's three detecting runs is an errored run. If that errored run 
 
 **What the fix round has to answer**, before any engine run on set B: a cut-off answer in the last stage loses a scored run, one break is reported as many, and a `revise` report loses its questions. The first happened in 7 of the 12 runs. The second puts mostly untrue findings before the person who reads the report. The plan and its price go to the owner, who also decides whether set A still counts after the change of the marking rule.
 
+### The fix round: three faults of the engine
+
+Decided 2026-12-25. The owner was asked "Build the three fixes and test them on practice code, for at most $5 of OpenAI credit?" and answered "Yes, build them". This approves the build and the practice runs, and nothing on a sealed case. Set B stays closed.
+
+| Fault seen in the results above | Decision in [`v2-orchestration.md`](v2-orchestration.md) |
+| --- | --- |
+| A cut-off answer in the last stage lost a scored run (7 of 12) | O106 |
+| A `revise` report lost its questions | O107 |
+| One break was reported as many untrue claims (37 of 50 findings) | O108 |
+
+Not in this round: the harness, the record formats, the first requests of every stage, and the output limit. Bases built before stay usable.
+
+**Checks before the pull request is accepted.** The tests named in the three decisions; `make check`; and O108's rule run over the stored practice runs, with no model call: for the practice defect, no finding is lost, and for the harmless change nothing new is reported.
+
+**Practice runs**, on `gpt-6.1-terra` at effort `xhigh`, after the merge. They use only the practice changes on waiting-queue that the engine was measured on before.
+
+| Run | Cap |
+| --- | --- |
+| A base build, only if no stored one can be used | $2.00 |
+| `revise` on the practice defect | $1.50 |
+| `revise` on the harmless change | $1.50 |
+| All, at most | $5.00 |
+
+They pass when the defect is reported, no reported claim is untrue for the reason of O108, the harmless change gives no finding, and each run ends with exit 0 and no stop. Neither change touches a document or a test, so no question is asked in them, and a cut-off in a base build may not happen. So O106 and O107 rest on their tests, and so does the first of O108's two rules. A run that stops on its cap is reported, and the cap is not raised.
+
+**To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
+
 ## Phase 2B: slim lifecycle and review page
 
 ### Scope
@@ -491,7 +518,7 @@ Relative to `engine/crates/contracts` today, whose rules hold: every field requi
 | Node | Fields | Validation |
 | --- | --- | --- |
 | `decision` | `kind` (`approve`, `reject`, `weaken`, `ruling`), `claim_digest`, `assumption_digests`, `reason`, `seconds` | Person provenance: role `b`, or `c` for `ruling`. Delegated provenance for `approve` only. The owner approves assumptions with the claim. A `ruling` answers one finding |
-| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. A survivor stays a `proposed` claim for the owner. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
+| `finding` | `kind` (`sources_disagree`, `behavior_changed`, `step_changed`, `breaks_approved_claim`), `evidence` (record ids), `blocking`, `week` | Engine provenance. A survivor stays a `proposed` claim for the owner. Only `breaks_approved_claim`, on an `approved` claim, may set `blocking` |
 | `triage` | `class` (`harness`, `mapping`, `model`, `code`) | One per failed result |
 | `confirmation` | `minimized` (trace), `fresh_outcome`, `rank`, `suggested_fix` | One per finding |
 | `review` | `ordinal`, `blind`, `verdict` (`confirmed`, `rejected`) | Two per finding, the first blind, differing in `call` or `actor` |

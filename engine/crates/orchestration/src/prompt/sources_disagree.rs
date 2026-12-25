@@ -56,9 +56,21 @@ pub fn prompt(
             included(snapshot, files.1)?,
         ],
         schema: schema(),
-        repair: Repair::Complete,
+        repair: Repair::Strict,
     })
 }
+
+/// The prompt sent once more after the answer to `prompt` reached the output limit (O106): the same prompt, with one sentence
+/// added to its instruction. The sentence asks for a short answer, and says nothing about whether the sources agree. The
+/// prompt version does not change; the request has a key of its own, so the first answer is not replayed for it.
+pub fn after_cut(prompt: &Prompt) -> Prompt {
+    let mut again = prompt.clone();
+    again.instruction.push_str(AFTER_CUT);
+    again
+}
+
+/// The sentence added to the instruction of the request sent after a cut-off answer (O106).
+const AFTER_CUT: &str = "\nYour previous answer was cut off at the output limit before it ended, so reply with a short answer: the shortest passages that still state each requirement.\n";
 
 const INSTRUCTION: &str = "The first two records are claims about one symbol of a Python package. Each cites a document or \
 a test, and the two files named by the claims follow in the same order: the first file for the first claim, then the second \
@@ -73,3 +85,39 @@ the passage, copied exactly from those lines).\n\
 - second: a passage of the second file that states the second claim's requirement, in the same form.\n\
 \n\
 Give both passages even when disagree is false.\n";
+
+#[cfg(test)]
+mod tests {
+    use super::{AFTER_CUT, after_cut};
+    use crate::prompt::{Prompt, Repair};
+
+    fn prompt() -> Prompt {
+        Prompt {
+            stage: super::STAGE,
+            prompt_version: super::PROMPT_VERSION,
+            instruction: "The first two records are claims.\n".to_owned(),
+            parts: Vec::new(),
+            schema: super::schema(),
+            repair: Repair::Strict,
+        }
+    }
+
+    /// The second request adds one sentence at the end of the instruction and keeps the version and the reply's shape, so the
+    /// first request's bytes are the ones before it (O106).
+    #[test]
+    fn the_request_after_a_cut_adds_one_sentence_and_keeps_the_version() {
+        let first = prompt();
+        let second = after_cut(&first);
+        assert_eq!(
+            second.instruction,
+            format!("{}{AFTER_CUT}", first.instruction)
+        );
+        assert_eq!(second.prompt_version, first.prompt_version);
+        assert_eq!(second.schema, first.schema);
+        assert_eq!(second.repair, Repair::Strict);
+        assert!(
+            !AFTER_CUT.contains("agree"),
+            "the sentence says nothing about whether the sources agree"
+        );
+    }
+}

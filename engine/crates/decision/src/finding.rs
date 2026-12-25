@@ -4,6 +4,7 @@
 //! listings and are not findings: orphans come from [`CarryoverReport::orphans`](crate::CarryoverReport::orphans), and gaps
 //! from `hypertrial_evidence::Evidence::gaps`.
 
+use crate::blocked::{Blocked, Cause, blocked_findings};
 use crate::carry::CarryoverReport;
 use crate::error::DecisionError;
 use crate::index::Chains;
@@ -26,12 +27,24 @@ pub struct ChangedCheck {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Finding {
-    /// A claim that carries over has a check that passed before and fails now. The checks are sorted by identifier.
+    /// A claim that carries over has a check that passed before and fails now, and the check is not blocked for the claim
+    /// (O108). The checks are sorted by identifier.
     BehaviorChanged {
         /// The claim.
         claim: RecordId,
-        /// The checks that changed, each with its obligation.
+        /// The checks that changed and are not blocked, each with its obligation.
         checks: Vec<ChangedCheck>,
+    },
+    /// A break of one step, reported once for each cause (O108): the blocked checks of the claims that pass the gate with
+    /// this cause. `check` is the group's check whose first mismatch comes first in the run, and `claims` are the claims it
+    /// holds back, which the output does not name.
+    StepChanged {
+        /// The cause: the operation, the kind of change and the exception.
+        cause: Cause,
+        /// The check of the group whose first mismatch has the lowest position, then the lowest identifier.
+        check: RecordId,
+        /// The claims with a blocked check of this cause, sorted.
+        claims: Vec<RecordId>,
     },
     /// An implementation survives a claim, so the claim does not catch it, and a missing claim is proposed.
     ProposedMissingClaim {
@@ -58,7 +71,8 @@ pub enum Candidate {
     },
 }
 
-/// The findings of a carry-over. Each claim with a changed check is raised once, unless the V2-004 gate holds it back.
+/// The findings of a carry-over. Each claim with a changed check is raised once, unless the V2-004 gate holds it back. Every
+/// changed check counts as direct: this is [`blocked_findings`] with no trails, which gives the same findings.
 ///
 /// `previous` is the network the report was carried from. Each changed check is given the obligation it stands for: the
 /// claim's obligation with the lowest identifier that the check discharges (O89). Fails with
@@ -70,34 +84,11 @@ pub fn carry_findings(
     previous: &Network,
     report: &CarryoverReport,
 ) -> Result<Vec<Finding>, DecisionError> {
-    let chains = Chains::new(previous);
-    let mut findings = Vec::new();
-    for claim in report
-        .claims()
-        .iter()
-        .filter(|claim| !claim.behavior_changed.is_empty())
-        .filter(|claim| raises(claim.basis, &claim.inferred_from, report.revision()))
-    {
-        let checks = claim
-            .behavior_changed
-            .iter()
-            .map(|check| {
-                Ok(ChangedCheck {
-                    check: check.clone(),
-                    obligation: obligation_of(&chains, &claim.claim, check)?,
-                })
-            })
-            .collect::<Result<Vec<_>, DecisionError>>()?;
-        findings.push(Finding::BehaviorChanged {
-            claim: claim.claim.clone(),
-            checks,
-        });
-    }
-    Ok(findings)
+    blocked_findings(previous, report, &BTreeMap::new()).map(|blocked: Blocked| blocked.findings)
 }
 
 /// The lowest-identifier obligation of `claim` that `check` discharges, in `chains`.
-fn obligation_of(
+pub(crate) fn obligation_of(
     chains: &Chains<'_>,
     claim: &RecordId,
     check: &RecordId,
@@ -220,6 +211,6 @@ pub fn source_candidates_where(
 }
 
 /// The V2-004 gate: an inferred claim raises no finding against the revision it was inferred from. A stated claim may.
-fn raises(basis: Basis, inferred_from: &Revision, judged: &Revision) -> bool {
+pub(crate) fn raises(basis: Basis, inferred_from: &Revision, judged: &Revision) -> bool {
     basis == Basis::Stated || inferred_from != judged
 }

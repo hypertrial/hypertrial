@@ -5,8 +5,8 @@
 use super::journal::Ledger;
 use super::search::FORMULA;
 use super::state::{
-    DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus, State,
-    Survivor, Suspected,
+    CutOffPair, DisagreeInput, Gap, HeldClaim, Rejected, SearchEntry, SearchStatus, StageStatus,
+    State, Survivor, Suspected,
 };
 use super::{BuildError, Run, Search};
 use crate::report::Environment;
@@ -43,6 +43,9 @@ pub struct BuildReport {
     /// Questions listed for a reader, which are never findings: stated claims that derive no obligation, and the
     /// Sources Disagree questions the model judged.
     pub suspected: Vec<Suspected>,
+    /// The pairs of Sources Disagree that were not judged, because their answers were cut off at the output limit (O106). Each is
+    /// listed with its claims and files, and is neither a disagreement nor an agreement.
+    pub sources_cut_off: Vec<CutOffPair>,
     /// Every item refused, in the order it was refused.
     pub rejected: Vec<Rejected>,
     /// What this report does not show. The same three limits are stated in every report, because a passing check and a
@@ -235,6 +238,7 @@ pub(crate) fn assemble(
         },
         gaps: state.gaps.clone(),
         suspected: state.suspected.clone(),
+        sources_cut_off: state.sources_cut_off.clone(),
         search: SearchReport {
             cap: match run.search {
                 Search::On { max_stub_runs } => Some(max_stub_runs),
