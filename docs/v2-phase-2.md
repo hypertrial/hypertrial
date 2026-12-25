@@ -393,7 +393,7 @@ When the owner answered, the orchestrator had described the stop wrongly, as the
 
 **The first 36 reads by Terra are void.** They cost $0.768520. The operator's script put the evaluator's scratch folder inside a Git checkout. There `git apply` reported success and changed nothing, so in all 36 reads the model saw unchanged code and an empty diff. They are not judged and are in no total of the gate. Their cost counts toward the $9 approved. The comparison half is not affected: none of its 108 runs has an empty diff. Nor are the engine runs: their scratch folder is not inside a checkout. The evaluator now refuses a case whose patch is not applied (`hypertrial-targets-eval` main `2ecee6221851462a90cbd938993eb0e8b5244012`).
 
-**A second set of 36 reads is prepared and not started. It waits for the owner's yes.** The evaluator and the plans changed, so under the change rule above that yes also covers these changes on set A. The reads set no bar. If they run, only these things differ from the reads described above:
+**A second set of 36 reads** was prepared and waited for the owner's yes, which came on 2026-12-25 ("Yes to both", with the next point), before any of them ran. The evaluator and the plans changed, so under the change rule above that yes also covers these changes on set A. The reads set no bar. Only these things differ from the reads described above:
 
 | Item | Second set of reads |
 | --- | --- |
@@ -509,6 +509,8 @@ What the runs do not show:
 - *Marking.* A defect is detected when its run ends with exit 0 and no stop, and has at least one finding that gets both marks of the engine half above: it describes behaviour that the defect changed, and it presents that as a break. That finding must also be true by the rule given there. A `step_changed` finding names no claim. It is true when the operation it names does break in the reported way because of the defect. It is counted apart, and **the total without `step_changed` decides**. A defect whose run stops, or is not made because the money is used up, is not detected. No run is repeated. The total is always of 5.
 - *Who marks.* Two agents mark every finding, each alone. One is the writer of the defects. Neither has worked on the engine. A third settles what they differ on.
 - *What follows.* This sets no bar of the gate, and the owner decides. With 4 or 5 of 5 detected, the advice is to prepare set B; with 3 or fewer, to look into the misses first, which is free. The line is a judgement: the Detection bar asks 6 of 8, and 3 of 5 is a smaller share than that while 4 of 5 is not. But that bar counts a defect in 2 of 3 runs and compares with a one-shot read, and neither is done here. There is no healthy change among the five, so they say nothing about false findings on healthy code. Untrue findings are counted and reported.
+
+**Set B replaces set A for the next gate** (owner's decision, 2026-12-25, given while the five runs above were going and before any of their findings was marked). The marking rule changed after set A's results were in. Set A's results stay on record. No engine run on set B is made before the owner has seen its plan and price and said yes to them.
 
 **To settle with the owner before any run on set B**, and to freeze then: whether a run with a pair in `sources_cut_off` counts as finished; whether `step_changed` can detect a defect, and that it is a false finding on a healthy change; that `unchecked` counts as neither; how questions count on a healthy change; what the Gaps bar asks, since `revise` cannot meet it; and the price.
 
