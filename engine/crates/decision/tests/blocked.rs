@@ -74,6 +74,8 @@ fn mismatch(
         observations,
         call,
         observed,
+        reads: Vec::new(),
+        assigns: Vec::new(),
     }
 }
 
@@ -1022,4 +1024,309 @@ fn one_check_blocked_for_one_claim_and_direct_for_another_gives_one_of_each_kind
         cause, &blocked.unchecked[0].cause,
         "each unchecked entry has its step_changed"
     );
+}
+
+// Rule A within one step (O108): the call comes before the observations, so a base that entered the subject at the
+// mismatch itself still gives A when the subject is a property that the step reads.
+
+const CAP: &str = "waiting_queue.WaitingQueue.capacity";
+const CTOR: &str = "waiting_queue.WaitingQueue.__init__";
+
+/// The first mismatch of a constructor step that raises at position 0, with the properties its observations read.
+fn constructor_raises(reads: &[&str]) -> Mismatch {
+    Mismatch {
+        reads: reads.iter().map(|read| (*read).to_owned()).collect(),
+        ..mismatch(
+            0,
+            CTOR,
+            returns(true),
+            1,
+            raised("ValueError", &[]),
+            Observed::Clean,
+        )
+    }
+}
+
+#[test]
+fn a_property_read_in_its_own_constructor_step_that_now_raises_blocks_its_claim() {
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, CAP), Some(Blocker::A));
+}
+
+#[test]
+fn an_inherited_property_read_as_the_derived_class_blocks_the_base_claim_on_it() {
+    // `D(2)` reads `D.size`, which `Q` defines: the observation names the derived attribute and the definition it reaches.
+    let t = trail(
+        &[("pkg.D.__init__", 0), ("pkg.Q.size", 0)],
+        &[("pkg.D.__init__", 0)],
+        3,
+        Mismatch {
+            reads: vec!["pkg.D.size".to_owned(), "pkg.Q.size".to_owned()],
+            ..mismatch(
+                0,
+                "pkg.D.__init__",
+                returns(true),
+                1,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q.size"), Some(Blocker::A));
+}
+
+#[test]
+fn the_class_and_the_constructor_as_subjects_stay_direct() {
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, WAITING_QUEUE), None);
+    assert_eq!(blocker(&t, CTOR), None);
+}
+
+#[test]
+fn a_class_whose_derived_constructor_is_the_call_stays_direct_for_its_base_class() {
+    let t = trail(
+        &[("pkg.Q.__init__", 0), ("pkg.Q.size", 0)],
+        &[("pkg.D.__init__", 0)],
+        3,
+        Mismatch {
+            reads: vec!["pkg.D.size".to_owned(), "pkg.Q.size".to_owned()],
+            ..mismatch(
+                0,
+                "pkg.D.__init__",
+                returns(true),
+                1,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q"), None);
+}
+
+#[test]
+fn a_property_whose_assignment_removes_it_is_direct() {
+    // `Q.cap = 3` sets the property, and the changed revision has removed it: the call is `missing`, and the assignment names
+    // the subject, so the step's own break is not the subject's.
+    let t = trail(
+        &[("pkg.Q.cap", 0)],
+        &[],
+        2,
+        Mismatch {
+            reads: vec!["pkg.Q.cap".to_owned()],
+            assigns: vec!["pkg.Q.cap".to_owned()],
+            ..mismatch(
+                0,
+                "Q.cap",
+                returns(true),
+                1,
+                CallOutcome::Missing,
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q.cap"), None);
+}
+
+#[test]
+fn a_property_that_an_assignment_removes_is_blocked_when_the_assignment_does_not_name_it() {
+    // The same break, with the assignment set to another property: nothing in the step sets the subject, so A holds.
+    let t = trail(
+        &[("pkg.Q.cap", 0)],
+        &[],
+        2,
+        Mismatch {
+            reads: vec!["pkg.Q.cap".to_owned()],
+            assigns: vec!["pkg.Q.other".to_owned()],
+            ..mismatch(
+                0,
+                "Q.other",
+                returns(true),
+                1,
+                CallOutcome::Missing,
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q.cap"), Some(Blocker::A));
+}
+
+#[test]
+fn a_constructor_that_returns_with_a_wrong_or_missing_reading_stays_direct() {
+    // The constructor returned, and the reading of the property was wrong or absent: the change is a reading, not a break.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0), (CAP, 0)],
+        3,
+        Mismatch {
+            reads: vec![CAP.to_owned()],
+            ..mismatch(
+                0,
+                CTOR,
+                returns(true),
+                1,
+                CallOutcome::Returned,
+                Observed::Mismatched,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, CAP), None);
+}
+
+#[test]
+fn a_getter_that_now_raises_inside_the_constructor_is_direct() {
+    // The changed run entered the property at the mismatch, so the subject was reached in time.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0), (CAP, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, CAP), None);
+}
+
+#[test]
+fn a_getter_that_now_raises_in_the_reading_is_direct() {
+    // The constructor returned and the reading raised: the change is a reading, which is never rule A.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        Mismatch {
+            reads: vec![CAP.to_owned()],
+            ..mismatch(
+                0,
+                CTOR,
+                returns(true),
+                1,
+                CallOutcome::Returned,
+                Observed::Mismatched,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, CAP), None);
+}
+
+#[test]
+fn a_base_entry_before_the_mismatch_stays_direct_and_one_after_it_is_blocked() {
+    let before = trail(
+        &[(CAP, 0)],
+        &[(CTOR, 1)],
+        3,
+        Mismatch {
+            position: 1,
+            ..constructor_raises(&[CAP])
+        },
+    );
+    assert_eq!(blocker(&before, CAP), None);
+    let after = trail(
+        &[(CAP, 2)],
+        &[(CTOR, 1)],
+        3,
+        Mismatch {
+            position: 1,
+            ..constructor_raises(&[CAP])
+        },
+    );
+    assert_eq!(blocker(&after, CAP), Some(Blocker::A));
+}
+
+#[test]
+fn a_changed_run_that_entered_the_property_at_or_before_the_mismatch_stays_direct() {
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CAP, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, CAP), None);
+}
+
+#[test]
+fn the_same_break_blocks_the_property_claim_and_leaves_the_class_claim_direct() {
+    // One check, two claims: the property's is blocked by the step that reads it, the class's is direct.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, CAP), Some(Blocker::A));
+    assert_eq!(blocker(&t, WAITING_QUEUE), None);
+}
+
+#[test]
+fn a_constructor_that_sets_a_property_through_a_setter_is_listed_when_it_raises() {
+    // The limit (O108): the setter's property is what the constructor entered, so its claim is blocked by the constructor,
+    // and the finding reports the constructor. Pinned here so that the limit is visible.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        constructor_raises(&[CAP]),
+    );
+    assert_eq!(blocker(&t, CAP), Some(Blocker::A));
+}
+
+#[test]
+fn a_call_that_names_the_subject_is_direct_even_when_it_reads_it() {
+    // The subject is a property and the step reads it, but the call is the property itself: the call names the subject.
+    let t = trail(
+        &[(CAP, 0)],
+        &[],
+        3,
+        Mismatch {
+            reads: vec![CAP.to_owned()],
+            ..mismatch(
+                0,
+                CAP,
+                returns(true),
+                1,
+                raised("ValueError", &[]),
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, CAP), None);
+}
+
+#[test]
+fn a_raise_that_is_not_as_expected_blocks_the_property_claim_and_a_raise_that_is_as_expected_does_not()
+ {
+    // A constructor that should return and raises (`raised`), and one that should raise `ValueError` and raises `KeyError`
+    // (`other_exception`), both block. One that raises the expected `ValueError` is a reading, so it stays direct.
+    let cases = [
+        (returns(true), raised("ValueError", &[]), Some(Blocker::A)),
+        (
+            Expect::Raises("ValueError".to_owned()),
+            raised("KeyError", &[]),
+            Some(Blocker::A),
+        ),
+        (
+            Expect::Raises("ValueError".to_owned()),
+            raised("ValueError", &["ValueError"]),
+            None,
+        ),
+    ];
+    for (expect, call, expected) in cases {
+        let t = trail(
+            &[(CTOR, 0), (CAP, 0)],
+            &[(CTOR, 0)],
+            3,
+            Mismatch {
+                reads: vec![CAP.to_owned()],
+                ..mismatch(0, CTOR, expect, 1, call.clone(), Observed::Clean)
+            },
+        );
+        assert_eq!(blocker(&t, CAP), expected, "{call:?}");
+    }
 }

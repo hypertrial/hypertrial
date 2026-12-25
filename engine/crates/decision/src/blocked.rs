@@ -41,6 +41,12 @@ pub struct Mismatch {
     pub call: CallOutcome,
     /// What the first mismatched observation of the step was, or `Clean` when no observation mismatched.
     pub observed: Observed,
+    /// The properties that the step's observations read, as `resolve_observation_in` names them (O79): each symbol is the
+    /// class attribute as written and the definition it reaches. An observation that reads no property, a read that is not
+    /// settled, and a cached property give none, so they do not make the check blocked.
+    pub reads: Vec<String>,
+    /// The properties that the step's assignment sets, named as `reads` names them, or none for a call (O108).
+    pub assigns: Vec<String>,
 }
 
 /// What a step expects of its call.
@@ -189,14 +195,32 @@ pub fn is_blocked(trail: &Trail, subject: &str) -> bool {
 }
 
 /// Rule A. The run broke before the subject had its turn: at the base the subject, or a member of it, was first entered later
-/// than the first mismatch, and at the changed revision neither was entered at or before it.
+/// than the first mismatch, and at the changed revision neither was entered at or before it. Within one step the call comes
+/// before its observations, so a base that entered the subject at the mismatch itself also gives A when
+/// [`breaks_within_step`] holds (O108).
 fn breaks_before_subject(trail: &Trail, subject: &str) -> bool {
     let position = trail.mismatch.position;
-    match first_entry(&trail.base_entered, subject) {
-        None => false,
-        Some(base) if base <= position => false,
-        Some(_) => first_entry(&trail.entered, subject).is_none_or(|changed| changed > position),
-    }
+    let Some(base) = first_entry(&trail.base_entered, subject) else {
+        return false;
+    };
+    let reached_later = base > position || (base == position && breaks_within_step(trail, subject));
+    reached_later && first_entry(&trail.entered, subject).is_none_or(|changed| changed > position)
+}
+
+/// Whether the first mismatched step broke before its call reached the subject, within the step (O108). The subject is a
+/// property that one of the step's observations reads; neither the call nor the attribute that the step's assignment sets
+/// names it; and the change is a raise that is not as it should be, or a call that is missing. A class, a constructor, or
+/// a reading, value or return that is not expected is not this.
+fn breaks_within_step(trail: &Trail, subject: &str) -> bool {
+    let mismatch = &trail.mismatch;
+    let (change, _) = change_of(mismatch);
+    mismatch.reads.iter().any(|read| read == subject)
+        && !names(&mismatch.operation, subject)
+        && !mismatch.assigns.iter().any(|set| names(set, subject))
+        && matches!(
+            change,
+            Change::Raised | Change::OtherException | Change::Missing
+        )
 }
 
 /// Rule B. A step that only had to end did not: the first mismatched step expects no more than that it returns, it has no

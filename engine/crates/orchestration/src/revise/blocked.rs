@@ -4,15 +4,15 @@
 //! A check gets no trail when a log is missing or does not parse, when a log has another number of steps than the trace, or
 //! when the changed log has no mismatched step that the trace places. Such a check is direct.
 
-use crate::validate::contract::resolve_call;
+use crate::validate::contract::{Hierarchy, resolve_call, resolve_observation_in};
 use hypertrial_contracts::{
     AssignStep, CallStep, CheckResult, Digest, Expectation, Network, Observation, Record, RecordId,
-    RepeatItem, Scalar, Step, Trace, Value as Literal,
+    RepeatItem, Scalar, Step, Symbol, Trace, Value as Literal,
 };
 use hypertrial_decision::{
     CallOutcome, CarryoverReport, Change, Expect, Mismatch, Observed, Trail, change_of,
 };
-use hypertrial_repository::SymbolIndex;
+use hypertrial_repository::{Resolution, SymbolIndex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,7 +69,10 @@ pub(super) fn read(
                 continue;
             };
             let resolve = |operation: &str| resolved(base_index, package, operation);
-            if let Some((trail, shown)) = read_check(body, &base_log, &changed_log, &resolve) {
+            let properties = |attribute: &str| read_properties(base_index, package, attribute);
+            if let Some((trail, shown)) =
+                read_check(body, &base_log, &changed_log, &resolve, &properties)
+            {
                 readings.trails.insert(check.clone(), trail);
                 readings.shown.insert(check.clone(), shown);
             }
@@ -98,12 +101,31 @@ fn resolved(index: &SymbolIndex, package: &str, operation: &str) -> String {
     }
 }
 
-/// The trail of one changed check, and what it shows, or `None` when the check is direct.
+/// The symbols that an observation of `attribute` reads as a property of `package` (O79), as `resolve_observation_in` names
+/// them. A read that names no property, a read that is not settled, and a cached property give none, so they do not block a
+/// check (O108): a cached property's getter runs once per instance, so its read does not certainly run it.
+fn read_properties(index: &SymbolIndex, package: &str, attribute: &str) -> Vec<String> {
+    let mut hierarchy = Hierarchy::new(index, package);
+    let Some(named) = resolve_observation_in(&mut hierarchy, attribute) else {
+        return Vec::new();
+    };
+    let cached = named.symbols.iter().any(|symbol| {
+        Symbol::new(symbol).is_ok_and(|symbol| {
+            matches!(index.resolve(&symbol), Resolution::Defined(found) if found.cached_property)
+        })
+    });
+    // An unsettled read has no symbols (`Named::unsettled`), so it counts for nothing here, as a cached one does.
+    if cached { Vec::new() } else { named.symbols }
+}
+
+/// The trail of one changed check, and what it shows, or `None` when the check is direct. `resolve` gives the operation of a
+/// call and `properties` the properties that an observation reads (O108).
 fn read_check(
     body: &Trace,
     base_log: &[u8],
     changed_log: &[u8],
     resolve: &dyn Fn(&str) -> String,
+    properties: &dyn Fn(&str) -> Vec<String>,
 ) -> Option<(Trail, Shown)> {
     let (slots, written) = slots_of(body);
     let base = report_of(base_log)?;
@@ -146,6 +168,18 @@ fn read_check(
     let first_mismatched = observed_facts
         .iter()
         .position(|fact| fact.get("status").and_then(Value::as_str) == Some("mismatched"));
+    let reads = observations
+        .iter()
+        .filter_map(|observation| match &observation.read {
+            hypertrial_contracts::Observed::Attribute(attribute) => Some(attribute.as_str()),
+            _ => None,
+        })
+        .flat_map(properties)
+        .collect();
+    let assigns = match &slot.item {
+        Item::Assign(assign) => properties(assign.assign.name.as_str()),
+        Item::Call(_) => Vec::new(),
+    };
     let mismatch = Mismatch {
         position,
         operation: slot.operation(resolve),
@@ -157,6 +191,8 @@ fn read_check(
         } else {
             Observed::Clean
         },
+        reads,
+        assigns,
     };
     let (change, _) = change_of(&mismatch);
     let (expected, got) = match (change, first_mismatched) {
@@ -415,6 +451,11 @@ mod tests {
         operation.to_owned()
     }
 
+    /// No observation reads a property, so only the calls decide, as they did before rule A held within a step.
+    fn no_properties(_attribute: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     fn all_matched(steps: usize) -> Vec<u8> {
         log(
             json!({"WaitingQueue.enqueue": 1}),
@@ -440,7 +481,8 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity, &no_properties)
+            .expect("a trail");
         assert_eq!(read.mismatch.position, 3);
         assert_eq!(read.mismatch.operation, "WaitingQueue.enqueue");
         assert_eq!(read.last, 4);
@@ -450,12 +492,12 @@ mod tests {
     fn a_log_that_does_not_parse_or_does_not_match_its_trace_gives_no_trail() {
         let trace = body(None);
         let good = all_matched(3);
-        assert!(read_check(&trace, b"not json", &good, &identity).is_none());
-        assert!(read_check(&trace, &good, b"{}", &identity).is_none());
+        assert!(read_check(&trace, b"not json", &good, &identity, &no_properties).is_none());
+        assert!(read_check(&trace, &good, b"{}", &identity, &no_properties).is_none());
         // Two steps in the log for three in the trace.
-        assert!(read_check(&trace, &good, &all_matched(2), &identity).is_none());
+        assert!(read_check(&trace, &good, &all_matched(2), &identity, &no_properties).is_none());
         // No mismatched step in the changed log.
-        assert!(read_check(&trace, &good, &good, &identity).is_none());
+        assert!(read_check(&trace, &good, &good, &identity, &no_properties).is_none());
     }
 
     #[test]
@@ -470,8 +512,14 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, shown) =
-            read_check(&body(None), &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, shown) = read_check(
+            &body(None),
+            &all_matched(3),
+            &changed,
+            &identity,
+            &no_properties,
+        )
+        .expect("a trail");
         assert_eq!(read.mismatch.position, 1);
         assert_eq!(
             hypertrial_decision::change_of(&read.mismatch).0,
@@ -497,8 +545,14 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, _) =
-            read_check(&body(None), &all_matched(3), &missing, &identity).expect("a trail");
+        let (read, _) = read_check(
+            &body(None),
+            &all_matched(3),
+            &missing,
+            &identity,
+            &no_properties,
+        )
+        .expect("a trail");
         assert_eq!(
             hypertrial_decision::change_of(&read.mismatch).0,
             Change::Missing
@@ -518,8 +572,14 @@ mod tests {
                 ),
             ],
         );
-        let (read, shown) =
-            read_check(&body(None), &all_matched(3), &other, &identity).expect("a trail");
+        let (read, shown) = read_check(
+            &body(None),
+            &all_matched(3),
+            &other,
+            &identity,
+            &no_properties,
+        )
+        .expect("a trail");
         assert_eq!(read.mismatch.position, 2);
         assert_eq!(
             hypertrial_decision::change_of(&read.mismatch),
@@ -639,7 +699,8 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity, &no_properties)
+            .expect("a trail");
         assert_eq!(read.mismatch.expect, Expect::Returns { no_more: false });
         assert_eq!(blocker(&read, NO_SUBJECT), None);
     }
@@ -665,7 +726,8 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity, &no_properties)
+            .expect("a trail");
         assert_eq!(read.mismatch.expect, Expect::Returns { no_more: true });
         assert_eq!(blocker(&read, NO_SUBJECT), Some(Blocker::B));
     }
@@ -691,7 +753,8 @@ mod tests {
                 matched(2),
             ],
         );
-        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity, &no_properties)
+            .expect("a trail");
         assert_eq!(read.mismatch.expect, Expect::Returns { no_more: true });
         assert_eq!(blocker(&read, NO_SUBJECT), Some(Blocker::B));
     }
@@ -708,7 +771,8 @@ mod tests {
                 mismatched(2, Value::Null, 2, raised, json!([])),
             ],
         );
-        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity).expect("a trail");
+        let (read, _) = read_check(&trace, &all_matched(3), &changed, &identity, &no_properties)
+            .expect("a trail");
         assert_eq!(read.mismatch.position, 1);
         assert_eq!(read.last, 2);
     }
@@ -734,15 +798,15 @@ mod tests {
         let short = log(json!({"WaitingQueue.__init__": 0}), mismatch_at_one(2));
         let long = log(json!({"WaitingQueue.__init__": 0}), mismatch_at_one(3));
         assert!(
-            read_check(&trace, &all_matched(3), &short, &identity).is_none(),
+            read_check(&trace, &all_matched(3), &short, &identity, &no_properties).is_none(),
             "the changed log is short"
         );
         assert!(
-            read_check(&trace, &all_matched(2), &long, &identity).is_none(),
+            read_check(&trace, &all_matched(2), &long, &identity, &no_properties).is_none(),
             "the base log is short"
         );
         assert!(
-            read_check(&trace, &all_matched(3), &long, &identity).is_some(),
+            read_check(&trace, &all_matched(3), &long, &identity, &no_properties).is_some(),
             "the counts agree"
         );
     }
@@ -772,7 +836,8 @@ mod tests {
                 &trace,
                 &all_matched(3),
                 &mismatched_log("control"),
-                &identity
+                &identity,
+                &no_properties,
             )
             .is_none()
         );
@@ -781,11 +846,359 @@ mod tests {
                 &trace,
                 &mismatched_log("witness"),
                 &mismatched_log("body"),
-                &identity
+                &identity,
+                &no_properties,
             )
             .is_none()
         );
-        assert!(read_check(&trace, &all_matched(3), &mismatched_log("body"), &identity).is_some());
+        assert!(
+            read_check(
+                &trace,
+                &all_matched(3),
+                &mismatched_log("body"),
+                &identity,
+                &no_properties
+            )
+            .is_some()
+        );
+    }
+
+    /// A package whose `__init__.py` re-exports `WaitingQueue`, `Q` and `D`, and whose `queue.py` is `queue`: the index of
+    /// the reader's resolutions.
+    fn package_index(dir: &Path, queue: &str) -> SymbolIndex {
+        let source = dir.join("source");
+        std::fs::create_dir_all(source.join("pkg")).expect("the package directory");
+        std::fs::write(
+            source.join("pkg/__init__.py"),
+            "from pkg.queue import D, Q, WaitingQueue\n",
+        )
+        .expect("__init__.py");
+        std::fs::write(source.join("pkg/queue.py"), queue).expect("queue.py");
+        let snapshot =
+            Snapshot::copy_directory(&source, &dir.join("snapshot")).expect("the snapshot");
+        SymbolIndex::build(&snapshot, &[&Python]).expect("the index")
+    }
+
+    /// A constructor that raises for a capacity of two, and a property `capacity` that it reads through an observation.
+    const PROPERTY_QUEUE: &str = "class WaitingQueue:
+    def __init__(self, capacity):
+        if capacity == 2:
+            raise ValueError(\"capacity 2 is not supported\")
+        self._capacity = capacity
+
+    @property
+    def capacity(self):
+        return self._capacity
+";
+
+    /// One step of a real-form log, as the harness writes it: the call returned or raised, and its one observation matched
+    /// or was skipped. The field names are those of the adapter's log.
+    fn real_step(index: usize, status: &str, call: Value, observation: &str) -> Value {
+        json!({
+            "call": call, "index": index, "last_mismatch": if status == "mismatched" { json!(index) } else { Value::Null },
+            "mismatch_reached": [], "observations": [{"outcome": {"status": observation}, "status": observation}],
+            "reached": [], "round": null, "rounds": 1, "status": status,
+        })
+    }
+
+    /// The trace of one step: a call of `WaitingQueue.__init__` with `args`, reading `WaitingQueue.capacity` as `value`.
+    fn constructor_reading_capacity(args: Value) -> Trace {
+        body(Some(json!([{
+            "call": {"operation": "WaitingQueue.__init__", "args": args},
+            "expect": {"returns": null},
+            "observations": [{"name": "WaitingQueue.capacity", "value": 2}],
+        }])))
+    }
+
+    #[test]
+    fn a_property_read_in_the_constructor_step_that_now_raises_is_blocked_in_a_real_form_log() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), PROPERTY_QUEUE);
+        let trace = constructor_reading_capacity(json!([2]));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0, "pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "capacity 2 is not supported", "name": "ValueError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert_eq!(read.mismatch.operation, "pkg.queue.WaitingQueue.__init__");
+        assert!(
+            read.mismatch
+                .reads
+                .contains(&"pkg.queue.WaitingQueue.capacity".to_owned()),
+            "{:?}",
+            read.mismatch.reads
+        );
+        assert_eq!(
+            blocker(&read, "pkg.queue.WaitingQueue.capacity"),
+            Some(Blocker::A)
+        );
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue"), None);
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.__init__"), None);
+    }
+
+    #[test]
+    fn an_inherited_property_read_as_the_derived_class_blocks_the_base_claim_in_a_real_form_log() {
+        // `D(2)` calls `Q.__init__`, which now needs a second argument and raises. The observation reads `D.size`, which `Q`
+        // defines; the log enters `Q.size`, and the claim on `Q.size` is blocked while the claims on `Q` and `D` are direct.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let inherited = "class Q:
+    def __init__(self, cap):
+        self._cap = cap
+
+    @property
+    def size(self):
+        return self._cap
+
+
+class D(Q):
+    def __init__(self, cap):
+        super().__init__(cap)
+";
+        let index = package_index(dir.path(), inherited);
+        let trace = body(Some(json!([{
+            "call": {"operation": "D.__init__", "args": [2]},
+            "expect": {"returns": null},
+            "observations": [{"name": "D.size", "value": 2}],
+        }])));
+        let base = log(
+            json!({"pkg.queue.D.__init__": 0, "pkg.queue.Q.size": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.D.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "", "name": "TypeError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert_eq!(blocker(&read, "pkg.queue.Q.size"), Some(Blocker::A));
+        assert_eq!(blocker(&read, "pkg.queue.Q"), None);
+        assert_eq!(blocker(&read, "pkg.queue.D"), None);
+    }
+
+    #[test]
+    fn a_cached_property_read_in_the_constructor_step_does_not_block_its_claim() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cached = PROPERTY_QUEUE.replace(
+            "    @property\n    def capacity",
+            "    @cached_property\n    def capacity",
+        );
+        let cached = format!("from functools import cached_property\n{cached}");
+        let index = package_index(dir.path(), &cached);
+        let trace = constructor_reading_capacity(json!([2]));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0, "pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "", "name": "ValueError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(read.mismatch.reads.is_empty(), "{:?}", read.mismatch.reads);
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.capacity"), None);
+    }
+
+    #[test]
+    fn a_property_of_a_class_with_an_unknown_decorator_does_not_block_its_claim() {
+        // The decorator may replace the class, so the read is not settled, and an unsettled read counts for nothing.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let decorated = format!("@register\n{PROPERTY_QUEUE}");
+        let index = package_index(dir.path(), &decorated);
+        let trace = constructor_reading_capacity(json!([2]));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0, "pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "", "name": "ValueError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(read.mismatch.reads.is_empty(), "{:?}", read.mismatch.reads);
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.capacity"), None);
+    }
+
+    #[test]
+    fn a_length_reading_gives_no_property_so_a_claim_on_len_is_still_blamed() {
+        // The limit (O108): a `length` reading is not a property read, so `__len__` is not a reading of the step.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), PROPERTY_QUEUE);
+        let trace = body(Some(json!([{
+            "call": {"operation": "WaitingQueue.__init__", "args": [2]},
+            "expect": {"returns": null},
+            "observations": [{"length": "WaitingQueue", "value": 2}],
+        }])));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0, "pkg.queue.WaitingQueue.__len__": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "", "name": "ValueError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(read.mismatch.reads.is_empty(), "{:?}", read.mismatch.reads);
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.__len__"), None);
+    }
+
+    #[test]
+    fn a_property_that_the_constructor_sets_through_a_setter_is_listed_when_it_raises() {
+        // The limit (O108): the setter runs in the constructor's step, and the constructor raises. The claim on the property
+        // is blocked by the constructor, and the finding reports the constructor.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let setter = "class WaitingQueue:
+    def __init__(self, capacity):
+        self.capacity = capacity
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    @capacity.setter
+    def capacity(self, value):
+        if value == 2:
+            raise ValueError(\"capacity 2 is not supported\")
+        self._capacity = value
+";
+        let index = package_index(dir.path(), setter);
+        let trace = constructor_reading_capacity(json!([2]));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0, "pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"matches": [], "message": "", "name": "ValueError", "status": "raised"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert_eq!(
+            blocker(&read, "pkg.queue.WaitingQueue.capacity"),
+            Some(Blocker::A)
+        );
+    }
+
+    #[test]
+    fn an_assignment_that_removes_its_property_is_direct_in_a_real_form_log() {
+        // `WaitingQueue.capacity = 3` in the step, and the changed revision has no way to make it: the call is missing, and
+        // the assignment sets the subject, so the break is the step's and not the claim's.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), PROPERTY_QUEUE);
+        let trace = body(Some(json!([{
+            "assign": {"name": "WaitingQueue.capacity", "value": 3},
+            "expect": {"returns": null},
+            "observations": [{"name": "WaitingQueue.capacity", "value": 3}],
+        }])));
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({}),
+            vec![real_step(
+                0,
+                "mismatched",
+                json!({"form": true, "status": "missing"}),
+                "skipped",
+            )],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(
+            read.mismatch
+                .assigns
+                .contains(&"pkg.queue.WaitingQueue.capacity".to_owned()),
+            "{:?}",
+            read.mismatch.assigns
+        );
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.capacity"), None);
     }
 
     /// Prints what the blocked-check rule decides for one practice store (O108), on the judged base that the revise judged:

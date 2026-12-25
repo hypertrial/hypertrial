@@ -5819,32 +5819,51 @@ fn harness_log(
     for (index, step) in steps_of.iter().enumerate() {
         let operation = step["call"]["operation"].as_str().unwrap_or_default();
         let observations = step["observations"].as_array().cloned().unwrap_or_default();
+        // The shapes of the adapter's log (normal_run_log.json): a raised call has no `form`, a skipped call has a reason,
+        // and a reading has an `outcome` with its `expected` value, whatever its status.
+        let skipped_reading = |reason: &str, observation: &Value| {
+            json!({
+                "outcome": {"expected": {"form": true, "value": observation["value"]}, "reason": reason, "status": "skipped"},
+                "status": "skipped",
+            })
+        };
         let (status, call, observed, last_mismatch) = match raised_at {
             Some(at) if index == at => (
                 "mismatched",
-                json!({"form": true, "status": "raised", "name": "ValueError", "matches": [], "message": "capacity must not be one"}),
-                vec![json!({"status": "skipped", "reason": "the call raised"}); observations.len()],
+                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "capacity must not be one"}),
+                observations
+                    .iter()
+                    .map(|observation| {
+                        skipped_reading(
+                            "the WaitingQueue instance was left absent by a mismatch",
+                            observation,
+                        )
+                    })
+                    .collect(),
                 json!(index),
             ),
             Some(at) if index > at => (
                 "skipped",
-                json!({"form": true, "status": "missing"}),
-                vec![
-                    json!({"status": "skipped", "reason": "the step did not run"});
-                    observations.len()
-                ],
+                json!({"status": "skipped", "reason": "the WaitingQueue instance was left absent by a mismatch"}),
+                observations
+                    .iter()
+                    .map(|observation| skipped_reading("the step did not run", observation))
+                    .collect(),
                 Value::Null,
             ),
             _ => {
                 let call = match step["expect"]["raises"].as_str() {
                     Some(name) => {
-                        json!({"form": true, "status": "raised", "name": name, "matches": [name], "message": ""})
+                        json!({"status": "raised", "name": name, "matches": [name], "message": ""})
                     }
                     None => json!({"form": true, "status": "returned", "value": null}),
                 };
-                let observed = observations
+                let observed: Vec<Value> = observations
                     .iter()
-                    .map(|observation| json!({"status": "matched", "outcome": {"status": "value", "value": observation["value"]}}))
+                    .map(|observation| json!({
+                        "outcome": {"expected": {"form": true, "value": observation["value"]}, "form": true, "status": "returned", "value": observation["value"]},
+                        "status": "matched",
+                    }))
                     .collect();
                 ("matched", call, observed, Value::Null)
             }
@@ -5896,7 +5915,7 @@ fn harness_log(
                 "version": 2,
             },
             "role": "body",
-            "runner": {"outcome": "exited:0", "stderr_sha256": EMPTY_SHA256, "stderr_truncated": false, "stdout_sha256": EMPTY_SHA256, "stdout_truncated": false},
+            "runner": {"log_digest": Digest::of_bytes(b"fixture runner").to_string(), "outcome": "exited:0", "stderr_sha256": EMPTY_SHA256, "stderr_truncated": false, "stdout_sha256": EMPTY_SHA256, "stdout_truncated": false},
             "trace_sha256": Digest::of_bytes(body.to_string().as_bytes()).to_string(),
         }],
         "snapshot": {"tree_sha256": snapshot.digest().to_string()},
