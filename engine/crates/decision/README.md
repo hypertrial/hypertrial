@@ -201,9 +201,9 @@ test the claim. `blocked_findings(previous, report, trails)` takes the trail of 
 the harness logs; a check with no trail is direct. A check is blocked for a claim by rule A (the base first enters the subject
 after the position of the break, and the changed run has not entered it by then) or by rule B (a step that only had to end
 raises, with no observation, before the last step). Rule A has one case within a step: the base enters the subject at the
-break itself. That holds only when the subject is a property, the step's observation reads it, neither the call nor the
-attribute the step assigns names it, and the change is a raise that is not as expected or a missing call. A class, a
-constructor, a reading, a value and a cached property stay direct (O108). A blocked check gives the claim no `behavior_changed`.
+break itself. That holds only when the subject is a property, the step's observation reads it, the step is a call and not
+an assignment, the call does not name the subject, and the change is a raise that is not as expected or another exception.
+A missing call, an assignment, a class, a constructor, a reading, a value and a cached property stay direct (O108). A blocked check gives the claim no `behavior_changed`.
 Each cause (operation, change and exception) of a blocked pair of a claim that passes the gate gives one `step_changed`, naming
 the claims of its group, and each such claim is listed in `unchecked` with the cause. A claim the gate holds back is listed
 nowhere. `carry_findings` is `blocked_findings` with no trails, so every check is direct.

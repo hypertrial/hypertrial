@@ -176,10 +176,7 @@ fn read_check(
         })
         .flat_map(properties)
         .collect();
-    let assigns = match &slot.item {
-        Item::Assign(assign) => properties(assign.assign.name.as_str()),
-        Item::Call(_) => Vec::new(),
-    };
+    let assignment = matches!(slot.item, Item::Assign(_));
     let mismatch = Mismatch {
         position,
         operation: slot.operation(resolve),
@@ -192,7 +189,7 @@ fn read_check(
             Observed::Clean
         },
         reads,
-        assigns,
+        assignment,
     };
     let (change, _) = change_of(&mismatch);
     let (expected, got) = match (change, first_mismatched) {
@@ -1158,17 +1155,22 @@ class D(Q):
         );
     }
 
-    #[test]
-    fn an_assignment_that_removes_its_property_is_direct_in_a_real_form_log() {
-        // `WaitingQueue.capacity = 3` in the step, and the changed revision has no way to make it: the call is missing, and
-        // the assignment sets the subject, so the break is the step's and not the claim's.
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let index = package_index(dir.path(), PROPERTY_QUEUE);
-        let trace = body(Some(json!([{
+    /// The trace of one assignment of `WaitingQueue.capacity` to 3, reading the property as its observation.
+    fn assignment_of_capacity() -> Trace {
+        body(Some(json!([{
             "assign": {"name": "WaitingQueue.capacity", "value": 3},
             "expect": {"returns": null},
             "observations": [{"name": "WaitingQueue.capacity", "value": 3}],
-        }])));
+        }])))
+    }
+
+    #[test]
+    fn an_assignment_that_finds_its_property_gone_is_direct_in_a_real_form_log() {
+        // The changed revision has no property to set: the assignment is missing, and the harness reads the property as a
+        // mismatched reading with a reason. The property may be the thing that is gone, so the step does not block the claim.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), PROPERTY_QUEUE);
+        let trace = assignment_of_capacity();
         let base = log(
             json!({"pkg.queue.WaitingQueue.capacity": 0}),
             vec![real_step(
@@ -1180,25 +1182,131 @@ class D(Q):
         );
         let changed = log(
             json!({}),
-            vec![real_step(
-                0,
-                "mismatched",
-                json!({"form": true, "status": "missing"}),
-                "skipped",
-            )],
+            vec![json!({
+                "call": {"reason": "WaitingQueue.capacity names no attribute of the instance", "status": "missing"},
+                "index": 0, "last_mismatch": 0, "mismatch_reached": [],
+                "observations": [{
+                    "outcome": {
+                        "expected": {"form": true, "value": 3},
+                        "reason": "WaitingQueue.capacity names no attribute of the instance",
+                        "status": "missing",
+                    },
+                    "status": "mismatched",
+                }],
+                "reached": [], "round": null, "rounds": 1, "status": "mismatched",
+            })],
         );
         let resolve = |operation: &str| resolved(&index, "pkg", operation);
         let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
         let (read, _) =
             read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(read.mismatch.assignment);
         assert!(
             read.mismatch
-                .assigns
+                .reads
                 .contains(&"pkg.queue.WaitingQueue.capacity".to_owned()),
             "{:?}",
-            read.mismatch.assigns
+            read.mismatch.reads
         );
         assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.capacity"), None);
+    }
+
+    #[test]
+    fn an_assignment_whose_setter_was_removed_and_raises_is_direct_in_a_real_form_log() {
+        // Only the setter is gone, so the assignment raises. The step is an assignment, so the one-step exception does not
+        // hold for it, and the claim on the property is direct.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let index = package_index(dir.path(), PROPERTY_QUEUE);
+        let trace = assignment_of_capacity();
+        let base = log(
+            json!({"pkg.queue.WaitingQueue.capacity": 0}),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.capacity": 0}),
+            vec![json!({
+                "call": {"matches": [], "message": "property 'capacity' of 'WaitingQueue' object has no setter",
+                         "name": "AttributeError", "status": "raised"},
+                "index": 0, "last_mismatch": 0, "mismatch_reached": [],
+                "observations": [{
+                    "outcome": {
+                        "expected": {"form": true, "value": 3},
+                        "reason": "WaitingQueue.capacity is declared but not set",
+                        "status": "missing",
+                    },
+                    "status": "mismatched",
+                }],
+                "reached": [], "round": null, "rounds": 1, "status": "mismatched",
+            })],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert!(read.mismatch.assignment);
+        assert_eq!(blocker(&read, "pkg.queue.WaitingQueue.capacity"), None);
+    }
+
+    #[test]
+    fn a_step_with_two_property_readings_blocks_on_the_second_when_it_is_the_subject() {
+        // The constructor reads `size` first and `capacity` second; it raises before either is read at the changed revision.
+        // The claim on `capacity`, the second reading, is blocked: the reads are every observation of the step.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let two = PROPERTY_QUEUE.replace(
+            "    @property\n    def capacity",
+            "    @property\n    def size(self):\n        return 0\n\n    @property\n    def capacity",
+        );
+        let index = package_index(dir.path(), &two);
+        let trace = body(Some(json!([{
+            "call": {"operation": "WaitingQueue.__init__", "args": [2]},
+            "expect": {"returns": null},
+            "observations": [
+                {"name": "WaitingQueue.size", "value": 0},
+                {"name": "WaitingQueue.capacity", "value": 2},
+            ],
+        }])));
+        let base = log(
+            json!({
+                "pkg.queue.WaitingQueue.__init__": 0,
+                "pkg.queue.WaitingQueue.size": 0,
+                "pkg.queue.WaitingQueue.capacity": 0,
+            }),
+            vec![real_step(
+                0,
+                "matched",
+                json!({"form": true, "status": "returned", "value": null}),
+                "matched",
+            )],
+        );
+        let changed = log(
+            json!({"pkg.queue.WaitingQueue.__init__": 0}),
+            vec![json!({
+                "call": {"matches": [], "message": "capacity 2 is not supported", "name": "ValueError", "status": "raised"},
+                "index": 0, "last_mismatch": 0, "mismatch_reached": [],
+                "observations": [
+                    {"outcome": {"expected": {"form": true, "value": 0}, "reason": "the WaitingQueue instance was left absent by a mismatch", "status": "skipped"}, "status": "skipped"},
+                    {"outcome": {"expected": {"form": true, "value": 2}, "reason": "the WaitingQueue instance was left absent by a mismatch", "status": "skipped"}, "status": "skipped"},
+                ],
+                "reached": [], "round": null, "rounds": 1, "status": "mismatched",
+            })],
+        );
+        let resolve = |operation: &str| resolved(&index, "pkg", operation);
+        let properties = |attribute: &str| read_properties(&index, "pkg", attribute);
+        let (read, _) =
+            read_check(&trace, &base, &changed, &resolve, &properties).expect("a trail");
+        assert_eq!(
+            blocker(&read, "pkg.queue.WaitingQueue.capacity"),
+            Some(Blocker::A)
+        );
+        assert_eq!(
+            blocker(&read, "pkg.queue.WaitingQueue.size"),
+            Some(Blocker::A)
+        );
     }
 
     /// Prints what the blocked-check rule decides for one practice store (O108), on the judged base that the revise judged:

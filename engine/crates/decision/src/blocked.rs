@@ -45,8 +45,9 @@ pub struct Mismatch {
     /// class attribute as written and the definition it reaches. An observation that reads no property, a read that is not
     /// settled, and a cached property give none, so they do not make the check blocked.
     pub reads: Vec<String>,
-    /// The properties that the step's assignment sets, named as `reads` names them, or none for a call (O108).
-    pub assigns: Vec<String>,
+    /// Whether the step is an assignment, not a call (O108). An assignment may run a setter or find the property gone, so the
+    /// one-step exception does not hold for it.
+    pub assignment: bool,
 }
 
 /// What a step expects of its call.
@@ -207,20 +208,17 @@ fn breaks_before_subject(trail: &Trail, subject: &str) -> bool {
     reached_later && first_entry(&trail.entered, subject).is_none_or(|changed| changed > position)
 }
 
-/// Whether the first mismatched step broke before its call reached the subject, within the step (O108). The subject is a
-/// property that one of the step's observations reads; neither the call nor the attribute that the step's assignment sets
-/// names it; and the change is a raise that is not as it should be, or a call that is missing. A class, a constructor, or
-/// a reading, value or return that is not expected is not this.
+/// Whether the first mismatched step broke before its call reached the subject, within the step (O108). The step is a call,
+/// not an assignment, and it does not name the subject; the subject is a property that one of the step's observations reads;
+/// and the call raised, as it should not, or raised another exception. A missing call is not this: what it needs may be the
+/// property itself. A class, a constructor, or a reading, value or return that is not expected is not this either.
 fn breaks_within_step(trail: &Trail, subject: &str) -> bool {
     let mismatch = &trail.mismatch;
     let (change, _) = change_of(mismatch);
     mismatch.reads.iter().any(|read| read == subject)
+        && !mismatch.assignment
         && !names(&mismatch.operation, subject)
-        && !mismatch.assigns.iter().any(|set| names(set, subject))
-        && matches!(
-            change,
-            Change::Raised | Change::OtherException | Change::Missing
-        )
+        && matches!(change, Change::Raised | Change::OtherException)
 }
 
 /// Rule B. A step that only had to end did not: the first mismatched step expects no more than that it returns, it has no

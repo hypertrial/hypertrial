@@ -75,7 +75,7 @@ fn mismatch(
         call,
         observed,
         reads: Vec::new(),
-        assigns: Vec::new(),
+        assignment: false,
     }
 }
 
@@ -1114,19 +1114,19 @@ fn a_class_whose_derived_constructor_is_the_call_stays_direct_for_its_base_class
 }
 
 #[test]
-fn a_property_whose_assignment_removes_it_is_direct() {
-    // `Q.cap = 3` sets the property, and the changed revision has removed it: the call is `missing`, and the assignment names
-    // the subject, so the step's own break is not the subject's.
+fn an_assignment_that_finds_the_property_gone_is_direct() {
+    // `Q.cap = 3` in the step, and the changed revision has no property to set: the call is missing. The property may be the
+    // thing that is gone, so the step does not show that the claim was untested.
     let t = trail(
         &[("pkg.Q.cap", 0)],
         &[],
         2,
         Mismatch {
             reads: vec!["pkg.Q.cap".to_owned()],
-            assigns: vec!["pkg.Q.cap".to_owned()],
+            assignment: true,
             ..mismatch(
                 0,
-                "Q.cap",
+                "WaitingQueue.cap",
                 returns(true),
                 1,
                 CallOutcome::Missing,
@@ -1138,18 +1138,41 @@ fn a_property_whose_assignment_removes_it_is_direct() {
 }
 
 #[test]
-fn a_property_that_an_assignment_removes_is_blocked_when_the_assignment_does_not_name_it() {
-    // The same break, with the assignment set to another property: nothing in the step sets the subject, so A holds.
+fn an_assignment_that_raises_for_the_property_is_direct() {
+    // Only the setter was removed, so the assignment raises: the property is what the step set, and the step does not
+    // show that the claim was untested.
     let t = trail(
         &[("pkg.Q.cap", 0)],
         &[],
         2,
         Mismatch {
             reads: vec!["pkg.Q.cap".to_owned()],
-            assigns: vec!["pkg.Q.other".to_owned()],
+            assignment: true,
             ..mismatch(
                 0,
-                "Q.other",
+                "WaitingQueue.cap",
+                returns(true),
+                1,
+                raised("AttributeError", &[]),
+                Observed::Clean,
+            )
+        },
+    );
+    assert_eq!(blocker(&t, "pkg.Q.cap"), None);
+}
+
+#[test]
+fn a_missing_call_that_reads_the_property_is_direct() {
+    // A call whose saved value is gone may be the property itself, named through a second spelling or a saved field.
+    let t = trail(
+        &[(CTOR, 0), (CAP, 0)],
+        &[(CTOR, 0)],
+        3,
+        Mismatch {
+            reads: vec![CAP.to_owned()],
+            ..mismatch(
+                0,
+                CTOR,
                 returns(true),
                 1,
                 CallOutcome::Missing,
@@ -1157,7 +1180,7 @@ fn a_property_that_an_assignment_removes_is_blocked_when_the_assignment_does_not
             )
         },
     );
-    assert_eq!(blocker(&t, "pkg.Q.cap"), Some(Blocker::A));
+    assert_eq!(blocker(&t, CAP), None);
 }
 
 #[test]

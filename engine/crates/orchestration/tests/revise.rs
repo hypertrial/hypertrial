@@ -640,7 +640,15 @@ fn bootstrap(ws: &Workspace) -> (Revision, Snapshot) {
 
 /// The base network with its checks run by `runner`.
 fn bootstrap_with(ws: &Workspace, runner: &dyn CheckRunner) -> (Revision, Snapshot) {
-    let base = base_snapshot(ws);
+    bootstrap_base(ws, base_snapshot(ws), runner)
+}
+
+/// The base network of `base` with its checks run by `runner`.
+fn bootstrap_base(
+    ws: &Workspace,
+    base: Snapshot,
+    runner: &dyn CheckRunner,
+) -> (Revision, Snapshot) {
     let revision = directory_revision(&base);
     commit(&ws.store, &revision, &base, &base_records(&revision, &base));
     let nonces = CounterNonce::default();
@@ -988,6 +996,172 @@ fn a_break_before_the_subject_is_a_step_changed_and_its_claim_is_unchecked() {
         claim_ids(),
         "the claim still carries over"
     );
+}
+
+/// The base of the property test: the fixture base, with `size` a property and the package re-exporting its class, so that
+/// an observation of `WaitingQueue.size` resolves to the property (O108). The fixture base itself is unchanged.
+fn property_base(ws: &Workspace) -> PathBuf {
+    let root = ws.scratch("property-base");
+    copy_tree(&fixture("base"), &root);
+    let queue = fs::read_to_string(root.join("waiting_queue/queue.py")).expect("queue.py");
+    let property = queue.replace(
+        "    def size(self):\n",
+        "    @property\n    def size(self):\n",
+    );
+    assert_ne!(property, queue, "the size method");
+    fs::write(root.join("waiting_queue/queue.py"), property).expect("write queue.py");
+    fs::write(
+        root.join("waiting_queue/__init__.py"),
+        "from waiting_queue.queue import QueueFull, WaitingQueue\n",
+    )
+    .expect("write __init__.py");
+    root
+}
+
+/// The changed revision of the property test: the property's base, where `enqueue` raises for the item `a`.
+fn property_change(ws: &Workspace) -> PathBuf {
+    let root = ws.scratch("property-change");
+    copy_tree(&ws.scratch("property-base"), &root);
+    let queue = fs::read_to_string(root.join("waiting_queue/queue.py")).expect("queue.py");
+    let raising = queue.replace(
+        "    def enqueue(self, item):\n",
+        "    def enqueue(self, item):\n        if item == \"a\":\n            raise ValueError(\"item a is refused\")\n",
+    );
+    assert_ne!(raising, queue, "the enqueue method");
+    fs::write(root.join("waiting_queue/queue.py"), raising).expect("write queue.py");
+    root
+}
+
+/// The harness logs of the size check: a run whose `enqueue` raises ValueError breaks at its first `enqueue`, before the
+/// property is read; every other run matches, and enters the property at the step that reads it.
+fn size_harness() -> Scripted {
+    Scripted::new(|snapshot, check, inputs| {
+        if check.common.id.as_str() != CHECK_SIZE {
+            return Ok(ran(check, inputs, RunOutcome::Passed));
+        }
+        let text = snapshot
+            .read_source("waiting_queue/queue.py", None)
+            .expect("queue.py")
+            .text;
+        if text.contains("raise ValueError") {
+            Ok(with_log(
+                ran(check, inputs, RunOutcome::Failed),
+                size_raises_log(),
+            ))
+        } else {
+            Ok(with_log(
+                ran(check, inputs, RunOutcome::Passed),
+                size_matches_log(),
+            ))
+        }
+    })
+}
+
+/// The size check's log when every step matches: the property `size` is entered by the first `enqueue`, which reads it.
+fn size_matches_log() -> Vec<u8> {
+    let observed = json!([{"status": "matched", "outcome": {"status": "value", "value": 1}}]);
+    harness_log(
+        json!({
+            "waiting_queue.queue.WaitingQueue.__init__": 0,
+            "waiting_queue.queue.WaitingQueue.enqueue": 1,
+            "waiting_queue.queue.WaitingQueue.size": 1
+        }),
+        vec![
+            harness_step(
+                0,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                json!([]),
+            ),
+            harness_step(
+                1,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                observed.clone(),
+            ),
+            harness_step(
+                2,
+                "matched",
+                Value::Null,
+                json!({"status": "raised", "name": "waiting_queue.queue.QueueFull", "matches": ["waiting_queue.queue.QueueFull"], "message": ""}),
+                observed,
+            ),
+        ],
+    )
+}
+
+/// The size check's log when `enqueue` raises ValueError: the first `enqueue` is the mismatch, its reading is skipped, and
+/// the property is never entered at the changed revision.
+fn size_raises_log() -> Vec<u8> {
+    let skipped = |reason: &str| json!([{"outcome": {"expected": {"form": true, "value": 1}, "reason": reason, "status": "skipped"}, "status": "skipped"}]);
+    harness_log(
+        json!({
+            "waiting_queue.queue.WaitingQueue.__init__": 0,
+            "waiting_queue.queue.WaitingQueue.enqueue": 1
+        }),
+        vec![
+            harness_step(
+                0,
+                "matched",
+                Value::Null,
+                json!({"status": "returned"}),
+                json!([]),
+            ),
+            harness_step(
+                1,
+                "mismatched",
+                json!(1),
+                json!({"status": "raised", "name": "ValueError", "matches": [], "message": "item a is refused"}),
+                skipped("the WaitingQueue instance was left absent by a mismatch"),
+            ),
+            harness_step(
+                2,
+                "skipped",
+                Value::Null,
+                json!({"status": "skipped", "reason": "the WaitingQueue instance was left absent by a mismatch"}),
+                skipped("the step did not run"),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_property_read_by_the_step_that_now_raises_is_unchecked_and_not_a_behavior_change() {
+    // The enqueue step reads `size` and now raises before it is read, so the claim on `size` is blocked (O108). This goes
+    // through the reader's properties: a reader that finds no property would make the claim a behavior change.
+    let ws = Workspace::new();
+    let base_dir = property_base(&ws);
+    let base_snapshot =
+        Snapshot::copy_directory(&base_dir, &ws.scratch("base")).expect("base snapshot");
+    let (base_revision, base) = bootstrap_base(&ws, base_snapshot, &size_harness());
+    let change = property_change(&ws);
+    let report = run_revise(&ws, &base_revision, &base, &change, &size_harness()).expect("revise");
+
+    assert!(
+        !report.findings.iter().any(|finding| matches!(
+            finding,
+            FindingEntry::BehaviorChanged { claim, .. } if claim == &id(CLAIM_SIZE)
+        )),
+        "the claim on size is not a behavior change: {:?}",
+        report.findings
+    );
+    let entries: Vec<_> = report
+        .unchecked
+        .iter()
+        .filter(|entry| entry.claim == id(CLAIM_SIZE))
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "one unchecked entry for the claim on size, got {:?}",
+            report.unchecked
+        );
+    };
+    assert_eq!(entry.checks, vec![id(CHECK_SIZE)]);
+    assert_eq!(entry.operation, "waiting_queue.queue.WaitingQueue.enqueue");
+    assert_eq!(entry.change, "raised");
+    assert_eq!(entry.exception.as_deref(), Some("ValueError"));
 }
 
 #[test]
